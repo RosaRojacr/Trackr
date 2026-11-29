@@ -1,0 +1,3966 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -697,6 +697,7 @@
+  "tracing",
+  "tracing-subscriber",
+  "unicode-width",
++ "uuid",
+  "windows-sys",
+  "wmi",
+ ]
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -43,6 +43,7 @@
+ tracing = "0.1.44"
+ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+ unicode-width = "0.2"
++uuid = { version = "1", features = ["v4"] }
+ schemars = { version = "1.2.1", features = ["derive"] }
+ 
+ [patch.crates-io]
+--- a/docs/next/CHANGELOG.md
++++ b/docs/next/CHANGELOG.md
+@@ -1,6 +1,19 @@
+ # Changelog
+ 
+ ## Unreleased
++
++### Workspace identity companion
++
++These entries describe an unreleased local source companion, not an upstream
++release or an installed/default-session upgrade.
++
++- Added `workspace.list` identity capability version `1`, persisted logical workspace UUIDs, configured cwd, creation operation receipts, and explicit persistence acknowledgements. Intentionally ephemeral sessions advertise version `0`.
++- Added replay-safe raw `workspace.create` operation UUIDs with request-conflict errors and stable native `Workspace N` default names.
++- Preserved logical identities and receipts through normal restore/handoff while assigning fresh identities and clearing receipts for fresh snapshot imports.
++- Made authoritative workspace snapshots and create/rename/close acknowledgements wait for session persistence; storage failures remain visible and incomplete restore cannot overwrite the saved session.
++- Made lifecycle subscriptions start at a shared live head before acknowledgement, with subscribe-first snapshot bootstrap and explicit `events_lost` stream failure/reconnect behavior on retention overflow.
++- Live agent names now preserve readable workspace/model aliases, including Unicode, spaces, periods, and case. Start and rename accept exactly trimmed names of 1–512 Unicode scalar characters without control characters.
++- Agent targets that collide with another agent's canonical pane ID report ambiguity instead of silently selecting the wrong agent.
+ 
+ ## [0.8.0] - 2026-08-03
+ 
+--- a/docs/next/api/herdr-api.schema.json
++++ b/docs/next/api/herdr-api.schema.json
+@@ -1076,7 +1076,24 @@
+             "agent_status": {
+               "$ref": "#/schemas/event/$defs/AgentStatus"
+             },
++            "creation_operation_id": {
++              "type": [
++                "string",
++                "null"
++              ]
++            },
++            "cwd": {
++              "description": "Configured workspace directory, not the currently focused shell's cwd.",
++              "type": "string"
++            },
++            "durable_id": {
++              "type": "string"
++            },
+             "focused": {
++              "type": "boolean"
++            },
++            "identity_persisted": {
++              "description": "True only after the logical identity and creation receipt have reached storage.\nIntentionally ephemeral sessions always report false.",
+               "type": "boolean"
+             },
+             "label": {
+@@ -1123,6 +1140,9 @@
+           },
+           "required": [
+             "workspace_id",
++            "durable_id",
++            "identity_persisted",
++            "cwd",
+             "number",
+             "label",
+             "focused",
+@@ -1300,6 +1320,7 @@
+         "AgentRenameParams": {
+           "properties": {
+             "name": {
++              "description": "Exact, case-sensitive live alias: 1-512 Unicode scalar characters, no leading or\ntrailing whitespace, and no control characters. Omit to clear the alias.",
+               "type": [
+                 "string",
+                 "null"
+@@ -1344,6 +1365,7 @@
+               "type": "string"
+             },
+             "name": {
++              "description": "Exact, case-sensitive live alias: 1-512 Unicode scalar characters, no leading or\ntrailing whitespace, and no control characters. Spaces and punctuation are preserved.",
+               "type": "string"
+             },
+             "pane_id": {
+@@ -4119,6 +4141,13 @@
+               "type": "boolean"
+             },
+             "label": {
++              "type": [
++                "string",
++                "null"
++              ]
++            },
++            "operation_id": {
++              "description": "Client-generated UUID for reconciling a create whose response was lost.",
+               "type": [
+                 "string",
+                 "null"
+@@ -8652,6 +8681,12 @@
+             },
+             {
+               "properties": {
++                "identity_version": {
++                  "description": "Companion capability 1: durable workspace identity, creation correlation,\nand loss-aware lifecycle invalidations. Zero when persistence is disabled.",
++                  "format": "uint32",
++                  "minimum": 0,
++                  "type": "integer"
++                },
+                 "type": {
+                   "const": "workspace_list",
+                   "type": "string"
+@@ -8665,6 +8700,7 @@
+               },
+               "required": [
+                 "type",
++                "identity_version",
+                 "workspaces"
+               ],
+               "type": "object"
+@@ -9795,7 +9831,24 @@
+             "agent_status": {
+               "$ref": "#/schemas/success_response/$defs/AgentStatus"
+             },
++            "creation_operation_id": {
++              "type": [
++                "string",
++                "null"
++              ]
++            },
++            "cwd": {
++              "description": "Configured workspace directory, not the currently focused shell's cwd.",
++              "type": "string"
++            },
++            "durable_id": {
++              "type": "string"
++            },
+             "focused": {
++              "type": "boolean"
++            },
++            "identity_persisted": {
++              "description": "True only after the logical identity and creation receipt have reached storage.\nIntentionally ephemeral sessions always report false.",
+               "type": "boolean"
+             },
+             "label": {
+@@ -9842,6 +9895,9 @@
+           },
+           "required": [
+             "workspace_id",
++            "durable_id",
++            "identity_persisted",
++            "cwd",
+             "number",
+             "label",
+             "focused",
+--- a/docs/next/website/src/content/docs/agent-automation.mdx
++++ b/docs/next/website/src/content/docs/agent-automation.mdx
+@@ -35,9 +35,11 @@
+ 
+ ## Agent identity and launch
+ 
+-A pane ID such as `w1:p2` identifies the terminal location. An agent name such as `reviewer` is a convenient alias for the current agent in that pane. Names must match `[a-z][a-z0-9_-]{0,31}` and be unique among live agents. The alias is cleared when that agent exits, is released, or is replaced; it does not permanently rename the pane.
++A pane ID such as `w1:p2` identifies the terminal location. An agent name such as `reviewer` is a convenient alias for the current agent in that pane. Names must be unique among live agents, contain 1–512 Unicode scalar characters, and have no leading or trailing whitespace or control characters. Case, internal spaces, and punctuation are preserved exactly (for example, `Workspace.GPT-5.4 1`). The alias is cleared when that agent exits, is released, or is replaced; it does not permanently rename the pane.
+ 
+ Agent commands accept either a unique live name or the pane ID that currently hosts the agent.
++
++Names are matched literally, not interpreted as shell syntax. If a name also identifies a different agent's canonical pane ID, the command reports an ambiguous target; use the intended agent's own pane ID. CLI option tokens such as `--clear` (rename) and `--help` retain their option meaning; use the socket API for those literal names.
+ 
+ An available shell pane is at its interactive shell prompt: the shell itself owns the foreground, with no foreground command, editor, or agent running. Return the pane to its prompt before calling `agent start`.
+ 
+--- a/docs/next/website/src/content/docs/cli-reference.mdx
++++ b/docs/next/website/src/content/docs/cli-reference.mdx
+@@ -298,7 +298,7 @@
+ 
+ Agent targets are either a unique live agent name or the pane ID that currently hosts the agent. Terminal IDs and bare agent-kind labels are not agent targets. Agents started through `agent start` require a name; manually launched agents remain unnamed and use their pane ID.
+ 
+-`agent start` activates an existing available shell pane: the pane's interactive shell must own the foreground, with no foreground command, editor, or agent running. Topology must be created separately. Names are unique among live agents and must match `[a-z][a-z0-9_-]{0,31}`. The kind selects Herdr's canonical interactive executable, while arguments after `--` are passed to that executable. Supported kinds are `pi`, `claude`, `codex`, `gemini`, `cursor`, `devin`, `agy`, `cline`, `omp`, `mastracode`, `opencode`, `copilot`, `kimi`, `kiro`, `droid`, `amp`, `grok`, `hermes`, `kilo`, `qodercli`, and `maki`. A name follows the current pane occupant and is cleared when that agent exits, is released, or is replaced. Temporary detection uncertainty does not clear it.
++`agent start` activates an existing available shell pane: the pane's interactive shell must own the foreground, with no foreground command, editor, or agent running. Topology must be created separately. Names are unique among live agents and contain 1–512 Unicode scalar characters, without leading or trailing whitespace or control characters. Case, internal spaces, and punctuation are preserved exactly; quote names such as `"Workspace.GPT-5.4 1"` as one shell argument. The kind selects Herdr's canonical interactive executable, while arguments after `--` are passed to that executable. Supported kinds are `pi`, `claude`, `codex`, `gemini`, `cursor`, `devin`, `agy`, `cline`, `omp`, `mastracode`, `opencode`, `copilot`, `kimi`, `kiro`, `droid`, `amp`, `grok`, `hermes`, `kilo`, `qodercli`, and `maki`. A name follows the current pane occupant and is cleared when that agent exits, is released, or is replaced. Temporary detection uncertainty does not clear it.
+ 
+ Start returns only after the expected agent owns the same terminal and is ready for interactive input. The default startup timeout is 30000 milliseconds; explicit values must be greater than 3000 and no more than 300000.
+ 
+--- a/docs/next/website/src/content/docs/ja/agent-automation.mdx
++++ b/docs/next/website/src/content/docs/ja/agent-automation.mdx
+@@ -35,9 +35,11 @@
+ 
+ ## エージェントの識別子と起動
+ 
+-`w1:p2` のようなペイン ID はターミナルの場所を識別します。`reviewer` のようなエージェント名は、そのペインに現在いるエージェントの扱いやすい別名です。名前は `[a-z][a-z0-9_-]{0,31}` に一致し、ライブエージェント間で一意でなければなりません。エージェントが終了、解放、または置換されると別名は消えます。ペイン自体の恒久的な名前ではありません。
++`w1:p2` のようなペイン ID はターミナルの場所を識別します。`reviewer` のようなエージェント名は、そのペインに現在いるエージェントの扱いやすい別名です。名前はライブエージェント間で一意で、1〜512 個の Unicode スカラー値で構成され、先頭・末尾の空白や制御文字を含めることはできません。大文字・小文字、内部の空白、句読点はそのまま保持されます（例: `Workspace.GPT-5.4 1`）。エージェントが終了、解放、または置換されると別名は消えます。ペイン自体の恒久的な名前ではありません。
+ 
+ エージェントコマンドは、一意なライブ名、または現在そのエージェントをホストしているペイン ID のどちらでも指定できます。
++
++名前はシェル構文ではなく文字列として照合されます。別のエージェントの正規ペイン ID と名前が衝突する場合は、曖昧なターゲットとしてエラーになります。目的のエージェント自身のペイン ID を使用してください。CLI の `--clear`（rename）や `--help` はオプションとして扱われるため、これらを名前として使う場合はソケット API を使用してください。
+ 
+ 利用可能なシェルペインとは、対話シェルのプロンプトに戻っており、フォアグラウンドをシェル自身が所有し、フォアグラウンドのコマンド、エディタ、エージェントが動いていないペインです。`agent start` の前にプロンプトへ戻してください。
+ 
+--- a/docs/next/website/src/content/docs/ja/cli-reference.mdx
++++ b/docs/next/website/src/content/docs/ja/cli-reference.mdx
+@@ -285,7 +285,7 @@
+ 
+ エージェントターゲットは、一意なライブエージェント名、または現在そのエージェントをホストしているペイン ID です。ターミナル ID とエージェント kind のラベルだけでは指定できません。`agent start` で起動するエージェントには名前が必須で、手動で起動したエージェントは名前なしのままペイン ID で指定します。
+ 
+-`agent start` は既存の利用可能なシェルペインを起動対象にします。対話シェル自身がフォアグラウンドを所有し、フォアグラウンドのコマンド、エディタ、エージェントが動いていない必要があります。トポロジーは別に作成します。名前はライブエージェント間で一意で、`[a-z][a-z0-9_-]{0,31}` に一致する必要があります。対応する kind は `pi`、`claude`、`codex`、`gemini`、`cursor`、`devin`、`agy`、`cline`、`omp`、`mastracode`、`opencode`、`copilot`、`kimi`、`kiro`、`droid`、`amp`、`grok`、`hermes`、`kilo`、`qodercli`、`maki` です。名前は現在のペイン占有者に属し、そのエージェントの終了、release、置換で消えます。一時的に検出できないだけでは消えません。
++`agent start` は既存の利用可能なシェルペインを起動対象にします。対話シェル自身がフォアグラウンドを所有し、フォアグラウンドのコマンド、エディタ、エージェントが動いていない必要があります。トポロジーは別に作成します。名前はライブエージェント間で一意で、1〜512 個の Unicode スカラー値で構成され、先頭・末尾の空白や制御文字を含めることはできません。大文字・小文字、内部の空白、句読点はそのまま保持されます。`"Workspace.GPT-5.4 1"` のように引用してシェルの単一引数として渡してください。対応する kind は `pi`、`claude`、`codex`、`gemini`、`cursor`、`devin`、`agy`、`cline`、`omp`、`mastracode`、`opencode`、`copilot`、`kimi`、`kiro`、`droid`、`amp`、`grok`、`hermes`、`kilo`、`qodercli`、`maki` です。名前は現在のペイン占有者に属し、そのエージェントの終了、release、置換で消えます。一時的に検出できないだけでは消えません。
+ 
+ start は、期待したエージェントが同じターミナルを所有し、対話入力の準備ができてから返ります。デフォルトの起動タイムアウトは 30000 ミリ秒で、明示する値は 3000 より大きく 300000 以下でなければなりません。
+ 
+--- a/docs/next/website/src/content/docs/session-state.mdx
++++ b/docs/next/website/src/content/docs/session-state.mdx
+@@ -33,6 +33,60 @@
+ If the Herdr server stops and starts again, the original pane processes are gone. Herdr restores the saved session shape: workspaces, tabs, panes, cwd, layout, and focus.
+ 
+ Snapshot restore does not preserve running shells, servers, tests, or arbitrary processes. Panes that cannot use a stronger restore path come back as new shells in their saved directories.
++
++### Durable workspace identity
++
++The unreleased workspace identity companion assigns each new logical workspace
++a non-nil `durable_id` UUID. Normal session restore and live handoff retain it,
++along with the configured workspace `cwd`, saved label, and any creation
++operation receipt. Runtime handles such as `w1`, labels, cwd, and list positions
++are not substitutes for this UUID.
++
++New native workspaces without an explicit label use `Workspace N`, where `N`
++is the public workspace number. A rename, reorder, or later shell directory
++change does not replace that name. Older snapshots without a usable durable
++UUID acquire one during restore; their saved labels remain intact, and a legacy
++automatic label is captured as a fixed name. This migration does not intentionally
++replace the saved workspace/tab/pane handles or layout.
++
++Restored identities start unacknowledged in memory. Before a persistent server
++returns an authoritative workspace list/get or session snapshot, it joins any
++older background save and synchronously commits the current snapshot.
++`identity_persisted: true` means that write completed, including the identity
++and creation receipt. The write uses a temporary file, file synchronization,
++and rename; parent-directory synchronization is attempted, with unsupported,
++invalid-input, and permission-denied directory-sync errors tolerated for
++portability. This is not an unconditional power-loss guarantee on every
++filesystem. Identity-only writes preserve the separate pane-history file.
++Intentionally non-persistent sessions advertise `identity_version: 0` and
++`identity_persisted: false`, not durable success.
++
++Create, rename, and close wait for persistence before reporting success.
++`workspace_persistence_failed` can follow a live mutation, so a failure does
++not prove that nothing happened. Creation receipts let a caller retry the same
++operation UUID and original parameters without duplicating a still-existing
++workspace. The receipt follows that workspace through restore; it is discarded
++when the workspace is closed. See the [Socket API](/docs/socket-api/) for replay,
++conflict, and subscription rules.
++
++### Restore failures and fresh imports
++
++An unreadable or invalid saved session, or a restore that loses saved workspaces,
++tabs, or panes, does not become an authoritative empty or partial session.
++Herdr records an incomplete-restore error, refuses authoritative API responses,
++and suppresses background/shutdown saves and history clearing that could
++overwrite the saved state. Live handoff is also refused while restore is
++incomplete. Preserve the saved files, resolve the reported read/parse/runtime
++failure, and restart to retry restoration; do not infer deletion from the
++temporarily unavailable snapshot.
++
++A fresh snapshot import is different from resuming the same session. When the
++import drops the saved public workspace identity, restore allocates a new
++public handle and durable UUID and discards the source creation operation
++receipt, even if the imported snapshot still contains those old fields.
++Matching names or directories do not reconnect an imported copy to the original
++workspace. Keeping the saved identity for normal restore or handoff preserves
++the original UUID instead.
+ 
+ ## Pane screen history replay
+ 
+--- a/docs/next/website/src/content/docs/socket-api.mdx
++++ b/docs/next/website/src/content/docs/socket-api.mdx
+@@ -89,6 +89,66 @@
+ ```bash
+ herdr pane read w1:p2 --source recent --lines 50
+ ```
++
++## Workspace identity and creation receipts
++
++The workspace identity companion is an unreleased source change. A version
++string or the ordinary client/server protocol number alone does not establish
++support: require `identity_version: 1` in a successful `workspace.list` result.
++Sessions started without persistence report `identity_version: 0`, even when
++the workspace list is empty.
++
++Workspace records expose:
++
++| Field | Meaning |
++| --- | --- |
++| `workspace_id` | Public runtime handle, such as `w1`; not the durable logical identity. |
++| `durable_id` | Non-nil UUID allocated for this logical workspace and retained across normal save/restore and live handoff. |
++| `cwd` | Configured workspace directory, independent of later shell navigation or focus. |
++| `creation_operation_id` | Client UUID from `workspace.create`, omitted when no receipt exists. |
++| `identity_persisted` | Whether the identity and creation receipt have been committed to session storage; always `false` in an intentionally ephemeral session. |
++
++Do not derive identity from a handle, list position, label, cwd, or repository.
++A new workspace gets a fresh UUID even if those values match a closed workspace.
++Without an explicit label, native creation uses `Workspace N`, where `N` is the
++workspace's public number, not its current list position. The name stays stable
++when focus, shell cwd, or ordering changes. Explicit names remain authoritative.
++
++For a retryable raw create, generate and retain a non-nil UUID before submission:
++
++```json
++{"id":"create_1","method":"workspace.create","params":{"operation_id":"a14a99dc-a13a-4fa4-8103-fd124a88ac80","focus":false}}
++```
++
++`operation_id` is optional; omitting it creates without a replay receipt.
++The native `herdr workspace create` wrapper currently omits it, so use the raw
++method when receipt-based retries are needed. The request `id` only correlates
++the response and is not the operation UUID.
++
++Repeat the same operation UUID with the same original `cwd`, `focus`, `label`,
++and `env` parameters to recover the existing workspace instead of creating a
++duplicate. Environment key order does not matter. An omitted cwd stays omitted
++on retry; a change to the focused pane does not change the recorded request.
++Replay returns the workspace's current record without renaming or refocusing
++it. A different request with that UUID returns `workspace_operation_conflict`;
++an invalid or nil UUID returns `invalid_operation_id`. Receipts persist with
++the workspace across restart, not in a permanent operation ledger: closing the
++workspace removes its receipt. Do not reuse its UUID for another intent.
++
++In a persistent session, create, rename, and close acknowledge success only
++after the corresponding session snapshot is committed. Authoritative
++`workspace.list`, `workspace.get`, and `session.snapshot` reads also commit
++pending identity and membership changes before returning them. A storage
++failure returns `workspace_persistence_failed`, not an apparently successful
++empty list. A mutation may already have changed live state before that error,
++and its lifecycle event may still be emitted. Treat events as invalidations,
++not persistence acknowledgements; retain known membership and refresh after
++recovery. After an ambiguous create, keep the original operation UUID and
++parameters for reconciliation or replay rather than issuing a new create.
++
++See [session state and restore](/docs/session-state/) for storage and restore
++failure boundaries, and the subscription bootstrap contract below for
++race-free observation.
+ 
+ ## Raw methods
+ 
+@@ -118,11 +178,12 @@
+ `session.snapshot` returns a one-time bootstrap snapshot for clients that keep
+ their own local runtime cache. The response includes version/protocol metadata,
+ focused workspace/tab/pane ids, workspace records, tab records, pane records,
+-tab layout snapshots, and agent records. It is not a subscription; after reading
+-it, subscribe to resource events and update the local cache from those events.
+-Call `session.snapshot` again after reconnecting or when the local cache may be
+-stale. Attached worktree provenance is included on workspace records. Full repo
+-worktree discovery remains `worktree.list`.
++tab layout snapshots, and agent records. It is not a subscription. For a live
++cache, subscribe first, wait for `subscription_started`, and then read the
++snapshot on a separate connection while retaining concurrent invalidations.
++Repeat this bootstrap after reconnecting or when the cache may be stale; see
++[Event subscriptions](#event-subscriptions). Attached worktree provenance is
++included on workspace records. Full repo worktree discovery remains `worktree.list`.
+ 
+ From the CLI, `herdr api snapshot` prints the live `session.snapshot` response
+ as JSON for clients and agents that want a simple bootstrap command.
+@@ -758,7 +819,40 @@
+ }
+ ```
+ 
+-The first response acknowledges the subscription. Later lines are pushed events.
++The first successful response acknowledges the subscription:
++
++```json
++{"id":"sub_1","result":{"type":"subscription_started"}}
++```
++
++Later lines are pushed events. Lifecycle subscriptions start at one live event
++head captured before subscription initialization, not at the beginning of
++retained history. Every requested lifecycle cursor is installed before the
++acknowledgement is flushed. Each subscription has its own cursor.
++
++To maintain an authoritative workspace cache:
++
++1. Open `events.subscribe` with the workspace lifecycle types you need, including
++   `workspace.created`, `workspace.closed`, `workspace.renamed`, and
++   `workspace.updated`.
++2. Wait for the matching `subscription_started` acknowledgement. Merely writing
++   the request does not establish the observation boundary.
++3. Keep reading the stream and request `workspace.list` on a separate connection.
++   Require `identity_version: 1` for durable identity consumers. A full session
++   cache can use `session.snapshot` after the same acknowledgement.
++4. Treat events received during or after the snapshot as invalidations and
++   refresh as needed. Do not overwrite a newer snapshot by blindly replaying
++   older event payloads. Subscribe to move/reorder/focus events too if the cache
++   exposes those values.
++
++The retained event window is bounded. If a lifecycle cursor falls behind it,
++the server sends an error with the subscription request `id` and code
++`events_lost`, then closes the stream instead of silently delivering incomplete
++history. On `events_lost`, disconnect, or server restart/handoff, reconnect,
++subscribe, await acknowledgement, and take a fresh snapshot in that order.
++There is no durable replay cursor across connections. Keep the last known
++membership visible as stale while the source is unavailable; lack of a fresh
++snapshot is not evidence that the workspaces were deleted.
+ 
+ Workspace event subscriptions include `workspace.created`, `workspace.updated`, `workspace.metadata_updated`, `workspace.renamed`, `workspace.moved`, `workspace.reordered`, `workspace.closed`, and `workspace.focused`. `workspace.metadata_updated` reports token changes and TTL expiry without invoking plugin event hooks. Other workspace events describe Herdr UI/runtime lifecycle. `workspace.created` includes optional `workspace.worktree` provenance when the workspace belongs to a worktree group. `workspace.moved` includes the moved `workspace_id`, requested `insert_index`, and updated ordered `workspaces` list. `workspace.reordered` includes the atomically moved `workspace_ids`, optional `before_workspace_id`, and authoritative ordered `workspaces` list. `workspace.closed` includes a final `workspace` snapshot when Herdr can still identify it before removal.
+ Tab event subscriptions include `tab.created`, `tab.closed`, `tab.focused`,
+--- a/docs/next/website/src/content/docs/zh-cn/agent-automation.mdx
++++ b/docs/next/website/src/content/docs/zh-cn/agent-automation.mdx
+@@ -35,9 +35,11 @@
+ 
+ ## 智能体身份与启动
+ 
+-`w1:p2` 这样的窗格 ID 标识终端位置。`reviewer` 这样的智能体名称是该窗格中当前智能体的便捷别名。名称必须匹配 `[a-z][a-z0-9_-]{0,31}`,并在实时智能体中唯一。智能体退出、被释放或被替换时,别名会被清除;它不会永久重命名窗格。
++`w1:p2` 这样的窗格 ID 标识终端位置。`reviewer` 这样的智能体名称是该窗格中当前智能体的便捷别名。名称必须在实时智能体中唯一，由 1–512 个 Unicode 标量值组成，不得包含首尾空白或控制字符。大小写、内部空格和标点符号均原样保留（例如 `Workspace.GPT-5.4 1`）。智能体退出、被释放或被替换时,别名会被清除;它不会永久重命名窗格。
+ 
+ 智能体命令既可以接受唯一的实时名称,也可以接受当前托管该智能体的窗格 ID。
++
++名称按字面匹配，不会被解释为 shell 语法。如果名称与另一个智能体的规范窗格 ID 冲突，命令会报告目标不明确；请使用目标智能体自身的窗格 ID。CLI 中的 `--clear`（rename）和 `--help` 仍作为选项处理；如需将这些字面值用作名称，请使用 socket API。
+ 
+ 可用的 shell 窗格必须停在交互式 shell 提示符,由 shell 自身占用前台,没有正在前台运行的命令、编辑器或智能体。调用 `agent start` 前先让窗格回到提示符。
+ 
+--- a/docs/next/website/src/content/docs/zh-cn/cli-reference.mdx
++++ b/docs/next/website/src/content/docs/zh-cn/cli-reference.mdx
+@@ -285,7 +285,7 @@
+ 
+ 智能体目标只能是唯一的实时智能体名称,或当前承载该智能体的窗格 ID。终端 ID 和单独的智能体 kind 标签不能作为目标。通过 `agent start` 启动的智能体必须有名称;手动启动的智能体保持未命名,通过窗格 ID 寻址。
+ 
+-`agent start` 会在现有可用 shell 窗格中启动智能体:交互式 shell 必须占用前台,不能有正在前台运行的命令、编辑器或智能体。拓扑必须单独创建。名称在实时智能体中必须唯一,并匹配 `[a-z][a-z0-9_-]{0,31}`。支持的 kind 是 `pi`、`claude`、`codex`、`gemini`、`cursor`、`devin`、`agy`、`cline`、`omp`、`mastracode`、`opencode`、`copilot`、`kimi`、`kiro`、`droid`、`amp`、`grok`、`hermes`、`kilo`、`qodercli` 和 `maki`。名称属于当前窗格占用者,在该智能体退出、release 或被替换时清除;短暂的检测不确定不会清除它。
++`agent start` 会在现有可用 shell 窗格中启动智能体:交互式 shell 必须占用前台,不能有正在前台运行的命令、编辑器或智能体。拓扑必须单独创建。名称在实时智能体中必须唯一，由 1–512 个 Unicode 标量值组成，不得包含首尾空白或控制字符。大小写、内部空格和标点符号均原样保留。请将名称引用为单个 shell 参数，例如 `"Workspace.GPT-5.4 1"`。支持的 kind 是 `pi`、`claude`、`codex`、`gemini`、`cursor`、`devin`、`agy`、`cline`、`omp`、`mastracode`、`opencode`、`copilot`、`kimi`、`kiro`、`droid`、`amp`、`grok`、`hermes`、`kilo`、`qodercli` 和 `maki`。名称属于当前窗格占用者,在该智能体退出、release 或被替换时清除;短暂的检测不确定不会清除它。
+ 
+ start 只有在预期智能体占用同一终端并可接受交互输入后才返回。默认启动超时是 30000 毫秒;显式值必须大于 3000 且不超过 300000。
+ 
+--- a/src/api/event_hub.rs
++++ b/src/api/event_hub.rs
+@@ -25,16 +25,26 @@
+         }
+     }
+ 
+-    pub fn events_after(&self, sequence: u64) -> Vec<(u64, crate::api::schema::EventEnvelope)> {
+-        let Ok(state) = self.inner.lock() else {
+-            return Vec::new();
+-        };
+-        state
++    /// Return only a complete suffix; a cursor behind the retained window must
++    /// rebootstrap from a fresh snapshot rather than consume partial history.
++    pub fn events_after(
++        &self,
++        sequence: u64,
++    ) -> Result<Vec<(u64, crate::api::schema::EventEnvelope)>, crate::api::schema::ErrorBody> {
++        let state = self.inner.lock().map_err(|_| Self::events_lost())?;
++        if state
++            .events
++            .first()
++            .is_some_and(|(first, _)| sequence < first.saturating_sub(1))
++        {
++            return Err(Self::events_lost());
++        }
++        Ok(state
+             .events
+             .iter()
+             .filter(|(event_sequence, _)| *event_sequence > sequence)
+             .cloned()
+-            .collect()
++            .collect())
+     }
+ 
+     pub fn current_sequence(&self) -> u64 {
+@@ -43,4 +53,68 @@
+         };
+         state.next_sequence
+     }
++
++    fn events_lost() -> crate::api::schema::ErrorBody {
++        crate::api::schema::ErrorBody {
++            code: "events_lost".into(),
++            message: "event history is incomplete; subscribe again and refresh the snapshot".into(),
++        }
++    }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::api::schema::{EventData, EventEnvelope, EventKind};
++
++    fn event() -> EventEnvelope {
++        EventEnvelope {
++            event: EventKind::WorkspaceClosed,
++            data: EventData::WorkspaceClosed {
++                workspace_id: "w1".into(),
++                workspace: None,
++            },
++        }
++    }
++
++    #[test]
++    fn retained_window_accepts_exact_boundary_but_rejects_missing_event() {
++        let hub = EventHub::default();
++        for _ in 0..EventHub::MAX_EVENTS {
++            hub.push(event());
++        }
++        let complete = hub.events_after(0).expect("complete retained window");
++        assert_eq!(complete.first().unwrap().0, 1);
++        assert_eq!(complete.last().unwrap().0, EventHub::MAX_EVENTS as u64);
++
++        hub.push(event());
++        assert_eq!(hub.events_after(0).unwrap_err().code, "events_lost");
++        let retained = hub.events_after(1).expect("cursor consumed evicted event");
++        assert_eq!(retained.first().unwrap().0, 2);
++        assert_eq!(retained.last().unwrap().0, EventHub::MAX_EVENTS as u64 + 1);
++    }
++
++    #[test]
++    fn independent_consumer_cursors_do_not_drain_each_others_events() {
++        let hub = EventHub::default();
++        hub.push(event());
++        let first = hub.events_after(0).unwrap();
++        hub.push(event());
++        assert_eq!(
++            hub.events_after(first[0].0)
++                .unwrap()
++                .iter()
++                .map(|(sequence, _)| *sequence)
++                .collect::<Vec<_>>(),
++            vec![2]
++        );
++        assert_eq!(
++            hub.events_after(0)
++                .unwrap()
++                .iter()
++                .map(|(sequence, _)| *sequence)
++                .collect::<Vec<_>>(),
++            vec![1, 2]
++        );
++    }
++}
+--- a/src/api/schema/agents.rs
++++ b/src/api/schema/agents.rs
+@@ -42,6 +42,8 @@
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+ pub struct AgentRenameParams {
+     pub target: String,
++    /// Exact, case-sensitive live alias: 1-512 Unicode scalar characters, no leading or
++    /// trailing whitespace, and no control characters. Omit to clear the alias.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub name: Option<String>,
+ }
+@@ -162,6 +164,8 @@
+ 
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+ pub struct AgentStartParams {
++    /// Exact, case-sensitive live alias: 1-512 Unicode scalar characters, no leading or
++    /// trailing whitespace, and no control characters. Spaces and punctuation are preserved.
+     pub name: String,
+     pub kind: String,
+     pub pane_id: String,
+--- a/src/api/schema/response.rs
++++ b/src/api/schema/response.rs
+@@ -60,6 +60,9 @@
+         root_pane: PaneInfo,
+     },
+     WorkspaceList {
++        /// Companion capability 1: durable workspace identity, creation correlation,
++        /// and loss-aware lifecycle invalidations. Zero when persistence is disabled.
++        identity_version: u32,
+         workspaces: Vec<WorkspaceInfo>,
+     },
+     WorktreeList {
+--- a/src/api/schema/tests.rs
++++ b/src/api/schema/tests.rs
+@@ -50,6 +50,7 @@
+     let request = Request {
+         id: "req_1".into(),
+         method: Method::WorkspaceCreate(WorkspaceCreateParams {
++            operation_id: None,
+             cwd: Some("/tmp".into()),
+             focus: true,
+             label: Some("api".into()),
+@@ -704,6 +705,10 @@
+         result: ResponseResult::WorktreeCreated {
+             workspace: WorkspaceInfo {
+                 workspace_id: "w_1".into(),
++                durable_id: "c322ea4f-f4cd-4093-8a05-236c557d3d17".into(),
++                identity_persisted: true,
++                cwd: "/worktrees/herdr/worktree-api".into(),
++                creation_operation_id: None,
+                 number: 2,
+                 label: "herdr".into(),
+                 focused: true,
+@@ -790,6 +795,10 @@
+ 
+     let workspace = WorkspaceInfo {
+         workspace_id: "w_2".into(),
++        durable_id: "da91a2bb-b711-491c-87cd-6f44438cdf4d".into(),
++        identity_persisted: true,
++        cwd: "/worktrees/herdr/worktree-api".into(),
++        creation_operation_id: None,
+         number: 2,
+         label: "herdr".into(),
+         focused: true,
+--- a/src/api/schema/workspaces.rs
++++ b/src/api/schema/workspaces.rs
+@@ -6,6 +6,9 @@
+ 
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+ pub struct WorkspaceCreateParams {
++    /// Client-generated UUID for reconciling a create whose response was lost.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub operation_id: Option<String>,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub cwd: Option<String>,
+     #[serde(default)]
+@@ -51,6 +54,14 @@
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+ pub struct WorkspaceInfo {
+     pub workspace_id: String,
++    pub durable_id: String,
++    /// True only after the logical identity and creation receipt have reached storage.
++    /// Intentionally ephemeral sessions always report false.
++    pub identity_persisted: bool,
++    /// Configured workspace directory, not the currently focused shell's cwd.
++    pub cwd: String,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub creation_operation_id: Option<String>,
+     pub number: usize,
+     pub label: String,
+     pub focused: bool,
+--- a/src/api/server.rs
++++ b/src/api/server.rs
+@@ -651,10 +651,15 @@
+     event_hub: &EventHub,
+     running: &Arc<AtomicBool>,
+ ) -> std::io::Result<()> {
++    // Capture one head before any subscription's synchronous probe. Every
++    // lifecycle cursor is installed before the acknowledgement is flushed, so
++    // a client can then take a snapshot without losing concurrent invalidations.
++    let start_sequence = event_hub.current_sequence();
+     let mut subscriptions = Vec::with_capacity(params.subscriptions.len());
+     for (index, subscription) in params.subscriptions.into_iter().enumerate() {
+         let active =
+-            match ActiveSubscription::new(subscription, &request_id, index, api_tx, event_hub) {
++            match ActiveSubscription::new(subscription, &request_id, index, api_tx, start_sequence)
++            {
+                 Ok(active) => active,
+                 Err(response) => {
+                     if let Err(err) = write_json_line(&mut stream, &response) {
+@@ -672,7 +677,7 @@
+     if let Err(err) = write_json_line(
+         &mut stream,
+         &SuccessResponse {
+-            id: request_id,
++            id: request_id.clone(),
+             result: ResponseResult::SubscriptionStarted {},
+         },
+     ) {
+@@ -688,12 +693,20 @@
+         }
+ 
+         for subscription in &mut subscriptions {
+-            if let Some(event) = subscription.poll(api_tx, event_hub) {
+-                if let Err(err) = write_json_line(&mut stream, &event) {
+-                    if is_connection_closed_error(&err) {
+-                        return Ok(());
++            match subscription.poll(api_tx, event_hub) {
++                Ok(Some(event)) => {
++                    if let Err(err) = write_json_line(&mut stream, &event) {
++                        if is_connection_closed_error(&err) {
++                            return Ok(());
++                        }
++                        return Err(err);
+                     }
+-                    return Err(err);
++                }
++                Ok(None) => {}
++                Err(mut response) => {
++                    response.id = request_id;
++                    write_json_line_allow_disconnect(&mut stream, &response)?;
++                    return Ok(());
+                 }
+             }
+         }
+@@ -1321,6 +1334,123 @@
+         assert!(result.is_ok());
+         server_thread.join().unwrap();
+     }
++
++    #[test]
++    fn subscription_ack_covers_setup_events_and_overrun_closes_stream() {
++        use crate::api::schema::{
++            EventData, EventEnvelope, EventKind, EventsSubscribeParams, OutputMatch,
++            PaneReadResult, ReadFormat, ReadSource, Subscription,
++        };
++
++        // A synchronous output probe runs before the lifecycle subscription is
++        // constructed. Events during that probe must be retained for it, or
++        // explicitly rejected as incomplete if the bounded window overruns.
++        for event_count in [1, 513] {
++            let hub = EventHub::default();
++            hub.push(EventEnvelope {
++                event: EventKind::WorkspaceClosed,
++                data: EventData::WorkspaceClosed {
++                    workspace_id: "old".into(),
++                    workspace: None,
++                },
++            });
++            let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
++            let responder_hub = hub.clone();
++            let responder = std::thread::spawn(move || {
++                let mut first_probe = true;
++                while let Some(msg) = api_rx.blocking_recv() {
++                    assert!(matches!(msg.request.method, Method::PaneRead(_)));
++                    if first_probe {
++                        first_probe = false;
++                        for index in 0..event_count {
++                            responder_hub.push(EventEnvelope {
++                                event: EventKind::WorkspaceClosed,
++                                data: EventData::WorkspaceClosed {
++                                    workspace_id: format!("live-{index}"),
++                                    workspace: None,
++                                },
++                            });
++                        }
++                    }
++                    msg.respond_to
++                        .send(
++                            serde_json::to_string(&SuccessResponse {
++                                id: msg.request.id,
++                                result: ResponseResult::PaneRead {
++                                    read: PaneReadResult {
++                                        pane_id: "pane_1".into(),
++                                        workspace_id: "ws_1".into(),
++                                        tab_id: "tab_1".into(),
++                                        source: ReadSource::RecentUnwrapped,
++                                        format: ReadFormat::Text,
++                                        text: String::new(),
++                                        revision: 0,
++                                        truncated: false,
++                                    },
++                                },
++                            })
++                            .unwrap(),
++                        )
++                        .unwrap();
++                }
++            });
++            let (client, server, _path) = local_stream_pair("api-sub-bootstrap");
++            let params = EventsSubscribeParams {
++                subscriptions: vec![
++                    Subscription::PaneOutputMatched {
++                        pane_id: "pane_1".into(),
++                        source: ReadSource::Recent,
++                        lines: None,
++                        r#match: OutputMatch::Substring {
++                            value: "never".into(),
++                        },
++                        strip_ansi: true,
++                    },
++                    Subscription::WorkspaceClosed {},
++                ],
++            };
++            let (done_tx, done_rx) = std::sync::mpsc::channel();
++            let server_thread = std::thread::spawn(move || {
++                done_tx
++                    .send(stream_subscriptions(
++                        server,
++                        "bootstrap".into(),
++                        params,
++                        &api_tx,
++                        &hub,
++                        &Arc::new(AtomicBool::new(true)),
++                    ))
++                    .unwrap();
++            });
++            // Keep one buffered reader: acknowledgement and first event can
++            // arrive in the same socket read.
++            let mut reader = BufReader::new(client);
++            let mut line = String::new();
++            reader.read_line(&mut line).unwrap();
++            let ack: serde_json::Value = serde_json::from_str(&line).unwrap();
++            assert_eq!(ack["id"], "bootstrap");
++            assert_eq!(ack["result"]["type"], "subscription_started");
++            line.clear();
++            reader.read_line(&mut line).unwrap();
++            let next: serde_json::Value = serde_json::from_str(&line).unwrap();
++            if event_count == 1 {
++                assert_eq!(next["event"], "workspace_closed");
++                assert_eq!(next["data"]["workspace_id"], "live-0");
++            } else {
++                assert_eq!(next["id"], "bootstrap");
++                assert_eq!(next["error"]["code"], "events_lost");
++                line.clear();
++                assert_eq!(reader.read_line(&mut line).unwrap(), 0);
++            }
++            drop(reader);
++            done_rx
++                .recv_timeout(Duration::from_secs(2))
++                .unwrap()
++                .unwrap();
++            server_thread.join().unwrap();
++            responder.join().unwrap();
++        }
++    }
+ }
+ 
+ #[cfg(test)]
+--- a/src/api/subscriptions.rs
++++ b/src/api/subscriptions.rs
+@@ -109,104 +109,104 @@
+         request_id: &str,
+         index: usize,
+         api_tx: &ApiRequestSender,
+-        event_hub: &EventHub,
++        start_sequence: u64,
+     ) -> Result<Self, ErrorResponse> {
+         match subscription {
+             Subscription::WorkspaceCreated {} => Ok(Self::Event(ActiveEventSubscription {
+                 event_kind: crate::api::schema::EventKind::WorkspaceCreated,
+-                last_sequence: 0,
++                last_sequence: start_sequence,
+             })),
+             Subscription::WorkspaceUpdated {} => Ok(Self::Event(ActiveEventSubscription {
+                 event_kind: crate::api::schema::EventKind::WorkspaceUpdated,
+-                last_sequence: 0,
++                last_sequence: start_sequence,
+             })),
+             Subscription::WorkspaceMetadataUpdated {} => Ok(Self::Event(ActiveEventSubscription {
+                 event_kind: crate::api::schema::EventKind::WorkspaceMetadataUpdated,
+-                last_sequence: 0,
++                last_sequence: start_sequence,
+             })),
+             Subscription::WorkspaceRenamed {} => Ok(Self::Event(ActiveEventSubscription {
+                 event_kind: crate::api::schema::EventKind::WorkspaceRenamed,
+-                last_sequence: 0,
++                last_sequence: start_sequence,
+             })),
+             Subscription::WorkspaceMoved {} => Ok(Self::Event(ActiveEventSubscription {
+                 event_kind: crate::api::schema::EventKind::WorkspaceMoved,
+-                last_sequence: 0,
++                last_sequence: start_sequence,
+             })),
+             Subscription::WorkspaceReordered {} => Ok(Self::Event(ActiveEventSubscription {
+                 event_kind: crate::api::schema::EventKind::WorkspaceReordered,
+-                last_sequence: 0,
++                last_sequence: start_sequence,
+             })),
+             Subscription::WorkspaceClosed {} => Ok(Self::Event(ActiveEventSubscription {
+                 event_kind: crate::api::schema::EventKind::WorkspaceClosed,
+-                last_sequence: 0,
++                last_sequence: start_sequence,
+             })),
+             Subscription::WorkspaceFocused {} => Ok(Self::Event(ActiveEventSubscription {
+                 event_kind: crate::api::schema::EventKind::WorkspaceFocused,
+-                last_sequence: 0,
++                last_sequence: start_sequence,
+             })),
+             Subscription::WorktreeCreated {} => Ok(Self::Event(ActiveEventSubscription {
+                 event_kind: crate::api::schema::EventKind::WorktreeCreated,
+-                last_sequence: 0,
++                last_sequence: start_sequence,
+             })),
+             Subscription::WorktreeOpened {} => Ok(Self::Event(ActiveEventSubscription {
+                 event_kind: crate::api::schema::EventKind::WorktreeOpened,
+-                last_sequence: 0,
++                last_sequence: start_sequence,
+             })),
+             Subscription::WorktreeRemoved {} => Ok(Self::Event(ActiveEventSubscription {
+                 event_kind: crate::api::schema::EventKind::WorktreeRemoved,
+-                last_sequence: 0,
++                last_sequence: start_sequence,
+             })),
+             Subscription::TabCreated {} => Ok(Self::Event(ActiveEventSubscription {
+                 event_kind: crate::api::schema::EventKind::TabCreated,
+-                last_sequence: 0,
++                last_sequence: start_sequence,
+             })),
+             Subscription::TabClosed {} => Ok(Self::Event(ActiveEventSubscription {
+                 event_kind: crate::api::schema::EventKind::TabClosed,
+-                last_sequence: 0,
++                last_sequence: start_sequence,
+             })),
+             Subscription::TabFocused {} => Ok(Self::Event(ActiveEventSubscription {
+                 event_kind: crate::api::schema::EventKind::TabFocused,
+-                last_sequence: 0,
++                last_sequence: start_sequence,
+             })),
+             Subscription::TabRenamed {} => Ok(Self::Event(ActiveEventSubscription {
+                 event_kind: crate::api::schema::EventKind::TabRenamed,
+-                last_sequence: 0,
++                last_sequence: start_sequence,
+             })),
+             Subscription::TabMoved {} => Ok(Self::Event(ActiveEventSubscription {
+                 event_kind: crate::api::schema::EventKind::TabMoved,
+-                last_sequence: 0,
++                last_sequence: start_sequence,
+             })),
+             Subscription::PaneCreated {} => Ok(Self::Event(ActiveEventSubscription {
+                 event_kind: crate::api::schema::EventKind::PaneCreated,
+-                last_sequence: 0,
++                last_sequence: start_sequence,
+             })),
+             Subscription::PaneClosed {} => Ok(Self::Event(ActiveEventSubscription {
+                 event_kind: crate::api::schema::EventKind::PaneClosed,
+-                last_sequence: 0,
++                last_sequence: start_sequence,
+             })),
+             Subscription::PaneUpdated {} => Ok(Self::Event(ActiveEventSubscription {
+                 event_kind: crate::api::schema::EventKind::PaneUpdated,
+-                last_sequence: 0,
++                last_sequence: start_sequence,
+             })),
+             Subscription::PaneFocused {} => Ok(Self::Event(ActiveEventSubscription {
+                 event_kind: crate::api::schema::EventKind::PaneFocused,
+-                last_sequence: 0,
++                last_sequence: start_sequence,
+             })),
+             Subscription::PaneMoved {} => Ok(Self::Event(ActiveEventSubscription {
+                 event_kind: crate::api::schema::EventKind::PaneMoved,
+-                last_sequence: 0,
++                last_sequence: start_sequence,
+             })),
+             Subscription::PaneExited {} => Ok(Self::Event(ActiveEventSubscription {
+                 event_kind: crate::api::schema::EventKind::PaneExited,
+-                last_sequence: 0,
++                last_sequence: start_sequence,
+             })),
+             Subscription::PaneAgentDetected {} => Ok(Self::Event(ActiveEventSubscription {
+                 event_kind: crate::api::schema::EventKind::PaneAgentDetected,
+-                last_sequence: 0,
++                last_sequence: start_sequence,
+             })),
+             Subscription::LayoutUpdated {} => Ok(Self::Event(ActiveEventSubscription {
+                 event_kind: crate::api::schema::EventKind::LayoutUpdated,
+-                last_sequence: 0,
++                last_sequence: start_sequence,
+             })),
+             Subscription::PaneOutputMatched {
+                 pane_id,
+@@ -256,7 +256,7 @@
+                 pane_id,
+                 agent_status,
+             } => {
+-                let last_sequence = event_hub.current_sequence();
++                let last_sequence = start_sequence;
+                 let probe = pane_get(format!("{request_id}:sub:{index}:probe"), &pane_id, api_tx)?;
+                 let last_status = probe.agent_status;
+                 let last_presentation = PanePresentationSnapshot::from(&probe);
+@@ -300,18 +300,28 @@
+         &mut self,
+         api_tx: &ApiRequestSender,
+         event_hub: &EventHub,
+-    ) -> Option<serde_json::Value> {
++    ) -> Result<Option<serde_json::Value>, ErrorResponse> {
+         match self {
+-            Self::Event(subscription) => subscription.poll(event_hub),
+-            Self::OutputMatched(subscription) => {
+-                serde_json::to_value(subscription.poll(api_tx)?).ok()
+-            }
++            Self::Event(subscription) => {
++                subscription.poll(event_hub).map_err(|error| ErrorResponse {
++                    id: String::new(),
++                    error,
++                })
++            }
++            Self::OutputMatched(subscription) => Ok(subscription
++                .poll(api_tx)
++                .and_then(|event| serde_json::to_value(event).ok())),
+             Self::AgentStatusChanged(subscription) => {
+-                serde_json::to_value(subscription.poll(api_tx, event_hub)?).ok()
+-            }
+-            Self::ScrollChanged(subscription) => {
+-                serde_json::to_value(subscription.poll(api_tx)?).ok()
+-            }
++                match subscription.poll_result(api_tx, event_hub) {
++                    Ok(event) => Ok(event.and_then(|event| serde_json::to_value(event).ok())),
++                    Err(response) if response.error.code == "events_lost" => Err(response),
++                    // Preserve the existing retry behavior for snapshot probe failures.
++                    Err(_) => Ok(None),
++                }
++            }
++            Self::ScrollChanged(subscription) => Ok(subscription
++                .poll(api_tx)
++                .and_then(|event| serde_json::to_value(event).ok())),
+         }
+     }
+ 
+@@ -324,20 +334,20 @@
+             Self::AgentStatusChanged(subscription) => Ok(subscription
+                 .poll_result(api_tx, event_hub)?
+                 .and_then(|event| serde_json::to_value(event).ok())),
+-            _ => Ok(self.poll(api_tx, event_hub)),
++            _ => self.poll(api_tx, event_hub),
+         }
+     }
+ }
+ 
+ impl ActiveEventSubscription {
+-    fn poll(&mut self, event_hub: &EventHub) -> Option<serde_json::Value> {
+-        for (sequence, event) in event_hub.events_after(self.last_sequence) {
++    fn poll(&mut self, event_hub: &EventHub) -> Result<Option<serde_json::Value>, ErrorBody> {
++        for (sequence, event) in event_hub.events_after(self.last_sequence)? {
+             self.last_sequence = sequence;
+             if event.event == self.event_kind {
+-                return serde_json::to_value(event).ok();
+-            }
+-        }
+-        None
++                return Ok(serde_json::to_value(event).ok());
++            }
++        }
++        Ok(None)
+     }
+ }
+ 
+@@ -378,21 +388,19 @@
+ }
+ 
+ impl ActiveAgentStatusChangedSubscription {
+-    fn poll(
+-        &mut self,
+-        api_tx: &ApiRequestSender,
+-        event_hub: &EventHub,
+-    ) -> Option<SubscriptionEventEnvelope> {
+-        self.poll_result(api_tx, event_hub).ok().flatten()
+-    }
+-
+     fn poll_result(
+         &mut self,
+         api_tx: &ApiRequestSender,
+         event_hub: &EventHub,
+     ) -> Result<Option<SubscriptionEventEnvelope>, ErrorResponse> {
+         let mut saw_status_event = false;
+-        for (sequence, event) in event_hub.events_after(self.last_sequence) {
++        let events = event_hub
++            .events_after(self.last_sequence)
++            .map_err(|error| ErrorResponse {
++                id: self.request_prefix.clone(),
++                error,
++            })?;
++        for (sequence, event) in events {
+             self.last_sequence = sequence;
+             let crate::api::schema::EventData::PaneAgentStatusChanged {
+                 pane_id,
+@@ -676,26 +684,120 @@
+         }
+     }
+ 
++    fn workspace_closed(id: &str) -> EventEnvelope {
++        EventEnvelope {
++            event: EventKind::WorkspaceClosed,
++            data: EventData::WorkspaceClosed {
++                workspace_id: id.into(),
++                workspace: None,
++            },
++        }
++    }
++
+     #[test]
+-    fn workspace_metadata_subscription_uses_dedicated_event_kind() {
++    fn lifecycle_subscription_starts_live_and_keeps_independent_cursors() {
+         let event_hub = EventHub::default();
+         let (api_tx, _api_rx) = tokio::sync::mpsc::unbounded_channel();
+-        let subscription = ActiveSubscription::new(
+-            Subscription::WorkspaceMetadataUpdated {},
++        event_hub.push(workspace_closed("old"));
++        let start = event_hub.current_sequence();
++        let mut first =
++            ActiveSubscription::new(Subscription::WorkspaceClosed {}, "first", 0, &api_tx, start)
++                .unwrap();
++        let mut second = ActiveSubscription::new(
++            Subscription::WorkspaceClosed {},
++            "second",
++            0,
++            &api_tx,
++            start,
++        )
++        .unwrap();
++        assert!(first.poll(&api_tx, &event_hub).unwrap().is_none());
++
++        // Non-matching events advance the cursor without being delivered.
++        event_hub.push(presentation_event(None));
++        event_hub.push(workspace_closed("live"));
++        for subscription in [&mut first, &mut second] {
++            let event = subscription.poll(&api_tx, &event_hub).unwrap().unwrap();
++            assert_eq!(event["event"], "workspace_closed");
++            assert_eq!(event["data"]["workspace_id"], "live");
++            assert!(subscription.poll(&api_tx, &event_hub).unwrap().is_none());
++        }
++    }
++
++    #[test]
++    fn lifecycle_overrun_requires_rebootstrap_instead_of_partial_replay() {
++        let event_hub = EventHub::default();
++        let (api_tx, _api_rx) = tokio::sync::mpsc::unbounded_channel();
++        let mut subscription = ActiveSubscription::new(
++            Subscription::WorkspaceClosed {},
+             "test",
+             0,
+             &api_tx,
+-            &event_hub,
++            event_hub.current_sequence(),
+         )
+-        .expect("workspace metadata subscription");
+-
+-        assert!(matches!(
+-            subscription,
+-            ActiveSubscription::Event(ActiveEventSubscription {
+-                event_kind: EventKind::WorkspaceMetadataUpdated,
+-                ..
+-            })
++        .unwrap();
++        event_hub.push(workspace_closed("lost"));
++        for _ in 0..512 {
++            event_hub.push(presentation_event(None));
++        }
++        assert_eq!(
++            subscription
++                .poll(&api_tx, &event_hub)
++                .unwrap_err()
++                .error
++                .code,
++            "events_lost"
++        );
++        let mut restarted = ActiveSubscription::new(
++            Subscription::WorkspaceClosed {},
++            "restart",
++            0,
++            &api_tx,
++            event_hub.current_sequence(),
++        )
++        .unwrap();
++        assert!(restarted.poll(&api_tx, &event_hub).unwrap().is_none());
++        event_hub.push(workspace_closed("after-bootstrap"));
++        assert_eq!(
++            restarted.poll(&api_tx, &event_hub).unwrap().unwrap()["data"]["workspace_id"],
++            "after-bootstrap"
++        );
++    }
++
++    #[test]
++    fn status_subscription_cannot_hide_overrun_with_initial_snapshot() {
++        let event_hub = EventHub::default();
++        let (api_tx, _api_rx) = tokio::sync::mpsc::unbounded_channel();
++        let mut subscription = ActiveSubscription::AgentStatusChanged(Box::new(
++            ActiveAgentStatusChangedSubscription {
++                pane_id: "pane_1".into(),
++                status_filter: None,
++                last_status: None,
++                last_presentation: None,
++                last_sequence: event_hub.current_sequence(),
++                initial_event: Some(PaneAgentStatusChangedEvent {
++                    pane_id: "pane_1".into(),
++                    workspace_id: "workspace_1".into(),
++                    agent_status: AgentStatus::Working,
++                    agent: None,
++                    title: None,
++                    display_agent: None,
++                    state_labels: HashMap::new(),
++                }),
++                request_prefix: "status".into(),
++            },
+         ));
++        for _ in 0..513 {
++            event_hub.push(presentation_event(None));
++        }
++        assert_eq!(
++            subscription
++                .poll(&api_tx, &event_hub)
++                .unwrap_err()
++                .error
++                .code,
++            "events_lost"
++        );
+     }
+ 
+     #[test]
+@@ -753,7 +855,8 @@
+         event_hub.push(presentation_event(None));
+ 
+         let set_event = subscription
+-            .poll(&tokio::sync::mpsc::unbounded_channel().0, &event_hub)
++            .poll_result(&tokio::sync::mpsc::unbounded_channel().0, &event_hub)
++            .expect("complete event history")
+             .expect("set event");
+         let SubscriptionEventData::PaneAgentStatusChanged(set_data) = set_event.data else {
+             panic!("wrong event data");
+@@ -761,7 +864,8 @@
+         assert_eq!(set_data.title.as_deref(), Some("short lived"));
+ 
+         let expiry_event = subscription
+-            .poll(&tokio::sync::mpsc::unbounded_channel().0, &event_hub)
++            .poll_result(&tokio::sync::mpsc::unbounded_channel().0, &event_hub)
++            .expect("complete event history")
+             .expect("expiry event");
+         let SubscriptionEventData::PaneAgentStatusChanged(expiry_data) = expiry_event.data else {
+             panic!("wrong event data");
+@@ -798,7 +902,8 @@
+         event_hub.push(presentation_event(None));
+ 
+         let set_event = subscription
+-            .poll(&tokio::sync::mpsc::unbounded_channel().0, &event_hub)
++            .poll_result(&tokio::sync::mpsc::unbounded_channel().0, &event_hub)
++            .expect("complete event history")
+             .expect("set event");
+         let SubscriptionEventData::PaneAgentStatusChanged(set_data) = set_event.data else {
+             panic!("wrong event data");
+@@ -806,7 +911,8 @@
+         assert_eq!(set_data.title.as_deref(), Some("short lived"));
+ 
+         let expiry_event = subscription
+-            .poll(&tokio::sync::mpsc::unbounded_channel().0, &event_hub)
++            .poll_result(&tokio::sync::mpsc::unbounded_channel().0, &event_hub)
++            .expect("complete event history")
+             .expect("expiry event");
+         let SubscriptionEventData::PaneAgentStatusChanged(expiry_data) = expiry_event.data else {
+             panic!("wrong event data");
+@@ -842,7 +948,8 @@
+         event_hub.push(presentation_event(Some("short lived")));
+ 
+         let event = subscription
+-            .poll(&tokio::sync::mpsc::unbounded_channel().0, &event_hub)
++            .poll_result(&tokio::sync::mpsc::unbounded_channel().0, &event_hub)
++            .expect("complete event history")
+             .expect("setup-window event");
+         let SubscriptionEventData::PaneAgentStatusChanged(data) = event.data else {
+             panic!("wrong event data");
+--- a/src/api/wait.rs
++++ b/src/api/wait.rs
+@@ -374,7 +374,19 @@
+ 
+         let mut should_probe = false;
+         let mut matched_event_status = None;
+-        for (sequence, event) in event_hub.events_after(last_event_sequence) {
++        let events = match event_hub.events_after(last_event_sequence) {
++            Ok(events) => events,
++            Err(error) => {
++                return serde_json::to_string(&ErrorResponse {
++                    id: request_id,
++                    error,
++                })
++                .map(AgentWaitOutcome::Response)
++                .map(Some)
++                .map_err(std::io::Error::other);
++            }
++        };
++        for (sequence, event) in events {
+             last_event_sequence = sequence;
+             match event.data {
+                 EventData::PaneAgentDetected {
+@@ -674,8 +686,13 @@
+         Ok(subscription) => subscription,
+         Err(response) => return Ok(Some(serde_json::to_string(&response).unwrap())),
+     };
+-    let mut active = match ActiveSubscription::new(subscription, &request_id, 0, api_tx, event_hub)
+-    {
++    let mut active = match ActiveSubscription::new(
++        subscription,
++        &request_id,
++        0,
++        api_tx,
++        event_hub.current_sequence(),
++    ) {
+         Ok(active) => active,
+         Err(response) => return Ok(Some(serde_json::to_string(&response).unwrap())),
+     };
+@@ -688,7 +705,12 @@
+         match active.poll_for_wait(api_tx, event_hub) {
+             Ok(Some(event)) => return Ok(Some(wait_matched_response(&request_id, event))),
+             Ok(None) => {}
+-            Err(mut response) if response.error.code == "pane_not_found" => {
++            Err(mut response)
++                if matches!(
++                    response.error.code.as_str(),
++                    "pane_not_found" | "events_lost"
++                ) =>
++            {
+                 response.id = request_id;
+                 return serde_json::to_string(&response)
+                     .map(Some)
+--- a/src/app/agents.rs
++++ b/src/app/agents.rs
+@@ -8,13 +8,13 @@
+ const DEFAULT_AGENT_START_TIMEOUT: Duration = Duration::from_secs(30);
+ const MAX_AGENT_START_TIMEOUT: Duration = Duration::from_secs(300);
+ const AGENT_START_SETTLE_DELAY: Duration = Duration::from_secs(3);
+-const INVALID_AGENT_NAME_MESSAGE: &str = "agent name must start with a lowercase letter and contain only lowercase letters, digits, '-' or '_' (1-32 characters)";
++const INVALID_AGENT_NAME_MESSAGE: &str = "agent name must contain 1-512 Unicode scalar characters, without leading or trailing whitespace or control characters";
+ 
+ fn valid_agent_name(name: &str) -> bool {
+-    let mut chars = name.chars();
+-    matches!(chars.next(), Some('a'..='z'))
+-        && name.len() <= 32
+-        && chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '-' | '_'))
++    !name.is_empty()
++        && name.trim() == name
++        && name.chars().take(513).count() <= 512
++        && !name.chars().any(char::is_control)
+ }
+ 
+ impl App {
+@@ -470,19 +470,19 @@
+     use super::valid_agent_name;
+ 
+     #[test]
+-    fn agent_names_use_a_small_cli_safe_grammar() {
+-        for name in ["a", "reviewer-one", "reviewer_2", &"a".repeat(32)] {
++    fn agent_names_preserve_readable_unicode_with_bounded_length() {
++        for name in [
++            "a", "Workspace.GPT-5.4 1", "作業場.Codex 2", "1reviewer",
++            "reviewer.one", "--", "w1:p2", "O'Brien.$(echo safe); 1",
++            &"界".repeat(512), &"a".repeat(512),
++        ] {
+             assert!(valid_agent_name(name), "expected {name:?} to be valid");
+         }
+         for name in [
+-            "",
+-            " reviewer",
+-            "reviewer ",
+-            "reviewer one",
+-            "Reviewer",
+-            "1reviewer",
+-            "reviewer.one",
+-            &"a".repeat(33),
++            "", " reviewer", "reviewer ", "\u{2003}reviewer",
++            "reviewer\u{00a0}", "reviewer\none", "reviewer\tone",
++            "reviewer\0", "reviewer\u{7f}", "reviewer\u{85}one",
++            &"界".repeat(513), &"a".repeat(513),
+         ] {
+             assert!(!valid_agent_name(name), "expected {name:?} to be invalid");
+         }
+--- a/src/app/api.rs
++++ b/src/app/api.rs
+@@ -899,6 +899,15 @@
+         use crate::api::schema::{
+             ErrorBody, ErrorResponse, Method, ResponseResult, SuccessResponse,
+         };
++        if !matches!(&request.method, Method::ServerStop(_)) {
++            if let Err(err) = self.persist_workspace_identities() {
++                return responses::encode_error(
++                    request.id,
++                    "workspace_persistence_failed",
++                    err.to_string(),
++                );
++            }
++        }
+ 
+         let response = match request.method {
+             Method::ServerStop(_) => {
+@@ -1895,7 +1904,7 @@
+ 
+         app.handle_internal_event(AppEvent::PaneDied { pane_id: dead_pane });
+ 
+-        let events = event_hub.events_after(0);
++        let events = event_hub.events_after(0).expect("complete event history");
+         let pane_exited = events
+             .iter()
+             .position(|(_, event)| event.event == crate::api::schema::EventKind::PaneExited)
+@@ -1946,14 +1955,18 @@
+             });
+ 
+             assert!(app.state.terminals[&terminal_id].agent_name.is_none());
+-            assert!(event_hub.events_after(0).iter().any(|(_, event)| matches!(
+-                &event.data,
+-                crate::api::schema::EventData::PaneAgentDetected {
+-                    released: true,
+-                    final_status: Some(crate::api::schema::AgentStatus::Idle),
+-                    ..
+-                }
+-            )));
++            assert!(event_hub
++                .events_after(0)
++                .expect("complete event history")
++                .iter()
++                .any(|(_, event)| matches!(
++                    &event.data,
++                    crate::api::schema::EventData::PaneAgentDetected {
++                        released: true,
++                        final_status: Some(crate::api::schema::AgentStatus::Idle),
++                        ..
++                    }
++                )));
+         }
+     }
+ 
+@@ -2002,10 +2015,14 @@
+         let terminal = &app.state.terminals[&terminal_id];
+         assert_eq!(terminal.state, AgentState::Idle);
+         assert!(terminal.agent_name.is_none());
+-        assert!(event_hub.events_after(0).iter().any(|(_, event)| matches!(
+-            event.data,
+-            crate::api::schema::EventData::PaneAgentDetected { released: true, .. }
+-        )));
++        assert!(event_hub
++            .events_after(0)
++            .expect("complete event history")
++            .iter()
++            .any(|(_, event)| matches!(
++                event.data,
++                crate::api::schema::EventData::PaneAgentDetected { released: true, .. }
++            )));
+     }
+ 
+     #[test]
+@@ -2044,7 +2061,7 @@
+             pane_id: overlay_pane,
+         });
+ 
+-        let events = event_hub.events_after(0);
++        let events = event_hub.events_after(0).expect("complete event history");
+         let layout_updated = events
+             .iter()
+             .rposition(|(_, event)| event.event == crate::api::schema::EventKind::LayoutUpdated)
+--- a/src/app/api/layouts.rs
++++ b/src/app/api/layouts.rs
+@@ -698,7 +698,7 @@
+         };
+         assert!((ratio - 0.72).abs() < f32::EPSILON);
+         assert!(matches!(
+-            &app.event_hub.events_after(0).last().expect("layout event").1.data,
++            &app.event_hub.events_after(0).expect("complete event history").last().expect("layout event").1.data,
+             EventData::LayoutUpdated { layout }
+                 if layout.tab_id == app.public_tab_id(0, 0).unwrap()
+                     && (layout.splits[0].ratio - 0.72).abs() < f32::EPSILON
+@@ -792,7 +792,7 @@
+             Some(vec!["sh".into(), "-c".into(), "true".into()])
+         );
+         assert!(matches!(
+-            &app.event_hub.events_after(0).last().expect("layout event").1.data,
++            &app.event_hub.events_after(0).expect("complete event history").last().expect("layout event").1.data,
+             EventData::LayoutUpdated { layout }
+                 if layout.tab_id == app.public_tab_id(0, 0).unwrap()
+                     && layout.panes.len() == 2
+--- a/src/app/api/panes.rs
++++ b/src/app/api/panes.rs
+@@ -654,6 +654,14 @@
+                 .clone(),
+             previous_worktree_space: self.state.workspaces[source_ws_idx].worktree_space.clone(),
+             identity_cwd: self.state.workspaces[source_ws_idx].identity_cwd.clone(),
++            durable_id: self.state.workspaces[source_ws_idx].durable_id.clone(),
++            creation_operation_id: self.state.workspaces[source_ws_idx]
++                .creation_operation_id
++                .clone(),
++            creation_request_fingerprint: self.state.workspaces[source_ws_idx]
++                .creation_request_fingerprint
++                .clone(),
++            identity_persisted: self.state.workspaces[source_ws_idx].identity_persisted,
+         };
+ 
+         if self.state.workspaces[source_ws_idx].tabs[source_tab_idx].zoomed {
+@@ -953,6 +961,12 @@
+                 .record_pane_focus_change(previous_focus, target_ws_idx, moved_pane_id);
+             self.state.settle_terminal_mode_after_focus();
+         }
++        if created_workspace {
++            if let Err(err) = self.persist_workspace_identities() {
++                self.emit_workspace_open_events(target_ws_idx);
++                return encode_error(id, "workspace_persistence_failed", err.to_string());
++            }
++        }
+         let created_workspace = created_workspace.then(|| self.workspace_info(target_ws_idx));
+         let created_tab = if created_tab {
+             self.tab_info(target_ws_idx, target_tab_idx)
+@@ -1068,6 +1082,10 @@
+                 self.render_dirty.clone(),
+             );
+             workspace.id = context.previous_workspace_id;
++            workspace.durable_id = context.durable_id;
++            workspace.creation_operation_id = context.creation_operation_id;
++            workspace.creation_request_fingerprint = context.creation_request_fingerprint;
++            workspace.identity_persisted = context.identity_persisted;
+             workspace.worktree_space = context.previous_worktree_space;
+             let insert_idx = context.source_ws_idx.min(self.state.workspaces.len());
+             if let Some(active) = self.state.active {
+@@ -1804,6 +1822,10 @@
+     previous_tab_label: Option<String>,
+     previous_worktree_space: Option<crate::workspace::WorktreeSpaceMembership>,
+     identity_cwd: std::path::PathBuf,
++    durable_id: String,
++    creation_operation_id: Option<String>,
++    creation_request_fingerprint: Option<String>,
++    identity_persisted: bool,
+ }
+ 
+ fn encode_unchanged_pane_move(
+@@ -2431,7 +2453,11 @@
+         assert_eq!(swap.source_pane_id, source_public);
+         assert_eq!(swap.target_pane_id, None);
+         assert_eq!(swap.layout.panes.len(), 1);
+-        assert!(app.event_hub.events_after(0).is_empty());
++        assert!(app
++            .event_hub
++            .events_after(0)
++            .expect("retained events")
++            .is_empty());
+     }
+ 
+     #[test]
+@@ -2845,7 +2871,7 @@
+             app.state.workspaces[0].tabs[1].terminal_id(source),
+             Some(&source_terminal)
+         );
+-        let envelopes = app.event_hub.events_after(0);
++        let envelopes = app.event_hub.events_after(0).expect("retained events");
+         let events: Vec<_> = envelopes
+             .iter()
+             .map(|(_, envelope)| envelope.event)
+@@ -2976,7 +3002,7 @@
+             &app.state.workspaces[0].tabs[0].render_dirty,
+             &app.render_dirty
+         ));
+-        let envelopes = app.event_hub.events_after(0);
++        let envelopes = app.event_hub.events_after(0).expect("retained events");
+         let events: Vec<_> = envelopes
+             .iter()
+             .map(|(_, envelope)| envelope.event)
+@@ -3126,6 +3152,9 @@
+             .unwrap()
+             .clone();
+         let previous_workspace_id = app.public_workspace_id(0);
++        let durable_id = app.state.workspaces[0].durable_id.clone();
++        let operation_id = uuid::Uuid::new_v4().to_string();
++        app.state.workspaces[0].creation_operation_id = Some(operation_id.clone());
+         let context = PaneMoveRecoveryContext {
+             source_ws_idx: 0,
+             previous_workspace_id: previous_workspace_id.clone(),
+@@ -3133,6 +3162,10 @@
+             previous_tab_label: app.state.workspaces[0].tabs[0].custom_name.clone(),
+             previous_worktree_space: app.state.workspaces[0].worktree_space.clone(),
+             identity_cwd: app.state.workspaces[0].identity_cwd.clone(),
++            durable_id: durable_id.clone(),
++            creation_operation_id: Some(operation_id.clone()),
++            creation_request_fingerprint: None,
++            identity_persisted: false,
+         };
+         let taken = app.state.workspaces[0]
+             .take_pane_for_move(source)
+@@ -3145,6 +3178,12 @@
+ 
+         assert_eq!(app.state.workspaces.len(), 1);
+         assert_eq!(app.state.workspaces[0].id, previous_workspace_id);
++        assert_eq!(app.state.workspaces[0].durable_id, durable_id);
++        assert_eq!(
++            app.state.workspaces[0].creation_operation_id.as_deref(),
++            Some(operation_id.as_str())
++        );
++        app.state.workspaces[0].assert_invariants_for_test();
+         assert_eq!(
+             app.state.workspaces[0].tabs[0].terminal_id(source),
+             Some(&source_terminal)
+@@ -3222,7 +3261,7 @@
+         assert!(zoom.zoomed);
+         assert!(zoom.layout.zoomed);
+         assert!(matches!(
+-            &app.event_hub.events_after(0).last().expect("layout event").1.data,
++            &app.event_hub.events_after(0).expect("retained events").last().expect("layout event").1.data,
+             EventData::LayoutUpdated { layout }
+                 if layout.tab_id == app.public_tab_id(0, 0).unwrap() && layout.zoomed
+         ));
+@@ -3238,7 +3277,7 @@
+         assert!(!zoom.zoomed);
+         assert!(!zoom.layout.zoomed);
+         assert!(matches!(
+-            &app.event_hub.events_after(0).last().expect("layout event").1.data,
++            &app.event_hub.events_after(0).expect("retained events").last().expect("layout event").1.data,
+             EventData::LayoutUpdated { layout }
+                 if layout.tab_id == app.public_tab_id(0, 0).unwrap() && !layout.zoomed
+         ));
+@@ -3460,7 +3499,7 @@
+         assert!(zoom.zoomed);
+         assert_eq!(app.state.workspaces[0].focused_pane_id(), Some(right));
+         assert!(matches!(
+-            &app.event_hub.events_after(0).last().expect("layout event").1.data,
++            &app.event_hub.events_after(0).expect("retained events").last().expect("layout event").1.data,
+             EventData::LayoutUpdated { layout }
+                 if layout.focused_pane_id == app.public_pane_id(0, right).unwrap()
+         ));
+@@ -3604,7 +3643,7 @@
+         assert!((resize.layout.splits[0].ratio - 0.6).abs() < f32::EPSILON);
+         assert_eq!(app.state.workspaces[0].focused_pane_id(), Some(right));
+         assert!(matches!(
+-            &app.event_hub.events_after(0).last().expect("layout event").1.data,
++            &app.event_hub.events_after(0).expect("retained events").last().expect("layout event").1.data,
+             EventData::LayoutUpdated { layout }
+                 if layout.tab_id == app.public_tab_id(0, 0).unwrap()
+                     && (layout.splits[0].ratio - 0.6).abs() < f32::EPSILON
+--- a/src/app/api/plugins/mod.rs
++++ b/src/app/api/plugins/mod.rs
+@@ -1731,6 +1731,7 @@
+ 
+         let events = event_hub
+             .events_after(0)
++            .expect("complete event history")
+             .into_iter()
+             .map(|(_, event)| event.event)
+             .collect::<Vec<_>>();
+@@ -1812,7 +1813,7 @@
+             panic!("expected plugin pane opened response: {open}");
+         };
+ 
+-        let events = event_hub.events_after(0);
++        let events = event_hub.events_after(0).expect("complete event history");
+         let pane_created = events
+             .iter()
+             .position(|(_, event)| event.event == crate::api::schema::EventKind::PaneCreated)
+@@ -1891,7 +1892,7 @@
+             panic!("expected plugin pane opened response: {open}");
+         };
+ 
+-        let events = event_hub.events_after(0);
++        let events = event_hub.events_after(0).expect("complete event history");
+         let pane_created = events
+             .iter()
+             .position(|(_, event)| event.event == crate::api::schema::EventKind::PaneCreated)
+@@ -2007,13 +2008,19 @@
+             app.current_plugin_context("popup-open").focused_pane_id,
+             Some(root_public)
+         );
+-        assert!(event_hub.events_after(0).is_empty());
++        assert!(event_hub
++            .events_after(0)
++            .expect("complete event history")
++            .is_empty());
+ 
+         app.handle_internal_event(crate::events::AppEvent::PaneDied {
+             pane_id: opened_pane_id,
+         });
+         assert!(app.state.popup_pane.is_none());
+-        assert!(event_hub.events_after(0).is_empty());
++        assert!(event_hub
++            .events_after(0)
++            .expect("complete event history")
++            .is_empty());
+ 
+         for (_, runtime) in app.terminal_runtimes.drain() {
+             runtime.shutdown();
+--- a/src/app/api/session.rs
++++ b/src/app/api/session.rs
+@@ -5,6 +5,13 @@
+ 
+ impl App {
+     pub(super) fn handle_session_snapshot(&mut self, id: String) -> String {
++        if let Err(err) = self.persist_workspace_identities() {
++            return super::responses::encode_error(
++                id,
++                "workspace_persistence_failed",
++                err.to_string(),
++            );
++        }
+         encode_success(
+             id,
+             ResponseResult::SessionSnapshot {
+--- a/src/app/api/tabs.rs
++++ b/src/app/api/tabs.rs
+@@ -355,7 +355,7 @@
+         assert_eq!(success.result, ResponseResult::Ok {});
+         assert!(app.state.workspaces.is_empty());
+         assert!(app.state.active.is_none());
+-        let events = event_hub.events_after(0);
++        let events = event_hub.events_after(0).expect("complete event history");
+         assert_eq!(
+             events
+                 .iter()
+@@ -408,7 +408,7 @@
+         };
+         assert_eq!(app.state.workspaces[0].tabs[2].root_pane, moved_root);
+         assert_eq!(tabs[2].tab_id, app.public_tab_id(0, 2).unwrap());
+-        let events = event_hub.events_after(0);
++        let events = event_hub.events_after(0).expect("complete event history");
+         assert!(events.iter().any(|(_, event)| {
+             matches!(
+                 &event.data,
+--- a/src/app/api/workspaces.rs
++++ b/src/app/api/workspaces.rs
+@@ -10,11 +10,21 @@
+ use super::super::api_helpers::{normalize_metadata_source, normalize_metadata_ttl};
+ use super::responses::{encode_error, encode_success};
+ 
++const WORKSPACE_IDENTITY_VERSION: u32 = 1;
++
+ impl App {
+     pub(super) fn handle_workspace_list(&mut self, id: String) -> String {
++        if let Err(err) = self.persist_workspace_identities() {
++            return encode_error(id, "workspace_persistence_failed", err.to_string());
++        }
+         encode_success(
+             id,
+             ResponseResult::WorkspaceList {
++                identity_version: if self.no_session {
++                    0
++                } else {
++                    WORKSPACE_IDENTITY_VERSION
++                },
+                 workspaces: self.workspace_list_info(),
+             },
+         )
+@@ -27,6 +37,9 @@
+         let Some(_) = self.state.workspaces.get(index) else {
+             return workspace_not_found(id, &target.workspace_id);
+         };
++        if let Err(err) = self.persist_workspace_identities() {
++            return encode_error(id, "workspace_persistence_failed", err.to_string());
++        }
+ 
+         encode_success(
+             id,
+@@ -41,6 +54,46 @@
+         id: String,
+         params: WorkspaceCreateParams,
+     ) -> String {
++        let operation_id = match params.operation_id.as_deref() {
++            Some(value) => match uuid::Uuid::parse_str(value) {
++                Ok(value) if !value.is_nil() => Some(value.to_string()),
++                _ => {
++                    return encode_error(
++                        id,
++                        "invalid_operation_id",
++                        "operation_id must be a non-nil UUID",
++                    )
++                }
++            },
++            None => None,
++        };
++        let fingerprint = operation_id
++            .as_ref()
++            .map(|_| create_request_fingerprint(&params));
++        if let Some(operation_id) = operation_id.as_deref() {
++            if let Some(index) = self.state.workspaces.iter().position(|workspace| {
++                workspace.creation_operation_id.as_deref() == Some(operation_id)
++            }) {
++                if self.state.workspaces[index].creation_request_fingerprint != fingerprint {
++                    return encode_error(
++                        id,
++                        "workspace_operation_conflict",
++                        "operation_id already belongs to a different workspace.create request",
++                    );
++                }
++                if let Err(err) = self.persist_workspace_identities() {
++                    return encode_error(id, "workspace_persistence_failed", err.to_string());
++                }
++                return match self.workspace_created_result(index) {
++                    Some(result) => encode_success(id, result),
++                    None => encode_error(
++                        id,
++                        "workspace_create_failed",
++                        "existing workspace is unavailable",
++                    ),
++                };
++            }
++        }
+         let cwd = params.cwd.map(PathBuf::from).unwrap_or_else(|| {
+             let follow_cwd = self.workspace_creation_source().and_then(|ws_idx| {
+                 self.focused_pane_cwd_in_workspace(ws_idx)
+@@ -54,13 +107,21 @@
+         };
+         match self.create_workspace_with_launch_env(cwd, params.focus, extra_env) {
+             Ok(index) => {
++                let workspace = &mut self.state.workspaces[index];
+                 if let Some(label) = params.label {
+-                    if let Some(workspace) = self.state.workspaces.get_mut(index) {
+-                        workspace.set_custom_name(label);
+-                        crate::logging::workspace_renamed(&workspace.id);
+-                    }
++                    workspace.set_custom_name(label);
++                    crate::logging::workspace_renamed(&workspace.id);
+                 }
++                workspace.creation_operation_id = operation_id;
++                workspace.creation_request_fingerprint = fingerprint;
++                let persistence = self.persist_workspace_identities();
++                // Creation changed live state even if its durable receipt could
++                // not be committed. Notify subscribers to refresh, never to infer
++                // durable success from this event's payload.
+                 self.emit_workspace_open_events(index);
++                if let Err(err) = persistence {
++                    return encode_error(id, "workspace_persistence_failed", err.to_string());
++                }
+                 encode_success(
+                     id,
+                     self.workspace_created_result(index)
+@@ -102,6 +163,7 @@
+         ws.set_custom_name(params.label.clone());
+         crate::logging::workspace_renamed(&ws.id);
+         self.schedule_session_save();
++        let persistence = self.persist_workspace_identities();
+         self.emit_event(EventEnvelope {
+             event: EventKind::WorkspaceRenamed,
+             data: EventData::WorkspaceRenamed {
+@@ -109,6 +171,9 @@
+                 label: params.label,
+             },
+         });
++        if let Err(err) = persistence {
++            return encode_error(id, "workspace_persistence_failed", err.to_string());
++        }
+ 
+         encode_success(
+             id,
+@@ -152,7 +217,17 @@
+             });
+         }
+ 
+-        encode_success(id, ResponseResult::WorkspaceList { workspaces })
++        encode_success(
++            id,
++            ResponseResult::WorkspaceList {
++                identity_version: if self.no_session {
++                    0
++                } else {
++                    WORKSPACE_IDENTITY_VERSION
++                },
++                workspaces,
++            },
++        )
+     }
+ 
+     pub(super) fn handle_workspace_move_block(
+@@ -222,7 +297,17 @@
+             });
+         }
+ 
+-        encode_success(id, ResponseResult::WorkspaceList { workspaces })
++        encode_success(
++            id,
++            ResponseResult::WorkspaceList {
++                identity_version: if self.no_session {
++                    0
++                } else {
++                    WORKSPACE_IDENTITY_VERSION
++                },
++                workspaces,
++            },
++        )
+     }
+ 
+     pub(super) fn handle_workspace_report_metadata(
+@@ -319,6 +404,7 @@
+         self.state.close_selected_workspace();
+         self.state.remove_plugin_pane_records(pane_ids);
+         self.shutdown_detached_terminal_runtimes();
++        let persistence = self.persist_workspace_identities();
+         self.emit_event(EventEnvelope {
+             event: EventKind::WorkspaceClosed,
+             data: EventData::WorkspaceClosed {
+@@ -326,6 +412,9 @@
+                 workspace: Some(workspace),
+             },
+         });
++        if let Err(err) = persistence {
++            return encode_error(id, "workspace_persistence_failed", err.to_string());
++        }
+ 
+         encode_success(id, ResponseResult::Ok {})
+     }
+@@ -348,10 +437,340 @@
+     )
+ }
+ 
++fn create_request_fingerprint(params: &WorkspaceCreateParams) -> String {
++    use sha2::{Digest, Sha256};
++    // Sort env keys and hash the original request, not mutable workspace labels,
++    // focus, or a cwd resolved from a different active pane on a later retry.
++    let env: std::collections::BTreeMap<_, _> = params.env.iter().collect();
++    let encoded = serde_json::to_vec(&(&params.cwd, params.focus, &params.label, env))
++        .expect("workspace create parameters contain only JSON-compatible values");
++    format!("{:x}", Sha256::digest(encoded))
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+     use crate::{api::schema::SuccessResponse, config::Config, workspace::Workspace};
++
++    struct DisposablePersistence {
++        root: PathBuf,
++        previous_config_home: Option<std::ffi::OsString>,
++    }
++
++    impl DisposablePersistence {
++        fn new() -> Self {
++            let root =
++                std::env::temp_dir().join(format!("herdr-identity-{}", uuid::Uuid::new_v4()));
++            std::fs::create_dir_all(&root).unwrap();
++            let previous_config_home = std::env::var_os("XDG_CONFIG_HOME");
++            std::env::set_var("XDG_CONFIG_HOME", &root);
++            Self {
++                root,
++                previous_config_home,
++            }
++        }
++    }
++
++    impl Drop for DisposablePersistence {
++        fn drop(&mut self) {
++            if let Some(value) = &self.previous_config_home {
++                std::env::set_var("XDG_CONFIG_HOME", value);
++            } else {
++                std::env::remove_var("XDG_CONFIG_HOME");
++            }
++            let _ = std::fs::remove_dir_all(&self.root);
++        }
++    }
++
++    fn creation_app() -> App {
++        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
++        let mut app = App::new(
++            &Config::default(),
++            true,
++            None,
++            api_rx,
++            crate::api::EventHub::default(),
++        );
++        app.state.default_shell = super::super::test_support::exiting_test_command().into();
++        app.state.shell_mode = crate::config::ShellModeConfig::NonLogin;
++        app
++    }
++
++    fn create_params() -> WorkspaceCreateParams {
++        WorkspaceCreateParams {
++            operation_id: Some(uuid::Uuid::new_v4().to_string()),
++            cwd: Some(std::env::current_dir().unwrap().display().to_string()),
++            focus: true,
++            label: None,
++            env: Default::default(),
++        }
++    }
++
++    fn created_workspace(response: &str) -> crate::api::schema::WorkspaceInfo {
++        let response: SuccessResponse = serde_json::from_str(response).unwrap();
++        let ResponseResult::WorkspaceCreated { workspace, .. } = response.result else {
++            panic!("expected workspace create response");
++        };
++        workspace
++    }
++
++    #[tokio::test]
++    async fn lost_create_response_replays_same_identity_after_rename_and_restart() {
++        let _guard = crate::config::test_config_env_lock().lock().unwrap();
++        let _storage = DisposablePersistence::new();
++        let mut app = creation_app();
++        app.no_session = false;
++        let params = create_params();
++        let first = created_workspace(&app.handle_workspace_create("lost".into(), params.clone()));
++        assert!(first.identity_persisted);
++        assert_eq!(first.creation_operation_id, params.operation_id);
++        assert_eq!(
++            first.label,
++            format!(
++                "Workspace {}",
++                crate::workspace::public_workspace_number(&first.workspace_id).unwrap()
++            )
++        );
++        // A successful receipt must already be on disk, without waiting for the
++        // debounced writer or a clean shutdown.
++        let saved = crate::persist::load().unwrap().unwrap();
++        assert_eq!(
++            saved.workspaces[0].durable_id.as_deref(),
++            Some(first.durable_id.as_str())
++        );
++        assert_eq!(
++            saved.workspaces[0].creation_operation_id,
++            params.operation_id
++        );
++        let replay =
++            created_workspace(&app.handle_workspace_create("retry".into(), params.clone()));
++        assert_eq!(replay.durable_id, first.durable_id);
++        assert_eq!(app.state.workspaces.len(), 1);
++
++        app.handle_workspace_rename(
++            "rename".into(),
++            WorkspaceRenameParams {
++                workspace_id: first.workspace_id.clone(),
++                label: "User label survives".into(),
++            },
++        );
++        super::super::test_support::shutdown_test_runtimes(&mut app);
++        let saved = crate::persist::load().unwrap().unwrap();
++        let (workspaces, terminals, runtimes) = crate::persist::restore(
++            &saved,
++            None,
++            24,
++            80,
++            0,
++            &app.state.default_shell,
++            app.state.shell_mode,
++            false,
++            app.event_tx.clone(),
++            app.render_notify.clone(),
++            app.render_dirty.clone(),
++        );
++        app.state = crate::app::AppState::test_new();
++        app.state.active = saved.active;
++        app.state.selected = saved.selected;
++        app.state.workspaces = workspaces;
++        app.state.terminals = terminals;
++        app.terminal_runtimes = runtimes.into();
++        let replay =
++            created_workspace(&app.handle_workspace_create("restart-retry".into(), params.clone()));
++        assert_eq!(replay.durable_id, first.durable_id);
++        assert_eq!(replay.workspace_id, first.workspace_id);
++        assert_eq!(replay.active_tab_id, first.active_tab_id);
++        assert_eq!(replay.label, "User label survives");
++        assert_eq!(replay.creation_operation_id, params.operation_id);
++        assert!(replay.identity_persisted);
++        app.state.assert_invariants_for_test();
++
++        let mut different = params.clone();
++        different.label = Some("different request".into());
++        let error: crate::api::schema::ErrorResponse =
++            serde_json::from_str(&app.handle_workspace_create("conflict".into(), different))
++                .unwrap();
++        assert_eq!(error.error.code, "workspace_operation_conflict");
++        assert_eq!(app.state.workspaces.len(), 1);
++        super::super::test_support::shutdown_test_runtimes(&mut app);
++    }
++
++    #[tokio::test]
++    async fn failed_identity_commit_never_acknowledges_and_retry_does_not_duplicate() {
++        let _guard = crate::config::test_config_env_lock().lock().unwrap();
++        let _storage = DisposablePersistence::new();
++        let blocked_write = crate::session::data_dir().join("session.json.tmp");
++        std::fs::create_dir_all(&blocked_write).unwrap();
++        let mut app = creation_app();
++        app.no_session = false;
++        let params = create_params();
++        let response = app.handle_workspace_create("failed".into(), params.clone());
++        let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
++        assert_eq!(error.error.code, "workspace_persistence_failed");
++        let pending_id = app.state.workspaces[0].durable_id.clone();
++        assert!(!app.state.workspaces[0].identity_persisted);
++        let events = app.event_hub.events_after(0).expect("retained events");
++        assert!(events.iter().any(|(_, event)| matches!(
++            &event.data,
++            EventData::WorkspaceCreated { workspace }
++                if workspace.durable_id == pending_id && !workspace.identity_persisted
++        )));
++        let response = app.handle_workspace_create("failed-again".into(), params.clone());
++        let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
++        assert_eq!(error.error.code, "workspace_persistence_failed");
++        assert_eq!(app.state.workspaces.len(), 1);
++        std::fs::remove_dir(&blocked_write).unwrap();
++        let recovered = created_workspace(&app.handle_workspace_create("recovered".into(), params));
++        assert_eq!(recovered.durable_id, pending_id);
++        assert!(recovered.identity_persisted);
++        assert_eq!(
++            crate::persist::load().unwrap().unwrap().workspaces[0]
++                .durable_id
++                .as_deref(),
++            Some(pending_id.as_str())
++        );
++        super::super::test_support::shutdown_test_runtimes(&mut app);
++    }
++
++    #[tokio::test]
++    async fn failed_last_close_cannot_publish_authoritative_empty_until_persisted() {
++        let _guard = crate::config::test_config_env_lock().lock().unwrap();
++        let _storage = DisposablePersistence::new();
++        let mut app = creation_app();
++        app.no_session = false;
++        let workspace =
++            created_workspace(&app.handle_workspace_create("create".into(), create_params()));
++        let blocked_write = crate::session::data_dir().join("session.json.tmp");
++        std::fs::create_dir(&blocked_write).unwrap();
++        let response = app.handle_workspace_close(
++            "close".into(),
++            WorkspaceTarget {
++                workspace_id: workspace.workspace_id,
++            },
++        );
++        let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
++        assert_eq!(error.error.code, "workspace_persistence_failed");
++        let response = app.handle_workspace_list("while-blocked".into());
++        let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
++        assert_eq!(error.error.code, "workspace_persistence_failed");
++        assert_eq!(crate::persist::load().unwrap().unwrap().workspaces.len(), 1);
++        std::fs::remove_dir(&blocked_write).unwrap();
++        let response = app.handle_workspace_list("recovered".into());
++        let response: SuccessResponse = serde_json::from_str(&response).unwrap();
++        assert!(
++            matches!(response.result, ResponseResult::WorkspaceList { workspaces, identity_version: 1 } if workspaces.is_empty())
++        );
++        assert!(crate::persist::load()
++            .unwrap()
++            .unwrap()
++            .workspaces
++            .is_empty());
++    }
++
++    #[test]
++    fn workspace_identity_cwd_ignores_shell_navigation_and_ephemeral_mode_is_explicit() {
++        let mut app = creation_app();
++        app.state = crate::app::AppState::test_with_adversarial_identity_state();
++        let configured = app.state.workspaces[0].identity_cwd.clone();
++        for terminal in app.state.terminals.values_mut() {
++            terminal.cwd = PathBuf::from("/different/shell/directory");
++        }
++        let info = app.workspace_info(0);
++        assert_eq!(info.cwd, configured.display().to_string());
++        assert!(!info.identity_persisted);
++        assert!(uuid::Uuid::parse_str(&info.durable_id).is_ok());
++        app.state.assert_invariants_for_test();
++    }
++
++    #[test]
++    fn empty_list_advertises_durable_capability_only_in_persistent_mode() {
++        let mut app = creation_app();
++        let response: SuccessResponse =
++            serde_json::from_str(&app.handle_workspace_list("ephemeral".into())).unwrap();
++        assert!(
++            matches!(response.result, ResponseResult::WorkspaceList { identity_version: 0, workspaces } if workspaces.is_empty())
++        );
++        app.no_session = false;
++        let response: SuccessResponse =
++            serde_json::from_str(&app.handle_workspace_list("persistent".into())).unwrap();
++        assert!(
++            matches!(response.result, ResponseResult::WorkspaceList { identity_version: 1, workspaces } if workspaces.is_empty())
++        );
++    }
++
++    fn assert_degraded_session_preserves_snapshot(
++        app: &mut App,
++        path: &std::path::Path,
++        original: &[u8],
++    ) {
++        assert!(app.session_restore_error.is_some());
++        let response = app.handle_workspace_list("degraded".into());
++        let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
++        assert_eq!(error.error.code, "workspace_persistence_failed");
++        assert!(app.ensure_session_restore_complete().is_err());
++        app.schedule_session_save();
++        app.start_background_session_save();
++        app.save_session_now();
++        assert_eq!(std::fs::read(path).unwrap(), original);
++        assert!(app.session_save_thread.is_none());
++    }
++
++    #[test]
++    fn malformed_saved_session_is_not_authoritative_empty_or_overwritten() {
++        let _guard = crate::config::test_config_env_lock()
++            .lock()
++            .expect("configuration environment lock");
++        let _storage = DisposablePersistence::new();
++        let path = crate::session::data_dir().join("session.json");
++        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
++        let original = b"{malformed existing session";
++        std::fs::write(&path, original).unwrap();
++        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
++        let mut app = App::new(
++            &Config::default(),
++            false,
++            None,
++            api_rx,
++            crate::api::EventHub::default(),
++        );
++        assert_degraded_session_preserves_snapshot(&mut app, &path, original);
++    }
++
++    #[tokio::test]
++    async fn failed_cold_restore_is_not_authoritative_empty_or_overwritten() {
++        let _guard = crate::config::test_config_env_lock()
++            .lock()
++            .expect("configuration environment lock");
++        let storage = DisposablePersistence::new();
++        let state = crate::app::AppState::test_with_adversarial_identity_state();
++        let snapshot = crate::persist::capture(
++            &state.workspaces,
++            &state.terminals,
++            &crate::terminal::TerminalRuntimeRegistry::new(),
++            state.active,
++            state.selected,
++            state.sidebar_width,
++            state.sidebar_section_split,
++            state.collapsed_space_keys.clone(),
++        );
++        crate::persist::save_identity_snapshot(&snapshot).unwrap();
++        let path = crate::session::data_dir().join("session.json");
++        let original = std::fs::read(&path).unwrap();
++        let mut config = Config::default();
++        config.terminal.default_shell = storage.root.join("missing-shell").display().to_string();
++        config.terminal.shell_mode = crate::config::ShellModeConfig::NonLogin;
++        config.session.resume_agents_on_restore = false;
++        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
++        let mut app = App::new(
++            &config,
++            false,
++            None,
++            api_rx,
++            crate::api::EventHub::default(),
++        );
++        assert!(app.state.workspaces.is_empty());
++        assert_degraded_session_preserves_snapshot(&mut app, &path, &original);
++    }
+ 
+     // `new_cwd = follow` must anchor on the focused pane for every creation
+     // surface. Splits and tabs already do; a new workspace must follow the
+@@ -410,6 +829,7 @@
+         let response = app.handle_workspace_create(
+             "req".into(),
+             WorkspaceCreateParams {
++                operation_id: None,
+                 cwd: None,
+                 focus: false,
+                 label: None,
+@@ -489,7 +909,7 @@
+ 
+         let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+         assert_eq!(success.id, "req");
+-        let events = event_hub.events_after(0);
++        let events = event_hub.events_after(0).expect("retained events");
+         assert!(events.iter().any(|(_, event)| {
+             matches!(
+                 &event.data,
+@@ -549,12 +969,16 @@
+             assert_eq!(app.workspace_info(0).tokens, expected);
+         }
+ 
+-        assert!(event_hub.events_after(0).iter().any(|(_, event)| matches!(
+-            &event.data,
+-            EventData::WorkspaceMetadataUpdated { workspace }
+-                if workspace.tokens.get("summary").map(String::as_str) == Some("done")
+-                    && !workspace.tokens.contains_key("jj_status")
+-        )));
++        assert!(event_hub
++            .events_after(0)
++            .expect("retained events")
++            .iter()
++            .any(|(_, event)| matches!(
++                &event.data,
++                EventData::WorkspaceMetadataUpdated { workspace }
++                    if workspace.tokens.get("summary").map(String::as_str) == Some("done")
++                        && !workspace.tokens.contains_key("jj_status")
++            )));
+     }
+ 
+     #[test]
+@@ -583,10 +1007,14 @@
+         app.expire_metadata_at(deadline, deadline);
+ 
+         assert!(app.workspace_info(0).tokens.is_empty());
+-        assert!(event_hub.events_after(0).iter().any(|(_, event)| matches!(
+-            &event.data,
+-            EventData::WorkspaceMetadataUpdated { workspace } if workspace.tokens.is_empty()
+-        )));
++        assert!(event_hub
++            .events_after(0)
++            .expect("retained events")
++            .iter()
++            .any(|(_, event)| matches!(
++                &event.data,
++                EventData::WorkspaceMetadataUpdated { workspace } if workspace.tokens.is_empty()
++            )));
+     }
+ 
+     #[test]
+@@ -612,12 +1040,12 @@
+         );
+ 
+         let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+-        let ResponseResult::WorkspaceList { workspaces } = success.result else {
++        let ResponseResult::WorkspaceList { workspaces, .. } = success.result else {
+             panic!("expected workspace list");
+         };
+         assert_eq!(workspaces[2].workspace_id, moved_id);
+         assert_eq!(app.state.workspaces[2].display_name(), "one");
+-        let events = event_hub.events_after(0);
++        let events = event_hub.events_after(0).expect("retained events");
+         assert!(events.iter().any(|(_, event)| {
+             matches!(
+                 &event.data,
+@@ -655,7 +1083,7 @@
+         );
+ 
+         let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+-        let ResponseResult::WorkspaceList { workspaces } = success.result else {
++        let ResponseResult::WorkspaceList { workspaces, .. } = success.result else {
+             panic!("expected workspace list");
+         };
+         assert_eq!(
+@@ -668,7 +1096,7 @@
+         );
+         assert_eq!(workspaces[1].workspace_id, parent_id);
+         assert_eq!(workspaces[2].workspace_id, child_id);
+-        let events = event_hub.events_after(0);
++        let events = event_hub.events_after(0).expect("retained events");
+         assert_eq!(events.len(), 1);
+         assert!(matches!(
+             &events[0].1.data,
+@@ -701,10 +1129,13 @@
+         );
+ 
+         let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+-        let ResponseResult::WorkspaceList { workspaces } = success.result else {
++        let ResponseResult::WorkspaceList { workspaces, .. } = success.result else {
+             panic!("expected workspace list");
+         };
+         assert_eq!(workspaces[0].workspace_id, moved_id);
+-        assert!(event_hub.events_after(0).is_empty());
++        assert!(event_hub
++            .events_after(0)
++            .expect("retained events")
++            .is_empty());
+     }
+ }
+--- a/src/app/api/worktrees.rs
++++ b/src/app/api/worktrees.rs
+@@ -920,7 +920,7 @@
+                 .is_linked_worktree
+         );
+         assert!(workspace.worktree.unwrap().is_linked_worktree);
+-        let events = event_hub.events_after(0);
++        let events = event_hub.events_after(0).expect("complete event history");
+         assert!(events.iter().any(|(_, event)| {
+             matches!(
+                 &event.data,
+@@ -1009,6 +1009,7 @@
+         };
+         let event_kinds = event_hub
+             .events_after(0)
++            .expect("complete event history")
+             .into_iter()
+             .map(|(_, event)| event.event)
+             .collect::<Vec<_>>();
+@@ -1208,6 +1209,7 @@
+         ));
+         assert!(event_hub
+             .events_after(0)
++            .expect("complete event history")
+             .into_iter()
+             .any(|(_, event)| event.event == EventKind::WorktreeCreated));
+         assert_eq!(app.state.workspaces.len(), 3);
+@@ -1250,7 +1252,7 @@
+             panic!("expected worktree_created response");
+         };
+ 
+-        let events = event_hub.events_after(0);
++        let events = event_hub.events_after(0).expect("complete event history");
+         let parent_created = events
+             .iter()
+             .filter_map(|(_, event)| match &event.data {
+@@ -1426,19 +1428,23 @@
+                 .unwrap()
+                 .is_linked_worktree
+         );
+-        assert!(event_hub.events_after(0).iter().any(|(_, event)| {
+-            matches!(
+-                &event.data,
+-                EventData::WorktreeOpened {
+-                    workspace: event_workspace,
+-                    worktree: event_worktree,
+-                    already_open,
+-                } if event_workspace.workspace_id == workspace.workspace_id
+-                    && event_worktree.branch.as_deref() == Some("worktree/api-open")
+-                    && event_worktree.is_linked_worktree
+-                    && *already_open
+-            )
+-        }));
++        assert!(event_hub
++            .events_after(0)
++            .expect("complete event history")
++            .iter()
++            .any(|(_, event)| {
++                matches!(
++                    &event.data,
++                    EventData::WorktreeOpened {
++                        workspace: event_workspace,
++                        worktree: event_worktree,
++                        already_open,
++                    } if event_workspace.workspace_id == workspace.workspace_id
++                        && event_worktree.branch.as_deref() == Some("worktree/api-open")
++                        && event_worktree.is_linked_worktree
++                        && *already_open
++                )
++            }));
+ 
+         let remove = crate::worktree::build_worktree_remove_command(&repo, &checkout, false);
+         crate::worktree::run_worktree_command(&remove).unwrap();
+@@ -1497,26 +1503,34 @@
+         assert!(already_open);
+         assert_eq!(workspace.workspace_id, child_id);
+         assert_eq!(workspace.label, "review");
+-        assert!(event_hub.events_after(0).iter().any(|(_, event)| {
+-            matches!(
+-                &event.data,
+-                EventData::WorkspaceUpdated { workspace }
+-                    if workspace.workspace_id == child_id
+-                        && workspace
+-                            .worktree
+-                            .as_ref()
+-                            .is_some_and(|worktree| worktree.is_linked_worktree)
+-            )
+-        }));
+-        assert!(event_hub.events_after(0).iter().any(|(_, event)| {
+-            matches!(
+-                &event.data,
+-                EventData::WorkspaceRenamed {
+-                    workspace_id,
+-                    label
+-                } if workspace_id == &child_id && label == "review"
+-            )
+-        }));
++        assert!(event_hub
++            .events_after(0)
++            .expect("complete event history")
++            .iter()
++            .any(|(_, event)| {
++                matches!(
++                    &event.data,
++                    EventData::WorkspaceUpdated { workspace }
++                        if workspace.workspace_id == child_id
++                            && workspace
++                                .worktree
++                                .as_ref()
++                                .is_some_and(|worktree| worktree.is_linked_worktree)
++                )
++            }));
++        assert!(event_hub
++            .events_after(0)
++            .expect("complete event history")
++            .iter()
++            .any(|(_, event)| {
++                matches!(
++                    &event.data,
++                    EventData::WorkspaceRenamed {
++                        workspace_id,
++                        label
++                    } if workspace_id == &child_id && label == "review"
++                )
++            }));
+ 
+         let remove = crate::worktree::build_worktree_remove_command(&repo, &checkout, false);
+         crate::worktree::run_worktree_command(&remove).unwrap();
+@@ -1554,19 +1568,24 @@
+         assert!(!already_open);
+         assert_eq!(workspace.label, "source checkout");
+         assert_eq!(app.state.workspaces.len(), 1);
+-        assert!(event_hub.events_after(0).iter().any(|(_, event)| {
+-            matches!(
+-                &event.data,
+-                EventData::WorkspaceCreated { workspace }
+-                    if workspace.label == "source checkout"
+-                        && workspace
+-                            .worktree
+-                            .as_ref()
+-                            .is_some_and(|worktree| !worktree.is_linked_worktree)
+-            )
+-        }));
++        assert!(event_hub
++            .events_after(0)
++            .expect("complete event history")
++            .iter()
++            .any(|(_, event)| {
++                matches!(
++                    &event.data,
++                    EventData::WorkspaceCreated { workspace }
++                        if workspace.label == "source checkout"
++                            && workspace
++                                .worktree
++                                .as_ref()
++                                .is_some_and(|worktree| !worktree.is_linked_worktree)
++                )
++            }));
+         assert!(!event_hub
+             .events_after(0)
++            .expect("complete event history")
+             .iter()
+             .any(|(_, event)| { matches!(&event.data, EventData::WorkspaceRenamed { .. }) }));
+ 
+@@ -1848,35 +1867,43 @@
+         ));
+         assert!(app.state.workspaces.is_empty());
+         assert!(app.state.terminal_runtime_shutdowns.is_empty());
+-        assert!(event_hub.events_after(0).iter().any(|(_, event)| {
+-            matches!(
+-                &event.data,
+-                EventData::WorkspaceClosed {
+-                    workspace_id,
+-                    workspace: Some(workspace),
+-                } if workspace_id == &child_id
+-                    && workspace
+-                        .worktree
+-                        .as_ref()
+-                        .is_some_and(|worktree| worktree.is_linked_worktree)
+-            )
+-        }));
+-        assert!(event_hub.events_after(0).iter().any(|(_, event)| {
+-            matches!(
+-                &event.data,
+-                EventData::WorktreeRemoved {
+-                    workspace_id,
+-                    workspace: Some(workspace),
+-                    worktree,
+-                    forced,
+-                } if workspace_id == &child_id
+-                    && workspace.workspace_id == child_id
+-                    && worktree.branch.as_deref() == Some("worktree/api-remove-event")
+-                    && worktree.is_linked_worktree
+-                    && worktree.open_workspace_id.is_none()
+-                    && !forced
+-            )
+-        }));
++        assert!(event_hub
++            .events_after(0)
++            .expect("complete event history")
++            .iter()
++            .any(|(_, event)| {
++                matches!(
++                    &event.data,
++                    EventData::WorkspaceClosed {
++                        workspace_id,
++                        workspace: Some(workspace),
++                    } if workspace_id == &child_id
++                        && workspace
++                            .worktree
++                            .as_ref()
++                            .is_some_and(|worktree| worktree.is_linked_worktree)
++                )
++            }));
++        assert!(event_hub
++            .events_after(0)
++            .expect("complete event history")
++            .iter()
++            .any(|(_, event)| {
++                matches!(
++                    &event.data,
++                    EventData::WorktreeRemoved {
++                        workspace_id,
++                        workspace: Some(workspace),
++                        worktree,
++                        forced,
++                    } if workspace_id == &child_id
++                        && workspace.workspace_id == child_id
++                        && worktree.branch.as_deref() == Some("worktree/api-remove-event")
++                        && worktree.is_linked_worktree
++                        && worktree.open_workspace_id.is_none()
++                        && !forced
++                )
++            }));
+ 
+         let _ = std::fs::remove_dir_all(repo);
+     }
+@@ -1942,6 +1969,7 @@
+         assert_eq!(
+             event_hub
+                 .events_after(0)
++                .expect("complete event history")
+                 .into_iter()
+                 .map(|(_, event)| event.event)
+                 .collect::<Vec<_>>(),
+@@ -2236,6 +2264,7 @@
+         assert_eq!(
+             event_hub
+                 .events_after(0)
++                .expect("complete event history")
+                 .into_iter()
+                 .map(|(_, event)| event.event)
+                 .collect::<Vec<_>>(),
+--- a/src/app/creation.rs
++++ b/src/app/creation.rs
+@@ -110,6 +110,7 @@
+         self.runtime_workspace_create(
+             request_id,
+             crate::api::schema::WorkspaceCreateParams {
++                operation_id: None,
+                 cwd: None,
+                 focus: true,
+                 label: None,
+@@ -223,7 +224,12 @@
+         initial_cwd: PathBuf,
+         focus: bool,
+     ) -> std::io::Result<usize> {
+-        self.create_workspace_with_launch_env(initial_cwd, focus, Vec::new())
++        let index = self.create_workspace_with_launch_env(initial_cwd, focus, Vec::new())?;
++        if let Err(err) = self.persist_workspace_identities() {
++            self.emit_workspace_open_events(index);
++            return Err(err);
++        }
++        Ok(index)
+     }
+ 
+     #[cfg(test)]
+@@ -243,6 +249,8 @@
+         focus: bool,
+         extra_env: Vec<(String, String)>,
+     ) -> std::io::Result<usize> {
++        self.ensure_session_restore_complete()?;
++        let initial_cwd = std::fs::canonicalize(initial_cwd)?;
+         let (rows, cols) = self.state.estimate_pane_size();
+         let (ws, terminal, runtime) = Workspace::new_with_extra_env(
+             initial_cwd,
+@@ -494,6 +502,10 @@
+         let (agg_state, seen) = ws.aggregate_state(&self.state.terminals);
+         crate::api::schema::WorkspaceInfo {
+             workspace_id: self.public_workspace_id(index),
++            durable_id: ws.durable_id.clone(),
++            identity_persisted: !self.no_session && ws.identity_persisted,
++            cwd: ws.identity_cwd.display().to_string(),
++            creation_operation_id: ws.creation_operation_id.clone(),
+             number: index + 1,
+             label: ws.display_name_from(&self.state.terminals, &self.terminal_runtimes),
+             focused: self.state.active == Some(index),
+--- a/src/app/input/modal.rs
++++ b/src/app/input/modal.rs
+@@ -1019,6 +1019,7 @@
+                     self.runtime_workspace_create(
+                         "tui.workspace.create_named",
+                         crate::api::schema::WorkspaceCreateParams {
++                            operation_id: None,
+                             cwd: Some(cwd.display().to_string()),
+                             focus: true,
+                             label,
+--- a/src/app/input/mouse.rs
++++ b/src/app/input/mouse.rs
+@@ -2734,9 +2734,14 @@
+         ));
+ 
+         assert_eq!(app.state.workspaces[0].custom_name.as_deref(), Some("new"));
+-        assert!(app.event_hub.events_after(0).iter().any(|(_, event)| {
+-            matches!(event.event, crate::api::schema::EventKind::WorkspaceRenamed)
+-        }));
++        assert!(app
++            .event_hub
++            .events_after(0)
++            .expect("complete event history")
++            .iter()
++            .any(|(_, event)| {
++                matches!(event.event, crate::api::schema::EventKind::WorkspaceRenamed)
++            }));
+     }
+ 
+     #[test]
+@@ -2929,9 +2934,14 @@
+ 
+         assert_eq!(app.state.workspaces.len(), 1);
+         assert_eq!(app.state.workspaces[0].display_name(), "a");
+-        assert!(app.event_hub.events_after(0).iter().any(|(_, event)| {
+-            matches!(event.event, crate::api::schema::EventKind::WorkspaceClosed)
+-        }));
++        assert!(app
++            .event_hub
++            .events_after(0)
++            .expect("complete event history")
++            .iter()
++            .any(|(_, event)| {
++                matches!(event.event, crate::api::schema::EventKind::WorkspaceClosed)
++            }));
+     }
+ 
+     #[cfg(unix)]
+@@ -3535,6 +3545,7 @@
+         assert!(app
+             .event_hub
+             .events_after(0)
++            .expect("complete event history")
+             .iter()
+             .any(|(_, event)| { matches!(event.event, crate::api::schema::EventKind::TabClosed) }));
+     }
+@@ -3586,9 +3597,14 @@
+         assert_eq!(app.state.workspaces[0].tabs[0].layout.pane_count(), 1);
+         assert!(app.state.context_menu.is_none());
+         assert_eq!(app.state.mode, Mode::Terminal);
+-        assert!(app.event_hub.events_after(0).iter().any(|(_, event)| {
+-            matches!(event.event, crate::api::schema::EventKind::PaneClosed)
+-        }));
++        assert!(app
++            .event_hub
++            .events_after(0)
++            .expect("complete event history")
++            .iter()
++            .any(|(_, event)| {
++                matches!(event.event, crate::api::schema::EventKind::PaneClosed)
++            }));
+     }
+ 
+     #[test]
+--- a/src/app/input/navigate.rs
++++ b/src/app/input/navigate.rs
+@@ -2103,7 +2103,6 @@
+ 
+         assert_eq!(app.state.workspaces.len(), 2);
+         assert_eq!(app.state.workspaces[1].identity_cwd, cwd);
+-        assert!(app.state.workspaces[1].custom_name.is_none());
+         assert!(app.state.pending_workspace_create_cwd.is_none());
+         assert_eq!(app.state.mode, Mode::Terminal);
+         crate::app::api::test_support::shutdown_test_runtimes(&mut app);
+--- a/src/app/input/sidebar.rs
++++ b/src/app/input/sidebar.rs
+@@ -1376,7 +1376,10 @@
+         assert_eq!(app.state.selected, 2);
+         assert_eq!(app.state.workspaces[0].id, active_id);
+         assert_eq!(app.state.workspaces[2].id, selected_id);
+-        let events = app.event_hub.events_after(0);
++        let events = app
++            .event_hub
++            .events_after(0)
++            .expect("complete event history");
+         assert!(events.iter().any(|(_, event)| matches!(
+             event.data,
+             crate::api::schema::EventData::WorkspaceMoved { .. }
+--- a/src/app/mod.rs
++++ b/src/app/mod.rs
+@@ -102,6 +102,9 @@
+     pub(crate) event_hub: crate::api::EventHub,
+     pub(crate) last_focus: Option<(usize, crate::layout::PaneId)>,
+     pub(crate) no_session: bool,
++    /// Incomplete startup must not publish an authoritative reduced session or
++    /// overwrite the saved snapshot. A subsequent clean restart may retry restore.
++    pub(crate) session_restore_error: Option<String>,
+     pub(crate) input_rx: Option<mpsc::Receiver<crate::raw_input::RawInputEvent>>,
+     pub(crate) last_terminal_size: Option<(u16, u16)>,
+     pub(crate) config_diagnostic_deadline: Option<Instant>,
+@@ -377,6 +380,19 @@
+         // Try to restore previous session
+         let mut restored_terminals = std::collections::HashMap::new();
+         let mut restored_terminal_runtimes = crate::terminal::TerminalRuntimeRegistry::new();
++        let mut session_restore_error = None;
++        let saved_snapshot = if no_session {
++            None
++        } else {
++            match crate::persist::load() {
++                Ok(snapshot) => snapshot,
++                Err(err) => {
++                    tracing::error!(err = %err, "session load failed; preserving saved state");
++                    session_restore_error = Some(format!("could not load saved session: {err}"));
++                    None
++                }
++            }
++        };
+         let (
+             workspaces,
+             active,
+@@ -395,7 +411,7 @@
+                 0.5_f32,
+                 std::collections::HashSet::new(),
+             )
+-        } else if let Some(snap) = crate::persist::load() {
++        } else if let Some(snap) = saved_snapshot {
+             let history = config
+                 .experimental
+                 .pane_history
+@@ -414,6 +430,11 @@
+                 render_notify.clone(),
+                 render_dirty.clone(),
+             );
++            if !crate::persist::restoration_is_complete(&snap, &ws) {
++                tracing::error!("session restoration was incomplete; preserving saved state");
++                session_restore_error =
++                    Some("not all saved workspaces, tabs, and panes could be restored".into());
++            }
+             restored_terminals = terminals;
+             restored_terminal_runtimes = terminal_runtimes.into();
+             if ws.is_empty() {
+@@ -762,6 +783,7 @@
+             event_hub,
+             last_focus,
+             no_session,
++            session_restore_error,
+             input_rx: None,
+             last_terminal_size: terminal::size().ok(),
+             render_notify,
+@@ -950,6 +972,7 @@
+                 self.runtime_workspace_create(
+                     "tui.workspace.create",
+                     crate::api::schema::WorkspaceCreateParams {
++                        operation_id: None,
+                         cwd: None,
+                         focus: true,
+                         label: None,
+@@ -989,6 +1012,7 @@
+                 self.runtime_workspace_create(
+                     "tui.workspace.create_cwd",
+                     crate::api::schema::WorkspaceCreateParams {
++                        operation_id: None,
+                         cwd: Some(cwd.display().to_string()),
+                         focus: true,
+                         label: None,
+@@ -1479,7 +1503,7 @@
+                 config.experimental.switch_ascii_input_source_in_prefix;
+             self.persist_pane_history = config.experimental.pane_history;
+             self.state.pane_history_persistence = config.experimental.pane_history;
+-            if !self.persist_pane_history {
++            if !self.persist_pane_history && self.session_restore_error.is_none() {
+                 crate::persist::clear_history();
+             }
+         }
+@@ -4235,6 +4259,98 @@
+         assert_eq!(resolved.terminal_id, terminal_id.to_string());
+     }
+ 
++    #[tokio::test]
++    async fn agent_rename_preserves_readable_names_and_rejects_invalid_or_duplicate_names() {
++        let mut app = test_app();
++        app.state.workspaces = vec![
++            Workspace::test_new("first"),
++            Workspace::test_new("second"),
++        ];
++        app.state.ensure_test_terminals();
++        let mut ids = Vec::new();
++        for ws_idx in 0..2 {
++            let pane = app.state.workspaces[ws_idx].tabs[0].root_pane;
++            let id = app.state.workspaces[ws_idx].terminal_id(pane).unwrap().clone();
++            let terminal = app.state.terminals.get_mut(&id).unwrap();
++            terminal.set_detected_state(
++                Some(crate::detect::Agent::Pi),
++                crate::detect::AgentState::Idle,
++            );
++            terminal.set_agent_name(format!("worker-{ws_idx}"));
++            ids.push(app.public_pane_id(ws_idx, pane).unwrap());
++        }
++        let name = "作業場.GPT-5.4; $HOME 1";
++        let renamed = app.rename_agent_target(&ids[0], Some(name.into())).ok().unwrap();
++        assert_eq!(renamed.name.as_deref(), Some(name));
++        assert_eq!(app.agent_info_for_target(name).unwrap().pane_id, ids[0]);
++        assert!(matches!(
++            app.rename_agent_target(&ids[1], Some(name.into())),
++            Err(super::agents::AgentRenameError::DuplicateName { .. })
++        ));
++        for invalid in ["", " leading", "trailing ", "control\n", &"界".repeat(513)] {
++            assert!(matches!(
++                app.rename_agent_target(name, Some(invalid.into())),
++                Err(super::agents::AgentRenameError::InvalidName)
++            ));
++            assert_eq!(app.agent_info_for_target(name).unwrap().name.as_deref(), Some(name));
++            assert!(matches!(
++                app.start_agent(crate::api::schema::AgentStartParams {
++                    name: invalid.into(),
++                    kind: "pi".into(),
++                    pane_id: ids[0].clone(),
++                    args: Vec::new(),
++                    timeout_ms: None,
++                }),
++                Err(super::agents::AgentStartError::InvalidName)
++            ));
++        }
++        let boundary = "界".repeat(512);
++        assert_eq!(
++            app.rename_agent_target(name, Some(boundary.clone())).ok().unwrap().name,
++            Some(boundary.clone())
++        );
++        assert!(matches!(
++            app.start_agent(crate::api::schema::AgentStartParams {
++                name: boundary.clone(),
++                kind: "pi".into(),
++                pane_id: ids[1].clone(),
++                args: Vec::new(),
++                timeout_ms: None,
++            }),
++            Err(super::agents::AgentStartError::DuplicateName { .. })
++        ));
++        assert!(app.rename_agent_target(&boundary, None).ok().unwrap().name.is_none());
++    }
++
++    #[tokio::test]
++    async fn agent_target_reports_name_and_pane_id_collision() {
++        let mut app = test_app();
++        app.state.workspaces = vec![
++            Workspace::test_new("first"),
++            Workspace::test_new("second"),
++        ];
++        app.state.ensure_test_terminals();
++        let first_pane = app.state.workspaces[0].tabs[0].root_pane;
++        let target = app.public_pane_id(0, first_pane).unwrap();
++        for ws_idx in 0..2 {
++            let pane = app.state.workspaces[ws_idx].tabs[0].root_pane;
++            let id = app.state.workspaces[ws_idx].terminal_id(pane).unwrap().clone();
++            let terminal = app.state.terminals.get_mut(&id).unwrap();
++            terminal.set_detected_state(
++                Some(crate::detect::Agent::Pi),
++                crate::detect::AgentState::Idle,
++            );
++            if ws_idx == 1 {
++                terminal.set_agent_name(target.clone());
++            }
++        }
++        assert!(matches!(
++            app.resolve_agent_target(&target),
++            Err(crate::app::terminal_targets::TerminalTargetError::Ambiguous { candidates, .. })
++                if candidates.len() == 2
++        ));
++    }
++
+     #[test]
+     fn terminal_target_reports_missing_target() {
+         let mut app = test_app();
+@@ -4593,10 +4709,11 @@
+             .unwrap();
+         app.terminal_runtimes.insert(terminal_id.clone(), runtime);
+ 
++        let agent_name = "作業場.GPT-5.4 1";
+         let request = || crate::api::schema::Request {
+             id: "req_agent_start_input".into(),
+             method: crate::api::schema::Method::AgentStart(crate::api::schema::AgentStartParams {
+-                name: "worker".into(),
++                name: agent_name.into(),
+                 kind: "pi".into(),
+                 pane_id: pane_id.clone(),
+                 args: Vec::new(),
+@@ -4621,7 +4738,7 @@
+         assert_eq!(retry["result"]["type"], "agent_started");
+         assert_eq!(
+             app.state.terminals[&terminal_id].agent_name.as_deref(),
+-            Some("worker")
++            Some(agent_name)
+         );
+         let rename = app.handle_api_request(crate::api::schema::Request {
+             id: "req_agent_rename_pending".into(),
+@@ -4636,7 +4753,7 @@
+         assert_eq!(rename["error"]["code"], "agent_launch_pending");
+         assert_eq!(
+             app.state.terminals[&terminal_id].agent_name.as_deref(),
+-            Some("worker")
++            Some(agent_name)
+         );
+     }
+ 
+@@ -5883,9 +6000,14 @@
+         app.route_client_input(b"\r".to_vec());
+ 
+         assert_eq!(app.state.workspaces[0].custom_name.as_deref(), Some("new"));
+-        assert!(app.event_hub.events_after(0).iter().any(|(_, event)| {
+-            matches!(event.event, crate::api::schema::EventKind::WorkspaceRenamed)
+-        }));
++        assert!(app
++            .event_hub
++            .events_after(0)
++            .expect("retained events")
++            .iter()
++            .any(|(_, event)| {
++                matches!(event.event, crate::api::schema::EventKind::WorkspaceRenamed)
++            }));
+     }
+ 
+     #[test]
+@@ -5907,9 +6029,14 @@
+ 
+         assert_eq!(app.state.workspaces.len(), 1);
+         assert_eq!(app.state.workspaces[0].display_name(), "a");
+-        assert!(app.event_hub.events_after(0).iter().any(|(_, event)| {
+-            matches!(event.event, crate::api::schema::EventKind::WorkspaceClosed)
+-        }));
++        assert!(app
++            .event_hub
++            .events_after(0)
++            .expect("retained events")
++            .iter()
++            .any(|(_, event)| {
++                matches!(event.event, crate::api::schema::EventKind::WorkspaceClosed)
++            }));
+     }
+ 
+     #[test]
+--- a/src/app/session.rs
++++ b/src/app/session.rs
+@@ -11,8 +11,51 @@
+ }
+ 
+ impl App {
++    pub(crate) fn ensure_session_restore_complete(&self) -> std::io::Result<()> {
++        if let Some(error) = &self.session_restore_error {
++            return Err(std::io::Error::other(format!(
++                "session restoration is incomplete: {error}; saved state has not been overwritten"
++            )));
++        }
++        Ok(())
++    }
++
++    /// Commit identities and pending membership/name changes before publishing an
++    /// authoritative snapshot. Older asynchronous saves cannot overwrite it.
++    pub(super) fn persist_workspace_identities(&mut self) -> std::io::Result<()> {
++        self.ensure_session_restore_complete()?;
++        if self.no_session {
++            return Ok(());
++        }
++        if self
++            .state
++            .workspaces
++            .iter()
++            .all(|workspace| workspace.identity_persisted)
++            && !self.state.session_dirty
++            && self.session_save_deadline.is_none()
++            && self.session_save_thread.is_none()
++        {
++            return Ok(());
++        }
++        // Keep failure sticky even when joining a previous save panics.
++        self.state.session_dirty = true;
++        if let Some(thread) = self.session_save_thread.take() {
++            thread
++                .join()
++                .map_err(|_| std::io::Error::other("session save thread panicked"))?;
++        }
++        crate::persist::save_identity_snapshot(&self.capture_session_snapshot())?;
++        for workspace in &mut self.state.workspaces {
++            workspace.identity_persisted = true;
++        }
++        self.state.session_dirty = false;
++        self.session_save_deadline = None;
++        Ok(())
++    }
++
+     pub(super) fn schedule_session_save(&mut self) {
+-        if !self.no_session {
++        if !self.no_session && self.session_restore_error.is_none() {
+             self.session_save_deadline = Some(Instant::now() + SESSION_SAVE_DEBOUNCE);
+         }
+     }
+@@ -36,20 +79,24 @@
+         }
+     }
+ 
++    fn capture_session_snapshot(&self) -> crate::persist::SessionSnapshot {
++        crate::persist::capture(
++            &self.state.workspaces,
++            &self.state.terminals,
++            &self.terminal_runtimes,
++            self.state.active,
++            self.state.selected,
++            self.state.sidebar_width,
++            self.state.sidebar_section_split,
++            self.state.collapsed_space_keys.clone(),
++        )
++    }
++
+     fn capture_session_save_job(&self) -> SessionSaveJob {
+         if self.state.workspaces.is_empty() {
+             SessionSaveJob::Clear
+         } else {
+-            let snapshot = crate::persist::capture(
+-                &self.state.workspaces,
+-                &self.state.terminals,
+-                &self.terminal_runtimes,
+-                self.state.active,
+-                self.state.selected,
+-                self.state.sidebar_width,
+-                self.state.sidebar_section_split,
+-                self.state.collapsed_space_keys.clone(),
+-            );
++            let snapshot = self.capture_session_snapshot();
+             let history = self.persist_pane_history.then(|| {
+                 crate::persist::capture_history(&self.state.workspaces, &self.terminal_runtimes)
+             });
+@@ -58,7 +105,7 @@
+     }
+ 
+     pub(crate) fn start_background_session_save(&mut self) {
+-        if self.no_session {
++        if self.no_session || self.session_restore_error.is_some() {
+             self.session_save_deadline = None;
+             return;
+         }
+@@ -88,7 +135,7 @@
+             let _ = thread.join();
+         }
+ 
+-        if self.no_session {
++        if self.no_session || self.session_restore_error.is_some() {
+             self.session_save_deadline = None;
+             return;
+         }
+--- a/src/app/state.rs
++++ b/src/app/state.rs
+@@ -2046,6 +2046,7 @@
+         );
+ 
+         let mut workspace_ids = std::collections::HashSet::new();
++        let mut durable_workspace_ids = std::collections::HashSet::new();
+         let mut workspace_id_to_idx = std::collections::HashMap::new();
+         let mut pane_ids = std::collections::HashSet::new();
+         let mut attached_terminal_ids = std::collections::HashSet::new();
+@@ -2055,6 +2056,11 @@
+                 "duplicate workspace id {} at workspace index {}",
+                 ws.id,
+                 ws_idx
++            );
++            assert!(
++                durable_workspace_ids.insert(&ws.durable_id),
++                "duplicate durable workspace identity {}",
++                ws.durable_id
+             );
+             workspace_id_to_idx.insert(ws.id.clone(), ws_idx);
+             ws.assert_invariants_for_test();
+--- a/src/app/terminal_targets.rs
++++ b/src/app/terminal_targets.rs
+@@ -76,16 +76,12 @@
+         &self,
+         target: &str,
+     ) -> Result<TerminalTarget, TerminalTargetError> {
+-        if let Some((ws_idx, pane_id)) = self.parse_current_public_pane_id(target) {
+-            if let Some(resolved) = self
+-                .terminal_target_for_pane(ws_idx, pane_id)
++        let pane_match = self.parse_current_public_pane_id(target).and_then(|(ws_idx, pane_id)| {
++            self.terminal_target_for_pane(ws_idx, pane_id)
+                 .filter(|resolved| self.target_is_agent(resolved))
+-            {
+-                return Ok(resolved);
+-            }
+-        }
++        });
+ 
+-        let name_matches: Vec<_> = self
++        let mut name_matches: Vec<_> = self
+             .terminal_targets()
+             .into_iter()
+             .filter(|candidate| {
+@@ -96,6 +92,11 @@
+                     .is_some_and(|terminal| terminal.agent_name.as_deref() == Some(target))
+             })
+             .collect();
++        if let Some(pane_match) = pane_match {
++            if !name_matches.contains(&pane_match) {
++                name_matches.push(pane_match);
++            }
++        }
+         if let Some(resolved) = self.single_terminal_match(target, name_matches)? {
+             return Ok(resolved);
+         }
+--- a/src/app/terminal_titles.rs
++++ b/src/app/terminal_titles.rs
+@@ -141,6 +141,7 @@
+     fn pane_updated_events(event_hub: &crate::api::EventHub) -> usize {
+         event_hub
+             .events_after(0)
++            .expect("complete event history")
+             .iter()
+             .filter(|(_, event)| event.event == crate::api::schema::EventKind::PaneUpdated)
+             .count()
+--- a/src/app/worktrees.rs
++++ b/src/app/worktrees.rs
+@@ -1082,6 +1082,7 @@
+     fn event_kinds(event_hub: &crate::api::EventHub) -> Vec<crate::api::schema::EventKind> {
+         event_hub
+             .events_after(0)
++            .expect("complete event history")
+             .into_iter()
+             .map(|(_, event)| event.event)
+             .collect()
+@@ -1369,6 +1370,7 @@
+         );
+         let opened = event_hub
+             .events_after(0)
++            .expect("complete event history")
+             .into_iter()
+             .find_map(|(_, event)| match event.data {
+                 crate::api::schema::EventData::WorktreeOpened { already_open, .. } => {
+@@ -1780,7 +1782,7 @@
+                 crate::api::schema::EventKind::WorktreeCreated,
+             ]
+         );
+-        let events = event_hub.events_after(0);
++        let events = event_hub.events_after(0).expect("complete event history");
+         let workspace_created = events
+             .iter()
+             .find(|(_, event)| event.event == crate::api::schema::EventKind::WorkspaceCreated)
+@@ -2275,20 +2277,24 @@
+             event_kinds(&event_hub),
+             vec![crate::api::schema::EventKind::WorktreeRemoved]
+         );
+-        assert!(event_hub.events_after(0).iter().any(|(_, event)| {
+-            matches!(
+-                &event.data,
+-                crate::api::schema::EventData::WorktreeRemoved {
+-                    workspace_id,
+-                    workspace: Some(workspace),
+-                    worktree,
+-                    forced,
+-                } if workspace_id == &workspace_snapshot.workspace_id
+-                    && workspace.workspace_id == workspace_snapshot.workspace_id
+-                    && worktree.branch.as_deref() == Some("worktree/issue")
+-                    && *forced
+-            )
+-        }));
++        assert!(event_hub
++            .events_after(0)
++            .expect("complete event history")
++            .iter()
++            .any(|(_, event)| {
++                matches!(
++                    &event.data,
++                    crate::api::schema::EventData::WorktreeRemoved {
++                        workspace_id,
++                        workspace: Some(workspace),
++                        worktree,
++                        forced,
++                    } if workspace_id == &workspace_snapshot.workspace_id
++                        && workspace.workspace_id == workspace_snapshot.workspace_id
++                        && worktree.branch.as_deref() == Some("worktree/issue")
++                        && *forced
++                )
++            }));
+     }
+ 
+     #[test]
+@@ -2369,14 +2375,18 @@
+                 crate::api::schema::EventKind::WorktreeRemoved,
+             ]
+         );
+-        assert!(event_hub.events_after(0).iter().any(|(_, event)| {
+-            matches!(
+-                &event.data,
+-                crate::api::schema::EventData::WorktreeRemoved { worktree, .. }
+-                    if worktree.branch.as_deref() == Some("worktree/dirty-remove")
+-                        && !worktree.is_detached
+-            )
+-        }));
++        assert!(event_hub
++            .events_after(0)
++            .expect("complete event history")
++            .iter()
++            .any(|(_, event)| {
++                matches!(
++                    &event.data,
++                    crate::api::schema::EventData::WorktreeRemoved { worktree, .. }
++                        if worktree.branch.as_deref() == Some("worktree/dirty-remove")
++                            && !worktree.is_detached
++                )
++            }));
+ 
+         let _ = std::fs::remove_dir_all(repo);
+     }
+--- a/src/cli/agent.rs
++++ b/src/cli/agent.rs
+@@ -276,7 +276,9 @@
+     };
+     let separator = args
+         .iter()
++        .skip(1)
+         .position(|arg| arg == "--")
++        .map(|index| index + 1)
+         .unwrap_or(args.len());
+     let mut kind = None;
+     let mut pane_id = None;
+--- a/src/cli/workspace.rs
++++ b/src/cli/workspace.rs
+@@ -94,6 +94,7 @@
+     }
+ 
+     super::runtime::workspace_create(WorkspaceCreateParams {
++        operation_id: None,
+         cwd,
+         focus,
+         label,
+--- a/src/persist.rs
++++ b/src/persist.rs
+@@ -9,10 +9,10 @@
+ mod restore;
+ mod snapshot;
+ 
+-pub use self::io::{clear, clear_history, load, load_history, save};
+-pub use self::restore::restore;
++pub use self::io::{clear, clear_history, load, load_history, save, save_identity_snapshot};
+ #[cfg(unix)]
+ pub use self::restore::{handoff_pane_aliases, restore_handoff};
++pub use self::restore::{restoration_is_complete, restore};
+ pub use self::snapshot::{
+     capture, capture_history, DirectionSnapshot, LayoutSnapshot, SessionHistorySnapshot,
+     SessionSnapshot, TabSnapshot, WorkspaceSnapshot,
+--- a/src/persist/io.rs
++++ b/src/persist/io.rs
+@@ -1,3 +1,4 @@
++use std::io::Write;
+ use std::path::{Path, PathBuf};
+ 
+ use tracing::warn;
+@@ -52,10 +53,31 @@
+     }
+     let json = serde_json::to_string_pretty(snapshot)?;
+     let tmp_path = target.with_extension("json.tmp");
+-    std::fs::write(&tmp_path, &json)?;
++    let mut file = std::fs::File::create(&tmp_path)?;
++    if let Err(err) = file
++        .write_all(json.as_bytes())
++        .and_then(|_| file.sync_all())
++    {
++        let _ = std::fs::remove_file(&tmp_path);
++        return Err(err);
++    }
++    drop(file);
+     if let Err(err) = std::fs::rename(&tmp_path, &target) {
+         let _ = std::fs::remove_file(&tmp_path);
+         return Err(err);
++    }
++    if let Some(parent) = target.parent() {
++        // Match the manifest writer's portable directory-sync policy.
++        if let Err(err) = std::fs::File::open(parent).and_then(|dir| dir.sync_all()) {
++            if !matches!(
++                err.kind(),
++                std::io::ErrorKind::Unsupported
++                    | std::io::ErrorKind::InvalidInput
++                    | std::io::ErrorKind::PermissionDenied
++            ) {
++                return Err(err);
++            }
++        }
+     }
+     Ok(())
+ }
+@@ -93,6 +115,11 @@
+     crate::logging::session_saved(&path, snapshot.workspaces.len());
+ }
+ 
++/// Commit workspace identities without discarding the separately saved pane history.
++pub fn save_identity_snapshot(snapshot: &SessionSnapshot) -> std::io::Result<()> {
++    save_to_path(&session_path(), snapshot)
++}
++
+ pub fn clear() {
+     let path = session_path();
+     if let Err(err) = clear_path(&path) {
+@@ -110,35 +137,22 @@
+     }
+ }
+ 
+-pub fn load() -> Option<SessionSnapshot> {
++pub fn load() -> std::io::Result<Option<SessionSnapshot>> {
+     let path = session_path();
+-    if !path.exists() {
+-        return None;
+-    }
+     let content = match std::fs::read_to_string(&path) {
+         Ok(content) => content,
+-        Err(err) => {
+-            warn!(err = %err, "failed to read session file");
+-            return None;
+-        }
++        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
++            return match std::fs::symlink_metadata(&path) {
++                Ok(_) => Err(err),
++                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => Ok(None),
++                Err(other) => Err(other),
++            };
++        }
++        Err(err) => return Err(err),
+     };
+-    match parse_snapshot(&content) {
+-        Ok(snapshot) => Some(snapshot),
+-        Err(err) => {
+-            if let Some(version) = snapshot_file_version(&content) {
+-                if version > SNAPSHOT_VERSION {
+-                    warn!(
+-                        file_version = version,
+-                        supported = SNAPSHOT_VERSION,
+-                        "session file is from a newer herdr version, ignoring"
+-                    );
+-                    return None;
+-                }
+-            }
+-            warn!(err = %err, "failed to parse session file, ignoring");
+-            None
+-        }
+-    }
++    parse_snapshot(&content)
++        .map(Some)
++        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+ }
+ 
+ pub fn load_history() -> Option<SessionHistorySnapshot> {
+--- a/src/persist/restore.rs
++++ b/src/persist/restore.rs
+@@ -89,6 +89,40 @@
+         render_notify,
+         render_dirty,
+     )
++}
++
++/// A pruned runtime is useful for local recovery, but is not an authoritative
++/// replacement for the saved logical session.
++pub fn restoration_is_complete(snapshot: &SessionSnapshot, workspaces: &[Workspace]) -> bool {
++    let mut workspace_ids = HashSet::new();
++    let mut durable_ids = HashSet::new();
++    snapshot.workspaces.len() == workspaces.len()
++        && snapshot
++            .workspaces
++            .iter()
++            .zip(workspaces)
++            .all(|(saved, restored)| {
++                workspace_ids.insert(&restored.id)
++                    && durable_ids.insert(&restored.durable_id)
++                    && saved.id.as_ref().is_none_or(|id| id == &restored.id)
++                    && saved.tabs.len() == restored.tabs.len()
++                    && saved
++                        .tabs
++                        .iter()
++                        .zip(&restored.tabs)
++                        .all(|(saved_tab, restored_tab)| {
++                            snapshot_pane_count(&saved_tab.layout) == restored_tab.panes.len()
++                        })
++            })
++}
++
++fn snapshot_pane_count(layout: &LayoutSnapshot) -> usize {
++    match layout {
++        LayoutSnapshot::Pane(_) => 1,
++        LayoutSnapshot::Split { first, second, .. } => {
++            snapshot_pane_count(first) + snapshot_pane_count(second)
++        }
++    }
+ }
+ 
+ #[cfg(unix)]
+@@ -222,6 +256,11 @@
+             imported_panes.len()
+         )));
+     }
++    if !restoration_is_complete(snapshot, &restored.0) {
++        return Err(std::io::Error::other(
++            "handoff did not restore the complete saved session",
++        ));
++    }
+     Ok(restored)
+ }
+ 
+@@ -267,6 +306,12 @@
+     render_notify: Arc<Notify>,
+     render_dirty: Arc<RenderSignal>,
+ ) -> RestoreFailures<RestoredSession> {
++    // Reserve every saved handle before assigning handles to legacy/fresh imports.
++    for workspace in &snapshot.workspaces {
++        if let Some(id) = workspace.id.as_deref() {
++            crate::workspace::reserve_workspace_id(id);
++        }
++    }
+     let mut workspaces = Vec::new();
+     let mut terminals = HashMap::new();
+     let mut terminal_runtimes = HashMap::new();
+@@ -405,11 +450,30 @@
+     let worktree_space = restored_worktree_space_membership(snap.worktree_space.clone());
+     let (cached_git_space, cached_auto_label, cached_git_status_key) =
+         crate::workspace::discover_workspace_git_identity(&snap.identity_cwd);
++    // Dropping the public identity is the snapshot convention for a fresh import.
++    // Never carry the original workspace's durable identity or operation receipt.
++    let restored_durable_id = snap.id.as_ref().and_then(|_| {
++        snap.durable_id
++            .as_deref()
++            .and_then(|id| uuid::Uuid::parse_str(id).ok())
++            .filter(|id| !id.is_nil())
++    });
+ 
+     (
+         Some(Workspace {
+             id: workspace_id,
+-            custom_name: snap.custom_name.clone(),
++            durable_id: restored_durable_id
++                .unwrap_or_else(uuid::Uuid::new_v4)
++                .to_string(),
++            creation_operation_id: restored_durable_id.and(snap.creation_operation_id.clone()),
++            creation_request_fingerprint: restored_durable_id
++                .and(snap.creation_request_fingerprint.clone()),
++            identity_persisted: false,
++            custom_name: Some(
++                snap.custom_name
++                    .clone()
++                    .unwrap_or_else(|| cached_auto_label.clone()),
++            ),
+             identity_cwd: snap.identity_cwd.clone(),
+             cached_identity_cwd: snap.identity_cwd.clone(),
+             cached_auto_label,
+@@ -935,6 +999,182 @@
+         "/bin/sh"
+     }
+ 
++    fn restore_identity_fixture(snapshot: &SessionSnapshot) -> RestoredSession {
++        restore(
++            snapshot,
++            None,
++            24,
++            80,
++            0,
++            test_restore_shell(),
++            crate::config::ShellModeConfig::NonLogin,
++            false,
++            mpsc::channel(64).0,
++            Arc::new(Notify::new()),
++            Arc::new(RenderSignal::new()),
++        )
++    }
++
++    #[test]
++    fn restoration_completeness_rejects_pruned_panes_without_dropping_whole_workspace() {
++        let mut state = crate::app::AppState::test_with_adversarial_identity_state();
++        let snapshot = super::super::capture(
++            &state.workspaces,
++            &state.terminals,
++            &crate::terminal::TerminalRuntimeRegistry::new(),
++            state.active,
++            state.selected,
++            state.sidebar_width,
++            state.sidebar_section_split,
++            state.collapsed_space_keys.clone(),
++        );
++        assert!(restoration_is_complete(&snapshot, &state.workspaces));
++        let pane = state.workspaces[0].tabs[0].root_pane;
++        assert!(!state.workspaces[0].close_pane(pane));
++        state.workspaces[0].assert_invariants_for_test();
++        assert!(!restoration_is_complete(&snapshot, &state.workspaces));
++    }
++
++    #[tokio::test]
++    async fn legacy_identity_migration_preserves_labels_focus_and_public_numbers_on_restart() {
++        let state = crate::app::AppState::test_with_adversarial_identity_state();
++        let mut legacy = super::super::capture(
++            &state.workspaces,
++            &state.terminals,
++            &crate::terminal::TerminalRuntimeRegistry::new(),
++            state.active,
++            state.selected,
++            state.sidebar_width,
++            state.sidebar_section_split,
++            state.collapsed_space_keys.clone(),
++        );
++        let expected_label =
++            crate::workspace::discover_workspace_git_identity(&legacy.workspaces[0].identity_cwd).1;
++        legacy.workspaces[0].custom_name = None;
++        legacy.workspaces[0].durable_id = None;
++        let saved_workspace = &legacy.workspaces[0];
++        let expected_id = saved_workspace.id.clone().unwrap();
++        let expected_tabs = saved_workspace.public_tab_numbers.clone();
++        let expected_focus: Vec<_> = saved_workspace
++            .tabs
++            .iter()
++            .map(|tab| saved_workspace.public_pane_numbers[&tab.focused.unwrap()])
++            .collect();
++        let (workspaces, terminals, runtimes) = restore_identity_fixture(&legacy);
++        let migrated = &workspaces[0];
++        migrated.assert_invariants_for_test();
++        assert_eq!(migrated.id, expected_id);
++        assert_eq!(migrated.display_name(), expected_label);
++        assert_eq!(migrated.active_tab, saved_workspace.active_tab);
++        assert_eq!(
++            migrated
++                .tabs
++                .iter()
++                .map(|tab| tab.number)
++                .collect::<Vec<_>>(),
++            expected_tabs
++        );
++        assert_eq!(
++            migrated
++                .tabs
++                .iter()
++                .map(|tab| { migrated.public_pane_number(tab.layout.focused()).unwrap() })
++                .collect::<Vec<_>>(),
++            expected_focus
++        );
++        let durable_id = migrated.durable_id.clone();
++        assert!(uuid::Uuid::parse_str(&durable_id).is_ok());
++        assert!(!migrated.identity_persisted);
++        let mut runtimes: crate::terminal::TerminalRuntimeRegistry = runtimes.into();
++        let snapshot = super::super::capture(
++            &workspaces,
++            &terminals,
++            &runtimes,
++            legacy.active,
++            legacy.selected,
++            state.sidebar_width,
++            state.sidebar_section_split,
++            state.collapsed_space_keys.clone(),
++        );
++        let path = std::env::temp_dir()
++            .join(format!("herdr-identity-migration-{}", uuid::Uuid::new_v4()))
++            .join("session.json");
++        super::super::io::save_to_path(&path, &snapshot).unwrap();
++        let saved =
++            super::super::snapshot::parse_snapshot(&std::fs::read_to_string(&path).unwrap())
++                .unwrap();
++        let (restarted, _, restarted_runtimes) = restore_identity_fixture(&saved);
++        assert_eq!(restarted[0].durable_id, durable_id);
++        assert_eq!(restarted[0].display_name(), expected_label);
++        assert_eq!(restarted[0].id, expected_id);
++        restarted[0].assert_invariants_for_test();
++        for (_, runtime) in runtimes.drain() {
++            runtime.shutdown();
++        }
++        for runtime in restarted_runtimes.into_values() {
++            runtime.shutdown();
++        }
++        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
++    }
++
++    #[tokio::test]
++    async fn fresh_snapshot_import_clears_identity_and_creation_receipt() {
++        let state = crate::app::AppState::test_with_adversarial_identity_state();
++        let mut snapshot = super::super::capture(
++            &state.workspaces,
++            &state.terminals,
++            &crate::terminal::TerminalRuntimeRegistry::new(),
++            state.active,
++            state.selected,
++            state.sidebar_width,
++            state.sidebar_section_split,
++            state.collapsed_space_keys.clone(),
++        );
++        let original_id = snapshot.workspaces[0].durable_id.clone().unwrap();
++        let operation_id = uuid::Uuid::new_v4().to_string();
++        snapshot.workspaces[0].creation_operation_id = Some(operation_id.clone());
++        snapshot.workspaces[0].creation_request_fingerprint =
++            Some("saved-request-fingerprint".into());
++        #[cfg(unix)]
++        {
++            let (handoff, _, runtimes) = restore_handoff(
++                &snapshot,
++                0,
++                test_restore_shell(),
++                crate::config::ShellModeConfig::NonLogin,
++                &mut HashMap::new(),
++                mpsc::channel(64).0,
++                Arc::new(Notify::new()),
++                Arc::new(RenderSignal::new()),
++            )
++            .unwrap();
++            assert_eq!(handoff[0].durable_id, original_id);
++            assert_eq!(
++                handoff[0].creation_operation_id.as_deref(),
++                Some(operation_id.as_str())
++            );
++            assert_eq!(handoff[0].id, state.workspaces[0].id);
++            handoff[0].assert_invariants_for_test();
++            for runtime in runtimes.into_values() {
++                runtime.shutdown();
++            }
++        }
++        snapshot.workspaces[0].id = None;
++        let (imported, _, runtimes) = restore_identity_fixture(&snapshot);
++        assert_ne!(imported[0].durable_id, original_id);
++        assert_ne!(imported[0].id, state.workspaces[0].id);
++        assert!(imported[0].creation_operation_id.is_none());
++        assert!(imported[0].creation_request_fingerprint.is_none());
++        assert_eq!(
++            imported[0].display_name(),
++            state.workspaces[0].display_name()
++        );
++        imported[0].assert_invariants_for_test();
++        for runtime in runtimes.into_values() {
++            runtime.shutdown();
++        }
++    }
++
+     #[test]
+     fn capture_and_restore_node_round_trip() {
+         let node = Node::Split {
+@@ -1174,6 +1414,9 @@
+             version: super::super::snapshot::SNAPSHOT_VERSION,
+             workspaces: vec![WorkspaceSnapshot {
+                 id: Some("workspace".into()),
++                durable_id: None,
++                creation_operation_id: None,
++                creation_request_fingerprint: None,
+                 custom_name: None,
+                 identity_cwd: cwd.clone(),
+                 worktree_space: None,
+@@ -1254,6 +1497,9 @@
+             version: super::super::snapshot::SNAPSHOT_VERSION,
+             workspaces: vec![WorkspaceSnapshot {
+                 id: Some("w1".into()),
++                durable_id: None,
++                creation_operation_id: None,
++                creation_request_fingerprint: None,
+                 custom_name: None,
+                 identity_cwd: cwd.clone(),
+                 worktree_space: None,
+@@ -1363,6 +1609,9 @@
+             version: super::super::snapshot::SNAPSHOT_VERSION,
+             workspaces: vec![WorkspaceSnapshot {
+                 id: Some("w1".into()),
++                durable_id: None,
++                creation_operation_id: None,
++                creation_request_fingerprint: None,
+                 custom_name: None,
+                 identity_cwd: cwd.clone(),
+                 worktree_space: None,
+@@ -1445,6 +1694,9 @@
+     fn legacy_restore_precomputes_missing_public_pane_numbers() {
+         let cwd = std::env::current_dir().unwrap();
+         let snapshot = WorkspaceSnapshot {
++            durable_id: None,
++            creation_operation_id: None,
++            creation_request_fingerprint: None,
+             id: Some("w1".into()),
+             custom_name: None,
+             identity_cwd: cwd,
+@@ -1485,6 +1737,9 @@
+             version: super::super::snapshot::SNAPSHOT_VERSION,
+             workspaces: vec![WorkspaceSnapshot {
+                 id: Some("workspace".into()),
++                durable_id: None,
++                creation_operation_id: None,
++                creation_request_fingerprint: None,
+                 custom_name: None,
+                 identity_cwd: cwd.clone(),
+                 worktree_space: None,
+@@ -1694,6 +1949,9 @@
+             version: super::super::snapshot::SNAPSHOT_VERSION,
+             workspaces: vec![WorkspaceSnapshot {
+                 id: Some("workspace".into()),
++                durable_id: None,
++                creation_operation_id: None,
++                creation_request_fingerprint: None,
+                 custom_name: None,
+                 identity_cwd: cwd,
+                 worktree_space: None,
+--- a/src/persist/snapshot.rs
++++ b/src/persist/snapshot.rs
+@@ -50,6 +50,12 @@
+ pub struct WorkspaceSnapshot {
+     #[serde(default)]
+     pub id: Option<String>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub durable_id: Option<String>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub creation_operation_id: Option<String>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub creation_request_fingerprint: Option<String>,
+     #[serde(default)]
+     pub custom_name: Option<String>,
+     pub identity_cwd: PathBuf,
+@@ -155,6 +161,9 @@
+ 
+         Self {
+             id: None,
++            durable_id: None,
++            creation_operation_id: None,
++            creation_request_fingerprint: None,
+             custom_name: snap.custom_name,
+             identity_cwd,
+             worktree_space: None,
+@@ -286,10 +295,11 @@
+ ) -> WorkspaceSnapshot {
+     WorkspaceSnapshot {
+         id: Some(ws.id.clone()),
+-        custom_name: ws.custom_name.clone(),
+-        identity_cwd: ws
+-            .resolved_identity_cwd_from(terminals, terminal_runtimes)
+-            .unwrap_or_else(|| ws.identity_cwd.clone()),
++        durable_id: Some(ws.durable_id.clone()),
++        creation_operation_id: ws.creation_operation_id.clone(),
++        creation_request_fingerprint: ws.creation_request_fingerprint.clone(),
++        custom_name: Some(ws.display_name_from(terminals, terminal_runtimes)),
++        identity_cwd: ws.identity_cwd.clone(),
+         worktree_space: ws.worktree_space.clone(),
+         public_pane_numbers: ws
+             .public_pane_numbers
+@@ -665,6 +675,9 @@
+         let snap = SessionSnapshot {
+             workspaces: vec![WorkspaceSnapshot {
+                 id: Some("wproj".to_string()),
++                durable_id: None,
++                creation_operation_id: None,
++                creation_request_fingerprint: None,
+                 custom_name: Some("pi-mono".to_string()),
+                 identity_cwd: PathBuf::from("/home/can/Projects/herdr"),
+                 worktree_space: None,
+@@ -1227,6 +1240,9 @@
+             version: SNAPSHOT_VERSION,
+             workspaces: vec![WorkspaceSnapshot {
+                 id: Some("test-ws".to_string()),
++                durable_id: None,
++                creation_operation_id: None,
++                creation_request_fingerprint: None,
+                 custom_name: Some("fallback test".to_string()),
+                 identity_cwd: PathBuf::from("/tmp"),
+                 worktree_space: None,
+--- a/src/server/headless.rs
++++ b/src/server/headless.rs
+@@ -963,6 +963,7 @@
+         self.dispatch_headless_runtime_mutation(
+             id,
+             api::schema::Method::WorkspaceCreate(api::schema::WorkspaceCreateParams {
++                operation_id: None,
+                 cwd,
+                 focus: true,
+                 label,
+@@ -1141,6 +1142,7 @@
+         &mut self,
+         params: crate::api::schema::ServerLiveHandoffParams,
+     ) -> io::Result<()> {
++        self.app.ensure_session_restore_complete()?;
+         info!("starting live handoff");
+         let import_exe = params.import_exe.as_deref().map(std::path::PathBuf::from);
+         let socket_path = crate::server::handoff::handoff_socket_path();
+@@ -5128,6 +5130,7 @@
+     fn pane_updated_events(event_hub: &api::EventHub) -> usize {
+         event_hub
+             .events_after(0)
++            .expect("retained events")
+             .iter()
+             .filter(|(_, event)| event.event == api::schema::EventKind::PaneUpdated)
+             .count()
+@@ -5184,6 +5187,7 @@
+         assert_eq!(
+             event_hub
+                 .events_after(0)
++                .expect("retained events")
+                 .into_iter()
+                 .map(|(_, event)| event.event)
+                 .collect::<Vec<_>>(),
+@@ -5213,7 +5217,9 @@
+         assert!(server.handle_deferred_requests_headless());
+         assert!(!server.app.state.request_new_tab);
+         assert_eq!(server.app.state.requested_new_tab_name, None);
+-        let events = event_hub.events_after(after_setup);
++        let events = event_hub
++            .events_after(after_setup)
++            .expect("retained events");
+         assert_eq!(
+             events
+                 .iter()
+@@ -6577,6 +6583,7 @@
+             .app
+             .event_hub
+             .events_after(0)
++            .expect("retained events")
+             .iter()
+             .any(|(_, event)| {
+                 event.event == crate::api::schema::EventKind::PaneAgentStatusChanged
+--- a/src/workspace.rs
++++ b/src/workspace.rs
+@@ -144,36 +144,36 @@
+ }
+ 
+ pub(crate) fn reserve_workspace_ids(workspaces: &[Workspace]) {
+-    let Some(next) = workspaces
+-        .iter()
+-        .filter_map(|workspace| public_workspace_number(&workspace.id))
+-        .max()
+-        .and_then(|max| u64::try_from(max.checked_add(1)?).ok())
+-    else {
+-        return;
+-    };
+-
+-    let mut current = NEXT_WORKSPACE_ID.load(Ordering::Relaxed);
+-    while current < next {
+-        match NEXT_WORKSPACE_ID.compare_exchange_weak(
+-            current,
+-            next,
+-            Ordering::Relaxed,
+-            Ordering::Relaxed,
+-        ) {
+-            Ok(_) => break,
+-            Err(observed) => current = observed,
+-        }
+-    }
++    for workspace in workspaces {
++        reserve_workspace_id(&workspace.id);
++    }
++}
++
++pub(crate) fn reserve_workspace_id(id: &str) {
++    if let Some(next) =
++        public_workspace_number(id).and_then(|number| u64::try_from(number.checked_add(1)?).ok())
++    {
++        NEXT_WORKSPACE_ID.fetch_max(next, Ordering::Relaxed);
++    }
++}
++
++fn default_workspace_label(id: &str) -> String {
++    format!("Workspace {}", public_workspace_number(id).unwrap_or(1))
+ }
+ 
+ /// A named workspace containing tabs.
+ pub struct Workspace {
+     /// Stable public workspace identity, independent of display order.
+     pub id: String,
++    /// Logical identity, never derived from a reusable public number or metadata.
++    pub durable_id: String,
++    pub creation_operation_id: Option<String>,
++    pub(crate) creation_request_fingerprint: Option<String>,
++    /// Set only after this identity and its creation receipt have reached storage.
++    pub(crate) identity_persisted: bool,
+     /// User-provided override. If set, auto-derived identity stops updating.
+     pub custom_name: Option<String>,
+-    /// Fallback workspace identity source for tests, old snapshots, or missing runtimes.
++    /// Configured workspace directory, independent of subsequent shell navigation.
+     pub identity_cwd: PathBuf,
+     /// CWD from which the cached automatic label and Git metadata were derived.
+     pub(crate) cached_identity_cwd: PathBuf,
+@@ -245,8 +245,12 @@
+         let (cached_git_space, cached_auto_label, cached_git_status_key) =
+             discover_workspace_git_identity(&identity_cwd);
+         Self {
++            custom_name: Some(label.unwrap_or_else(|| default_workspace_label(&id))),
+             id,
+-            custom_name: label,
++            durable_id: uuid::Uuid::new_v4().to_string(),
++            creation_operation_id: None,
++            creation_request_fingerprint: None,
++            identity_persisted: false,
+             identity_cwd: identity_cwd.clone(),
+             cached_identity_cwd: identity_cwd.clone(),
+             cached_auto_label,
+@@ -444,8 +448,12 @@
+             discover_workspace_git_identity(&initial_cwd);
+         Ok((
+             Self {
++                custom_name: Some(default_workspace_label(&id)),
+                 id,
+-                custom_name: None,
++                durable_id: uuid::Uuid::new_v4().to_string(),
++                creation_operation_id: None,
++                creation_request_fingerprint: None,
++                identity_persisted: false,
+                 identity_cwd: initial_cwd.clone(),
+                 cached_identity_cwd: initial_cwd.clone(),
+                 cached_auto_label,
+@@ -1306,6 +1314,10 @@
+         public_pane_numbers.insert(tab.root_pane, 1);
+         Self {
+             id: generate_workspace_id(),
++            durable_id: uuid::Uuid::new_v4().to_string(),
++            creation_operation_id: None,
++            creation_request_fingerprint: None,
++            identity_persisted: false,
+             custom_name: Some(name.to_string()),
+             identity_cwd: identity_cwd.clone(),
+             cached_identity_cwd: identity_cwd.clone(),
+@@ -1399,6 +1411,7 @@
+     }
+ 
+     pub(crate) fn assert_invariants_for_test(&self) {
++        assert!(uuid::Uuid::parse_str(&self.durable_id).is_ok());
+         assert!(
+             !self.tabs.is_empty(),
+             "workspace {} must contain at least one tab",
+@@ -1543,21 +1556,6 @@
+     use super::*;
+ 
+     #[test]
+-    fn generated_workspace_ids_are_short_base32_handles() {
+-        let first = generate_workspace_id();
+-        let second = generate_workspace_id();
+-
+-        assert!(first.starts_with('w'));
+-        assert!(second.starts_with('w'));
+-        assert_ne!(first, second);
+-        assert!(first.len() <= 3, "unexpectedly long workspace id: {first}");
+-        assert!(
+-            second.len() <= 3,
+-            "unexpectedly long workspace id: {second}"
+-        );
+-    }
+-
+-    #[test]
+     fn public_numbers_round_trip_readable_base32_handles() {
+         assert_eq!(encode_public_number(1), "1");
+         assert_eq!(encode_public_number(9), "9");
+@@ -1582,6 +1580,23 @@
+         let generated = generate_workspace_id();
+         assert_ne!(generated, "wZ");
+         assert!(public_workspace_number(&generated) > public_workspace_number("wZ"));
++    }
++
++    #[test]
++    fn logical_identity_survives_rename_and_is_not_recycled_with_public_handle() {
++        let mut original = Workspace::test_adversarial_identity_state();
++        let durable_id = original.durable_id.clone();
++        let public_id = original.id.clone();
++        original.set_custom_name("renamed".into());
++        assert_eq!(original.durable_id, durable_id);
++        original.assert_invariants_for_test();
++        drop(original);
++        let mut replacement = Workspace::test_new("renamed");
++        // Public handles may be reused by a new process after the old workspace
++        // has closed. Neither that handle nor its label is logical identity.
++        replacement.id = public_id;
++        assert_ne!(replacement.durable_id, durable_id);
++        replacement.assert_invariants_for_test();
+     }
+ 
+     #[test]

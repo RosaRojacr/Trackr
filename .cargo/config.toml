@@ -1,0 +1,10 @@
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"
+
+# Track the local terminal hangup fixes as source, not immutable registry artifacts.
+[patch.crates-io]
+crossterm = { path = "vendor/crossterm" }
+ratatui = { path = "vendor/ratatui" }

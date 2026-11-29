@@ -1,0 +1,231 @@
+{
+  "protocol_version": 1,
+  "base_version": "18.2.6",
+  "base_source": "https://github.com/can1357/oh-my-pi.git",
+  "base_tag": "v18.2.6",
+  "base_git_head": "78b753124d11f8dd3ae73e2524125890ff7c977e",
+  "upstream_license": "https://raw.githubusercontent.com/can1357/oh-my-pi/78b753124d11f8dd3ae73e2524125890ff7c977e/LICENSE",
+  "patch": "native/omp-afk-base.patch",
+  "patch_sha256": "427627cb2ccd99b4e03715f63a1cf4a609365c49ca6b2a7089ac2e309eb2f14f",
+  "patch_bytes": 90463,
+  "patch_file_count": 38,
+  "patch_files": {
+    "docs/extensions.md": {
+      "base_sha256": "153197ce53679ee1463ba27bc670517402340448f37350ee5c945100ced7131f",
+      "patched_sha256": "536a35ee514c41efef5ae38465f6fd727bb965ff8b83539fa12cf0d6c0f11a88"
+    },
+    "packages/coding-agent/CHANGELOG.md": {
+      "base_sha256": "8c8f54be6ef8c3923c95cb09806eb8d1c46bfee3801de4c2b31ad7cda16577c4",
+      "patched_sha256": "261ae4bf57560e202fbcea4bc323616ac40b2d78874b35b0de29f48e8f3f9c46"
+    },
+    "packages/coding-agent/src/extensibility/extensions/human-interaction-policy.ts": {
+      "base_sha256": null,
+      "patched_sha256": "9128142332675e0bc477111f5402240abd9493ee9765fb22cc40cbba24e55568"
+    },
+    "packages/coding-agent/src/extensibility/extensions/index.ts": {
+      "base_sha256": "51c895fa9c3aec3ecddf8026999e5c8319c1249f3940a748185857985979d92f",
+      "patched_sha256": "7abd319eae136fc34a3f4b2e0b70e0820cab23761372ca8e902162f6da1c624e"
+    },
+    "packages/coding-agent/src/extensibility/extensions/loader.ts": {
+      "base_sha256": "eb2b09c582c0ffe0c9fa4c92b026316f9d96690ac2c3229723f7df8c70e30125",
+      "patched_sha256": "8d051398d328bfebaee98590d6140fb9ee068e99bb074fa14bfbdf6a03124cab"
+    },
+    "packages/coding-agent/src/extensibility/extensions/runner.ts": {
+      "base_sha256": "4c0669c19f3a947fc629c13259e1ed070a977f97424d89ef7a57edf769fb73bb",
+      "patched_sha256": "28a3888b7b6bae5ea2f38c9c1e585a0c91f60ee57dbd6b30634b599c3bac6693"
+    },
+    "packages/coding-agent/src/extensibility/extensions/types.ts": {
+      "base_sha256": "5a81d51811007312e77c1a0f25e3ebb1424a3a81a7181280eca9f19b977360f7",
+      "patched_sha256": "23aa2df291aede984959a6eea4163a49e59d714858fe3cbd9505828a48823d3f"
+    },
+    "packages/coding-agent/src/extensibility/extensions/wrapper.ts": {
+      "base_sha256": "75dbb37e6d711850850e3b0ed8dc16874d459a812ba829a97fc22738619d9792",
+      "patched_sha256": "f3413d788dca372cc7d7c3fe0e96fadd847a32a4c2c0ef817d87336cedc0a33d"
+    },
+    "packages/coding-agent/src/extensibility/shared-events.ts": {
+      "base_sha256": "ba15014b0e5921dfbb1ce779fabac646da04aaf05c1a25d17e5267fb6748729e",
+      "patched_sha256": "f9ad4284aeee62ede94bfd3fa1ba1c04952f77281a9e31f8e195d0c84ce7056f"
+    },
+    "packages/coding-agent/src/index.ts": {
+      "base_sha256": "7f40434eb52dcaf7242d60b52be11f2ff1c4cedee27624d9519d2b94746a565c",
+      "patched_sha256": "df96311711b12feb20c5a2b714501bdf5f56c00cda025dd17e5761e61c4d6a7d"
+    },
+    "packages/coding-agent/src/modes/controllers/extension-ui-controller.ts": {
+      "base_sha256": "23319f85fafbd063ca66148886e14dfa0e5c06d1ac19ddc7c74b7c6c0c1ee94d",
+      "patched_sha256": "ea2c23df726dd2c28dc0d58806dd5656113ea57ee7cddecc59a5b5f9a8351bcc"
+    },
+    "packages/coding-agent/src/modes/controllers/tan-command-controller.ts": {
+      "base_sha256": "e27105aea8b85edd6600f1f80d71b699eaa3c9e1222a198763ddc5d7de79487d",
+      "patched_sha256": "16f289a1c7f1ccfdb1d9cb2c5008d707fd6d406b932418bd277bc2722afdea8d"
+    },
+    "packages/coding-agent/src/modes/interactive-mode.ts": {
+      "base_sha256": "f37f5f7389f008ba8929751b13eece5a827a49d9ac98aba2e702741551f35254",
+      "patched_sha256": "078fb791804f7f45916a82564b45b70a15d5e5647d14a1728d97a71fe75a3827"
+    },
+    "packages/coding-agent/src/modes/types.ts": {
+      "base_sha256": "0cbfcf1212a6f5745298863d09ffb01af658ccbbdfbcdb6c01cac98a2f7b273f",
+      "patched_sha256": "1a2223a5a6cc3cce50e451150603fdc2acc447aa0c630ffee3ae5b418f97d1d4"
+    },
+    "packages/coding-agent/src/sdk.ts": {
+      "base_sha256": "566103f262f8e5dd80df2d0ea3e46b57ffe024eac7444d00be230654d2df9c64",
+      "patched_sha256": "5317e3429be4620726a0c84d10a1a1c70a2fe784ad21d985d92cededbd9c05fc"
+    },
+    "packages/coding-agent/src/session/agent-session.ts": {
+      "base_sha256": "4c45a7153887244e123492a56e711f6e697c5573b5a332c29b82aeef6f47c3b7",
+      "patched_sha256": "2ac9e95c21302602dda807f67aad49b2a91874ed2f27959e56abc052ef1b1fa5"
+    },
+    "packages/coding-agent/src/session/todo-tracker.ts": {
+      "base_sha256": "28f937fc46dfcdf40e26e835195f212da3b1bb5a9ccdcffc1316b36412e4468d",
+      "patched_sha256": "b2efac025a7d9e6bd2f242577cc6030ef9179d7a024442466040e8e21b55a016"
+    },
+    "packages/coding-agent/src/task/executor.ts": {
+      "base_sha256": "c6012cb3fa82e4cc8b2d034deffa674a9472224eabd0d81c8c803ec1c490b0f0",
+      "patched_sha256": "14a8af23a6c0a52b242399a3f79dc98a6d045ddc380e2623bce2dbac5ef7a2a8"
+    },
+    "packages/coding-agent/src/task/persisted-revive.ts": {
+      "base_sha256": "b136091573e71ba86729831a9f2cda10f66813df405ee4d978c1d959aaf68a7b",
+      "patched_sha256": "945afd5ccfd556970379dba247eeb4499db23bf53fe7a29f7babd4ea1d2900bb"
+    },
+    "packages/coding-agent/src/task/structured-subagent.ts": {
+      "base_sha256": "7c8f33f9f75e00743e26ccf2f9bcca5c5d749dd7ac8bda257b9d84d7afcb18ec",
+      "patched_sha256": "ca0a50e5d992958ebe9371456799ff7b0e43ee4704d0ac22c1ced677c664ab88"
+    },
+    "packages/coding-agent/src/tools/ask.ts": {
+      "base_sha256": "a6ccebbe44c1807d8870c7c84dfaac9f656170cc4e5b357894ac13983afe0140",
+      "patched_sha256": "95b491fb3a11403daf4e6163fae2065c39347a11c238c090196a48c2eddb7eb4"
+    },
+    "packages/coding-agent/src/tools/context.ts": {
+      "base_sha256": "256f8c6fdec5c9aa1ad8714813e97fb1b09416d42a15937009da45ccf32e4089",
+      "patched_sha256": "8697eb86fdbee8e30d5668d948a09524b9422cf13f64415958728b912d2565ba"
+    },
+    "packages/coding-agent/src/tools/index.ts": {
+      "base_sha256": "7405970384d29f838ad6b5d88832d07caf3b378ca2a058d28a0fd9f329fdc0a2",
+      "patched_sha256": "b74b21ca0f358b0686e520d3e9bb8862fa739d9ce3fc4d68cebdea38696dab1b"
+    },
+    "packages/coding-agent/src/vibe/runtime.ts": {
+      "base_sha256": "0c89e13aef89f98270745720b3a770adba06b28b3d916158f2bf71359a794b90",
+      "patched_sha256": "3015251decabf27509aa4a628020ef964d1a987623439ed3aad992de572719b9"
+    },
+    "packages/coding-agent/test/agent-session-session-stop-will-continue.test.ts": {
+      "base_sha256": "f11f4214f0e5d48013697520454a789cabe330f3679f06779969ca278a16034b",
+      "patched_sha256": "82a54d332f2768d67d4113f75a83f16b7ba210ecaab03880832e2d0448e853b3"
+    },
+    "packages/coding-agent/test/collab/guest-ui-request.test.ts": {
+      "base_sha256": "d92e8fdb7707abab6ec1f11487d0610fe1ddb4629a9d988717810cdf2de94a89",
+      "patched_sha256": "d3321e0313f274cd58d17a8db8fb4f62a4115ba74f733748858635e400d36e58"
+    },
+    "packages/coding-agent/test/extension-context-async-jobs.test.ts": {
+      "base_sha256": "d58655d9fc81f904758069ffe6fc8bd5457d4725c4f92e8a1f85066810698166",
+      "patched_sha256": "39ca143a2c33ab2328078f92b2b9a537d72ccb8b9174ebd271a32a1ba00958ac"
+    },
+    "packages/coding-agent/test/human-interaction-policy.test.ts": {
+      "base_sha256": null,
+      "patched_sha256": "28a155d4ebb1b0701c6021b117561a6d4826736dce44b920f578640bd32f4fb7"
+    },
+    "packages/coding-agent/test/issue-7955-extension-project-trusted.test.ts": {
+      "base_sha256": "e4ec559f7f4f558296bb8925ccf15865c1b71642f6b67f9b37957a9f769d7480",
+      "patched_sha256": "ef7c9f861f30ee9f2b31d4702221d7fc9c39d40620112c5f4b750abc05c48948"
+    },
+    "packages/coding-agent/test/modes/controllers/extension-ui-controller.test.ts": {
+      "base_sha256": "f7b936701918fd386cce888b664a1871b3f83f64754a515b2097db438e6b5a33",
+      "patched_sha256": "ccd262277b49e24c816f27a5e5a8a2a14592e75a4ac02e00fcb9c2338f73ed81"
+    },
+    "packages/coding-agent/test/sdk-preloaded-extensions-isolation.test.ts": {
+      "base_sha256": "2eba84d89515993c46001f6c1bd2e6610896ff2ffe9c4378ed1b5e2d1b544fe2",
+      "patched_sha256": "5b6130f5478c31dbfb5a2a1df15f7cac4534a19b839d7f7c65cb348ee586eac9"
+    },
+    "packages/coding-agent/test/tools/ask.test.ts": {
+      "base_sha256": "ced6c57e7cd04ae1d4c27a0dc9ac106d617ddbe84887792910af9309422d57d7",
+      "patched_sha256": "511cb21ac7dd279c85723a4d5ab6ea1624eb376a5ce2b5cbbb04120acfa47223"
+    },
+    "packages/tui/CHANGELOG.md": {
+      "base_sha256": "3454399108c018c907df5cacd02397b15ae5d105ac72d63e995444306ea2c0ba",
+      "patched_sha256": "1b6332aef138f48045dfebf9b53dac8017fbc7a543a66d815284a610ba8dd45d"
+    },
+    "packages/tui/src/overlays/ask-dialog.ts": {
+      "base_sha256": "2ace0e40c780575d9dd7c4e8e7e45610873853d3cf80c2466449ba655a33376d",
+      "patched_sha256": "42d435b825298cea0daf2eb70d6cebb39a1a8ad76be221a422e74e489f413759"
+    },
+    "packages/tui/src/prompt/composer.ts": {
+      "base_sha256": "82a54b49ecab4f56abc37ad98490ad93fa1951468d9d26b13411d80dcf94e152",
+      "patched_sha256": "b9a0ffdd8f14585cbb688482d49c70ecff1cbaa7fbb9d01cbcd5bd833d0dd4b6"
+    },
+    "packages/tui/src/tui.ts": {
+      "base_sha256": "1a09a108987cdac4054d786c7ae508d9dc97b5004f90a04a414ecfd1a9929eb2",
+      "patched_sha256": "edd0688273af2e5aebb418f617d7495d264465886bdc9a8f89ba343a17163be7"
+    },
+    "packages/tui/test/ask-dialog.test.ts": {
+      "base_sha256": "d07985b6e6a81aa1ea7b778e2d33bb05a58c168bcadf3ee96444b55e427b5f83",
+      "patched_sha256": "ad201dd195c733865010df548a5df5387eeb58b2f1e78dac577c9d59fdd7cc33"
+    },
+    "packages/tui/test/composer-inline-shrink.test.ts": {
+      "base_sha256": "47e65f9ce864c3292ed5e1e7f59c7fe3495f4f682b6f2005ec05046e2c15c9eb",
+      "patched_sha256": "0cf1aaac1447f1d82f16526a28b2eb8e5f749d015be54ae1894fff091b3273cf"
+    }
+  },
+  "scope": [
+    "Session-local owner-scoped deny-wins human-interaction policy with live descendant inheritance",
+    "Native Ask and extension UI policy integration",
+    "Evidence-backed session-stop continuation",
+    "TUI physical-bottom composer/overlay behavior and regression coverage"
+  ],
+  "generation": {
+    "tracked_source_changes": 36,
+    "new_source_files": [
+      "packages/coding-agent/src/extensibility/extensions/human-interaction-policy.ts",
+      "packages/coding-agent/test/human-interaction-policy.test.ts"
+    ],
+    "tracked_command": "git diff --no-ext-diff --no-textconv --no-color --binary 78b753124d11f8dd3ae73e2524125890ff7c977e",
+    "new_files_format": "UTF-8 unified diff, three context lines, /dev/null to b/relative-path, no timestamps",
+    "tracked_mode_changes": false,
+    "original_working_tree_modified": false,
+    "private_dependencies_or_native_addons_in_patch": false
+  },
+  "reapply": {
+    "cwd": "Fresh independent checkout of base_source at base_git_head, before any Trackr patch",
+    "command": "patch --batch --fuzz=0 -p1 -i \"$TRACKR_SOURCE/native/omp-afk-base.patch\"",
+    "next": "Apply native/omp-codex-defaults.patch, native/omp-todo.patch, then native/omp-headless-policy.patch exactly once, as ordered by native/omp-integrated.json"
+  },
+  "source_verification": {
+    "public_regular_files_compared": 7500,
+    "public_symlinks_compared": 0,
+    "tracked_changes": 36,
+    "new_files": 2,
+    "all_public_tracked_inputs_and_new_files_match_preserved_base": true,
+    "zero_fuzz_base_patch_applied": true
+  },
+  "composition_verification": [
+    {
+      "layer": "omp-codex-defaults",
+      "verified_files": 3,
+      "zero_fuzz": true
+    },
+    {
+      "layer": "omp-todo",
+      "verified_files": 29,
+      "zero_fuzz": true
+    },
+    {
+      "layer": "omp-headless-policy",
+      "verified_files": 2,
+      "zero_fuzz": true
+    }
+  ],
+  "dependency_install": {
+    "bun_version": "1.4.4",
+    "command": "bun install --frozen-lockfile --ignore-scripts",
+    "packages_installed": 412,
+    "bun_lock_sha256": "b74fbff79c5acbacc6bc46f4180e070cb5edb9853c8c5a00ff97d9c8734d4a70",
+    "copied_node_modules": false,
+    "copied_native_addons": false
+  },
+  "composed_changed_or_added_files": 61,
+  "policy_smoke": {
+    "scope": "Direct execution of the reconstructed policy module, without a native addon, provider or agent session",
+    "inherited_denial_prevents_effect": true,
+    "explicit_policy_removal_reenables_effect": true,
+    "restored_policy_denies": true
+  },
+  "public_host_build_manifest": "native/omp-integrated.json",
+  "scope_limit": "Source reconstruction and frozen dependency installation are verified independently of native addon/binary build and integrated Trackr execution. They are not release or redistribution approval."
+}

@@ -1,0 +1,20 @@
+{
+  "expected_revision": null,
+  "configuration": {
+    "source": {"kind": "task", "task_id": "00000000-0000-4000-8000-000000000001"},
+    "kind": "human",
+    "description": "Review the source result. Choose whether to repeat preparation, request independent verification, or continue normally.",
+    "model": null,
+    "human_message_mode": "written",
+    "normal_label": "Continue",
+    "code": null,
+    "options": [
+      {"id": "00000000-0000-4000-8000-000000000010", "target": {"kind": "task", "task_id": "00000000-0000-4000-8000-000000000002"}, "label": "Repeat preparation"},
+      {"id": "00000000-0000-4000-8000-000000000011", "target": {"kind": "task", "task_id": "00000000-0000-4000-8000-000000000003"}, "label": "Request verification"}
+    ],
+    "max_traversals": 300,
+    "timeout_seconds": 1000
+  },
+  "generation_id": null,
+  "approve_code": false
+}

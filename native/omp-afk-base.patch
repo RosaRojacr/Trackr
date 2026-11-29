@@ -1,0 +1,1919 @@
+diff --git a/docs/extensions.md b/docs/extensions.md
+index 00bf784..de3ca30 100644
+--- a/docs/extensions.md
++++ b/docs/extensions.md
+@@ -123,12 +123,21 @@ Core methods:
+ - `getSessionName`, `setSessionName`
+ - `setModel`, `getThinkingLevel`, `setThinkingLevel`
+ - `getServiceTiers`, `setServiceTier`
++- `setHumanInteractionPolicy`
+ - `registerProvider`
+ - `registerFileWriteFallback`, `registerFileDeleteFallback`
+ - `events` (shared event bus)
+ 
+ `getServiceTiers()` returns a detached snapshot of the session's live per-family tier map. `setServiceTier(family, tier)` changes one family for subsequent requests; pass `undefined` to clear that session override. OpenAI accepts `auto`, `default`, `flex`, `scale`, or `priority`; Anthropic accepts `priority`; Google accepts `flex` or `priority`. Changes made while a response is streaming do not alter that in-flight request.
+ 
++### Human-interaction policy
++
++`pi.setHumanInteractionPolicy({ allowed: false, reason: "The operator is AFK." })` denies human interaction for the extension's current session. A denial requires a nonblank reason. Pass `{ allowed: true }` to allow interaction from this extension, or `undefined` to remove only its contribution. Policies are extension-owned and deny-wins: allowing one contribution cannot override another denial or an inherited parent policy.
++
++The native guard covers direct and queued Ask, select, confirm, input, editor, custom and collaboration UI entry points. It withdraws an already-open prompt when denial arrives, including a deny-then-allow race, and propagates live to task, Vibe, tan and revived descendants. Unrelated SDK sessions remain isolated. Guarded UI calls reject with exported `HumanInteractionDeniedError` (`code: "HUMAN_INTERACTION_DENIED"` and `reason`); native Ask returns model-visible denial without aborting the session or inventing an answer.
++
++This controls availability, not authorization. It does not approve protected operations, clear explicit pauses or extend execution budgets.
++
+ ### Provider registration
+ 
+ `pi.registerProvider(name, config)` can include an optional `usage` field containing a
+@@ -319,6 +328,8 @@ Cancelable pre-events:
+ - `turn_start` / `turn_end`
+ - `message_start` / `message_update` / `message_end` — lifecycle notifications; `message_end` receives a detached message snapshot, so use `tool_result` or `context` when an extension needs to change provider context
+ 
++The host supplies `session_stop.outstandingWork` with unfinished `todos` (`phase`, `content`, `status: "pending" | "in_progress"`, optional `blocker`), `pendingAsync`, `pendingMessages`, and `todoReminder: { awaitingProgress, exhausted }`. Manually emitted events may omit it. Use this snapshot to distinguish actual unfinished work from normal completion; do not replace bounded advisory continuation with an unconditional blocking hook.
++
+ `before_agent_start` prepares policy for an ordinary prompt and for each steering or follow-up batch containing user work when that batch is actually dequeued. It is not an enqueue notification: a live batch can fire it without another `agent_start`. Queue peeks, provider retries, tool-only iterations, and synthetic-only queued continuations do not fire it. Explicit synthetic prompts retain their ordinary prompt lifecycle.
+ 
+ For queued batches, `prompt` contains the already-transformed text of every selected user message, joined with two newlines between messages; text blocks within a message are concatenated. `images` contains their already-normalized images in delivery order. Hidden agent-attributed companions are excluded from these event inputs but remain in the delivered batch. Input hooks, commands, templates, and original attachment preprocessing are not rerun.
+@@ -591,7 +602,7 @@ before and performs no extra syscalls.
+ 
+ Supported:
+ 
+-- dialogs: `select`, `confirm`, `input`, `editor`
++- dialogs: `select`, `confirm`, `input`, `editor`, `askDialog`
+ - input editing: `setEditorText`, `getEditorText`, `pasteToEditor`, `editor`
+ - autocomplete stacking: `addAutocompleteProvider(factory)` wraps the built-in editor provider (factories apply in registration order and re-apply on every slash-command refresh)
+ - terminal title and working message (`setTitle`, `setWorkingMessage`)
+@@ -599,12 +610,14 @@ Supported:
+ - theme listing/loading by name (`setTheme` supports string names)
+ - tools expanded toggle
+ 
++`askDialog` accepts complete authored questions and option metadata. Each question may set `allowCustomInput: false` to omit the Other row when its source only accepts authored options. Omitted or `true` preserves native Ask's intentional Other support. The capability is independent of option labels; an authored option is never reinterpreted as custom input. For multi-select questions, a custom answer can coexist with selected authored options; for single-select questions, choosing Other replaces the authored selection.
++
+ Current no-op methods in this controller:
+ 
+ - `setFooter`
+ - `setHeader`
+ 
+-`setEditorComponent` is wired to the live editor (`ctx.setEditorComponent(factory)`). `setWidget` renders real widget components above or below the editor via `setHookWidget(...)` (`placement: "aboveEditor" | "belowEditor"`; string-array content capped at 10 lines). `setEditorText` and `pasteToEditor` schedule a repaint after mutating the editor, so prompt changes don't leave stale content on screen.
++`setEditorComponent` is wired to the live editor (`ctx.setEditorComponent(factory)`). `setWidget` renders real widget components via `setHookWidget(...)` with `placement: "aboveEditor" | "belowEditor" | "bottom"`; string-array content is capped at 10 lines. `"bottom"` reserves a band below the status line at the physical terminal bottom, including fullscreen overlays and resize. To leave a blank final row, include `""` as the widget's last line. The injected `pi.pi` helpers include `Image`, `truncateToWidth` and `visibleWidth` for graphics-aware bounded rendering. `setEditorText` and `pasteToEditor` schedule a repaint after mutating the editor, so prompt changes don't leave stale content on screen.
+ 
+ ### RPC mode (`rpc-mode.ts`)
+ 
+diff --git a/packages/coding-agent/CHANGELOG.md b/packages/coding-agent/CHANGELOG.md
+index a5e5556..8efa514 100644
+--- a/packages/coding-agent/CHANGELOG.md
++++ b/packages/coding-agent/CHANGELOG.md
+@@ -2,6 +2,16 @@
+ 
+ ## [Unreleased]
+ 
++### Added
++
++- Added extension-owned, session-scoped human-interaction policies with deny-wins inheritance to child agents. Direct and queued prompts are guarded, and native Ask reports denial without aborting the session or fabricating a response.
++- Added the host's outstanding-work snapshot to `session_stop` for bounded, evidence-based continuation.
++- Added physical-bottom extension widgets and exposed image/width helpers through the extension's injected `pi` API.
++
++### Fixed
++
++- Honored rich-question custom-input restrictions in collaboration guest dialogs, matching the local Ask dialog.
++
+ ## [18.2.6] - 2026-09-18
+ 
+ ### Fixed
+diff --git a/packages/coding-agent/src/extensibility/extensions/index.ts b/packages/coding-agent/src/extensibility/extensions/index.ts
+index 5785b5b..0b8e40d 100644
+--- a/packages/coding-agent/src/extensibility/extensions/index.ts
++++ b/packages/coding-agent/src/extensibility/extensions/index.ts
+@@ -16,3 +16,4 @@ export * from "./runner";
+ // Type guards
+ export * from "./types";
+ export * from "./wrapper";
++export * from "./human-interaction-policy";
+diff --git a/packages/coding-agent/src/extensibility/extensions/loader.ts b/packages/coding-agent/src/extensibility/extensions/loader.ts
+index b7d9bde..4a8d603 100644
+--- a/packages/coding-agent/src/extensibility/extensions/loader.ts
++++ b/packages/coding-agent/src/extensibility/extensions/loader.ts
+@@ -1,3 +1,4 @@
++import { HumanInteractionPolicyScope, type HumanInteractionPolicy } from "./human-interaction-policy";
+ /**
+  * Extension loader - loads TypeScript extension modules using native Bun import.
+  */
+@@ -99,6 +100,7 @@ export class ExtensionRuntimeNotInitializedError extends Error {
+  */
+ export class ExtensionRuntime implements IExtensionRuntime {
+ 	flagValues = new Map<string, boolean | string>();
++	readonly humanInteractionPolicy = new HumanInteractionPolicyScope();
+ 	pendingProviderRegistrations: Array<{ name: string; config: ProviderConfig; sourceId: string }> = [];
+ 
+ 	registerProvider(name: string, config: ProviderConfig, sourceId: string): void {
+@@ -196,6 +198,14 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
+ 		public readonly events: EventBus,
+ 	) {}
+ 
++	get humanInteractionPolicy(): HumanInteractionPolicyScope {
++		return this.runtime.humanInteractionPolicy;
++	}
++
++	setHumanInteractionPolicy(policy: HumanInteractionPolicy | undefined): void {
++		this.runtime.humanInteractionPolicy.set(this.extension, policy);
++	}
++
+ 	on<F extends HandlerFn>(event: string, handler: F): void {
+ 		const list = this.extension.handlers.get(event) ?? [];
+ 		list.push(handler);
+@@ -435,13 +445,14 @@ async function bindExtension(
+ 	if (imported.error !== null || factory === null) {
+ 		return { extension: null, error: imported.error };
+ 	}
++	const extension = createExtension(extensionPath, imported.resolvedPath);
+ 	try {
+-		const extension = createExtension(extensionPath, imported.resolvedPath);
+ 		const api = new ConcreteExtensionAPI(PiCodingAgent, extension, runtime, cwd, eventBus);
+ 		await withHostGuard(() => runExtensionFactory(factory, api, runtime));
+ 
+ 		return { extension, error: null };
+ 	} catch (err) {
++		runtime.humanInteractionPolicy.set(extension, undefined);
+ 		const message = err instanceof Error ? err.message : String(err);
+ 		return { extension: null, error: `Failed to load extension: ${message}` };
+ 	}
+@@ -459,7 +470,12 @@ export async function loadExtensionFromFactory(
+ ): Promise<Extension> {
+ 	const extension = createExtension(name, name);
+ 	const api = new ConcreteExtensionAPI(PiCodingAgent, extension, runtime, cwd, eventBus);
+-	await runExtensionFactory(factory, api, runtime);
++	try {
++		await runExtensionFactory(factory, api, runtime);
++	} catch (error) {
++		runtime.humanInteractionPolicy.set(extension, undefined);
++		throw error;
++	}
+ 	return extension;
+ }
+ 
+diff --git a/packages/coding-agent/src/extensibility/extensions/runner.ts b/packages/coding-agent/src/extensibility/extensions/runner.ts
+index 6cf54b7..aeb8187 100644
+--- a/packages/coding-agent/src/extensibility/extensions/runner.ts
++++ b/packages/coding-agent/src/extensibility/extensions/runner.ts
+@@ -1,3 +1,4 @@
++import { withHumanInteractionPolicy, type HumanInteractionPolicyScope } from "./human-interaction-policy";
+ /**
+  * Extension runner - executes extensions and manages their lifecycle.
+  */
+@@ -401,6 +402,7 @@ export async function emitSessionShutdownEvent(extensionRunner: ExtensionRunner
+ 	} finally {
+ 		extensionRunner.disposeFileFallbacks();
+ 		extensionRunner.clearManagedTimers();
++		extensionRunner.humanInteractionPolicy.dispose();
+ 	}
+ }
+ 
+@@ -614,7 +616,8 @@ export class ExtensionRunner {
+ 		private readonly localProtocolOptions?: LocalProtocolOptions,
+ 		getAsyncJobSnapshot?: () => AsyncJobSnapshot | null,
+ 	) {
+-		this.#uiContext = noOpUIContext;
++		this.runtime.humanInteractionPolicy.bindSession(() => this.sessionId);
++		this.#uiContext = withHumanInteractionPolicy(noOpUIContext, this.humanInteractionPolicy);
+ 		this.#getMemoryFn = getMemory;
+ 		this.#getAsyncJobSnapshotFn = getAsyncJobSnapshot ?? (() => null);
+ 	}
+@@ -649,6 +652,10 @@ export class ExtensionRunner {
+ 		return this.sessionManager.getSessionId();
+ 	}
+ 
++	get humanInteractionPolicy(): HumanInteractionPolicyScope {
++		return this.runtime.humanInteractionPolicy;
++	}
++
+ 	/**
+ 	 * Session settings this runner was constructed with. Used when a direct
+ 	 * `tool.execute()` omits execute-time context so approval still sees the
+@@ -713,7 +720,7 @@ export class ExtensionRunner {
+ 			this.#compactFn = commandContextActions.compact;
+ 		}
+ 
+-		this.#uiContext = uiContext ?? noOpUIContext;
++		this.#uiContext = withHumanInteractionPolicy(uiContext ?? noOpUIContext, this.humanInteractionPolicy);
+ 		this.#mode = mode;
+ 		this.#initialized = true;
+ 
+diff --git a/packages/coding-agent/src/extensibility/extensions/types.ts b/packages/coding-agent/src/extensibility/extensions/types.ts
+index ccb0263..c2f0fcb 100644
+--- a/packages/coding-agent/src/extensibility/extensions/types.ts
++++ b/packages/coding-agent/src/extensibility/extensions/types.ts
+@@ -1,3 +1,4 @@
++import type { HumanInteractionPolicy, HumanInteractionPolicyScope } from "./human-interaction-policy";
+ /**
+  * Extension system types.
+  *
+@@ -135,6 +136,7 @@ export type { OverlayHandle, OverlayOptions } from "@oh-my-pi/pi-tui";
+ export type { AppKeybinding, KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
+ export type { ExecOptions, ExecResult } from "../../exec/exec";
+ export type { AgentToolResult, AgentToolUpdateCallback };
++export type { OutstandingWorkSummary } from "../shared-events";
+ 
+ // ============================================================================
+ // UI Context
+@@ -201,7 +203,9 @@ export interface ExtensionUIDialogOptions {
+ /** Raw terminal input listener for extensions. */
+ export type TerminalInputHandler = (data: string) => { consume?: boolean; data?: string } | undefined;
+ 
+-export type WidgetPlacement = "aboveEditor" | "belowEditor";
++export type { HumanInteractionPolicy } from "./human-interaction-policy";
++
++export type WidgetPlacement = "aboveEditor" | "belowEditor" | "bottom";
+ 
+ export interface ExtensionWidgetOptions {
+ 	placement?: WidgetPlacement;
+@@ -1419,6 +1423,9 @@ export interface ExtensionAPI {
+ 	/** Set the active tools by name. */
+ 	setActiveTools(toolNames: string[]): Promise<void>;
+ 
++	/** Session-scoped deny-wins policy. Undefined removes only this extension's policy. */
++	setHumanInteractionPolicy(policy: HumanInteractionPolicy | undefined): void;
++
+ 	/** Get available slash commands in the current session. */
+ 	getCommands(): SlashCommandInfo[];
+ 
+@@ -1656,6 +1663,7 @@ export type SetServiceTierHandler = (family: ServiceTierFamily, tier: ServiceTie
+ /** Shared state created by loader, used during registration and runtime. */
+ export interface ExtensionRuntimeState {
+ 	flagValues: Map<string, boolean | string>;
++	humanInteractionPolicy: HumanInteractionPolicyScope;
+ 	/** Provider registrations queued during extension loading, processed during session initialization */
+ 	pendingProviderRegistrations: Array<{ name: string; config: ProviderConfig; sourceId: string }>;
+ 	/** Queue a provider registration until initialization, then apply it immediately. */
+diff --git a/packages/coding-agent/src/extensibility/extensions/wrapper.ts b/packages/coding-agent/src/extensibility/extensions/wrapper.ts
+index 79888b2..7f1442d 100644
+--- a/packages/coding-agent/src/extensibility/extensions/wrapper.ts
++++ b/packages/coding-agent/src/extensibility/extensions/wrapper.ts
+@@ -188,6 +188,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
+ 		// the loop never saw — nested xd:// device dispatches and direct
+ 		// (non-loop) execution such as Cursor exec handlers.
+ 		const loopEmittedToolCall = this.runner.consumeToolCallEmitted(toolCallId, this.tool.name);
++		if (this.tool.name === "ask") this.runner.humanInteractionPolicy.assertAllowed();
+ 		// Resolve approval settings up front. A `deny` on the original input short-circuits before the
+ 		// runner is touched — an already-denied tool never emits `tool_call` — while the full gate below
+ 		// re-resolves against the (possibly revised) input so a handler cannot rewrite into a denied or
+@@ -351,6 +352,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
+ 		let executionError: Error | undefined;
+ 
+ 		try {
++			if (this.tool.name === "ask") this.runner.humanInteractionPolicy.assertAllowed();
+ 			// Name the owning session for process-wide file-mutation fallbacks and
+ 			// expose its settings to registered tools and any fallback handlers they
+ 			// trigger. `sdk.ts` wraps the whole tool registry with this class whenever
+diff --git a/packages/coding-agent/src/extensibility/shared-events.ts b/packages/coding-agent/src/extensibility/shared-events.ts
+index eea048e..e7d9189 100644
+--- a/packages/coding-agent/src/extensibility/shared-events.ts
++++ b/packages/coding-agent/src/extensibility/shared-events.ts
+@@ -94,6 +94,19 @@ export interface SessionShutdownEvent {
+ 	type: "session_shutdown";
+ }
+ 
++/** Canonical state at the stop boundary; not a semantic completion/authorization verdict. */
++export interface OutstandingWorkSummary {
++	readonly todos: readonly {
++		readonly phase: string;
++		readonly content: string;
++		readonly status: "pending" | "in_progress";
++		readonly blocker?: string;
++	}[];
++	readonly pendingAsync: boolean;
++	readonly pendingMessages: number;
++	readonly todoReminder: { readonly awaitingProgress: boolean; readonly exhausted: boolean };
++}
++
+ /** Fired when a main-agent turn is about to settle; handlers may request one continuation turn. */
+ export interface SessionStopEvent {
+ 	type: "session_stop";
+@@ -103,6 +116,8 @@ export interface SessionStopEvent {
+ 	session_id: string;
+ 	session_file?: string;
+ 	stop_hook_active: boolean;
++	/** Supplied by AgentSession; absent for manually emitted/legacy stop events. */
++	outstandingWork?: OutstandingWorkSummary;
+ 	/** Cancels handler waiting when the active settle pass is aborted. */
+ 	signal: AbortSignal;
+ }
+diff --git a/packages/coding-agent/src/index.ts b/packages/coding-agent/src/index.ts
+index a509b16..026553d 100644
+--- a/packages/coding-agent/src/index.ts
++++ b/packages/coding-agent/src/index.ts
+@@ -5,7 +5,7 @@ import { HookEditorComponent, HookInputComponent, HookSelectorComponent } from "
+ export * as zod from "@oh-my-pi/omptype/zod";
+ export { z } from "@oh-my-pi/omptype/zod";
+ // Re-export TUI components for custom tool rendering
+-export { Container, Markdown, Spacer, Text } from "@oh-my-pi/pi-tui";
++export { Container, Image, Markdown, Spacer, Text, truncateToWidth, visibleWidth } from "@oh-my-pi/pi-tui";
+ // Logging
+ export { getAgentDir, logger, VERSION } from "@oh-my-pi/pi-utils";
+ export * from "@oh-my-pi/pi-tui/app-keybindings";
+diff --git a/packages/coding-agent/src/modes/controllers/extension-ui-controller.ts b/packages/coding-agent/src/modes/controllers/extension-ui-controller.ts
+index 4f4a812..72029cc 100644
+--- a/packages/coding-agent/src/modes/controllers/extension-ui-controller.ts
++++ b/packages/coding-agent/src/modes/controllers/extension-ui-controller.ts
+@@ -35,6 +35,7 @@ import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../sessi
+ import { disambiguateDisplayLabels, sanitizeCarriageReturns } from "@oh-my-pi/pi-tui/render/render-utils";
+ import { setExtensionTerminalTitle, setSessionTerminalTitle } from "../../utils/title-generator";
+ import { getEditorCommand, openInEditor } from "../../utils/external-editor";
++import { HumanInteractionPolicyScope } from "../../extensibility/extensions/human-interaction-policy";
+ 
+ const MAX_WIDGET_LINES = 10;
+ const ASK_OTHER_OPTION = "Other (type your own)";
+@@ -77,6 +78,12 @@ export class ExtensionUiController {
+ 	#composerShapeDisposers: Array<() => void> = [];
+ 	#hookWidgetsAbove = new Map<string, ExtensionUiComponent>();
+ 	#hookWidgetsBelow = new Map<string, ExtensionUiComponent>();
++	#hookWidgetsBottom = new Map<string, ExtensionUiComponent>();
++	readonly #fallbackHumanInteractionPolicy = new HumanInteractionPolicyScope();
++
++	get #humanInteractionPolicy(): HumanInteractionPolicyScope {
++		return this.ctx.session.extensionRunner?.humanInteractionPolicy ?? this.#fallbackHumanInteractionPolicy;
++	}
+ 	// Single-file dialog surface (`editorContainer` + focus) is shared by the
+ 	// selector / input / editor modals, so only one may be presented at a time;
+ 	// the rest queue. See `#presentDialog`.
+@@ -334,13 +341,19 @@ export class ExtensionUiController {
+ 		const placement = options?.placement ?? "aboveEditor";
+ 		this.#removeHookWidget(this.#hookWidgetsAbove, key);
+ 		this.#removeHookWidget(this.#hookWidgetsBelow, key);
++		this.#removeHookWidget(this.#hookWidgetsBottom, key);
+ 
+ 		if (content === undefined) {
+ 			this.#rebuildHookWidgets();
+ 			return;
+ 		}
+ 
+-		const target = placement === "belowEditor" ? this.#hookWidgetsBelow : this.#hookWidgetsAbove;
++		const target =
++			placement === "bottom"
++				? this.#hookWidgetsBottom
++				: placement === "belowEditor"
++					? this.#hookWidgetsBelow
++					: this.#hookWidgetsAbove;
+ 		target.set(key, this.#createHookWidget(content));
+ 		this.#rebuildHookWidgets();
+ 	}
+@@ -371,6 +384,7 @@ export class ExtensionUiController {
+ 	#rebuildHookWidgets(): void {
+ 		this.#renderHookWidgetContainer(this.ctx.hookWidgetContainerAbove, this.#hookWidgetsAbove, true, true);
+ 		this.#renderHookWidgetContainer(this.ctx.hookWidgetContainerBelow, this.#hookWidgetsBelow, false, false);
++		this.#renderHookWidgetContainer(this.ctx.hookWidgetContainerBottom, this.#hookWidgetsBottom, false, false);
+ 		this.ctx.ui.requestRender();
+ 	}
+ 
+@@ -618,6 +632,15 @@ export class ExtensionUiController {
+ 	async showAskDialog(
+ 		questions: ExtensionAskDialogQuestion[],
+ 		dialogOptions?: ExtensionUIDialogOptions,
++	): Promise<ExtensionAskDialogResult | undefined> {
++		return this.#humanInteractionPolicy.run(dialogOptions?.signal, signal =>
++			this.#showAllowedAskDialog(questions, { ...dialogOptions, signal }),
++		);
++	}
++
++	async #showAllowedAskDialog(
++		questions: ExtensionAskDialogQuestion[],
++		dialogOptions?: ExtensionUIDialogOptions,
+ 	): Promise<ExtensionAskDialogResult | undefined> {
+ 		// Normalize the public extension input once for both race participants:
+ 		// malformed entries (missing/non-string fields) coerce to empty
+@@ -759,6 +782,16 @@ export class ExtensionUiController {
+ 		request: CollabUiRequestDraft,
+ 		signal: AbortSignal | undefined,
+ 		local: (signal: AbortSignal | undefined) => Promise<string | undefined>,
++	): Promise<string | undefined> {
++		return this.#humanInteractionPolicy.run(signal, policySignal =>
++			this.#raceAllowedCollabDialog(request, policySignal, local),
++		);
++	}
++
++	async #raceAllowedCollabDialog(
++		request: CollabUiRequestDraft,
++		signal: AbortSignal,
++		local: (signal: AbortSignal | undefined) => Promise<string | undefined>,
+ 	): Promise<string | undefined> {
+ 		const host = this.ctx.collabHost;
+ 		if (!host) return local(signal);
+@@ -802,6 +835,7 @@ export class ExtensionUiController {
+ 		signal: AbortSignal,
+ 	): Promise<ExtensionAskDialogResultItem | "chat" | "unavailable" | undefined> {
+ 		const selected = new Set<string>();
++		const allowCustomInput = question.allowCustomInput !== false;
+ 		let customInput: string | undefined;
+ 		// Sanitize display copies for the guest wire (same degeneration as
+ 		// the local dialog). `selected` and results keep the ORIGINAL labels
+@@ -836,7 +870,8 @@ export class ExtensionUiController {
+ 				// (PRRT_kwDOQxs0bc6OFbDW). The remote select has no "disabled" row
+ 				// concept, so we omit rather than dim it.
+ 				const hasAnswer = selected.size > 0 || customInput !== undefined;
+-				const options = [...baseOptions, ASK_OTHER_OPTION];
++				const options = [...baseOptions];
++				if (allowCustomInput) options.push(ASK_OTHER_OPTION);
+ 				if (hasAnswer) options.push(ASK_NEXT_OPTION);
+ 				options.push(ASK_CHAT_OPTION);
+ 				const choice = await this.#requestGuestUiString(
+@@ -859,6 +894,7 @@ export class ExtensionUiController {
+ 				if (choice.value === ASK_CHAT_OPTION) return "chat";
+ 				if (choice.value === ASK_NEXT_OPTION) break;
+ 				if (choice.value === ASK_OTHER_OPTION) {
++					if (!allowCustomInput) continue;
+ 					const input = await this.#requestGuestUiString(
+ 						host,
+ 						{ kind: "editor", title: boundPromptTitle("Custom answer: ", displayQuestion) },
+@@ -881,13 +917,16 @@ export class ExtensionUiController {
+ 					? question.recommended
+ 					: 0;
+ 			const initialIndex = Math.max(0, Math.min(recommended, Math.max(0, question.options.length - 1)));
++			const options = [...baseOptions];
++			if (allowCustomInput) options.push(ASK_OTHER_OPTION);
++			options.push(ASK_CHAT_OPTION);
+ 			while (true) {
+ 				const choice = await this.#requestGuestUiString(
+ 					host,
+ 					{
+ 						kind: "select",
+ 						title: displayQuestion,
+-						options: [...baseOptions, ASK_OTHER_OPTION, ASK_CHAT_OPTION],
++						options,
+ 						initialIndex,
+ 						selectionMarker: "radio",
+ 						markableCount: question.options.length,
+@@ -899,6 +938,7 @@ export class ExtensionUiController {
+ 				if (choice.kind === "cancelled") return undefined;
+ 				if (choice.value === ASK_CHAT_OPTION) return "chat";
+ 				if (choice.value === ASK_OTHER_OPTION) {
++					if (!allowCustomInput) continue;
+ 					const input = await this.#requestGuestUiString(
+ 						host,
+ 						{ kind: "editor", title: boundPromptTitle("Custom answer: ", displayQuestion) },
+@@ -930,6 +970,8 @@ export class ExtensionUiController {
+ 		request: CollabUiRequestDraft,
+ 		signal: AbortSignal,
+ 	): Promise<GuestUiResult> {
++		this.#humanInteractionPolicy.assertAllowed();
++		signal.throwIfAborted();
+ 		const remote = host.requestGuestUi(request, signal);
+ 		if (!remote) return { kind: "unavailable" };
+ 		const result = await remote;
+@@ -1112,6 +1154,20 @@ export class ExtensionUiController {
+ 			done: (result: T) => void,
+ 		) => (Component & { dispose?(): void }) | Promise<Component & { dispose?(): void }>,
+ 		options?: ExtensionCustomOptions,
++	): Promise<T> {
++		return this.#humanInteractionPolicy.run(options?.signal, signal =>
++			this.#showAllowedCustom(factory, { ...options, signal }),
++		);
++	}
++
++	async #showAllowedCustom<T>(
++		factory: (
++			tui: TUI,
++			theme: Theme,
++			keybindings: KeybindingsManager,
++			done: (result: T) => void,
++		) => (Component & { dispose?(): void }) | Promise<Component & { dispose?(): void }>,
++		options?: ExtensionCustomOptions,
+ 	): Promise<T> {
+ 		const savedText = this.ctx.editor.getText();
+ 		const keybindings = KeybindingsManager.inMemory();
+@@ -1205,8 +1261,12 @@ export class ExtensionUiController {
+ 		for (const widget of this.#hookWidgetsBelow.values()) {
+ 			widget.dispose?.();
+ 		}
++		for (const widget of this.#hookWidgetsBottom.values()) {
++			widget.dispose?.();
++		}
+ 		this.#hookWidgetsAbove.clear();
+ 		this.#hookWidgetsBelow.clear();
++		this.#hookWidgetsBottom.clear();
+ 		this.#rebuildHookWidgets();
+ 	}
+ 
+@@ -1272,6 +1332,15 @@ export class ExtensionUiController {
+ 	#presentDialog<T = string>(
+ 		signal: AbortSignal | undefined,
+ 		present: (settle: (value: T | undefined) => void) => () => void,
++	): Promise<T | undefined> {
++		return this.#humanInteractionPolicy.run(signal, policySignal =>
++			this.#presentAllowedDialog(policySignal, present),
++		);
++	}
++
++	#presentAllowedDialog<T = string>(
++		signal: AbortSignal,
++		present: (settle: (value: T | undefined) => void) => () => void,
+ 	): Promise<T | undefined> {
+ 		const { promise, resolve, reject } = Promise.withResolvers<T | undefined>();
+ 		let settled = false;
+@@ -1303,6 +1372,8 @@ export class ExtensionUiController {
+ 			started = true;
+ 			this.#dialogActive = true;
+ 			try {
++				this.#humanInteractionPolicy.assertAllowed();
++				signal.throwIfAborted();
+ 				hide = present(settle);
+ 			} catch (error) {
+ 				settled = true;
+diff --git a/packages/coding-agent/src/modes/controllers/tan-command-controller.ts b/packages/coding-agent/src/modes/controllers/tan-command-controller.ts
+index 338dea3..6fe3447 100644
+--- a/packages/coding-agent/src/modes/controllers/tan-command-controller.ts
++++ b/packages/coding-agent/src/modes/controllers/tan-command-controller.ts
+@@ -146,6 +146,7 @@ export class TanCommandController {
+ 					try {
+ 						const created = await sdk.createAgentSession({
+ 							cwd,
++							parentHumanInteractionPolicy: session.extensionRunner?.humanInteractionPolicy,
+ 							sessionManager: cloneManager,
+ 							model,
+ 							thinkingLevel,
+diff --git a/packages/coding-agent/src/modes/interactive-mode.ts b/packages/coding-agent/src/modes/interactive-mode.ts
+index ad002e9..5060e18 100644
+--- a/packages/coding-agent/src/modes/interactive-mode.ts
++++ b/packages/coding-agent/src/modes/interactive-mode.ts
+@@ -733,6 +733,7 @@ export class InteractiveMode implements InteractiveModeContext {
+ 	attachmentChipsContainer: Container;
+ 	hookWidgetContainerAbove: Container;
+ 	hookWidgetContainerBelow: Container;
++	hookWidgetContainerBottom: Container;
+ 	statusLine: StatusLineComponent;
+ 
+ 	isInitialized = false;
+@@ -1279,6 +1280,8 @@ export class InteractiveMode implements InteractiveModeContext {
+ 		this.hookWidgetContainerAbove = new Container();
+ 		this.hookWidgetContainerAbove.addChild(new EditorTopGap(() => this.statusRowOccupied));
+ 		this.hookWidgetContainerBelow = new Container();
++		this.hookWidgetContainerBottom = new Container();
++		this.composer.setBottomComponent(this.hookWidgetContainerBottom);
+ 		this.attachmentChipsContainer = new Container();
+ 		this.attachmentChipsContainer.addChild(
+ 			new AttachmentChipsBand(this.editor, this.ui.imageBudget, () => this.ui.requestRender()),
+diff --git a/packages/coding-agent/src/modes/types.ts b/packages/coding-agent/src/modes/types.ts
+index e723b7c..890f7f9 100644
+--- a/packages/coding-agent/src/modes/types.ts
++++ b/packages/coding-agent/src/modes/types.ts
+@@ -123,6 +123,7 @@ export interface InteractiveModeContext {
+ 	editorContainer: Container;
+ 	hookWidgetContainerAbove: Container;
+ 	hookWidgetContainerBelow: Container;
++	hookWidgetContainerBottom: Container;
+ 	statusLine: StatusLineComponent;
+ 	syncComposerShape(): void;
+ 	syncEditorSpelling(): void;
+diff --git a/packages/coding-agent/src/sdk.ts b/packages/coding-agent/src/sdk.ts
+index 885d627..f4cd9ff 100644
+--- a/packages/coding-agent/src/sdk.ts
++++ b/packages/coding-agent/src/sdk.ts
+@@ -1,3 +1,4 @@
++import type { HumanInteractionPolicyScope } from "./extensibility/extensions/human-interaction-policy";
+ import * as path from "node:path";
+ import {
+ 	Agent,
+@@ -375,6 +376,8 @@ function applyMCPEnvironment(result: { exaApiKeys: string[] }): void {
+ 
+ // Types
+ export interface CreateAgentSessionOptions {
++	/** Live policy inherited only from the session that owns this descendant. */
++	parentHumanInteractionPolicy?: HumanInteractionPolicyScope;
+ 	/** Working directory for project-local discovery. Default: getProjectDir() */
+ 	cwd?: string;
+ 	/** Additional workspace directories beyond cwd (multi-root), absolute or cwd-relative. */
+@@ -2858,6 +2861,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 			localProtocolOptions,
+ 			() => (hasSession ? session.getAsyncJobSnapshot() : null),
+ 		);
++		extensionRunner.humanInteractionPolicy.setParent(options.parentHumanInteractionPolicy);
++		toolSession.humanInteractionPolicy = extensionRunner.humanInteractionPolicy;
+ 
+ 		credentialDisabledTarget = extensionRunner;
+ 		for (const event of startupCredentialDisabledEvents.splice(0)) {
+@@ -2878,7 +2883,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 			localProtocolOptions,
+ 			autoApprove: options.autoApprove ?? false,
+ 		});
+-		const toolContextStore = new ToolContextStore(getSessionContext);
++		const toolContextStore = new ToolContextStore(getSessionContext, extensionRunner.humanInteractionPolicy);
+ 		toolSession.getToolContext = () => toolContextStore.getContext();
+ 		const setSessionActiveToolNames = (names: Iterable<string>): void => {
+ 			const snapshot = Array.from(names);
+diff --git a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
+index 20621db..086d57e 100644
+--- a/packages/coding-agent/src/session/agent-session.ts
++++ b/packages/coding-agent/src/session/agent-session.ts
+@@ -4256,6 +4256,11 @@ export class AgentSession {
+ 			session_id: this.sessionId,
+ 			session_file: this.sessionFile,
+ 			stop_hook_active: this.#sessionStopHookActive,
++			outstandingWork: {
++				...this.#todo.outstandingWork,
++				pendingAsync: this.#hasPendingAsyncWake(),
++				pendingMessages: this.queuedMessageCount,
++			},
+ 			signal: this.#postPromptTasksAbortController.signal,
+ 		});
+ 		if (this.#promptGeneration !== generation || this.#abortInProgress || this.#isDisposed) {
+diff --git a/packages/coding-agent/src/session/todo-tracker.ts b/packages/coding-agent/src/session/todo-tracker.ts
+index 4101e9e..3ff4627 100644
+--- a/packages/coding-agent/src/session/todo-tracker.ts
++++ b/packages/coding-agent/src/session/todo-tracker.ts
+@@ -1,6 +1,7 @@
+ import type { Agent, AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
+ import type { AssistantMessage, Message, Model, TextContent, ToolChoice } from "@oh-my-pi/pi-ai";
+ import { isRecord, logger, prompt, stringProperty } from "@oh-my-pi/pi-utils";
++import type { OutstandingWorkSummary } from "../extensibility/shared-events";
+ import type { Settings } from "../config/settings";
+ import eagerTaskPrompt from "../prompts/system/eager-task.md" with { type: "text" };
+ import eagerTodoPrompt from "../prompts/system/eager-todo.md" with { type: "text" };
+@@ -81,6 +82,31 @@ export class TodoTracker {
+ 		return this.#clonePhases(this.#phases);
+ 	}
+ 
++	get outstandingWork(): Pick<OutstandingWorkSummary, "todos" | "todoReminder"> {
++		const todos: OutstandingWorkSummary["todos"][number][] = [];
++		for (const phase of this.#phases) {
++			for (const task of phase.tasks) {
++				if (task.status === "pending" || task.status === "in_progress") {
++					todos.push({
++						phase: phase.name,
++						content: task.content,
++						status: task.status,
++						...(task.blocker !== undefined ? { blocker: task.blocker } : {}),
++					});
++				}
++			}
++		}
++		return {
++			todos,
++			todoReminder: {
++				awaitingProgress: this.#reminderAwaitingProgress,
++				exhausted:
++					this.#host.settings.get("todo.reminders") &&
++					this.#reminderCount >= this.#host.settings.get("todo.remindersMax"),
++			},
++		};
++	}
++
+ 	/** Replaces todo phases with a defensive clone. */
+ 	setPhases(phases: TodoPhase[]): void {
+ 		this.#phases = this.#clonePhases(phases);
+diff --git a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/src/task/executor.ts
+index 8953cc7..d18d2cc 100644
+--- a/packages/coding-agent/src/task/executor.ts
++++ b/packages/coding-agent/src/task/executor.ts
+@@ -1,3 +1,4 @@
++import type { HumanInteractionPolicyScope } from "../extensibility/extensions/human-interaction-policy";
+ /**
+  * In-process execution for subagents.
+  *
+@@ -401,6 +402,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
+ 
+ /** Options for subagent execution */
+ export interface ExecutorOptions {
++	parentHumanInteractionPolicy?: HumanInteractionPolicyScope;
+ 	cwd: string;
+ 	/** Additional workspace directories to seed on the subagent session (multi-root). */
+ 	additionalDirectories?: string[];
+@@ -3806,6 +3808,7 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
+ 				localProtocolOptions: options.localProtocolOptions,
+ 				telemetry: subagentTelemetry,
+ 				parentEvalSessionId: options.parentEvalSessionId,
++				parentHumanInteractionPolicy: options.parentHumanInteractionPolicy,
+ 				onFirstChatDispatch: () => {
+ 					firstChatDispatchAt ??= performance.now();
+ 				},
+diff --git a/packages/coding-agent/src/task/persisted-revive.ts b/packages/coding-agent/src/task/persisted-revive.ts
+index 134f381..f626981 100644
+--- a/packages/coding-agent/src/task/persisted-revive.ts
++++ b/packages/coding-agent/src/task/persisted-revive.ts
+@@ -147,6 +147,7 @@ export function createPersistedSubagentReviverFactory(
+ 			const mcpProxyTools = mcpManager ? createMCPProxyTools(mcpManager) : [];
+ 			const { session } = await createAgentSession({
+ 				cwd: ctx.session.sessionManager.getCwd(),
++				parentHumanInteractionPolicy: ctx.session.extensionRunner?.humanInteractionPolicy,
+ 				authStorage: ctx.authStorage,
+ 				// Revived agents join the root session tree, so their observability
+ 				// frames ride the same bus the RPC/collab surfaces subscribed to.
+diff --git a/packages/coding-agent/src/task/structured-subagent.ts b/packages/coding-agent/src/task/structured-subagent.ts
+index 4730311..6513228 100644
+--- a/packages/coding-agent/src/task/structured-subagent.ts
++++ b/packages/coding-agent/src/task/structured-subagent.ts
+@@ -483,6 +483,7 @@ function buildExecutorOptions(
+ 		parentMnemopiSessionState: session.getMnemopiSessionState?.(),
+ 		parentTelemetry: session.getTelemetry?.(),
+ 		parentEvalSessionId: request.shareEvalSession === false ? undefined : (session.getEvalSessionId?.() ?? undefined),
++		parentHumanInteractionPolicy: session.humanInteractionPolicy,
+ 		parentAgentId: session.getAgentId?.() ?? MAIN_AGENT_ID,
+ 		parentServiceTier: session.getServiceTierByFamily ? (session.getServiceTierByFamily() ?? null) : undefined,
+ 	};
+diff --git a/packages/coding-agent/src/tools/ask.ts b/packages/coding-agent/src/tools/ask.ts
+index 8522181..519d74e 100644
+--- a/packages/coding-agent/src/tools/ask.ts
++++ b/packages/coding-agent/src/tools/ask.ts
+@@ -34,6 +34,7 @@ import {
+ 	TRUNCATE_LENGTHS,
+ } from "@oh-my-pi/pi-tui/render/render-utils";
+ import { ToolAbortError } from "./tool-errors";
++import { HumanInteractionDeniedError } from "../extensibility/extensions/human-interaction-policy";
+ 
+ // =============================================================================
+ // Types
+@@ -827,6 +828,22 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
+ 		signal?: AbortSignal,
+ 		_onUpdate?: AgentToolUpdateCallback<AskToolDetails>,
+ 		context?: AgentToolContext,
++	): Promise<AgentToolResult<AskToolDetails>> {
++		try {
++			(context?.humanInteractionPolicy ?? this.session.humanInteractionPolicy)?.assertAllowed();
++			return await this.#executeAllowed(_toolCallId, params, signal, _onUpdate, context);
++		} catch (error) {
++			if (!(error instanceof HumanInteractionDeniedError)) throw error;
++			return { content: [{ type: "text", text: error.message }], details: {} };
++		}
++	}
++
++	async #executeAllowed(
++		_toolCallId: string,
++		params: AskParams,
++		signal?: AbortSignal,
++		_onUpdate?: AgentToolUpdateCallback<AskToolDetails>,
++		context?: AgentToolContext,
+ 	): Promise<AgentToolResult<AskToolDetails>> {
+ 		// Headless fallback
+ 		if (!context?.hasUI || !context.ui) {
+diff --git a/packages/coding-agent/src/tools/context.ts b/packages/coding-agent/src/tools/context.ts
+index 2529138..56af855 100644
+--- a/packages/coding-agent/src/tools/context.ts
++++ b/packages/coding-agent/src/tools/context.ts
+@@ -1,11 +1,16 @@
+ import type { AgentToolContext, ToolCallContext } from "@oh-my-pi/pi-agent-core";
+ import type { CustomToolContext } from "../extensibility/custom-tools/types";
+ import type { ExtensionUIContext } from "../extensibility/extensions/types";
++import {
++	withHumanInteractionPolicy,
++	type HumanInteractionPolicyScope,
++} from "../extensibility/extensions/human-interaction-policy";
+ 
+ declare module "@oh-my-pi/pi-agent-core" {
+ 	interface AgentToolContext extends CustomToolContext {
+ 		ui?: ExtensionUIContext;
+ 		hasUI?: boolean;
++		humanInteractionPolicy?: HumanInteractionPolicyScope;
+ 		toolNames?: string[];
+ 		toolCall?: ToolCallContext;
+ 		/** Set after the write tool's outer gate approves an `xd://` device call
+@@ -29,20 +34,26 @@ export class ToolContextStore {
+ 	#hasUI = false;
+ 	#toolNames: string[] = [];
+ 
+-	constructor(private readonly getBaseContext: () => CustomToolContext) {}
++	constructor(
++		private readonly getBaseContext: () => CustomToolContext,
++		private readonly humanInteractionPolicy?: HumanInteractionPolicyScope,
++	) {}
+ 
+ 	getContext(toolCall?: ToolCallContext): AgentToolContext {
+ 		return {
+ 			...this.getBaseContext(),
+ 			ui: this.#uiContext,
+ 			hasUI: this.#hasUI,
++			humanInteractionPolicy: this.humanInteractionPolicy,
+ 			toolNames: this.#toolNames,
+ 			toolCall,
+ 		};
+ 	}
+ 
+ 	setUIContext(uiContext: ExtensionUIContext, hasUI: boolean): void {
+-		this.#uiContext = uiContext;
++		this.#uiContext = this.humanInteractionPolicy
++			? withHumanInteractionPolicy(uiContext, this.humanInteractionPolicy)
++			: uiContext;
+ 		this.#hasUI = hasUI;
+ 	}
+ 
+diff --git a/packages/coding-agent/src/tools/index.ts b/packages/coding-agent/src/tools/index.ts
+index 38df76b..b0ccdce 100644
+--- a/packages/coding-agent/src/tools/index.ts
++++ b/packages/coding-agent/src/tools/index.ts
+@@ -1,3 +1,4 @@
++import type { HumanInteractionPolicyScope } from "../extensibility/extensions/human-interaction-policy";
+ import type { AgentOptions, AgentTelemetryConfig, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
+ import type { EditStore } from "@oh-my-pi/pi-natives";
+ import type { FetchImpl, ImageContent, Model, ServiceTierByFamily, ToolChoice } from "@oh-my-pi/pi-ai";
+@@ -181,6 +182,8 @@ export interface DeferredDiagnosticsEntry {
+ 
+ /** Session context for tool factories */
+ export interface ToolSession {
++	/** Live session policy inherited by descendant sessions. */
++	humanInteractionPolicy?: HumanInteractionPolicyScope;
+ 	/** Current working directory */
+ 	cwd: string;
+ 	/** Additional workspace directories beyond cwd (multi-root), forwarded to subagents. */
+diff --git a/packages/coding-agent/src/vibe/runtime.ts b/packages/coding-agent/src/vibe/runtime.ts
+index 48cdd15..40b7e3a 100644
+--- a/packages/coding-agent/src/vibe/runtime.ts
++++ b/packages/coding-agent/src/vibe/runtime.ts
+@@ -1312,6 +1312,7 @@ export class VibeSessionRegistry {
+ 			parentMnemopiSessionState: session.getMnemopiSessionState?.(),
+ 			parentTelemetry: session.getTelemetry?.(),
+ 			parentEvalSessionId: session.getEvalSessionId?.() ?? undefined,
++			parentHumanInteractionPolicy: session.humanInteractionPolicy,
+ 			parentAgentId: session.getAgentId?.() ?? MAIN_AGENT_ID,
+ 			parentServiceTier: session.getServiceTierByFamily ? (session.getServiceTierByFamily() ?? null) : undefined,
+ 			keepAlive: true,
+diff --git a/packages/coding-agent/test/agent-session-session-stop-will-continue.test.ts b/packages/coding-agent/test/agent-session-session-stop-will-continue.test.ts
+index ac508cc..2807585 100644
+--- a/packages/coding-agent/test/agent-session-session-stop-will-continue.test.ts
++++ b/packages/coding-agent/test/agent-session-session-stop-will-continue.test.ts
+@@ -12,6 +12,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+ import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
++import type { SessionStopEvent } from "@oh-my-pi/pi-coding-agent/extensibility/shared-events";
+ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+@@ -67,11 +68,13 @@ describe("AgentSession session_stop willContinue", () => {
+ 		const settings = Settings.isolated({
+ 			"compaction.enabled": false,
+ 			"retry.enabled": false,
++			"todo.reminders": false,
+ 		});
+ 		settings.setModelRole("default", `${model.provider}/${model.id}`);
+ 
+ 		const extensionEmits: Array<{ type: string; willContinue?: boolean }> = [];
+ 		let sessionStopCalls = 0;
++		const stopEvents: Array<Omit<SessionStopEvent, "type">> = [];
+ 		// Partial ExtensionRunner double — same pattern as sibling agent-session tests;
+ 		// only the emit surfaces used on the session_stop continuation path are implemented.
+ 		const extensionRunner = {
+@@ -80,10 +83,14 @@ describe("AgentSession session_stop willContinue", () => {
+ 			},
+ 			emitBeforeAgentStart: async () => undefined,
+ 			hasHandlers: (eventType: string) => eventType === "session_stop",
+-			emitSessionStop: async () => {
++			emitSessionStop: async (event: Omit<SessionStopEvent, "type">) => {
++				stopEvents.push(event);
+ 				sessionStopCalls++;
+ 				// Only the first settle should schedule a continuation; later settles are terminal.
+ 				if (sessionStopCalls === 1) {
++					session!.setTodoPhases([
++						{ name: "Delivery", tasks: [{ content: "Publish authorized change", status: "completed" }] },
++					]);
+ 					return { continue: true, additionalContext: "hook says continue" };
+ 				}
+ 				return undefined;
+@@ -97,6 +104,15 @@ describe("AgentSession session_stop willContinue", () => {
+ 			modelRegistry,
+ 			extensionRunner,
+ 		});
++		session.setTodoPhases([
++			{
++				name: "Delivery",
++				tasks: [
++					{ content: "Publish authorized change", status: "in_progress" },
++					{ content: "Obtain approval", status: "pending", blocker: "Essential authorization unavailable" },
++				],
++			},
++		]);
+ 
+ 		await session.prompt("Trigger session_stop continuation");
+ 		await session.waitForIdle();
+@@ -106,6 +122,21 @@ describe("AgentSession session_stop willContinue", () => {
+ 		expect(sessionStopCalls).toBe(2);
+ 		expect(agentEnds).toHaveLength(2);
+ 		expect(mock.calls).toHaveLength(2);
++		expect(stopEvents[0]?.outstandingWork).toMatchObject({
++			todos: [
++				{ phase: "Delivery", content: "Publish authorized change", status: "in_progress" },
++				{
++					phase: "Delivery",
++					content: "Obtain approval",
++					status: "pending",
++					blocker: "Essential authorization unavailable",
++				},
++			],
++			pendingAsync: false,
++			pendingMessages: 0,
++			todoReminder: { awaitingProgress: false, exhausted: false },
++		});
++		expect(stopEvents[1]?.outstandingWork?.todos).toEqual([]);
+ 		// First settle scheduled the hidden session_stop turn.
+ 		expect(agentEnds[0]?.willContinue).toBe(true);
+ 		// Final settle is terminal.
+diff --git a/packages/coding-agent/test/collab/guest-ui-request.test.ts b/packages/coding-agent/test/collab/guest-ui-request.test.ts
+index fb87465..2408d3c 100644
+--- a/packages/coding-agent/test/collab/guest-ui-request.test.ts
++++ b/packages/coding-agent/test/collab/guest-ui-request.test.ts
+@@ -903,6 +903,99 @@ describe("guest ask multi-select Next gating (#4375 PRRT_kwDOQxs0bc6OFbDW)", ()
+ 		return frame.request.options.map(o => (typeof o === "string" ? o : o.label));
+ 	}
+ 
++	it.each([false, true])("rejects forbidden Other without losing authored guest labels (multi=%s)", async multi => {
++		const ctx = makeAskHostContext();
++		const host = new CollabHost(ctx);
++		await host.start("ws://localhost:8787");
++		ctx.collabHost = host;
++		const controller = new ExtensionUiController(ctx);
++		const abort = new AbortController();
++		try {
++			const guest = await joinRawGuest(host.link, COLLAB_PROTO);
++			expect((await guest.nextFrame()).t).toBe("welcome");
++			const authoredLabel = "Other\r(type your own)";
++			const result = controller.showAskDialog(
++				[
++					{
++						id: "restricted",
++						question: "Choose an authored answer",
++						options: [{ label: authoredLabel }],
++						multi,
++						allowCustomInput: false,
++					},
++				],
++				{ signal: abort.signal },
++			);
++
++			const first = await nextUiRequest(guest);
++			expect(selectLabels(first)).not.toContain("Other (type your own)");
++			// An old/malicious guest can still send the omitted action. It must
++			// neither open a free-text editor nor beat the local dialog with it.
++			guest.socket.send({ t: "ui-response", reqId: first.request.reqId, value: "Other (type your own)" });
++			const retry = await nextUiRequest(guest);
++			const labels = selectLabels(retry);
++			expect(labels).not.toContain("Other (type your own)");
++			guest.socket.send({ t: "ui-response", reqId: retry.request.reqId, value: labels[0]! });
++			if (multi) {
++				const next = await nextUiRequest(guest);
++				guest.socket.send({ t: "ui-response", reqId: next.request.reqId, value: "Next →" });
++			}
++
++			expect(await result).toMatchObject({
++				kind: "submit",
++				results: [{ id: "restricted", selectedOptions: [authoredLabel], customInput: undefined }],
++			});
++			guest.socket.close();
++		} finally {
++			abort.abort();
++			await host.stop("test done");
++		}
++	});
++
++	it.each([false, true])("lets a guest custom answer win when capability is omitted (multi=%s)", async multi => {
++		const ctx = makeAskHostContext();
++		const host = new CollabHost(ctx);
++		await host.start("ws://localhost:8787");
++		ctx.collabHost = host;
++		const controller = new ExtensionUiController(ctx);
++		const abort = new AbortController();
++		try {
++			const guest = await joinRawGuest(host.link, COLLAB_PROTO);
++			expect((await guest.nextFrame()).t).toBe("welcome");
++			const result = controller.showAskDialog(
++				[
++					{
++						id: "custom",
++						question: "Choose an answer",
++						options: [{ label: "Alpha" }],
++						multi,
++					},
++				],
++				{ signal: abort.signal },
++			);
++
++			let selection = await nextUiRequest(guest);
++			if (multi) {
++				guest.socket.send({ t: "ui-response", reqId: selection.request.reqId, value: "Alpha" });
++				selection = await nextUiRequest(guest);
++			}
++			expect(selectLabels(selection)).toContain("Other (type your own)");
++			guest.socket.send({ t: "ui-response", reqId: selection.request.reqId, value: "Other (type your own)" });
++			const editor = await nextUiRequest(guest);
++			expect(editor.request.kind).toBe("editor");
++			guest.socket.send({ t: "ui-response", reqId: editor.request.reqId, value: "guest answer" });
++
++			expect(await result).toMatchObject({
++				kind: "submit",
++				results: [{ id: "custom", selectedOptions: multi ? ["Alpha"] : [], customInput: "guest answer" }],
++			});
++			guest.socket.close();
++		} finally {
++			abort.abort();
++			await host.stop("test done");
++		}
++	});
++
+ 	it("omits Next from the first ui-request, includes it after a toggle", async () => {
+ 		const ctx = makeAskHostContext();
+ 		const host = new CollabHost(ctx);
+diff --git a/packages/coding-agent/test/extension-context-async-jobs.test.ts b/packages/coding-agent/test/extension-context-async-jobs.test.ts
+index 1bb9b47..1c9e220 100644
+--- a/packages/coding-agent/test/extension-context-async-jobs.test.ts
++++ b/packages/coding-agent/test/extension-context-async-jobs.test.ts
+@@ -1,13 +1,10 @@
+ import { describe, expect, it } from "bun:test";
+ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+-import type { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
++import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+ import type { AsyncJobSnapshot } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+ 
+ function createRunner(getAsyncJobSnapshot?: () => AsyncJobSnapshot | null): ExtensionRunner {
+-	const runtime = {
+-		flagValues: new Map(),
+-		pendingProviderRegistrations: [],
+-	} as unknown as ExtensionRuntime;
++	const runtime = new ExtensionRuntime();
+ 	return new ExtensionRunner(
+ 		[],
+ 		runtime,
+diff --git a/packages/coding-agent/test/issue-7955-extension-project-trusted.test.ts b/packages/coding-agent/test/issue-7955-extension-project-trusted.test.ts
+index 5a36a99..c4bbbc7 100644
+--- a/packages/coding-agent/test/issue-7955-extension-project-trusted.test.ts
++++ b/packages/coding-agent/test/issue-7955-extension-project-trusted.test.ts
+@@ -1,12 +1,9 @@
+ import { describe, expect, it } from "bun:test";
+ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+-import type { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
++import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+ 
+ function createRunner(): ExtensionRunner {
+-	const runtime = {
+-		flagValues: new Map(),
+-		pendingProviderRegistrations: [],
+-	} as unknown as ExtensionRuntime;
++	const runtime = new ExtensionRuntime();
+ 	return new ExtensionRunner([], runtime, "/tmp", { getCwd: () => "/tmp" } as never, {} as never);
+ }
+ 
+diff --git a/packages/coding-agent/test/modes/controllers/extension-ui-controller.test.ts b/packages/coding-agent/test/modes/controllers/extension-ui-controller.test.ts
+index aa863ef..5b93f52 100644
+--- a/packages/coding-agent/test/modes/controllers/extension-ui-controller.test.ts
++++ b/packages/coding-agent/test/modes/controllers/extension-ui-controller.test.ts
+@@ -9,6 +9,11 @@ import { ExtensionUiController } from "../../../src/modes/controllers/extension-
+ import { InputController } from "../../../src/modes/controllers/input-controller";
+ import { getEditorTheme, getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
+ import type { InteractiveModeContext } from "../../../src/modes/types";
++import {
++	HumanInteractionDeniedError,
++	HumanInteractionPolicyScope,
++} from "../../../src/extensibility/extensions/human-interaction-policy";
++import type { ExtensionRunner } from "../../../src/extensibility/extensions";
+ 
+ afterEach(() => {
+ 	setKeybindings(KeybindingsManager.inMemory());
+@@ -51,6 +56,9 @@ function makeHarness() {
+ 			terminal: { rows: 40, columns: 120 },
+ 		},
+ 		editorContainer,
++		hookWidgetContainerAbove: new Container(),
++		hookWidgetContainerBelow: new Container(),
++		hookWidgetContainerBottom: new Container(),
+ 		session: {
+ 			extensionRunner: undefined,
+ 			setUsageFallbackConfirmer: vi.fn(),
+@@ -67,6 +75,13 @@ function makeHarness() {
+ 	const controller = new ExtensionUiController(ctx);
+ 
+ 	return {
++		ctx,
++		bindPolicy(policy: HumanInteractionPolicyScope): void {
++			Object.defineProperty(ctx.session, "extensionRunner", {
++				value: { humanInteractionPolicy: policy } as ExtensionRunner,
++				configurable: true,
++			});
++		},
+ 		editor,
+ 		requestRender,
+ 		addAutocompleteProvider,
+@@ -94,6 +109,81 @@ function makeHarness() {
+ 	};
+ }
+ 
++describe("ExtensionUiController human interaction policy", () => {
++	const questions: ExtensionAskDialogQuestion[] = [
++		{ id: "permission", question: "Authorize deployment?", options: [{ label: "Approve" }] },
++	];
++
++	it("rejects a direct Ask before native presentation or collaboration publication", async () => {
++		const harness = makeHarness();
++		const policy = new HumanInteractionPolicyScope();
++		harness.bindPolicy(policy);
++		const requestGuestUi = vi.fn();
++		harness.ctx.collabHost = { requestGuestUi } as unknown as InteractiveModeContext["collabHost"];
++		policy.set({}, { allowed: false, reason: "Operator is absent" });
++		await expect(harness.controller.showAskDialog(questions)).rejects.toBeInstanceOf(HumanInteractionDeniedError);
++		expect(requestGuestUi).not.toHaveBeenCalled();
++		expect(harness.getFocused()).toBe(harness.editor);
++	});
++
++	it("dismisses the open Ask and denies queued prompts even if active mode restores immediately", async () => {
++		const harness = makeHarness();
++		const policy = new HumanInteractionPolicyScope();
++		harness.bindPolicy(policy);
++		const owner = {};
++		const open = harness.controller.showAskDialog(questions);
++		const queued = harness.controller.showHookInput("Queued authorization");
++		const openRejected = open.catch(error => error);
++		const queuedRejected = queued.catch(error => error);
++		expect(harness.getFocused()).toBeInstanceOf(AskDialogComponent);
++		policy.set(owner, { allowed: false, reason: "Operator left" });
++		policy.set(owner, undefined);
++		for (const error of await Promise.all([openRejected, queuedRejected])) {
++			expect(error).toBeInstanceOf(HumanInteractionDeniedError);
++		}
++		expect(harness.getFocused()).toBe(harness.editor);
++		expect(harness.editorContainer.children).toEqual([harness.editor]);
++		const restored = harness.controller.showAskDialog(questions);
++		harness.handleInput("\r");
++		expect(await restored).toMatchObject({ kind: "submit", results: [{ selectedOptions: ["Approve"] }] });
++	});
++
++	it("withdraws an in-flight guest request without accepting a remote approval", async () => {
++		const harness = makeHarness();
++		const policy = new HumanInteractionPolicyScope();
++		harness.bindPolicy(policy);
++		let remoteSignal: AbortSignal | undefined;
++		const requestGuestUi = vi.fn((_request: unknown, signal: AbortSignal) => {
++			remoteSignal = signal;
++			const pending = Promise.withResolvers<{ kind: "unavailable" }>();
++			signal.addEventListener("abort", () => pending.resolve({ kind: "unavailable" }), { once: true });
++			return pending.promise;
++		});
++		harness.ctx.collabHost = { requestGuestUi } as unknown as InteractiveModeContext["collabHost"];
++		const open = harness.controller.showAskDialog(questions);
++		const rejected = open.catch(error => error);
++		policy.set({}, { allowed: false, reason: "Operator left" });
++		expect(await rejected).toBeInstanceOf(HumanInteractionDeniedError);
++		expect(remoteSignal?.aborted).toBe(true);
++		expect(harness.getFocused()).toBe(harness.editor);
++	});
++
++	it("disposes a delayed custom component instead of mounting it after denial", async () => {
++		const harness = makeHarness();
++		const policy = new HumanInteractionPolicyScope();
++		harness.bindPolicy(policy);
++		const factory = Promise.withResolvers<Component & { dispose(): void }>();
++		const dispose = vi.fn();
++		const open = harness.controller.showHookCustom(() => factory.promise, { overlay: true });
++		const rejected = open.catch(error => error);
++		policy.set({}, { allowed: false, reason: "Operator left" });
++		factory.resolve({ render: () => ["unsafe stale prompt"], dispose });
++		expect(await rejected).toBeInstanceOf(HumanInteractionDeniedError);
++		expect(dispose).toHaveBeenCalledTimes(1);
++		expect(harness.showOverlay).not.toHaveBeenCalled();
++	});
++});
++
+ describe("ExtensionUiController Ask dialog input", () => {
+ 	const questions: ExtensionAskDialogQuestion[] = [
+ 		{ id: "answer", question: "Choose an answer?", options: [{ label: "Default" }] },
+diff --git a/packages/coding-agent/test/sdk-preloaded-extensions-isolation.test.ts b/packages/coding-agent/test/sdk-preloaded-extensions-isolation.test.ts
+index 07a263d..9e2ca88 100644
+--- a/packages/coding-agent/test/sdk-preloaded-extensions-isolation.test.ts
++++ b/packages/coding-agent/test/sdk-preloaded-extensions-isolation.test.ts
+@@ -18,6 +18,7 @@ import * as path from "node:path";
+ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+ import type { LoadExtensionsResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
++import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+ import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+@@ -44,12 +45,7 @@ describe("createAgentSession preloadedExtensions isolation (issue #2190)", () =>
+ 		const preloaded: LoadExtensionsResult = {
+ 			extensions: [],
+ 			errors: [],
+-			runtime: {
+-				flagValues: new Map(),
+-				pendingProviderRegistrations: [],
+-				// Cast: only the fields we touch matter; the SDK happily accepts a
+-				// minimal runtime when no extension hooks fire.
+-			} as unknown as LoadExtensionsResult["runtime"],
++			runtime: new ExtensionRuntime(),
+ 		};
+ 		const beforeLength = preloaded.extensions.length;
+ 		const beforeArrayRef = preloaded.extensions;
+diff --git a/packages/coding-agent/test/tools/ask.test.ts b/packages/coding-agent/test/tools/ask.test.ts
+index 3d97fee..f1f3fd1 100644
+--- a/packages/coding-agent/test/tools/ask.test.ts
++++ b/packages/coding-agent/test/tools/ask.test.ts
+@@ -14,6 +14,10 @@ import { AskTool } from "@oh-my-pi/pi-coding-agent/tools/ask";
+ import { askToolRenderer } from "@oh-my-pi/pi-tui/tools/ask";
+ import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
+ import { TERMINAL } from "@oh-my-pi/pi-tui";
++import {
++	HumanInteractionPolicyScope,
++	withHumanInteractionPolicy,
++} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/human-interaction-policy";
+ 
+ function createSession(overrides: Partial<ToolSession> = {}): ToolSession {
+ 	return {
+@@ -90,6 +94,44 @@ beforeAll(async () => {
+ 	darkTheme = loadedTheme;
+ });
+ 
++describe("AskTool human interaction denial", () => {
++	const params = {
++		questions: [{ id: "permission", question: "Authorize deployment?", options: [{ label: "Approve" }] }],
++	};
++
++	it("returns an explicit model-visible denial without aborting or presenting UI", async () => {
++		const policy = new HumanInteractionPolicyScope();
++		policy.set({}, { allowed: false, reason: "Operator unavailable; authorization was not granted" });
++		const tool = new AskTool(createSession({ humanInteractionPolicy: policy }));
++		const abort = vi.fn();
++		const askDialog = vi.fn(async () => ({ kind: "chat" as const }));
++		const result = await tool.execute("denied", params, undefined, undefined, createContext({ abort, askDialog }));
++		expect(result.content).toEqual([
++			{ type: "text", text: expect.stringContaining("authorization was not granted") },
++		]);
++		expect(abort).not.toHaveBeenCalled();
++		expect(askDialog).not.toHaveBeenCalled();
++	});
++
++	it("does not convert an in-flight policy denial into cancellation or an invented answer", async () => {
++		const policy = new HumanInteractionPolicyScope();
++		const owner = {};
++		const tool = new AskTool(createSession({ humanInteractionPolicy: policy }));
++		const abort = vi.fn();
++		const pending = Promise.withResolvers<ExtensionAskDialogResult | undefined>();
++		const context = createContext({ abort, askDialog: async () => pending.promise });
++		context.ui = withHumanInteractionPolicy(context.ui!, policy);
++		const executing = tool.execute("raced", params, undefined, undefined, context);
++		policy.set(owner, { allowed: false, reason: "Operator left; authorization unavailable" });
++		policy.set(owner, undefined);
++		pending.resolve(undefined);
++		const result = await executing;
++		expect(result.content).toEqual([{ type: "text", text: expect.stringContaining("authorization unavailable") }]);
++		expect(abort).not.toHaveBeenCalled();
++		expect(result.details).not.toHaveProperty("results");
++	});
++});
++
+ describe("AskTool cancellation", () => {
+ 	it("aborts the turn when the user cancels selection", async () => {
+ 		const tool = new AskTool(createSession());
+diff --git a/packages/tui/CHANGELOG.md b/packages/tui/CHANGELOG.md
+index fecb591..9db2f88 100644
+--- a/packages/tui/CHANGELOG.md
++++ b/packages/tui/CHANGELOG.md
+@@ -2,6 +2,11 @@
+ 
+ ## [Unreleased]
+ 
++### Added
++
++- Added a reserved physical-bottom composer widget band below the status line, preserved through fullscreen overlays, resize and inline transcript changes.
++- Rich Ask dialog questions can explicitly disable custom input with `allowCustomInput: false`; native Ask continues offering Other when the capability is omitted.
++
+ ## [18.2.5] - 2026-09-17
+ 
+ ### Added
+diff --git a/packages/tui/src/overlays/ask-dialog.ts b/packages/tui/src/overlays/ask-dialog.ts
+index 11daa08..f765ebd 100644
+--- a/packages/tui/src/overlays/ask-dialog.ts
++++ b/packages/tui/src/overlays/ask-dialog.ts
+@@ -30,6 +30,8 @@ export interface ExtensionAskDialogQuestion {
+ 	header?: string;
+ 	options: ExtensionAskDialogOption[];
+ 	multi?: boolean;
++	/** Show Other/custom input. Omitted means true, matching native Ask. */
++	allowCustomInput?: boolean;
+ 	recommended?: number;
+ }
+ 
+@@ -475,6 +477,7 @@ export function normalizeDialogQuestions(questions: ExtensionAskDialogQuestion[]
+ 			...(typeof q.header === "string" ? { header: sanitizeCarriageReturns(q.header) } : {}),
+ 			options,
+ 			...(typeof q.multi === "boolean" ? { multi: q.multi } : {}),
++			...(typeof q.allowCustomInput === "boolean" ? { allowCustomInput: q.allowCustomInput } : {}),
+ 			...(Number.isInteger(q.recommended) ? { recommended: q.recommended } : {}),
+ 		});
+ 	}
+@@ -795,7 +798,9 @@ export class AskDialogComponent implements Component {
+ 			label: display[index] ?? sanitizeCarriageReturns(option.label),
+ 			optionIndex: index,
+ 		}));
+-		rows.push({ kind: "other", key: "other", label: OTHER_OPTION, optionIndex: undefined });
++		if (question.allowCustomInput !== false) {
++			rows.push({ kind: "other", key: "other", label: OTHER_OPTION, optionIndex: undefined });
++		}
+ 		return rows;
+ 	}
+ 
+diff --git a/packages/tui/src/prompt/composer.ts b/packages/tui/src/prompt/composer.ts
+index dc91962..bede542 100644
+--- a/packages/tui/src/prompt/composer.ts
++++ b/packages/tui/src/prompt/composer.ts
+@@ -199,6 +199,7 @@ export class Composer implements TerminalFrameProvider {
+ 	readonly #header = new Container();
+ 	readonly #bootstrapInputGap = new Spacer(1);
+ 	readonly #statusHost = new StatusHost();
++	readonly #bottomHost = new Container();
+ 	readonly #exit: (code: number) => void;
+ 	readonly #now: () => number;
+ 	#preferences: ComposerPreferences;
+@@ -321,13 +322,16 @@ export class Composer implements TerminalFrameProvider {
+ 		this.ui.addChild(this.#bootstrapInputGap);
+ 		this.ui.addChild(this.editor);
+ 		this.ui.addChild(this.#statusHost);
++		this.ui.addChild(this.#bottomHost);
+ 		this.ui.setFocus(this.editor);
+ 	}
+ 	/** Compose the bounded mutable viewport and the next ordered history append. */
+ 	renderFrame(viewport: ViewportSize): TerminalFramePlan {
+ 		if (!this.#started || this.#stopped) return { viewport: [] };
+ 		const width = Math.max(1, viewport.columns);
+-		const rows = Math.max(0, viewport.rows);
++		const physicalRows = Math.max(0, viewport.rows);
++		const bottom = this.renderBottomFrame(viewport);
++		const rows = Math.max(0, physicalRows - bottom.length);
+ 		if (this.#resizeRetiredHeaderStart !== undefined) {
+ 			this.#retiredHeaderStart = this.#resizeRetiredHeaderStart;
+ 			this.#resizeRetiredHeaderStart = undefined;
+@@ -339,7 +343,13 @@ export class Composer implements TerminalFrameProvider {
+ 		const transcriptIndex = roots.findIndex(root => root instanceof TranscriptContainer);
+ 		if (transcriptIndex < 0) {
+ 			this.#lastClickSpans = [];
+-			return { viewport: this.#renderRoots(roots, width).slice(-rows) };
++			const content = rows > 0 ? this.#renderRoots(roots, width).slice(-rows) : [];
++			return {
++				viewport: bottom.length
++					? [...content, ...Array<string>(rows - content.length).fill(""), ...bottom]
++					: content,
++				bottomRows: bottom.length,
++			};
+ 		}
+ 		const transcript = roots[transcriptIndex] as TranscriptContainer;
+ 		const preRoots = this.#renderRoots(roots.slice(0, transcriptIndex), width);
+@@ -440,7 +450,14 @@ export class Composer implements TerminalFrameProvider {
+ 			const visibleHeaderRows = Math.max(0, rows - (mutable.length + drop));
+ 			this.#retiredHeaderStart = Math.max(0, history.rows.length - visibleHeaderRows);
+ 		}
+-		return { history, viewport: this.#paintHoverBand(mutable, spans) };
++		const content = this.#paintHoverBand(mutable, spans);
++		return {
++			history,
++			bottomRows: bottom.length,
++			viewport: bottom.length
++				? [...content, ...Array<string>(Math.max(0, rows - content.length)).fill(""), ...bottom]
++				: content,
++		};
+ 	}
+ 
+ 	/**
+@@ -513,7 +530,9 @@ export class Composer implements TerminalFrameProvider {
+ 	renderResizeFrame(viewport: ViewportSize): readonly string[] {
+ 		if (!this.#started || this.#stopped) return [];
+ 		const width = Math.max(1, viewport.columns);
+-		const rows = Math.max(0, viewport.rows);
++		const physicalRows = Math.max(0, viewport.rows);
++		const bottom = this.renderBottomFrame(viewport);
++		const rows = Math.max(0, physicalRows - bottom.length);
+ 		const tail = this.#runtimeMounted
+ 			? this.#renderResizeTail(width, rows)
+ 			: this.#renderRoots([this.#bootstrapInputGap, this.editor, this.#statusHost], width);
+@@ -528,7 +547,8 @@ export class Composer implements TerminalFrameProvider {
+ 			header = this.#header.render(width);
+ 		}
+ 		const rendered = [...header, ...tail];
+-		return rendered.length <= rows ? rendered : rendered.slice(rendered.length - rows);
++		const content = rendered.length <= rows ? rendered : rendered.slice(rendered.length - rows);
++		return bottom.length ? [...content, ...Array<string>(rows - content.length).fill(""), ...bottom] : content;
+ 	}
+ 
+ 	/** Replays committed presentation without changing logical retirement state. */
+@@ -818,6 +838,18 @@ export class Composer implements TerminalFrameProvider {
+ 		this.editor.setTopBorderProvider(undefined);
+ 	}
+ 
++	/** Composer-owned final physical band, after editor/status and outside transcript retirement. */
++	setBottomComponent(component: Component): void {
++		this.#bottomHost.clear();
++		this.#bottomHost.addChild(component);
++		this.ui.requestRender();
++	}
++
++	renderBottomFrame(viewport: ViewportSize): readonly string[] {
++		const rows = Math.max(0, viewport.rows);
++		return rows > 0 ? this.#bottomHost.render(Math.max(1, viewport.columns)).slice(-rows) : [];
++	}
++
+ 	/** Cached placeholder top-border content fitted to the current editor width. */
+ 	#speculativeTopBorder(availableWidth: number): EditorTopBorder | undefined {
+ 		const border = this.#statusSnapshot?.topBorder;
+@@ -850,6 +882,7 @@ export class Composer implements TerminalFrameProvider {
+ 	setRuntimeChildren(children: readonly Component[]): void {
+ 		if (this.#stopped) return;
+ 		this.ui.removeChild(this.#statusHost);
++		this.ui.removeChild(this.#bottomHost);
+ 		if (this.#runtimeMounted) {
+ 			for (const child of this.#runtimeChildren) this.ui.removeChild(child);
+ 		} else {
+@@ -860,6 +893,7 @@ export class Composer implements TerminalFrameProvider {
+ 		this.#runtimeChildren = children;
+ 		for (const child of children) this.ui.addChild(child);
+ 		this.ui.addChild(this.#statusHost);
++		this.ui.addChild(this.#bottomHost);
+ 		this.ui.requestRender();
+ 	}
+ 
+diff --git a/packages/tui/src/tui.ts b/packages/tui/src/tui.ts
+index 36201de..bdce219 100644
+--- a/packages/tui/src/tui.ts
++++ b/packages/tui/src/tui.ts
+@@ -164,6 +164,8 @@ export interface HistoryBatch {
+ export interface TerminalFramePlan {
+ 	readonly history?: HistoryBatch;
+ 	readonly viewport: readonly string[];
++	/** Final physical rows owned by the provider, excluded from modal layout. */
++	readonly bottomRows?: number;
+ }
+ 
+ /** Produces bounded terminal frames and retires acknowledged history batches. */
+@@ -172,6 +174,8 @@ export interface TerminalFrameProvider {
+ 	acknowledgeHistory(id: number): void;
+ 	/** Full semantic viewport used only on the transient resize buffer. */
+ 	renderResizeFrame?(viewport: ViewportSize): readonly string[];
++	/** Render only persistent bottom chrome when a fullscreen modal owns the display. */
++	renderBottomFrame?(viewport: ViewportSize): readonly string[];
+ 	/** Re-offer finalized history after a display reset or resize replay. */
+ 	beginHistoryReplay?(): void;
+ 	/** Force every currently eligible finalized prefix to retire before stop. */
+@@ -2477,14 +2481,15 @@ export class TUI extends Container {
+ 	 * modal — reaches one reconcile, instead of leaving the overlay's graphics
+ 	 * outside the cap for as long as it stays up.
+ 	 */
+-	#compositeVisibleOverlays(viewport: string[], width: number, height: number): string[] {
++	#compositeVisibleOverlays(viewport: string[], width: number, height: number, bottomRows = 0): string[] {
+ 		if (this.#getTopmostVisibleOverlay() === undefined) return viewport;
+ 		while (viewport.length < height) viewport.push("");
+-		return this.#compositeOverlaysIntoWindow(viewport, width, height);
++		return this.#compositeOverlaysIntoWindow(viewport, width, Math.max(0, height - bottomRows));
+ 	}
+ 
+ 	#compositeOverlaysIntoWindow(window: string[], termWidth: number, termHeight: number): string[] {
+ 		const result = [...window];
++		if (termHeight <= 0) return result;
+ 		for (const entry of this.overlayStack) {
+ 			if (!this.#isOverlayVisible(entry)) continue;
+ 			const { component, options } = entry;
+@@ -2502,7 +2507,7 @@ export class TUI extends Container {
+ 			const { row, col } = this.#resolveOverlayLayout(options, overlayLines.length, termWidth, termHeight);
+ 			for (let i = 0; i < overlayLines.length; i++) {
+ 				const idx = row + i;
+-				if (idx < 0 || idx >= result.length) continue;
++				if (idx < 0 || idx >= result.length || idx >= termHeight) continue;
+ 				const truncatedOverlayLine =
+ 					visibleWidth(overlayLines[i]) > width ? sliceByColumn(overlayLines[i], 0, width, true) : overlayLines[i];
+ 				result[idx] = this.#compositeLineAt(result[idx], truncatedOverlayLine, col, width, termWidth);
+@@ -2652,7 +2657,7 @@ export class TUI extends Container {
+ 				logger.error("TUI layout contract violated", { rows: viewport.length, height });
+ 				viewport = viewport.slice(0, height);
+ 			}
+-			viewport = this.#compositeVisibleOverlays(viewport, width, height);
++			viewport = this.#compositeVisibleOverlays(viewport, width, height, plan.bottomRows);
+ 		} while (this.#imageBudget.endPass());
+ 		if (this.#maybeDeferGhosttyInitialImagePaint()) return;
+ 		this.#emitPlanFrame(width, height, viewport, plan.history, provider);
+@@ -3523,7 +3528,9 @@ export class TUI extends Container {
+ 		let lines: string[];
+ 		do {
+ 			this.#imageBudget.beginPass(false, true);
+-			lines = this.#compositeOverlaysIntoWindow(base, width, height);
++			const bottom = this.#frameProvider?.renderBottomFrame?.({ columns: width, rows: height }) ?? [];
++			for (let row = 0; row < bottom.length; row++) base[height - bottom.length + row] = bottom[row]!;
++			lines = this.#compositeOverlaysIntoWindow(base, width, Math.max(0, height - bottom.length));
+ 		} while (this.#imageBudget.endPass());
+ 		this.#extractCursorMarkers(lines);
+ 		const prepared = this.#prepareLinesArray(lines, width, this.#altPreparedRows, height);
+diff --git a/packages/tui/test/ask-dialog.test.ts b/packages/tui/test/ask-dialog.test.ts
+index 40f4e5b..ae1f8b1 100644
+--- a/packages/tui/test/ask-dialog.test.ts
++++ b/packages/tui/test/ask-dialog.test.ts
+@@ -78,6 +78,29 @@ describe("AskDialogComponent", () => {
+ 		});
+ 	});
+ 
++	it("disabled custom input cannot expose or submit an Other answer", () => {
++		const onSubmit = vi.fn();
++		const onPrompt = vi.fn();
++		const component = new AskDialogComponent(
++			[
++				{
++					id: "route",
++					question: "Choose the authored route",
++					options: [{ label: "Proceed" }],
++					allowCustomInput: false,
++				},
++			],
++			{ onSubmit, onCancel: vi.fn(), onPrompt },
++		);
++
++		expect(render(component)).not.toContain("Other (type your own)");
++		component.handleInput(DOWN);
++		component.handleInput(ENTER);
++		expect(onPrompt).not.toHaveBeenCalled();
++		expect(onSubmit.mock.calls[0][0].results[0].selectedOptions).toEqual(["Proceed"]);
++		expect(onSubmit.mock.calls[0][0].results[0].customInput).toBeUndefined();
++	});
++
+ 	it("single-question, single-select: Space does not submit the highlighted answer", () => {
+ 		const onSubmit = vi.fn();
+ 		const questions: ExtensionAskDialogQuestion[] = [
+diff --git a/packages/tui/test/composer-inline-shrink.test.ts b/packages/tui/test/composer-inline-shrink.test.ts
+index 49f2761..7dbe502 100644
+--- a/packages/tui/test/composer-inline-shrink.test.ts
++++ b/packages/tui/test/composer-inline-shrink.test.ts
+@@ -158,3 +158,88 @@ describe("composer inline shrink (#11007)", () => {
+ 		h.composer.stop();
+ 	});
+ });
++
++describe("composer physical bottom slot", () => {
++	it("keeps native editor/status ahead of the final band through chrome growth, shrink and resize", async () => {
++		const expectFinalBand = (view: string[]) => {
++			expect(view.slice(-2)).toEqual(["PRESENCE", ""]);
++			const editor = view.indexOf("EDITOR");
++			const status = view.indexOf("NATIVE STATUS");
++			expect(editor).toBeGreaterThanOrEqual(0);
++			expect(status).toBeGreaterThan(editor);
++			expect(status).toBeLessThan(view.length - 2);
++		};
++		const h = makeHarness();
++		try {
++			h.composer.setStatusComponent(new Text("NATIVE STATUS", 0, 0));
++			h.composer.setBottomComponent({ render: () => ["PRESENCE", ""] });
++			await h.scheduler.settle(h.terminal);
++			let view = h.terminal.getViewport().map(row => Bun.stripANSI(row).trimEnd());
++			expectFinalBand(view);
++			await cycleWidget(h);
++			view = h.terminal.getViewport().map(row => Bun.stripANSI(row).trimEnd());
++			expectFinalBand(view);
++			h.terminal.resize(72, 25);
++			await h.scheduler.advance(h.terminal, 300);
++			view = h.terminal.getViewport().map(row => Bun.stripANSI(row).trimEnd());
++			expectFinalBand(view);
++			const resize = h.composer
++				.renderResizeFrame({ columns: 45, rows: 18 })
++				.map(row => Bun.stripANSI(row).trimEnd());
++			expectFinalBand(resize);
++		} finally {
++			h.composer.stop();
++		}
++	});
++
++	it("anchors the band on short screens without reserving rows after removal", async () => {
++		const terminal = new VirtualTerminal(60, 20);
++		const scheduler = new VirtualRenderScheduler();
++		const composer = new Composer({
++			terminal,
++			tuiOptions: { renderScheduler: scheduler },
++			preferences: { ...COMPOSER_DEFAULTS, quiet: true },
++		});
++		composer.setRuntimeChildren([new Text("EDITOR", 0, 0)]);
++		composer.setStatusComponent(new Text("STATUS", 0, 0));
++		const bottom = new Container();
++		bottom.addChild({ render: () => ["PRESENCE", ""] });
++		composer.setBottomComponent(bottom);
++		composer.start({ playWelcomeIntro: false });
++		try {
++			await scheduler.settle(terminal);
++			const view = terminal.getViewport().map(row => Bun.stripANSI(row).trimEnd());
++			expect(view[18]).toBe("PRESENCE");
++			expect(view[19]).toBe("");
++			expect(view.indexOf("STATUS")).toBeGreaterThan(view.indexOf("EDITOR"));
++			bottom.clear();
++			expect(
++				composer.renderFrame({ columns: 60, rows: 20 }).viewport.map(row => Bun.stripANSI(row).trimEnd()),
++			).toEqual(["EDITOR", "STATUS"]);
++			expect(composer.renderFrame({ columns: 60, rows: 0 }).viewport).toEqual([]);
++		} finally {
++			composer.stop();
++		}
++	});
++
++	it("reserves the final band for normal and fullscreen overlays", async () => {
++		const h = makeHarness();
++		try {
++			h.composer.setBottomComponent({ render: () => ["PRESENCE", ""] });
++			await h.scheduler.settle(h.terminal);
++			for (const fullscreen of [false, true]) {
++				const overlay = h.composer.ui.showOverlay(
++					{ render: () => Array.from({ length: ROWS }, () => "MODAL") },
++					{ fullscreen, anchor: "bottom-left", width: "100%", maxHeight: "100%" },
++				);
++				await h.scheduler.settle(h.terminal);
++				const view = h.terminal.getViewport().map(row => Bun.stripANSI(row).trimEnd());
++				expect(view.slice(-3)).toEqual(["MODAL", "PRESENCE", ""]);
++				overlay.hide();
++				await h.scheduler.settle(h.terminal);
++			}
++		} finally {
++			h.composer.stop();
++		}
++	});
++});
+--- /dev/null
++++ b/packages/coding-agent/src/extensibility/extensions/human-interaction-policy.ts
+@@ -0,0 +1,156 @@
++import type { ExtensionUIContext } from "./types";
++
++export interface HumanInteractionPolicy {
++	allowed: boolean;
++	reason?: string;
++}
++
++/** A policy denial is neither a human answer nor a user/agent cancellation. */
++export class HumanInteractionDeniedError extends Error {
++	readonly code = "HUMAN_INTERACTION_DENIED";
++	constructor(readonly reason: string) {
++		super(`Human interaction denied: ${reason}`);
++		this.name = "HumanInteractionDeniedError";
++	}
++}
++
++/** Session-local deny-wins policy with live, one-way inheritance to descendants. */
++export class HumanInteractionPolicyScope {
++	#policies = new Map<string, Map<object, HumanInteractionPolicy>>();
++	#listeners = new Set<(sessionId: string) => void>();
++	#parent: { scope: HumanInteractionPolicyScope; sessionId: string } | undefined;
++	#unsubscribeParent: (() => void) | undefined;
++	#getSessionId: () => string = () => "";
++
++	bindSession(getSessionId: () => string): void {
++		const initial = this.#policies.get("");
++		this.#getSessionId = getSessionId;
++		if (initial) {
++			this.#policies.delete("");
++			this.#policies.set(getSessionId(), initial);
++		}
++	}
++
++	set(owner: object, policy: HumanInteractionPolicy | undefined): void {
++		if (policy !== undefined && typeof policy.allowed !== "boolean") {
++			throw new TypeError("Human interaction policy requires a boolean allowed value");
++		}
++		if (policy?.allowed === false && (typeof policy.reason !== "string" || !policy.reason.trim())) {
++			throw new TypeError("Denying human interaction requires a non-empty reason");
++		}
++		const id = this.#getSessionId();
++		let policies = this.#policies.get(id);
++		if (policy === undefined) {
++			policies?.delete(owner);
++		} else {
++			if (!policies) this.#policies.set(id, (policies = new Map()));
++			policies.set(owner, { allowed: policy.allowed, reason: policy.reason?.trim() });
++		}
++		this.#notify(id);
++	}
++
++	setParent(parent: HumanInteractionPolicyScope | undefined): void {
++		for (let ancestor = parent; ancestor; ancestor = ancestor.#parent?.scope) {
++			if (ancestor === this) throw new Error("Human interaction policy inheritance cannot contain a cycle");
++		}
++		this.#unsubscribeParent?.();
++		const parentId = parent ? parent.#getSessionId() : undefined;
++		this.#parent = parent ? { scope: parent, sessionId: parentId! } : undefined;
++		this.#unsubscribeParent = parent
++			? parent.#subscribe(id => {
++					if (id === parentId) this.#notify(this.#getSessionId());
++				})
++			: undefined;
++		this.#notify(this.#getSessionId());
++	}
++
++	get denial(): HumanInteractionDeniedError | undefined {
++		return this.#denialFor(this.#getSessionId());
++	}
++
++	#denialFor(id: string): HumanInteractionDeniedError | undefined {
++		const inherited = this.#parent ? this.#parent.scope.#denialFor(this.#parent.sessionId) : undefined;
++		if (inherited) return inherited;
++		const policies = this.#policies.get(id);
++		if (policies) {
++			for (const policy of policies.values()) {
++				if (!policy.allowed) return new HumanInteractionDeniedError(policy.reason!);
++			}
++		}
++		return undefined;
++	}
++
++	assertAllowed(): void {
++		const denial = this.denial;
++		if (denial) throw denial;
++	}
++
++	#subscribe(listener: (sessionId: string) => void): () => void {
++		this.#listeners.add(listener);
++		return () => this.#listeners.delete(listener);
++	}
++
++	#notify(id: string): void {
++		for (const listener of this.#listeners) listener(id);
++	}
++
++	/** Cancel presentation, reject explicitly, and retain denial even if mode restores before settlement. */
++	async run<T>(signal: AbortSignal | undefined, present: (signal: AbortSignal) => Promise<T>): Promise<T> {
++		this.assertAllowed();
++		const id = this.#getSessionId();
++		const controller = new AbortController();
++		const combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
++		const denied = Promise.withResolvers<never>();
++		const unsubscribe = this.#subscribe(changedId => {
++			if (changedId !== id) return;
++			const error = this.#denialFor(id);
++			if (!error) return;
++			denied.reject(error);
++			controller.abort(error);
++		});
++		try {
++			const result = await Promise.race([Promise.try(() => present(combined)), denied.promise]);
++			if (controller.signal.aborted) throw controller.signal.reason;
++			const denial = this.#denialFor(id);
++			if (denial) throw denial;
++			return result;
++		} finally {
++			unsubscribe();
++		}
++	}
++
++	dispose(): void {
++		this.#unsubscribeParent?.();
++		this.#unsubscribeParent = undefined;
++	}
++}
++
++/** Protect SDK/RPC/extension UI contexts as well as native TUI presentation. */
++export function withHumanInteractionPolicy(
++	ui: ExtensionUIContext,
++	policy: HumanInteractionPolicyScope,
++): ExtensionUIContext {
++	const askDialog = ui.askDialog;
++	const dialogs: Pick<ExtensionUIContext, "select" | "confirm" | "input" | "editor" | "askDialog" | "custom"> = {
++		select: (title, items, options) =>
++			policy.run(options?.signal, signal => ui.select(title, items, { ...options, signal })),
++		confirm: (title, message, options) =>
++			policy.run(options?.signal, signal => ui.confirm(title, message, { ...options, signal })),
++		input: (title, placeholder, options) =>
++			policy.run(options?.signal, signal => ui.input(title, placeholder, { ...options, signal })),
++		editor: (title, prefill, options, editorOptions) =>
++			policy.run(options?.signal, signal => ui.editor(title, prefill, { ...options, signal }, editorOptions)),
++		askDialog: askDialog
++			? (questions, options) =>
++					policy.run(options?.signal, signal => askDialog.call(ui, questions, { ...options, signal }))
++			: undefined,
++		custom: (factory, options) => policy.run(options?.signal, signal => ui.custom(factory, { ...options, signal })),
++	};
++	return new Proxy(ui, {
++		get(target, key, receiver) {
++			if (Object.hasOwn(dialogs, key)) return Reflect.get(dialogs, key);
++			const value = Reflect.get(target, key, receiver);
++			return typeof value === "function" ? value.bind(target) : value;
++		},
++	});
++}
+--- /dev/null
++++ b/packages/coding-agent/test/human-interaction-policy.test.ts
+@@ -0,0 +1,142 @@
++import { describe, expect, it, vi } from "bun:test";
++import {
++	HumanInteractionDeniedError,
++	HumanInteractionPolicyScope,
++	withHumanInteractionPolicy,
++} from "../src/extensibility/extensions/human-interaction-policy";
++import { ExtensionRuntime, loadExtensionFromFactory } from "../src/extensibility/extensions/loader";
++import type { ExtensionAPI, ExtensionUIContext } from "../src/extensibility/extensions/types";
++import { EventBus } from "../src/utils/event-bus";
++
++function makeUI() {
++	const present = vi.fn(async () => "answer");
++	const ui = {
++		select: present,
++		input: present,
++		editor: present,
++		confirm: vi.fn(async () => true),
++		askDialog: vi.fn(async () => ({ kind: "chat" as const })),
++		custom: vi.fn(async () => "answer"),
++	} as unknown as ExtensionUIContext;
++	return { ui, present };
++}
++
++describe("human interaction policy", () => {
++	it("denies every human-input API without invoking its presentation or granting authorization", async () => {
++		const policy = new HumanInteractionPolicyScope();
++		policy.set({}, { allowed: false, reason: "The operator is absent" });
++		const { ui: raw, present } = makeUI();
++		const ui = withHumanInteractionPolicy(raw, policy);
++		for (const request of [
++			() => ui.select("Approve?", ["Yes"]),
++			() => ui.confirm("Approve?", "Authorize deployment"),
++			() => ui.input("Token?"),
++			() => ui.editor("Instructions?"),
++			() => ui.askDialog!([]),
++			() => ui.custom(() => ({ render: () => [] })),
++		]) {
++			await expect(request()).rejects.toBeInstanceOf(HumanInteractionDeniedError);
++		}
++		expect(present).not.toHaveBeenCalled();
++		expect(raw.confirm).not.toHaveBeenCalled();
++		expect(raw.askDialog).not.toHaveBeenCalled();
++		expect(raw.custom).not.toHaveBeenCalled();
++	});
++
++	it("removing one extension policy cannot clear another owner's denial", async () => {
++		const runtime = new ExtensionRuntime();
++		const apis: ExtensionAPI[] = [];
++		await loadExtensionFromFactory(
++			api => {
++				apis.push(api);
++			},
++			"/tmp",
++			new EventBus(),
++			runtime,
++			"first",
++		);
++		await loadExtensionFromFactory(
++			api => {
++				apis.push(api);
++			},
++			"/tmp",
++			new EventBus(),
++			runtime,
++			"second",
++		);
++		const first = apis[0]!;
++		const second = apis[1]!;
++		first.setHumanInteractionPolicy({ allowed: false, reason: "First owner unavailable" });
++		second.setHumanInteractionPolicy({ allowed: false, reason: "Second owner unavailable" });
++		first.setHumanInteractionPolicy(undefined);
++		const { ui: raw } = makeUI();
++		const ui = withHumanInteractionPolicy(raw, runtime.humanInteractionPolicy);
++		await expect(ui.confirm("Approve?", "Permission")).rejects.toMatchObject({ reason: "Second owner unavailable" });
++		first.setHumanInteractionPolicy({ allowed: true });
++		await expect(ui.confirm("Approve?", "Permission")).rejects.toBeInstanceOf(HumanInteractionDeniedError);
++		second.setHumanInteractionPolicy(undefined);
++		expect(await ui.confirm("Approve?", "Permission")).toBe(true);
++		expect(() => second.setHumanInteractionPolicy({ allowed: false, reason: "  " })).toThrow(TypeError);
++	});
++
++	it("does not strand a session behind a policy from an extension that failed to load", async () => {
++		const runtime = new ExtensionRuntime();
++		await expect(
++			loadExtensionFromFactory(
++				api => {
++					api.setHumanInteractionPolicy({ allowed: false, reason: "Pending initialization" });
++					throw new Error("Initialization failed");
++				},
++				"/tmp",
++				new EventBus(),
++				runtime,
++			),
++		).rejects.toThrow("Initialization failed");
++		const { ui: raw } = makeUI();
++		expect(
++			await withHumanInteractionPolicy(raw, runtime.humanInteractionPolicy).confirm("Approve?", "Permission"),
++		).toBe(true);
++	});
++
++	it("inherits live denials only inside the originating session tree, including across parent switches", async () => {
++		const parent = new HumanInteractionPolicyScope();
++		const child = new HumanInteractionPolicyScope();
++		const unrelated = new HumanInteractionPolicyScope();
++		let sessionId = "one";
++		parent.bindSession(() => sessionId);
++		child.setParent(parent);
++		const owner = {};
++		parent.set(owner, { allowed: false, reason: "Session one is absent" });
++		const { ui: raw } = makeUI();
++		const childUI = withHumanInteractionPolicy(raw, child);
++		await expect(childUI.input("Answer")).rejects.toMatchObject({ reason: "Session one is absent" });
++		expect(await withHumanInteractionPolicy(raw, unrelated).input("Answer")).toBe("answer");
++		sessionId = "two";
++		expect(await withHumanInteractionPolicy(raw, parent).input("Answer")).toBe("answer");
++		parent.set(owner, { allowed: false, reason: "Session two is absent" });
++		await expect(childUI.input("Answer")).rejects.toMatchObject({ reason: "Session one is absent" });
++		sessionId = "one";
++		parent.set(owner, undefined);
++		expect(await childUI.input("Answer")).toBe("answer");
++		child.dispose();
++	});
++
++	it("retains raced denial instead of accepting a stale answer after active restoration", async () => {
++		const policy = new HumanInteractionPolicyScope();
++		const owner = {};
++		const pending = Promise.withResolvers<string>();
++		let presentationSignal: AbortSignal | undefined;
++		const request = policy.run(undefined, signal => {
++			presentationSignal = signal;
++			return pending.promise;
++		});
++		const rejected = request.catch(error => error);
++		policy.set(owner, { allowed: false, reason: "Operator left" });
++		policy.set(owner, undefined);
++		pending.resolve("stale approval");
++		expect(await rejected).toMatchObject({ code: "HUMAN_INTERACTION_DENIED" });
++		expect(presentationSignal?.aborted).toBe(true);
++		expect(presentationSignal?.reason).toBeInstanceOf(HumanInteractionDeniedError);
++		expect(await policy.run(undefined, async () => "fresh response")).toBe("fresh response");
++	});
++});

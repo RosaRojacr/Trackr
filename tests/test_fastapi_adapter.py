@@ -1,0 +1,332 @@
+"""Transport/security contracts that must hold without a running Rust service."""
+
+from contextlib import asynccontextmanager
+import unittest
+import json
+
+import httpx
+
+from trackr_fastapi.app import backend_origin, create_app, listen_address
+
+
+class Bytes(httpx.AsyncByteStream):
+    def __init__(self, content):
+        self.content = content
+
+    async def __aiter__(self):
+        yield self.content
+
+
+def upstream_response(status, content, headers=None):
+    return httpx.Response(status, stream=Bytes(content), headers=headers)
+
+
+@asynccontextmanager
+async def adapter(handler):
+    app = create_app("http://127.0.0.1:18002", transport=httpx.MockTransport(handler))
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:18004",
+        ) as client:
+            yield client
+
+
+class AdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_served_openapi_retains_typed_rust_contracts(self):
+        async def backend(request):
+            self.fail("documentation must not require a running backend")
+
+        async with adapter(backend) as client:
+            response = await client.get("/openapi.json")
+            self.assertEqual(response.status_code, 200)
+            document = response.json()
+            operation = document["paths"]["/api/tasks"]["post"]
+            request_schema = operation["requestBody"]["content"]["application/json"]["schema"]
+            task_schema = document
+            for part in request_schema["$ref"].removeprefix("#/").split("/"):
+                task_schema = task_schema[part]
+            self.assertEqual(task_schema["properties"]["title"]["type"], "string")
+            self.assertIn("title", task_schema["required"])
+            self.assertIn("201", operation["responses"])
+            self.assertIn("/api/workflow-runs/{id}/control", document["paths"])
+            project = document["paths"]["/api/projects/{id}"]
+            self.assertIn("patch", project)
+            self.assertIn("delete", project)
+            rename_ref = project["patch"]["requestBody"]["content"]["application/json"]["schema"]
+            rename_schema = document
+            for part in rename_ref["$ref"].removeprefix("#/").split("/"):
+                rename_schema = rename_schema[part]
+            self.assertTrue(
+                {"name", "expected_binding_revision", "operation_id"}
+                <= set(rename_schema["required"])
+            )
+            self.assertNotIn("/api/projects/{id}/binding", document["paths"])
+            self.assertNotIn("/api/projects/{id}/reconnect", document["paths"])
+            changes = document["paths"]["/api/project-changes"]
+            after = next(parameter for parameter in changes["parameters"] if parameter["name"] == "after")
+            self.assertFalse(after["required"])
+            self.assertEqual(after["schema"]["format"], "uuid")
+            self.assertIn("/api/projects/{id}/reconcile", document["paths"])
+            self.assertNotIn("/api/hierarchy/workspaces", document["paths"])
+            self.assertNotIn("space_id", task_schema["properties"])
+            self.assertNotIn("space_name", task_schema["properties"])
+            parallelism = document["paths"]["/api/projects/{id}/parallelism"]["put"]
+            control_ref = parallelism["requestBody"]["content"]["application/json"]["schema"]
+            control = document
+            for part in control_ref["$ref"].removeprefix("#/").split("/"):
+                control = control[part]
+            self.assertIn("max_parallel_tasks", control["required"])
+            self.assertEqual(control["properties"]["max_parallel_tasks"]["minimum"], 1)
+            self.assertEqual(control["properties"]["max_parallel_tasks"]["maximum"], 16)
+            queue_schema = document["components"]["schemas"]["Response_QueueState"]
+            self.assertIn("active_task_ids", queue_schema["required"])
+            self.assertEqual(queue_schema["properties"]["active_task_ids"]["type"], "array")
+            self.assertNotIn("active_task_id", queue_schema["properties"])
+            focus = document["paths"]["/api/hierarchy/agents/{id}/focus"]
+            focus_params = {p["name"]: p for p in focus["parameters"]}
+            self.assertTrue(focus_params["project_id"]["required"])
+            self.assertNotIn("format", focus_params["id"]["schema"])  # opaque Herdr pane, not UUID
+            hierarchy = document["components"]["schemas"]["Response_HerdrHierarchy"]
+            self.assertIn("focused_agent_id", hierarchy["required"])
+            self.assertEqual(set(hierarchy["properties"]["focused_agent_id"]["type"]), {"string", "null"})
+            cleanup = document["paths"]["/api/tasks/completed"]
+            self.assertTrue(next(p for p in cleanup["parameters"] if p["name"] == "project_id")["required"])
+            self.assertNotIn("requestBody", cleanup["delete"])
+
+    async def test_native_observation_schema_keeps_nullable_evidence_required(self):
+        async def backend(request):
+            self.fail("schema inspection must not contact the backend")
+
+        async with adapter(backend) as client:
+            document = (await client.get("/openapi.json")).json()
+        source = document["components"]["schemas"]["Response_NativeTaskSource"]
+        self.assertTrue({"steering", "parent_prompt_id", "todo"} <= set(source["required"]))
+        self.assertEqual(source["properties"]["steering"]["type"], "boolean")
+        # These fields are always serialized, but absent ancestry/list evidence
+        # is JSON null, not an omitted property or fabricated string/object.
+        self.assertEqual(
+            set(source["properties"]["parent_prompt_id"]["type"]), {"string", "null"}
+        )
+        self.assertIn({"type": "null"}, source["properties"]["todo"].get("anyOf", []))
+
+    async def test_raw_bodies_backend_errors_and_origin_rewrite(self):
+        bodies = [b'{"title":"item"}', b'{"title":"item","model":null}', b'{"title":']
+        seen = []
+        error = b'{"detail":{"code":"backend_validation","extra":null}}'
+
+        async def backend(request):
+            seen.append((await request.aread(), request.headers, request.url))
+            return upstream_response(422, error, {"content-type": "application/json"})
+
+        async with adapter(backend) as client:
+            for body in bodies:
+                response = await client.post(
+                    "/api/tasks?opaque=%2F%3F&x=1&x=2", content=body,
+                    headers={"content-type": "application/json", "origin": "http://127.0.0.1:18004"},
+                )
+                self.assertEqual((response.status_code, response.content), (422, error))
+                self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertEqual([body for body, _, _ in seen], bodies)
+        for _, headers, url in seen:
+            self.assertEqual(headers["origin"], "http://127.0.0.1:18002")
+            self.assertEqual(headers["host"], "127.0.0.1:18002")
+            self.assertEqual(url.query, b"opaque=%2F%3F&x=1&x=2")
+
+    async def test_todo_guards_and_delete_body_are_forwarded_without_coercion(self):
+        project = "00000000-0000-4000-8000-000000000001"
+        source = "00000000-0000-4000-8000-000000000002"
+        operation = "00000000-0000-4000-8000-000000000003"
+        binding = f"/api/projects/{project}/todo-bindings"
+        transitions = f"/api/projects/{project}/todo-lists/{source}/transitions"
+        requests = [
+            ("POST", binding, json.dumps({
+                "source_id": source, "expected_source_sequence": 9,
+                "expected_workspace_revision": 4, "expected_revision": None,
+                "capability": "observe", "operation_id": operation,
+            }).encode()),
+            ("POST", transitions, json.dumps({
+                "operation_id": operation, "expected_revision": "opaque:/revision",
+                "expected_source_instance_id": source, "expected_branch_id": "branch:1",
+                "expected_generation_id": None,
+                "operation": {"op": "block", "task": "task", "reason": "A\nB"},
+            }).encode()),
+            ("DELETE", f"{binding}/{source}", json.dumps({
+                "expected_revision": 5, "operation_id": operation,
+            }).encode()),
+        ]
+        seen = []
+        rejection = b'{"detail":{"code":"todo_revision_conflict","current_revision":"native:2","retryable":false}}'
+
+        async def backend(request):
+            seen.append((request.method, request.url.path, await request.aread()))
+            return upstream_response(409, rejection, {"content-type": "application/json"})
+
+        async with adapter(backend) as client:
+            for method, path, body in requests:
+                response = await client.request(method, path, content=body, headers={
+                    "content-type": "application/json", "origin": "http://127.0.0.1:18004",
+                })
+                self.assertEqual((response.status_code, response.content), (409, rejection))
+        self.assertEqual(seen, requests)
+
+    async def test_focus_conflicts_and_scoped_cleanup_keep_rust_results(self):
+        project = "00000000-0000-4000-8000-000000000001"
+        query = f"project_id={project}"
+        guards = b'{"workspace_id":"w1","tab_id":"w1:t2","expected_name":"same name"}'
+        conflict = b'{"detail":"pane has been replaced; refresh"}'
+        empty = b'{"deleted_ids":[]}'
+        calls = []
+
+        async def backend(request):
+            calls.append((request.method, request.url.raw_path, await request.aread()))
+            code, body = (409, conflict) if request.method == "POST" else (200, empty)
+            return upstream_response(code, body, {"content-type": "application/json"})
+
+        focus = f"/api/hierarchy/agents/w1%3Ap2/focus?{query}"
+        cleanup = f"/api/tasks/completed?{query}"
+        async with adapter(backend) as client:
+            rejected = await client.post(focus, content=guards, headers={"content-type": "application/json"})
+            self.assertEqual((rejected.status_code, rejected.content), (409, conflict))
+            no_op = await client.delete(cleanup)
+            self.assertEqual((no_op.status_code, no_op.content), (200, empty))
+        self.assertEqual(calls, [
+            ("POST", focus.encode(), guards), ("DELETE", cleanup.encode(), b""),
+        ])
+
+    async def test_todo_snapshot_and_history_survive_adapter_without_filtering(self):
+        project = "00000000-0000-4000-8000-000000000001"
+        list_id = "00000000-0000-4000-8000-000000000002"
+        snapshot = {
+            "present": True, "phases": [
+                {"title": "empty", "closed": 0, "completed": 0, "abandoned": 0, "total": 0, "items": []},
+                {"title": "phase\nwith full title", "closed": 2, "completed": 1, "abandoned": 1, "total": 5,
+                 "items": [{"content": f"full\n{status}", "status": status,
+                            "blocker": "external condition" if status == "blocked" else None}
+                           for status in ("pending", "in_progress", "completed", "abandoned", "blocked")]},
+            ],
+        }
+        payload = json.dumps({"events": [{"id": 101, "projection": snapshot}], "next_cursor": 101}).encode()
+        seen = []
+
+        async def backend(request):
+            seen.append(request.url.query)
+            return upstream_response(200, payload, {"content-type": "application/json"})
+
+        async with adapter(backend) as client:
+            response = await client.get(
+                f"/api/projects/{project}/todo-lists/{list_id}/history?limit=100&cursor=99",
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.content, payload)
+        self.assertEqual(seen, [b"limit=100&cursor=99"])
+
+    async def test_browser_boundary_rejects_before_forwarding(self):
+        async def backend(request):
+            self.fail("rejected browser request reached backend")
+
+        async with adapter(backend) as client:
+            cases = [
+                ({"host": "evil.example", "content-type": "application/json"}, 400),
+                ({"origin": "http://evil.example", "content-type": "application/json"}, 403),
+                ({"origin": "null", "content-type": "application/json"}, 403),
+                ({"origin": "http://127.0.0.1:18002", "content-type": "application/json"}, 403),
+                ({"origin": "http://127.0.0.1:18004", "content-type": "text/plain"}, 415),
+            ]
+            for headers, expected in cases:
+                with self.subTest(headers=headers):
+                    response = await client.post("/api/tasks", content=b"{}", headers=headers)
+                    self.assertEqual(response.status_code, expected)
+                    self.assertEqual(response.headers["cache-control"], "no-store")
+                    self.assertNotIn("access-control-allow-origin", response.headers)
+            response = await client.options("/api/tasks", headers={
+                "origin": "https://evil.example", "access-control-request-method": "POST",
+            })
+            self.assertNotIn("access-control-allow-origin", response.headers)
+
+    async def test_delete_needs_no_json_and_secrets_are_never_replayed(self):
+        seen = []
+
+        async def backend(request):
+            seen.append(request.headers)
+            return upstream_response(204, b"", {"set-cookie": "backend_secret=hidden", "access-control-allow-origin": "*"})
+
+        async with adapter(backend) as client:
+            for _ in range(2):
+                response = await client.delete("/api/tasks/not-a-uuid", headers={
+                    "authorization": "Bearer hidden", "cookie": "browser_secret=hidden",
+                    "proxy-authorization": "Basic hidden", "x-forwarded-host": "evil.example",
+                    "forwarded": "host=evil.example", "origin": "http://127.0.0.1:18004",
+                })
+                self.assertEqual(response.status_code, 204)
+                self.assertEqual(response.content, b"")
+                self.assertNotIn("set-cookie", response.headers)
+                self.assertNotIn("access-control-allow-origin", response.headers)
+        for headers in seen:
+            for name in ("authorization", "cookie", "proxy-authorization", "x-forwarded-host", "forwarded"):
+                self.assertNotIn(name, headers)
+
+    async def test_proxy_and_static_traversal_targets_cannot_reach_backend(self):
+        async def backend(request):
+            self.fail("unsafe target reached backend")
+
+        async with adapter(backend) as client:
+            for path in (
+                "/http://evil.example/api/tasks", "/api/unrecognized",
+                "/static/%2e%2e/private", "/static/%2f%2fevil.example/file", "/static/%5cprivate",
+            ):
+                with self.subTest(path=path):
+                    response = await client.get(path)
+                    self.assertIn(response.status_code, (400, 404))
+
+    async def test_transport_failure_is_generic_and_never_retried(self):
+        for exception, status in ((httpx.ConnectError, 502), (httpx.ReadTimeout, 504)):
+            calls = []
+
+            async def backend(request):
+                calls.append(request)
+                raise exception("secret internal network details", request=request)
+
+            async with adapter(backend) as client:
+                response = await client.post("/api/tasks", content=b"{}", headers={"content-type": "application/json"})
+                self.assertEqual(response.status_code, status)
+                self.assertNotIn("secret", response.text)
+                self.assertEqual(set(response.json()), {"detail"})
+                self.assertIsInstance(response.json()["detail"], str)
+                self.assertEqual(len(calls), 1)
+
+    async def test_static_raw_content_and_no_redirect_following(self):
+        seen = []
+
+        async def backend(request):
+            seen.append(str(request.url))
+            if request.url.path == "/":
+                return upstream_response(200, b"<html>Rust browser</html>", {"content-type": "text/html"})
+            return upstream_response(307, b"", {"location": "https://other.example/asset"})
+
+        async with adapter(backend) as client:
+            root = await client.get("/")
+            self.assertEqual(root.content, b"<html>Rust browser</html>")
+            static = await client.get("/static/image.png")
+            self.assertEqual(static.status_code, 307)
+            self.assertEqual(static.headers["location"], "https://other.example/asset")
+        self.assertEqual(seen, ["http://127.0.0.1:18002/", "http://127.0.0.1:18002/static/image.png"])
+
+
+class ConfigurationTests(unittest.TestCase):
+    def test_only_explicit_numeric_loopback_origins_and_binds_are_accepted(self):
+        for value in (
+            "https://127.0.0.1:18002", "http://localhost:18002", "http://192.0.2.1:18002",
+            "http://user@127.0.0.1:18002", "http://127.0.0.1:18002/",
+            "http://127.0.0.1:18002?target=x", "http://127.0.0.1:18002#x", "http://127.0.0.1:0",
+        ):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                backend_origin(value)
+        for value in ("0.0.0.0:18004", "[::]:18004", "localhost:18004", "127.0.0.1", "127.0.0.1:0"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                listen_address(value)
+        self.assertEqual(backend_origin("http://[::1]:18002").host, "::1")
+        self.assertEqual(listen_address("[::1]:18004"), ("::1", 18004))
+
+
+if __name__ == "__main__":
+    unittest.main()

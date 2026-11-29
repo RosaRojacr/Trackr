@@ -1,0 +1,23 @@
+# Changelog
+
+## Unreleased (`0.1.0` development)
+
+- Human-readable application branding is now `Trackr`, including browser/native headers, prompts, help, notifications and new installation titles. Machine identifiers such as `herdr-trackr`, `herdr_trackr` and `herdr-trackr-fastapi`, executable names, imports, paths and serialized formats remain unchanged. The exact systemd ownership marker `Herdr Trackr launcher {identity} {fingerprint}` and existing configured window titles are preserved; renaming ownership markers would break launcher reuse and updater verification. This source change does not claim Mainline deployment.
+- Kanban, Graph and ordinary task references now number tasks from 1 within each agent's FIFO order instead of across the project. Task UUIDs, persisted ordering and execution behavior are unchanged.
+- Kanban's Done column shares the same border alignment and height as To do and Doing; its Clean-up control no longer offsets the column.
+- Trackr’s source and Trackr-authored patch additions are now available under the [MIT License](LICENSE), attributed to Trackr contributors. Third-party terms are unchanged.
+- The public repository includes the application, CLI clients, adapter, vendored Rust dependencies, and companion patches. Runtime data and private workstation tools are excluded.
+- Both public Cargo packages default to the core build. The documented `--no-default-features` commands also select that build; private review implementations are not distributed.
+- The installer refuses to overwrite a locally edited OMP extension or take over another configuration’s extension directory. Reinstall and prefix relocation verify the owning config and exact extension bytes; an unverifiable older extension must be moved aside explicitly.
+- Project listing reads membership, bindings and selection from one SQLite snapshot, so a project retired during native discovery cannot disappear halfway through a launcher health check.
+- Native Graph no longer reports a previously hovered portal after rotation or camera changes. An explicitly selected connection remains selected. Hovering a workflow node animates its title without recoloring its outline.
+- Creating a managed agent in a full project roster returns the documented 409 capacity conflict even when the model catalog is offline.
+- Context assignment now returns 404 for a task outside the addressed project, 422 for an inactive Ask User target, and 404 for a missing badge on cancellation. These refusals no longer surface as workflow validation or provider outages.
+- When native Ask requires an HTML form, the connector reports that it cannot synchronize that form before creating a broker question. Ordinary offline Ask and structured native Ask retain their original paths.
+- AFK and Active show only their first help sentence. Delete no longer shows a hover tip; confirmation behavior is unchanged.
+- Clicking a task-kind button selects it and puts keyboard focus on it. Arrow navigation can preview another button without changing the task kind; Enter applies the focused choice.
+- The Linux Herdr companion now holds the pane shell during the final occupant check and rename or focus, as it already did for guarded close. If the shell cannot be held or the selected occupant changed, it refuses the action instead of targeting a replacement. Requires a rebuilt companion; the Trackr wire contract is unchanged.
+- The operator quickstart uses an isolated native session, explicit companion executables, disposable data and loopback ports. The companion version label alone does not establish native guard support.
+- Browser screenshot status ignores stale Refresh replies. After an ambiguous screenshot action, Prompt stays disabled until a fresh valid screenshot read; ordinary board refresh and failed reads cannot lift the lock.
+
+This is not a release tag, redistribution decision or deployed-version claim.

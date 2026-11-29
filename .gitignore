@@ -1,0 +1,31 @@
+.venv/
+.local/
+saves/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.py[cod]
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3.lock
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite.lock
+/verification/
+/.recovery-work/
+dist/
+rust/target/
+agent_tools/target/
+target/
+build/
+*.egg-info/
+/Screenshots/
+
+# Keep the complete checksum-verified dependencies, including upstream fixtures,
+# even when a contributor's global ignore rules exclude vendor or archive files.
+!/vendor/
+!/vendor/**

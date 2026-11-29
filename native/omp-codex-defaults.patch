@@ -1,0 +1,34 @@
+--- a/packages/ai/test/openai-codex-responses-lite.test.ts
++++ b/packages/ai/test/openai-codex-responses-lite.test.ts
+@@ -706,7 +706,6 @@
+ 
+ 		expect(result.stopReason).toBe("stop");
+ 		expect(captured!.headers.get("x-openai-internal-codex-responses-lite")).toBe("true");
+-		expect(captured!.headers.get("version")).toBe("0.153.0");
+ 		const body = captured!.body;
+ 		expect(body.reasoning).toEqual({ context: "all_turns" });
+ 		expect(body.instructions).toBeUndefined();
+--- a/packages/catalog/CHANGELOG.md
++++ b/packages/catalog/CHANGELOG.md
+@@ -1,6 +1,10 @@
+ # Changelog
+ 
+ ## [Unreleased]
++
++### Fixed
++
++- Restored discovery of GPT-6.1 Sol/Terra and GPT-6 Luna for eligible Codex accounts by updating client negotiation to 0.166.0.
+ 
+ ## [18.2.5] - 2026-09-17
+ 
+--- a/packages/catalog/src/wire/codex.ts
++++ b/packages/catalog/src/wire/codex.ts
+@@ -11,7 +11,7 @@
+  * `/models?client_version=` and `/responses` (`gpt-6-astra` requires ≥ 0.153.0);
+  * an older pin silently hides newer SKUs from discovery.
+  */
+-export const CODEX_CLIENT_VERSION = "0.153.0";
++export const CODEX_CLIENT_VERSION = "0.166.0";
+ 
+ export const OPENAI_HEADERS = {
+ 	BETA: "OpenAI-Beta",

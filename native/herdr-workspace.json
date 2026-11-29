@@ -1,0 +1,358 @@
+{
+  "protocol_version": 1,
+  "base_version": "0.8.0",
+  "base_source": "https://codeload.github.com/herdrdev/herdr/tar.gz/refs/tags/v0.8.0",
+  "base_archive": "Downloaded public archive; verify base_archive_bytes and base_archive_sha256 before extracting.",
+  "base_archive_sha256": "47bdb0753beb8a6b157cf2fec26fbe6b787f85ffea0dde579b0001d6cd663572",
+  "base_archive_bytes": 9817970,
+  "base_archive_root": "herdr-0.8.0",
+  "patched_source": "Freshly extracted public archive, workspace base patch, then the required native guard overlay. Preserved workstation trees are historical comparison inputs only.",
+  "patch": "native/herdr-workspace.patch",
+  "patch_sha256": "9a96c7b5f891b0e080d89cd73dfe760173ee455811ccc25b1c508a6593ab0ee0",
+  "patch_bytes": 174224,
+  "patch_file_count": 48,
+  "guard_overlay": {
+    "path": "native/herdr-native-guards.patch",
+    "sha256": "196035b7893d22934b15f39bc80e7ceb140c72c8b8a0c7b12e36d421f3957e3d",
+    "bytes": 60472,
+    "file_count": 21,
+    "apply_after": "native/herdr-workspace.patch",
+    "apply_command": "patch --batch --forward --fuzz=0 -p1 -i /absolute/path/to/native/herdr-native-guards.patch",
+    "canonical_guarded_tree_sha256": "9b6eeb83980c0702f73009e561c86e22f91d33168e159c2b7c233b99e44ff5da",
+    "guarded_api_schema_sha256": "8a03048eec680031a2491394011c05a3b1d1943b73cff401d8f51e57e6a16006",
+    "provenance": "Overlay on the 48-path workspace base. Guarded focus and rename now hold the shell across the final occupancy comparison and action, as close does. The tree hash covers file contents, links and executable modes. This is a source input, not an installed-binary attestation."
+  },
+  "patch_files": {
+    "Cargo.lock": {
+      "base_sha256": "fc59bfcb72a417d0b49754dde3c2d99c717def0f2e1aa208e86f730385bbd01a",
+      "patched_sha256": "c2af94359a3e092ab6f28ec400cde51ce88efa6c383277e5a13e6da75f7460e6"
+    },
+    "Cargo.toml": {
+      "base_sha256": "220085aae215ac181ba6dac75f76c5baec246a4fc6ec1f5cf3208fc7587ecfd0",
+      "patched_sha256": "2584fc582260f62e9195036ce8e137207eeacff4a1e1ade29233a7091d8dbffd"
+    },
+    "docs/next/CHANGELOG.md": {
+      "base_sha256": "179e0786bf11d5dd7e4b34139dcc2079e3d71436a5a130c7159a9c00dfe67b05",
+      "patched_sha256": "dbad131d12aa11cb3f236466677ffdbaf70eab9a725a6377ae60d2420a661acb"
+    },
+    "docs/next/api/herdr-api.schema.json": {
+      "base_sha256": "88ff414aa996e390c2db05a37b95d28dbe4e81b98329f6ed7f7a2cc5c6ebf51a",
+      "patched_sha256": "b837f02def32e405ed15e8652d44c87433a4ac2b9c8da21a5380811141d94311"
+    },
+    "docs/next/website/src/content/docs/agent-automation.mdx": {
+      "base_sha256": "5f18688b44f902adca01ac42f9e5ccb308a6c41ea285e7c468a9266fbe0decc3",
+      "patched_sha256": "28ea312edbe0ecd4dab5055b4d22ec0cb760789b5d289f0708e8bf13aa22d2de"
+    },
+    "docs/next/website/src/content/docs/cli-reference.mdx": {
+      "base_sha256": "7adcf0b0b1421afd31642bccf525d3ef13dcc5a759a8874d791e5c4e001e4c2a",
+      "patched_sha256": "fda82a1d8eb3291e75d8d6f1fe8ff87c37cb527386ae81fb76eb8bc54622beba"
+    },
+    "docs/next/website/src/content/docs/ja/agent-automation.mdx": {
+      "base_sha256": "5df6c182207e437171f329791d8c669ccd5e865c2cc7398659df2f411eb7092b",
+      "patched_sha256": "29ded8ac825ad38c40ab31e175cf7d0711b79898de6a17de3c29b8e9529d056d"
+    },
+    "docs/next/website/src/content/docs/ja/cli-reference.mdx": {
+      "base_sha256": "1671db68d4617f9566f91fdeef64825e2bb62c6842eb07c3822779fc6bad14d2",
+      "patched_sha256": "a3628b08c010cdc31a0b98a174d176a04e446669ca1c85848745ff162a6b40a4"
+    },
+    "docs/next/website/src/content/docs/session-state.mdx": {
+      "base_sha256": "41a3a46d9c91f6575cdabc951856af5da7609aebc5442b50c6e1e3c1a6b9601b",
+      "patched_sha256": "9edb4e94c97cb08e20322dc1c96e2762ff0cd4df46aeef43d14898947624a39d"
+    },
+    "docs/next/website/src/content/docs/socket-api.mdx": {
+      "base_sha256": "392b598f6936cb9ae23e7adda620cd4c9726d9bff6ba9e57c8b9a78114a8865e",
+      "patched_sha256": "f08d34d3698dd1ea31843358eb18f48be771b3c2bb754f7eb5122045324feef0"
+    },
+    "docs/next/website/src/content/docs/zh-cn/agent-automation.mdx": {
+      "base_sha256": "76ff24d031383058798405661f29cbceaa970df18692df3a4bc4de01acede4dd",
+      "patched_sha256": "1439aa2e399dec3499899e0ce1dda21f2471c439852686e9d64d8c0d56df8ec7"
+    },
+    "docs/next/website/src/content/docs/zh-cn/cli-reference.mdx": {
+      "base_sha256": "e4c11faaa45830ca388626c901d7d978479a98c2b2bdb407405cf3ac79120b1d",
+      "patched_sha256": "88f36d3487f0a018bdfe26547de3e7f5d65b3d4091d230d233edef603fd09c1d"
+    },
+    "src/api/event_hub.rs": {
+      "base_sha256": "70f4f97e546766d721e1b177035f1b106c587338ddb1f744a467596f3eb5be50",
+      "patched_sha256": "7dd1af63b86dc65d960c0bef58f9d80ec4fc0139495d38084a83c134c2ba4efc"
+    },
+    "src/api/schema/agents.rs": {
+      "base_sha256": "0fd6f16a5c787079959765be89b3041336a4f31c8d96f70e90f555e5c51a41b1",
+      "patched_sha256": "44f6bf621112b414575aa94eda05b35573a5d33bf9931ad2b6adb17196eacdd7"
+    },
+    "src/api/schema/response.rs": {
+      "base_sha256": "c978d65e6ea441fa37529def4d51f7ebd87671b6c182555459c4284f39e0e8fc",
+      "patched_sha256": "6ca00d88c7eb3d39add186c27f1dba484b92f335a6ba93ee330393175451bc5c"
+    },
+    "src/api/schema/tests.rs": {
+      "base_sha256": "463d4e1c63206405449279141e473f7b2a8e64e6ac3011f9b4ed424a6791b06b",
+      "patched_sha256": "45ebff35105adba139ec396be2efb4a4bc1e1688656de988929d6c0e3c2eb18a"
+    },
+    "src/api/schema/workspaces.rs": {
+      "base_sha256": "7c5d0ceded815652509385aaca8fa4193597453f379bcb95c6fca752f16cd023",
+      "patched_sha256": "7b2d9069b43fd72a1e4b31a1e87b899169bafda416801159443cab67cd718171"
+    },
+    "src/api/server.rs": {
+      "base_sha256": "0b126c80451e04bc71babfea5aa52bcf3d2d636988d4dd095ce1854c0e5ec0b6",
+      "patched_sha256": "7978e289c2f23437c4795e9a49b66a3c7d893bb69ed1ba58acfe145faa75c7a7"
+    },
+    "src/api/subscriptions.rs": {
+      "base_sha256": "70ea5f65187d58f45108f9792bc46b06741f88bf24ccfe1121f4d27727cf7dd0",
+      "patched_sha256": "8cf786a568b2d60dec2f420cde59378b4f92a4583175f095a7a6089cc556ac79"
+    },
+    "src/api/wait.rs": {
+      "base_sha256": "946ad2faf0163016db87e628b71e47d9a04a70c0095b9b20bd10f52030450835",
+      "patched_sha256": "29dbbe8e3310dd54e1d1a253c7aa7416fa1bf940be85f73536d285101f1a599a"
+    },
+    "src/app/agents.rs": {
+      "base_sha256": "23158a31972889e475026ff6088b27eb16d9ff5377520e09ba5d66f1f9ac804f",
+      "patched_sha256": "834a4e95dd8e877b652f085b1bbb3eadcf9f583360a54c9f60221a16e0e08a4c"
+    },
+    "src/app/api.rs": {
+      "base_sha256": "d97eeb8401556b3a241b0495e99fafa26158daec57156393b4525f82bd12e26e",
+      "patched_sha256": "55f46de7ce1c368a9b628b77e375bcd04da29c6fa258880de9e3f4468e607e50"
+    },
+    "src/app/api/layouts.rs": {
+      "base_sha256": "dd7448e1c78728531a8e5056a71ed116ac59f7870ecf1e1c1bd9207f2ce0200e",
+      "patched_sha256": "c92e16d5fe4f6310c0668a5c65ae6824b9134d4fd87d810f0a06c54f66f90271"
+    },
+    "src/app/api/panes.rs": {
+      "base_sha256": "086f0164eeb05fc42953c7df92de02afce26c7502aa5df334cacf1d9fc0ded05",
+      "patched_sha256": "1df6e38db732f653c42372dec7c92bbcc89e8e3d1df54f9c26b6ea330f6764a1"
+    },
+    "src/app/api/plugins/mod.rs": {
+      "base_sha256": "29e5a5471cb95e17bc3143766535e96ae85e13f27b1bd7e6d742ceb59b95567a",
+      "patched_sha256": "fd057e54d7bc62012407c350af39e88ae613127b82d50a11f72f01b66b2cde26"
+    },
+    "src/app/api/session.rs": {
+      "base_sha256": "9318192a332f9c8661449924c0c8a9ea3d7aac0b1ba09f3cafc6321816186c4b",
+      "patched_sha256": "a824d28c9410b8fb379257ca3e482fef2f5a556f9b02d293d6aa6a164556c813"
+    },
+    "src/app/api/tabs.rs": {
+      "base_sha256": "2045861f37865dbc14b984e2b3579670dd24174a7987644af7d16212bc7fe17b",
+      "patched_sha256": "b273e8d502c0ed379a2727a150662684467cad06d4f37fb12ce0f59474018c32"
+    },
+    "src/app/api/workspaces.rs": {
+      "base_sha256": "8c86e231bd4957a86f5605deaeb8ea8db6fee15142188e2a76d56881016dac81",
+      "patched_sha256": "e3a6aff893c121f65aef2668428781aace360b1f669a2efb5042f5424d4d4555"
+    },
+    "src/app/api/worktrees.rs": {
+      "base_sha256": "3de2abce1f936db40d7ef3d2b606fa3664fe3702390a4004732bb78b1b200bc9",
+      "patched_sha256": "4eac94f9f0d2f74f60b4edfba2e7b5d542747b0cd9d344b39a92900ffe5e9a00"
+    },
+    "src/app/creation.rs": {
+      "base_sha256": "cce3bc9427c78e7eafa04c2443c17677499a3398f3063af7685169f4c9373c58",
+      "patched_sha256": "e7360939e2b376eb8eac2b559f610753a87e9bbd493070a05627ca96608a4a49"
+    },
+    "src/app/input/modal.rs": {
+      "base_sha256": "5a69705909d4bc57580934e5dd0b9534bd5e38d925849978552dfd11f60802f8",
+      "patched_sha256": "53df1bc327f94d3fd6677ad105a7ae7382f67807300aba0b3f7973af39e27503"
+    },
+    "src/app/input/mouse.rs": {
+      "base_sha256": "1dcdec2fffccac375259a62037dc8d9257562b0cb90be60d222c7be6d602968a",
+      "patched_sha256": "00b1965a85f90a2cfc2b8dc854bb45d3e75daf64939f28f8ade28696e4e17dcc"
+    },
+    "src/app/input/navigate.rs": {
+      "base_sha256": "d0a92932da3a833edb8c230c0c6c04eac069df43d49305e86b0a57f6bcc11fbb",
+      "patched_sha256": "430f547779535be11051e15b448a6e8841b8c1d5fc46c5779f9ce3ad34fa9112"
+    },
+    "src/app/input/sidebar.rs": {
+      "base_sha256": "b2a76c49ba86f536940e6a40ac0a52c30d5f7493ad5ee9ad48c7a69e479caa24",
+      "patched_sha256": "e973d991a5dc2e5ce31d7aabae229e4eb6067c2437b517ed7bf4388c6db9763d"
+    },
+    "src/app/mod.rs": {
+      "base_sha256": "91272026e25b295f5c1629eb9d0e8ec30a01854b4fe67dd38484d0623f60ff3b",
+      "patched_sha256": "e42c623ccb493778132746aedd6fb248da64be4d6d3d842bdd7097464ec556ea"
+    },
+    "src/app/session.rs": {
+      "base_sha256": "75ba8ecfc455a9f003048dd3c0d4f5fd4f2bbb7d8e5700ad81a86b27c7fb9b7c",
+      "patched_sha256": "cc9ebbb4c28852f1d559da865565b60ced9ea6c39e934c413499960df35a5666"
+    },
+    "src/app/state.rs": {
+      "base_sha256": "787561f40060102703b1765dc0ddd33debb158386ec06e92bbbeb351c6e264dc",
+      "patched_sha256": "e1f2540860a486c6512bbb0ce9bd4aba52913b6fcd1533eb743d84e55180647b"
+    },
+    "src/app/terminal_targets.rs": {
+      "base_sha256": "3363469860bb00105cac402d098288661d505e0774051f8e757a6dc5af48b453",
+      "patched_sha256": "3516183a927ba47824da25d8ac99329792b088b0351aee70f58acfad913b2d3a"
+    },
+    "src/app/terminal_titles.rs": {
+      "base_sha256": "278258a0994073a27a730f088ad10b82e8de86741553acabdcfbf24d86bc4484",
+      "patched_sha256": "c0c2c3538d6b4cc2a849052aded47977f024faa9ed33db37bcb120195d02f6ad"
+    },
+    "src/app/worktrees.rs": {
+      "base_sha256": "5dfc7708dbbe84f03c5ddc1507661118680344fd3b4ac3c961b443d5ab0fbc72",
+      "patched_sha256": "1c566900b6dc5cab3bd1d7413612895b72b91babcdcf18a5137eb84c470d8c4a"
+    },
+    "src/cli/agent.rs": {
+      "base_sha256": "ed8785ea8d22bd8cee5821a65d90da401b3369798d47bb10f307c1059585e195",
+      "patched_sha256": "e930da827eaeb1f31685e2aba6013b64305842181fa03b1d61d7384e91fe9da8"
+    },
+    "src/cli/workspace.rs": {
+      "base_sha256": "21c31658452ff16f4b281fc8d2f8595e36cb3df73a2df911ef0e347d0fec5035",
+      "patched_sha256": "1356b1dca78d82a47dd084320bdaac1d98aca2bdc6190ea40d8b60d6c8cf4487"
+    },
+    "src/persist.rs": {
+      "base_sha256": "153644f4b7b22adfaba64b36b7d6a507c4429f7c151f8e0c78d89c965d6b1f06",
+      "patched_sha256": "b36ac2caf5f17791cfe981b9a306209d8f15cd4b07bb5c6f2b3a63366d393319"
+    },
+    "src/persist/io.rs": {
+      "base_sha256": "92aae2426b194f29ae2a7486f38665c17c059aa569e09660f9f3cf85bfae6af4",
+      "patched_sha256": "4f41e9eb09997021b349b9f166a2bfb4aa55b9eaef0ace506b692c4e8a424bb8"
+    },
+    "src/persist/restore.rs": {
+      "base_sha256": "5ff0cb7c105b0db83782204ca55f8949b53456e43d9d72b671660bff89848333",
+      "patched_sha256": "ee458906ee5e5917e472580513c7bc03472a8183a3c80f424dd2962df0b4ad30"
+    },
+    "src/persist/snapshot.rs": {
+      "base_sha256": "7e1bd842a07fd32fa4c16d5f4fc20518db3c40d32b0dff4755ef7589bbf2e000",
+      "patched_sha256": "f2db6cb66201539d6e6640dcee0c02d32ead950f334c81156c9c665dc7b1daab"
+    },
+    "src/server/headless.rs": {
+      "base_sha256": "c174a9f16f14ad9fd2b6766ddf75a4db885c98ada99e58b05c6224889c172e18",
+      "patched_sha256": "1987a97f97893ce6364e997ca0d5f63265d98efb96cad30380589fd1f4c3c945"
+    },
+    "src/workspace.rs": {
+      "base_sha256": "78870453933cbee4a0e08f2a9ac28e5eda6fc3b0c1c45ef979286b7d919d878c",
+      "patched_sha256": "cc6191671226268971d1f7ae829cd97707d9b5229775e8288f1eac433571d95a"
+    }
+  },
+  "patch_generation": {
+    "format": "UTF-8 unified diff, LF, 3 context lines, a/ and b/ prefixes, no timestamps",
+    "algorithm": "Python tarfile reads regular members relative to herdr-0.8.0; compare bytes with companion source; sort the union of relative paths lexicographically; concatenate difflib.unified_diff with splitlines(keepends=True), n=3. New/deleted file headers use /dev/null; absent-side SHA256 is null.",
+    "archive_regular_files": 2379,
+    "companion_regular_files": 2379,
+    "unchanged_symbolic_links": {
+      "CLAUDE.md": "AGENTS.md"
+    },
+    "new_source_files": [],
+    "deleted_source_files": [],
+    "executable_bit_changes": [],
+    "excluded_artifact_roots": [
+      "target/",
+      "vendor/libghostty-vt/.zig-cache/",
+      "vendor/libghostty-vt/zig-out/"
+    ],
+    "note": "vendor/libghostty-vt/dist/ contains upstream CMake source and is included in the comparison, not excluded as a build directory. Every changed regular source, Cargo, next-version documentation, and generated-schema file is included. Stable/preview documentation and release-channel metadata are unchanged."
+  },
+  "next_version_docs": [
+    "docs/next/CHANGELOG.md",
+    "docs/next/website/src/content/docs/agent-automation.mdx",
+    "docs/next/website/src/content/docs/cli-reference.mdx",
+    "docs/next/website/src/content/docs/ja/agent-automation.mdx",
+    "docs/next/website/src/content/docs/ja/cli-reference.mdx",
+    "docs/next/website/src/content/docs/session-state.mdx",
+    "docs/next/website/src/content/docs/socket-api.mdx",
+    "docs/next/website/src/content/docs/zh-cn/agent-automation.mdx",
+    "docs/next/website/src/content/docs/zh-cn/cli-reference.mdx"
+  ],
+  "generated_schema": "docs/next/api/herdr-api.schema.json",
+  "toolchain": "Rust 1.96.1; Zig 0.15.2 for vendored libghostty-vt; locked Cargo dependencies",
+  "build_prerequisites": {
+    "rust": "1.96.1",
+    "rust_selection": "The public archive already includes rust-toolchain.toml channel 1.96.1. Use cargo +1.96.1 explicitly; changing the global rustup default is unnecessary.",
+    "zig": "0.15.2",
+    "zig_selection": "Set ZIG to an absolute Zig 0.15.2 executable and verify its version.",
+    "isolation": "Extract and run Cargo outside Trackr and any unrelated ancestor .cargo configuration. Private HOME/XDG/CARGO_HOME/RUSTUP_HOME/CARGO_TARGET_DIR/Zig caches prevent consuming installed runtime state; use a short private TMPDIR for Unix socket tests.",
+    "network": "Fresh Cargo and Zig caches acquire public hash-pinned dependencies. --locked is not --offline; no previous target, Zig output, runtime binary or private dependency cache is required.",
+    "host": "Fresh verification covered x86_64-unknown-linux-gnu on Linux with GCC/G++ 16.1.1; this is not an older-glibc or other-platform compatibility guarantee."
+  },
+  "build": "cargo +1.96.1 build --locked --release --manifest-path Cargo.toml",
+  "build_working_directory": "Extracted archive root after applying the patch",
+  "apply_command": "patch --batch --fuzz=0 -p1 -i /absolute/path/to/native/herdr-workspace.patch",
+  "apply_working_directory": "Pristine herdr-0.8.0 extracted from the exact base_archive_sha256 archive",
+  "public_input_verification": {
+    "scope": "Fresh public-input Linux x64 companion build, selected native regressions and CPU-only headless API/CLI persistence smoke. Not installation, provider-backed execution, live handoff, full Trackr integration, cross-platform certification, bitwise reproducibility or redistribution approval.",
+    "source": {
+      "public_archive_downloaded_and_verified": true,
+      "archive_bytes": 9817970,
+      "archive_sha256": "47bdb0753beb8a6b157cf2fec26fbe6b787f85ffea0dde579b0001d6cd663572",
+      "patch_sha256": "9a96c7b5f891b0e080d89cd73dfe760173ee455811ccc25b1c508a6593ab0ee0",
+      "all_before_and_after_file_witnesses_matched": 48,
+      "patch_applied_with_zero_fuzz": true,
+      "copied_previous_build_outputs_or_private_dependencies": false,
+      "cargo_lock_unchanged_after_patch_and_build": true,
+      "cargo_lock_sha256": "c2af94359a3e092ab6f28ec400cde51ce88efa6c383277e5a13e6da75f7460e6"
+    },
+    "tools": {
+      "rustc": "1.96.1 (31fca3adb 2026-06-26)",
+      "cargo": "1.96.1 (356927216 2026-06-26)",
+      "zig": "0.15.2",
+      "cargo_build_jobs": 2,
+      "toolchain_isolation": "Rust 1.96.1 downloaded into private RUSTUP_HOME; private Cargo/Zig caches initially empty. Existing shared Zig 0.15.2 executable was read without modification."
+    },
+    "binary": {
+      "version": "herdr 0.8.0",
+      "bytes": 22183960,
+      "sha256": "23c6e476f664f4b2c4ee15c2fc57edcf48fb65ec8a2c033c097f3efb9ec52289",
+      "observed_runtime_libraries": ["libgcc_s.so.1", "libm.so.6", "libc.so.6", "ld-linux-x86-64.so.2"],
+      "relocation": "Copied executable returned version/help and restored its private headless session with the build source renamed away; no private source path was required."
+    },
+    "selected_tests": {
+      "command": "cargo +1.96.1 test --locked --release --bin herdr -- app::api::workspaces::tests api::event_hub::tests api::subscriptions::tests api::server::tests::subscription_ack_covers_setup_events_and_overrun_closes_stream persist::restore::tests::restoration_completeness_rejects_pruned_panes_without_dropping_whole_workspace persist::restore::tests::legacy_identity_migration_preserves_labels_focus_and_public_numbers_on_restart persist::restore::tests::fresh_snapshot_import_clears_identity_and_creation_receipt --test-threads=1",
+      "passed": 28,
+      "failed": 0,
+      "ignored": 0,
+      "filtered": 2949,
+      "initial_failure": "27 passed and one failed because the first disposable TMPDIR made a test socket exceed Unix sun_path capacity. The unchanged tests all passed using a short private TMPDIR; the failed attempt was not suppressed."
+    },
+    "runtime": {
+      "launch": "env -i PATH=/usr/bin:/bin HOME=PRIVATE_HOME XDG_CONFIG_HOME=PRIVATE_CONFIG XDG_DATA_HOME=PRIVATE_DATA XDG_CACHE_HOME=PRIVATE_CACHE XDG_RUNTIME_DIR=PRIVATE_RUNTIME TMPDIR=SHORT_PRIVATE_TMP SHELL=/bin/sh TERM=xterm-256color LANG=C.UTF-8 /absolute/new/herdr --session UNIQUE_NAME server",
+      "ready": "Await herdr server running, then verify workspace.list result.identity_version == 1 on PRIVATE_CONFIG/herdr/sessions/UNIQUE_NAME/herdr.sock.",
+      "verified": [
+        "Raw operation UUID create and native CLI create/rename/list/close; native CLI create omitted the optional operation receipt.",
+        "Acknowledged lifecycle subscriptions before snapshots; observed workspace_created, workspace_renamed and workspace_closed wire events from dotted subscription type selectors.",
+        "Replay retained durable identity, renamed label and another workspace's focus without duplicate membership; changed parameters and nil UUID returned their documented errors.",
+        "Snapshot bytes contained committed identity, receipt and rename; ordinary named-session restart retained them with the build source hidden.",
+        "A directory blocking session.json.tmp made rename and pending authoritative list return workspace_persistence_failed while preserving the prior snapshot; removing it allowed exact-membership recovery.",
+        "An already committed receipt replay required no new snapshot write; storage failure was exercised with an actual mutation.",
+        "Close committed removal and discarded the receipt; reusing its UUID after close created a fresh durable identity.",
+        "Closing every owned workspace yielded durable empty membership, retained after another restart. Empty saved state was removed on graceful shutdown."
+      ],
+      "api_requests": 21,
+      "native_cli_commands": 16,
+      "cleanup": "All disposable workspaces closed, named session stopped/deleted through native CLI, server exit 0 observed and no process held the private working directories before removal. Private source, binaries, toolchains and caches removed; installed/frozen runtimes and shared tools preserved."
+    },
+    "recipe_failure_reproduced": "Invoking Cargo from Trackr, even with an external --manifest-path and populated private cache, adopted Trackr's .cargo vendor replacement and failed on missing bincode. Run from the external extracted Herdr root instead.",
+    "private_evidence": "verification/github-release-iteration-005/results.json; excluded from publication inputs."
+  },
+  "capabilities": {
+    "workspace_identity_version": 1,
+    "ephemeral_workspace_identity_version": 0,
+    "client_server_wire_protocol_version": 19,
+    "capability_probe": "In a disposable headless session verify workspace.list result.identity_version == 1 and a correlated denial for well-formed pane.close_if_idle and agent.compare_and_mutate requests targeting an absent pane; the binary schema must advertise both. The version string, wire protocol, or workspace identity alone is insufficient.",
+    "standalone": "Herdr serves its own Unix socket, persists workspaces locally and starts/stops native agents without a Trackr process, HTTP endpoint, database or subscriber. The subscription handshake is for optional clients; native workspace and agent commands do not wait for a subscriber. The headless fixture in public_input_verification.runtime uses no Trackr process.",
+    "workspace_fields": [
+      "workspace_id",
+      "durable_id",
+      "cwd",
+      "creation_operation_id",
+      "identity_persisted"
+    ],
+    "durable_id": "Fresh non-nil UUID per logical workspace, retained for ordinary restore/handoff; never derived from a reusable public handle, name, cwd, or list position.",
+    "cwd": "Configured workspace directory, independent of later shell navigation; native creation canonicalizes its initial cwd.",
+    "default_name": "Workspace N, using the native public workspace number rather than current display order.",
+    "create_receipt": "Raw workspace.create optionally accepts a non-nil operation_id UUID. Same UUID plus original cwd/focus/label/env replays the current existing workspace without rename/refocus. Environment key order is ignored. Changed request returns workspace_operation_conflict; invalid/nil UUID returns invalid_operation_id. Omitted operation_id creates no receipt. The native CLI wrapper currently omits it.",
+    "receipt_lifetime": "Stored with the workspace and retained across restart; closing the workspace discards its receipt. Not a permanent operation ledger.",
+    "persistence": "Persistent create/rename/close acknowledge after snapshot commit. Authoritative list/get/session.snapshot commits pending identities/membership first, joining older saves. identity_persisted is true only after identity/receipt storage; intentionally ephemeral sessions always expose false.",
+    "persistence_failure": "workspace_persistence_failed is visible; live mutations may precede it and emit invalidations. Consumers retain known membership, refresh after recovery, and preserve original create operation UUID/parameters after a lost acknowledgement.",
+    "storage_boundary": "Temporary file, file sync_all, rename, then parent-directory sync attempt. Unsupported/InvalidInput/PermissionDenied directory-sync failures are tolerated. No unconditional cross-filesystem power-loss guarantee. Identity-only save preserves pane history.",
+    "restore_failure_protection": "Unreadable/invalid saved state or incomplete restored workspace/tab/pane membership prevents authoritative API responses, background/shutdown overwrite, history clearing, and live handoff; saved state remains available for a clean retry.",
+    "guarded_mutations": "pane.close_if_idle compares exact terminal identity, shell PID and birth ticks with current idle state at close. agent.compare_and_mutate compares pane, expected name and foreground occupancy_id at mutation; missing authority or unsupported guard never permits a raw mutation fallback.",
+    "fresh_import": "A snapshot import that drops public workspace identity allocates a new public handle and durable UUID and clears the source creation operation receipt/fingerprint, even when old durable fields remain in the import.",
+    "subscription_handshake": "events.subscribe captures one live head before synchronous initialization, installs independent lifecycle cursors, then flushes subscription_started. Client awaits that acknowledgement before reading workspace.list/session.snapshot on another connection and retains concurrent invalidations.",
+    "subscription_overflow": "A lifecycle cursor behind retained history receives events_lost with the subscription request id and the stream closes; reconnect, subscribe, await acknowledgement, and refresh. No historical replay from zero or durable cross-connection replay cursor."
+  },
+  "source_difference_notes": [
+    "No new or deleted upstream source files, symbolic-link changes, executable-bit changes, binary diffs, missing final newlines, or standalone whitespace-only edit blocks were found in the packaging comparison.",
+    "The patch intentionally includes broad event_hub.events_after callers/tests because the overflow-aware API now returns Result. Associated assertion reflow is retained, including worktree, plugin, layout, pane, input, terminal-title, and headless tests; it is not silently dropped as formatting.",
+    "Cargo.toml adds uuid with v4; Cargo.lock adds uuid to the existing herdr dependency list without replacing the lockfile dependency versions.",
+    "src/workspace.rs removes a generated-handle length test and src/app/input/navigate.rs removes the custom_name-is-None assertion; both current-source deletions are preserved in the patch."
+  ],
+  "installed_runtime_modified": true,
+  "default_session_upgrade_performed": true,
+  "deployment_status": "Historical pre-release-preparation deployment: requested task-agent lifecycle update installed in ~/.local/bin/herdr with a live default-session handoff. Existing workspace identities, both pane shell PIDs and the foreground OMP PID were preserved. Trackr workspace integration on port 18182 was updated; the separate app18002 binaries/data and frozen releases were not modified. See verification/task-agent-lifecycle/receipt.json for rollback and scope. Fresh public-input verification above changed no installed runtime or user session.",
+  "acceptance_status": "Historical creation-time selected-model agents, readable naming, same-model reuse, model-aware menus and last-reference deletion passed isolated real-service acceptance. This does not complete the broader Todo, roster or concurrency milestones; fresh headless verification above is a separate component scope.",
+  "binary_hash_status": "Historical installed native release SHA256 6b924118dbffff882b792d6ff4336f8180680bdac431d5103ce8d61f73e39b57, built with Rust 1.96.1. The fresh disposable public-input binary has its own hash above; bitwise equality was not asserted.",
+  "patch_round_trip": "Public-input verification reapplied patch --batch --fuzz=0 -p1 to the exact freshly downloaded v0.8.0 archive and matched all 48 recorded before/after SHA256 witnesses.",
+  "verification": "Fresh public-input source/build, 28 selected regressions and relocated headless persistence/receipt/CLI proof are above. Historical native all-target/schema/name/start/rename/target-boundary and forward/reverse handoff evidence remain scoped to their earlier runs. Prior 3191-test full-suite evidence belongs to the workspace-correction baseline, not this release-preparation run."
+}

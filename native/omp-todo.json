@@ -1,0 +1,138 @@
+{
+  "protocol_version": 1,
+  "base_version": "18.2.6",
+  "base_source": "https://github.com/can1357/oh-my-pi.git",
+  "base_git_head": "78b753124d11f8dd3ae73e2524125890ff7c977e",
+  "base_manifest": "native/omp-afk-base.json",
+  "source_precondition": "Apply native/omp-afk-base.patch and native/omp-codex-defaults.patch exactly once to the public base commit before this patch; then apply native/omp-headless-policy.patch.",
+  "patch_sha256": "eb80a0b74e75e155ed3b630e0be045417f5ec6210dc55e767bac4f2eb3359230",
+  "patch_files": {
+    "docs/extensions.md": {
+      "base_sha256": "536a35ee514c41efef5ae38465f6fd727bb965ff8b83539fa12cf0d6c0f11a88",
+      "patched_sha256": "24ff10f966dd52cf9575126d1452f2e9abefb0394b0a7bda097b216794238587"
+    },
+    "packages/coding-agent/src/eval/js/tool-bridge.ts": {
+      "base_sha256": "8ebbf6e3ec49d7e6a4810c2695e26b611690a861868bcd07956279fd81a2cc84",
+      "patched_sha256": "a781e1156858d6718eb6aa483d15e3ac7cb7ab2999aaf7b8df6d5448f2eac56f"
+    },
+    "packages/coding-agent/src/extensibility/extensions/runner.ts": {
+      "base_sha256": "28a3888b7b6bae5ea2f38c9c1e585a0c91f60ee57dbd6b30634b599c3bac6693",
+      "patched_sha256": "0ba07bcd1bf40b77c701a27ba1c7690751f659be94b2b966cc32ce5776a948e4"
+    },
+    "packages/coding-agent/src/extensibility/extensions/types.ts": {
+      "base_sha256": "23aa2df291aede984959a6eea4163a49e59d714858fe3cbd9505828a48823d3f",
+      "patched_sha256": "530f7a5062d26f0f805f6578587040cc65ad4e19dbbca7c8a6a7576c2ea84acb"
+    },
+    "packages/coding-agent/src/index.ts": {
+      "base_sha256": "df96311711b12feb20c5a2b714501bdf5f56c00cda025dd17e5761e61c4d6a7d",
+      "patched_sha256": "01473ffd3ebdca72ff5e6347df80ed02c2495ff247f0239c4fa4d5243a5ba3d4"
+    },
+    "packages/coding-agent/src/modes/acp/acp-agent.ts": {
+      "base_sha256": "73f819aab26eaf0ecd20e966ce96e083f107e3fe61f6c27b55cad3c4c1efa9ef",
+      "patched_sha256": "dce74cf3c10cf976754b276d8403e6ca26df93e3ae016100ddadbb7b47ab1527"
+    },
+    "packages/coding-agent/src/modes/acp/acp-event-mapper.ts": {
+      "base_sha256": "15219f24bc3b7606f88f3ca882764da0b9b1fb86f097a12396fbf1634c1f88b8",
+      "patched_sha256": "51196c198fab697d47efaebdfe1789392adf579ae62950b5c5ce1130f9148fe3"
+    },
+    "packages/coding-agent/src/modes/controllers/event-controller.ts": {
+      "base_sha256": "e8ff1c26ef16d66ac49173d172e7d460d6a844c985833c29062b07f5e6e1aa92",
+      "patched_sha256": "b4b1c3eac99aa813e44172c5e07abff57bfdd5877915c12c494b1ef749f63270"
+    },
+    "packages/coding-agent/src/modes/controllers/extension-ui-controller.ts": {
+      "base_sha256": "ea2c23df726dd2c28dc0d58806dd5656113ea57ee7cddecc59a5b5f9a8351bcc",
+      "patched_sha256": "677af2e84ac6fc200593e3a11857d17d8d7980add2764e7574de01f867ead686"
+    },
+    "packages/coding-agent/src/modes/controllers/session-focus-controller.ts": {
+      "base_sha256": "fd2dc8d8ca8559e2dd81adb1eab667b4af6425888601675fd757a479cfd0a249",
+      "patched_sha256": "9977e2f6d297165263b22d66d0f7784c06c6191a4819e137e89338827235e637"
+    },
+    "packages/coding-agent/src/modes/controllers/todo-command-controller.ts": {
+      "base_sha256": "32b9586d2437c25be687e30ef1c7da24b536f51565a087b3f19438e0069f64a1",
+      "patched_sha256": "9a7f5bd36e0b874009f85b458b94ba44b85fd3f1449b8e3f6cd0c869c4e7fb7f"
+    },
+    "packages/coding-agent/src/modes/rpc/rpc-client.ts": {
+      "base_sha256": "94f178eedadfe4e968b3d0e1576ab0e51e869727b852428d9a77bbe356228031",
+      "patched_sha256": "ca805e540b267267fb9cbc7cba3b2414f5aba260da5e11b6c761cc38477a3192"
+    },
+    "packages/coding-agent/src/modes/runtime-init.ts": {
+      "base_sha256": "f99c9a1b7258aa070e658c64551d49462a48efc3523d0bb9927b4205fdf3e2dd",
+      "patched_sha256": "ec699218533f967a8bc1ad34c9d27c42170608c183b40269fa68d4594cca7a7f"
+    },
+    "packages/coding-agent/src/prompts/system/todo-edit-reminder.md": {
+      "base_sha256": null,
+      "patched_sha256": "86461a8e9d92391ce91644fa6d9bf7742d429b73280f86c98abc22d460e45c4e"
+    },
+    "packages/coding-agent/src/sdk.ts": {
+      "base_sha256": "5317e3429be4620726a0c84d10a1a1c70a2fe784ad21d985d92cededbd9c05fc",
+      "patched_sha256": "212739d10ff9db4c5abd54e17a2744624de97da266e755ea5ef85303a69190ab"
+    },
+    "packages/coding-agent/src/session/agent-session-events.ts": {
+      "base_sha256": "d85a2ca671e5dc1a78b5c997e433346e758dcaad15144be965f71e4215555dcc",
+      "patched_sha256": "de57aa4c46aa0e86a171032957620ed6394afd57e26b47cc57426d29c03a2b59"
+    },
+    "packages/coding-agent/src/session/agent-session.ts": {
+      "base_sha256": "2ac9e95c21302602dda807f67aad49b2a91874ed2f27959e56abc052ef1b1fa5",
+      "patched_sha256": "22b00fbc2c4f0f0dd6a92cfde8cd33327b71f9525f87b82d87e9dbbd45e3acd4"
+    },
+    "packages/coding-agent/src/session/session-manager.ts": {
+      "base_sha256": "cfb1727259e471c13e9f88aa2b080c11da4f5f7b39c42c21edbcfb1668dcc8f8",
+      "patched_sha256": "d77fc0167fcd28ccc73eb2af25821bb950e459c85354847fac3bb0014edaf5aa"
+    },
+    "packages/coding-agent/src/session/todo-snapshot.ts": {
+      "base_sha256": null,
+      "patched_sha256": "73f5b6dc7eabd127e520feb12ce47e09f4892ba49298a7eef4f75355e96f5461"
+    },
+    "packages/coding-agent/src/session/todo-tracker.ts": {
+      "base_sha256": "b2efac025a7d9e6bd2f242577cc6030ef9179d7a024442466040e8e21b55a016",
+      "patched_sha256": "4f0ae39b72793835294a4610a0d1740474b3ae6daa1fdff25420f29038d58dd3"
+    },
+    "packages/coding-agent/src/slash-commands/helpers/todo.ts": {
+      "base_sha256": "bf500ab9eb1154bc08ac1cd907045a9d70017dd05fc06534e86cac6096bc98b3",
+      "patched_sha256": "6b4398f9a453dcb1426dc218c0502200fdd778e9ff0924ace3a5d820bd68a0b0"
+    },
+    "packages/coding-agent/src/task/executor.ts": {
+      "base_sha256": "14a8af23a6c0a52b242399a3f79dc98a6d045ddc380e2623bce2dbac5ef7a2a8",
+      "patched_sha256": "70fe8813cadf3aabbdc80429ba43cfe50627fcb44fd7eb64181db1c4afcc4a78"
+    },
+    "packages/coding-agent/src/tools/index.ts": {
+      "base_sha256": "b74b21ca0f358b0686e520d3e9bb8862fa739d9ce3fc4d68cebdea38696dab1b",
+      "patched_sha256": "7b7e0d7583e451c8462a51f204762c4a7cea706e70367b5a1de823ec804590e8"
+    },
+    "packages/coding-agent/src/tools/todo.ts": {
+      "base_sha256": "94ab4761916df42b7438a02b79e3f94892f5a8b74bacec37098350b317f869af",
+      "patched_sha256": "4cae13795ba7c3de903e222364e0a184b4d16e0fd37b4359353fe104a7ed192c"
+    },
+    "packages/coding-agent/test/acp-agent.test.ts": {
+      "base_sha256": "82003a8aae391d4bb0c4242efd62bcceb8ba62e6a15b37c0db1d725226c16783",
+      "patched_sha256": "f0fb22be190714b2e912beb5182a01bf2166bad51cba327241011d31276c35cd"
+    },
+    "packages/coding-agent/test/agent-session-todo-snapshot.test.ts": {
+      "base_sha256": null,
+      "patched_sha256": "4fcbf034bcf9f92ed5bc7c38482f1aac8ed28d3230877c76b23f89eb4b593bb5"
+    },
+    "packages/coding-agent/test/event-controller-todo-reminder.test.ts": {
+      "base_sha256": "139f094b3ef75d0ffeeb4fa6ce4d773a1c017bf1da9488a174901d73283e365a",
+      "patched_sha256": "ebe5ffcd47c908bc1096c859437b743670026bffc5d9de001af92d9287f85f30"
+    },
+    "packages/coding-agent/test/extension-todo-context.test.ts": {
+      "base_sha256": null,
+      "patched_sha256": "236008bcdf7d939ee43f54cd92c4ddc1495141e520ac35011eed60aefb4dd07d"
+    },
+    "packages/coding-agent/test/modes/controllers/todo-command-controller.test.ts": {
+      "base_sha256": "2398fb3e6c54abb580ce25fd1f6143f8ac9fe0ce46f7ed27318822c6d6ad71bf",
+      "patched_sha256": "a92aab9822bcee1933372606301f5ca6451155b15f2b9c8c2f733964f8a58ed9"
+    }
+  },
+  "toolchain": "Bun1.4.4; locked bun install --frozen-lockfile --ignore-scripts",
+  "build_scope": "Historical combined-runtime build; fresh public-source reconstruction is recorded separately in base_manifest.",
+  "public_source_round_trip": "Public commit plus AFK-base, Codex, TODO and headless patches applied with zero fuzz; all layer pre/post source witnesses match. See native/omp-afk-base.json.",
+  "build": "bun run --cwd packages/coding-agent build",
+  "candidate_binary": "[REDACTED: historical copied-input candidate binary path; not an executable current path]",
+  "candidate_sha256": "22aaa275fe2373dd87ecf7345dba98d922650b35989cac0258b4c51b9f7ae1f8",
+  "installed_runtime_modified": true,
+  "installed_companion_manifest": "native/omp-integrated.json",
+  "verification": "verification/todo-graph-sync/receipt.json",
+  "durability": "Native session backend flush/visibility, not fsync/power-loss guarantee",
+  "patch_round_trip": "Codex, TODO and headless patches applied with --fuzz=0 to pristine copies; all 33 combined result files match the tested source."
+}

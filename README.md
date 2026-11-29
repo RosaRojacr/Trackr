@@ -51,21 +51,49 @@ Trackr handles task management, scheduling, dependencies, and coordination betwe
 - A Rust toolchain supporting edition 2024
 - A C compiler and linker
 - `libsystemd` development libraries
-- Trackr's patched version of Herdr
-- Oh My Pi (OMP)
+- Trackr's patched versions of Herdr and Oh My Pi (OMP), built separately as described below
+- A running systemd user manager; desktop launch additionally requires Wayland and `foot`
 - Credentials for your chosen model provider
 
 Model credentials are only required for tasks assigned to AI agents.
 
 ### Building from source
 
-From the root of the source repository:
+This repository includes the application source, command-line clients, vendored Rust dependencies, and companion patches—not prebuilt executables, model credentials, or runtime data. From the repository root, build both Rust crates with one Cargo job:
 
 ```sh
-cargo build --no-default-features --locked --offline --release --manifest-path rust/Cargo.toml
+cargo build --no-default-features --locked --offline --release --jobs 1 --manifest-path rust/Cargo.toml --bins
+cargo build --no-default-features --locked --offline --release --jobs 1 --manifest-path agent_tools/Cargo.toml --bins
 ```
 
-This repository currently contains only the README and screenshots. The application source is not yet included.
+With Cargo's default target directories, the application binaries (including `herdr-trackr`, `herdr-trackr-tui`, and `herdr-trackr-launch`) are in `rust/target/release/`; command-line clients are in `agent_tools/target/release/`. Run these commands from the repository root so Cargo uses the included `.cargo/config.toml` and `vendor/`. Private tooling is excluded; keep `--no-default-features`.
+
+### Patched companions
+
+Building Trackr does not build or install Herdr or OMP. Stock upstream binaries are not substitutes for the patched companions. Prepare their source trees **outside this repository** so they do not inherit Trackr's vendored Cargo configuration. Companion dependencies require network access on a fresh machine; the offline commands above apply only to Trackr.
+
+- **Herdr:** Follow [native/herdr-workspace.json](native/herdr-workspace.json). Download its `base_source` archive for **v0.8.0**, verify `base_archive_bytes` and `base_archive_sha256`, and extract it. In the extracted root, apply **`native/herdr-workspace.patch` first, then `native/herdr-native-guards.patch`**. Use absolute patch paths with `patch --batch --forward --fuzz=0 -p1 -i /absolute/path/to/patch`. Use Rust **1.96.1**, Zig **0.15.2** (`ZIG` set to its absolute executable path), and the manifest's host prerequisites. Build there with `cargo +1.96.1 build --locked --release --jobs 1 --manifest-path Cargo.toml`; the default output is `target/release/herdr`.
+- **OMP:** Follow [native/omp-integrated.json](native/omp-integrated.json). Clone its `base_source` (`https://github.com/can1357/oh-my-pi.git`) and check out **`276169d5168bbbb8196ca090661296fb5a23721a`** (v18.22.1). Apply **only `native/omp-integrated-18.22.1.patch`**, once, with the same zero-fuzz patch command. This consolidated patch replaces the older separate OMP patches; do not stack them. Use Bun **1.4.4**. In that checkout, run `bun install --frozen-lockfile --ignore-scripts`, prepare the native addon, then run `bun --cwd=packages/coding-agent run gen:rpc` and `bun --cwd=packages/coding-agent run build`. The default standalone output is `packages/coding-agent/dist/omp`.
+
+For OMP's native addon prerequisites and source-build procedure, see the pinned upstream [development instructions](https://github.com/can1357/oh-my-pi/blob/276169d5168bbbb8196ca090661296fb5a23721a/README.md#development) and [native build runbook](https://github.com/can1357/oh-my-pi/blob/276169d5168bbbb8196ca090661296fb5a23721a/docs/natives-build-release-debugging.md#local-development) (`bun run build:native` builds the host addon). The OMP companion manifest's recorded verification used version-matched **prebuilt upstream native addons**, with URLs and hashes under `official_native_inputs`; it did **not** validate compiling that addon from source. Those binaries are not bundled here, and the recorded companion checks are not a guarantee of a fully source-built, end-to-end installation.
+
+Install the resulting patched `herdr` and `omp` executables into a directory on your `PATH` (for example, `~/.local/bin`). `TRACKR_OMP_BIN` may instead select an absolute executable path for OMP.
+
+### Install and launch
+
+After building Trackr and installing both companions, run from the repository root:
+
+```sh
+./rust/target/release/herdr-trackr-launch install --workdir "$PWD"
+export PATH="$HOME/.local/bin:$PATH"
+herdr-trackr-launch
+```
+
+The installer copies the three application binaries to `~/.local/bin`, writes the launch configuration to `$XDG_CONFIG_HOME/herdr-trackr/launch.json` (default `~/.config/herdr-trackr/launch.json`), and installs the OMP `/trackr` extension under `$PI_CODING_AGENT_DIR` (default `~/.omp/agent`). Restart OMP to load the extension. It does not install the separate command-line clients; run them from `agent_tools/target/release/` or add that directory to `PATH`.
+
+Use `herdr-trackr-launch install --help` for custom `--bin-dir`, `--agent-dir`, `--database`, `--workdir`, `--save-directory`, and `--herdr-session` options. To select a different launch configuration, use `herdr-trackr-launch --config /absolute/path/to/launch.json install` and the same `--config` when launching.
+
+Desktop launch uses `foot` and systemd user services. For backend-only operation, use `herdr-trackr-launch --backend-only`; the configured Herdr session must already be running, and the systemd user manager is still required.
 
 ### Usage
 
@@ -83,4 +111,4 @@ Trackr is designed for local use on a trusted, single-user machine. Its HTTP int
 
 ## License
 
-Trackr and its original patch additions are licensed under the MIT License. Upstream projects and dependencies retain their respective licenses. See `LICENSE` and `NOTICE.md` in the full source distribution.
+Trackr and its original patch additions are licensed under the [MIT License](LICENSE). Upstream projects and dependencies retain their respective licenses. See [NOTICE.md](NOTICE.md).

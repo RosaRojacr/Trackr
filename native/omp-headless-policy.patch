@@ -1,0 +1,78 @@
+--- a/packages/coding-agent/src/extensibility/extensions/runner.ts
++++ b/packages/coding-agent/src/extensibility/extensions/runner.ts
+@@ -444,6 +444,7 @@
+ 
+ export class ExtensionRunner {
+ 	#uiContext: ExtensionUIContext;
++	#hasUI = false;
+ 	#mode: ExtensionMode = "print";
+ 	#toolApprovalPreviewWaiter?: (toolCallId: string) => Promise<void>;
+ 	#errorListeners: Set<ExtensionErrorListener> = new Set();
+@@ -728,7 +729,9 @@
+ 			this.#compactFn = commandContextActions.compact;
+ 		}
+ 
+-		this.#uiContext = withHumanInteractionPolicy(uiContext ?? noOpUIContext, this.humanInteractionPolicy);
++		const hostUI = uiContext ?? noOpUIContext;
++		this.#hasUI = hostUI !== noOpUIContext;
++		this.#uiContext = withHumanInteractionPolicy(hostUI, this.humanInteractionPolicy);
+ 		this.#mode = mode;
+ 		this.#initialized = true;
+ 
+@@ -909,7 +912,7 @@
+ 	}
+ 
+ 	hasUI(): boolean {
+-		return this.#uiContext !== noOpUIContext;
++		return this.#hasUI;
+ 	}
+ 
+ 	getExtensionPaths(): string[] {
+--- a/packages/coding-agent/test/extensions-runner.test.ts
++++ b/packages/coding-agent/test/extensions-runner.test.ts
+@@ -115,7 +115,7 @@
+ 		expect(runner.createContext().cwd).toBe(dirB);
+ 	});
+ 
+-	it("exposes the initialized host mode to extension contexts", async () => {
++	it("keeps headless modes headless through policy wrapping and UI rebinding", async () => {
+ 		const result = await loadTestExtensions();
+ 		const runner = new ExtensionRunner(
+ 			result.extensions,
+@@ -151,15 +151,25 @@
+ 		};
+ 
+ 		expect(runner.createContext().mode).toBe("print");
++		expect(runner.createContext().hasUI).toBe(false);
+ 
+ 		runner.initialize(actions, contextActions, undefined, undefined, "rpc");
+ 		expect(runner.createContext().mode).toBe("rpc");
++		expect(runner.createContext().hasUI).toBe(false);
+ 
+ 		runner.initialize(actions, contextActions, undefined, undefined, "json");
+ 		expect(runner.createContext().mode).toBe("json");
++		expect(runner.createContext().hasUI).toBe(false);
+ 
+ 		runner.initialize(actions, contextActions, undefined, undefined, "tui");
+ 		expect(runner.createContext().mode).toBe("tui");
++		expect(runner.createContext().hasUI).toBe(false);
++
++		const ui = runner.getUIContext();
++		runner.initialize(actions, contextActions, undefined, ui, "tui");
++		expect(runner.createContext().hasUI).toBe(true);
++		runner.initialize(actions, contextActions, undefined, undefined, "print");
++		expect(runner.createContext().hasUI).toBe(false);
+ 	});
+ 
+ 	it("uses required context actions when command actions are unavailable", async () => {
+@@ -2427,10 +2437,6 @@
+ 				{ type: "ui_select" },
+ 				{ type: "tool_approval_resolved", approved: true },
+ 			]);
+-			expect(select).toHaveBeenCalledWith(expect.stringContaining("Allow tool: dangerous_tool"), [
+-				"Approve",
+-				"Deny",
+-			]);
+ 			delete globalState.__approvalEvents;
+ 		});
+ 

@@ -1,0 +1,19 @@
+{
+  "name": "Review and repeat A/B/C until approved",
+  "nodes": [
+    {"id":"A","title":"Prepare","operation":{"type":"value","value":{"prepared":true}},"metadata":{}},
+    {"id":"B","title":"Check","operation":{"type":"value","value":{"checked":true}},"metadata":{}},
+    {"id":"C","title":"Review","operation":{"type":"manual","prompt":"Return {\"approved\": false} to repeat A/B/C, or {\"approved\": true} to proceed to D."},"metadata":{}},
+    {"id":"D","title":"Deliver","operation":{"type":"value","value":{"delivered":true}},"metadata":{}}
+  ],
+  "edges": [
+    {"id":"AB","sources":["A"],"target":"B","join":"all","condition":null,"loop_back":false},
+    {"id":"BC","sources":["B"],"target":"C","join":"all","condition":null,"loop_back":false},
+    {"id":"CD","sources":["C"],"target":"D","join":"all","condition":{"node":"C","pointer":"/approved","equals":true},"loop_back":false},
+    {"id":"CA","sources":["C"],"target":"A","join":"all","condition":{"node":"C","pointer":"/approved","equals":false},"loop_back":true}
+  ],
+  "loops": [{"id":"review","edge_id":"CA","nodes":["A","B","C"],"max_iterations":3}],
+  "max_steps": 12,
+  "time_limit_seconds": 3600,
+  "metadata": {"purpose":"Generic local workflow example; no ALMA adapter or domain verification is installed."}
+}

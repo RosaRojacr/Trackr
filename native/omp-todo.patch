@@ -1,0 +1,2855 @@
+--- a/docs/extensions.md	2026-10-29 16:06:53.116492466 -0400
++++ b/docs/extensions.md	2026-11-02 19:28:56.676506601 -0500
+@@ -236,6 +236,7 @@
+ - `localProtocolOptions` (optional calling-session `local://` root mapping for external tool bridges)
+ - `getContextUsage()`
+ - `getAsyncJobSnapshot()` returns the current session's read-only async-job snapshot, or `null` when no session owns the context
++- `todos` (optional native todo snapshot and guarded-write capability — see below)
+ - `compact(...)`
+ - `isIdle()`, `hasPendingMessages()`, `abort()`
+ - `shutdown()`
+@@ -243,6 +244,122 @@
+ - `memory` (optional structured memory runtime — status/search/save across the configured backend)
+ - `setInterval(fn, ms, ...args)` / `setTimeout(fn, ms, ...args)` / `clearTimer(timer)` — managed timers (see below)
+ 
++### Native todos (`ctx.todos`)
++
++Feature-detect this capability before reading native todo state:
++
++```ts
++pi.on("session_start", async (_event, ctx) => {
++  if (!ctx.todos) return; // This host has not bound native todo access.
++  const snapshot = await ctx.todos.snapshot();
++  // Render or inspect snapshot.phases; do not reconstruct a second checklist authority.
++});
++```
++
++`snapshot()` returns `Promise<NativeTodoSnapshot>` (exported from
++`@oh-my-pi/pi-coding-agent` and `session/todo-snapshot`). It reads the owning
++`AgentSession`, including SDK and subagent sessions; it never reads a process-global
++tracker. An unbound runner exposes `undefined`, not a synthetic empty snapshot.
++
++The version-1 snapshot includes:
++
++- `protocolVersion: 1`, `sourceInstanceId` (fresh for each owning `AgentSession`),
++  `sessionId`, and `sessionFile` (`null` for an in-memory session).
++- `branchId`, an activation identity that changes on session/branch/tree activation,
++  not on ordinary history appends.
++- `revision`, an opaque token covering live tracker and canonical journal state.
++  Compare tokens for equality; do not parse them.
++- `generationId`, tied to a native list initialization/replacement, or conservatively
++  renewed for ambiguous structural manual edits; `null` when there is no list.
++  Task text is not a fuzzy rename identifier.
++- `sourceEntryId`, the native source entry ID or `null`. Entry IDs are scoped by
++  `sessionId`, not globally unique.
++- `present` and `phases`: `present: false` means no native list; `present: true`
++  with empty `phases` means an explicitly empty list. Phases are a defensive copy
++  of native state, not a normalized or separately maintained checklist.
++- `durability`: `"committed"` only after persistence flush and revalidation,
++  `"pending"` when live state is not confirmed persisted, or `"memory"` for a
++  non-persistent session. Flush confirms storage/page-cache visibility, not
++  fsync or power-loss durability. Failed and view-only tool results are not commits.
++- `error`, a read/durability diagnostic or `null`. Do not treat pending/error
++  snapshots as confirmed durable state.
++
++Taking a snapshot is read-only: it does not append history, execute a tool, send
++a prompt, or change the HUD.
++
++#### Guarded durable writes
++
++`apply(request)` returns `Promise<NativeTodoTransitionReceipt>`.
++`NativeTodoTransitionRequest`, `NativeTodoTransitionReceipt`, and the native
++`TodoParams` operation type are public exports. Use the exact owning snapshot's
++source, session, activation, generation, and revision; never derive these from
++task text or a separately maintained checklist:
++
++```ts
++import type { NativeTodoTransitionRequest } from "@oh-my-pi/pi-coding-agent";
++
++const todos = ctx.todos;
++if (!todos) return;
++const before = await todos.snapshot();
++const request: NativeTodoTransitionRequest = {
++  requestId: crypto.randomUUID(),
++  sourceInstanceId: before.sourceInstanceId,
++  sessionId: before.sessionId,
++  branchId: before.branchId,
++  generationId: before.generationId,
++  expectedRevision: before.revision,
++  operation: { op: "append", items: ["Review the implementation"] },
++};
++const receipt = await todos.apply(request);
++// Reconcile from receipt.snapshot, not from an optimistic local mutation.
++```
++
++Operations use the native todo tool's semantics (`init`, `start`, `done`, `rm`,
++`drop`, `block`, `unblock`, `append`), not a second checklist engine. The read-only
++`view` operation is rejected by `apply`; use `snapshot()` for reads.
++Final identity/revision checks, the native mutation, and canonical journal append
++share one synchronous acceptance boundary. A stale source, activation, generation,
++or revision, a busy owning agent/active tool, or a failed native operation rejects
++without changing the list. Memory-only sessions reject durable writes; callers
++must not treat their readable snapshots as write authorization.
++
++Receipts contain `requestId`, `outcome`, `reason` (or `null`),
++`acceptedSourceEntryId` (or `null`), and `snapshot`:
++
++- `"applied"` acknowledges a durable accepted transition.
++- `"replayed"` acknowledges an already accepted identical request without
++  repeating its mutation. The exact request is persisted with the native phases
++  in the same canonical journal entry. Preserve the entire request when retrying,
++  including its UUID and original preconditions; reusing the UUID with a changed
++  payload is rejected. Replay survives restart and checks accepted requests across
++  the current session's journal, including inactive branches, before applying new
++  write preconditions. Replaying does not reactivate the original branch.
++- `"rejected"` means this request did not mutate the list.
++- `"uncertain"` means durability/acknowledgement could not be confirmed. Do not
++  claim success, roll back current state, or retry under a fresh UUID. Retain the
++  original request for idempotent reconciliation.
++
++The receipt snapshot is the **current authoritative state at acknowledgement**,
++not necessarily the state immediately after this operation: another native edit
++or activation may have occurred while persistence settled. Check its identities,
++durability, and diagnostics before reconciling a view. Entry IDs remain scoped
++to the session. A new `AgentSession` has a new source instance identity; refresh
++the snapshot for new writes rather than repurposing an old request.
++
++Accepted external writes notify the native interactive owner with a payload-free
++`todo_updated` session event while the source activation remains current, including
++when acceptance is visible but durability is uncertain. Historical replay does not
++emit an update. The HUD rereads its current tracker
++only when that owner is the active view; a main-session event cannot replace a
++focused subagent's list. No model turn or focus switch is required. This is not
++the `todo_reminder` extension event.
++
++This capability performs no prompts, model/network calls, task execution, or
++scheduling. A consumer integrating an external source must obtain its own explicit
++whole-source write binding; snapshot access alone does not authorize such a
++binding. `ctx.invokeTool` remains restricted to same-tool delegation with its
++existing approval boundary.
++
+ ### Background work (`ctx.setInterval` / `ctx.setTimeout`)
+ 
+ Extensions run **in-process with no isolation**. A raw `setInterval`/`setTimeout`/detached-promise callback that throws runs outside the handler-dispatch try/catch, surfaces as a process-level `uncaughtException`, and the global postmortem handler treats it as fatal — **the whole session is torn down**, not just the offending extension.
+--- a/packages/coding-agent/src/eval/js/tool-bridge.ts	2026-10-29 13:14:52.013598967 -0400
++++ b/packages/coding-agent/src/eval/js/tool-bridge.ts	2026-11-02 19:15:04.911272084 -0500
+@@ -3,7 +3,7 @@
+ import { isRecord } from "@oh-my-pi/pi-utils";
+ import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
+ import type { ToolSession } from "../../tools";
+-import { committedTodoPhases } from "../../tools/todo";
++import { committedTodoPhases, todoOperation } from "../../tools/todo";
+ import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+ import { schemaDeclaresIntentField } from "../../utils/tool-schema";
+ import { findEnabledEvalPrelude, invokeEvalPrelude } from "../preludes";
+@@ -322,7 +322,10 @@
+ 			// rehydration reads; without this the in-memory update is lost on the
+ 			// next resume/rewind/fork and stale todos trigger a false reminder.
+ 			const phases = committedTodoPhases(result);
+-			if (phases) options.session.persistTodoPhases?.(phases);
++			if (phases) {
++				const operation = isRecord(result.details) ? todoOperation(result.details.op) : undefined;
++				options.session.persistTodoPhases?.(phases, operation);
++			}
+ 		}
+ 		return bridgeValueFromToolResult(name, normalizedArgs, result, options.emitStatus);
+ 	} catch (error) {
+--- a/packages/coding-agent/src/extensibility/extensions/runner.ts	2026-10-29 13:27:09.851403339 -0400
++++ b/packages/coding-agent/src/extensibility/extensions/runner.ts	2026-11-02 19:25:33.296696825 -0500
+@@ -55,6 +55,7 @@
+ 	ExtensionRuntime,
+ 	ExtensionShortcut,
+ 	ExtensionUIContext,
++	ExtensionTodoContext,
+ 	ExtensionUIDialogOptions,
+ 	InputEvent,
+ 	InputEventResult,
+@@ -455,6 +456,7 @@
+ 	#compactFn: (instructionsOrOptions?: string | CompactOptions) => Promise<void> = async () => {};
+ 	#getSystemPromptFn: () => string[] = () => [];
+ 	#getAsyncJobSnapshotFn: () => AsyncJobSnapshot | null = () => null;
++	#todos?: ExtensionTodoContext;
+ 	#newSessionHandler: NewSessionHandler = async () => ({ cancelled: false });
+ 	#branchHandler: BranchHandler = async () => ({ cancelled: false });
+ 	#navigateTreeHandler: NavigateTreeHandler = async () => ({ cancelled: false });
+@@ -564,6 +566,11 @@
+ 		return this.#nativeToolResolver?.(name) !== undefined;
+ 	}
+ 
++	/** Bind native todo access to the owning session, never to a process-global tracker. */
++	setTodoContext(todos?: ExtensionTodoContext): void {
++		this.#todos = todos ? Object.freeze({ snapshot: todos.snapshot, apply: todos.apply }) : undefined;
++	}
++
+ 	/**
+ 	 * Run the native built-in of `name` with `params` and return its result — the delegation target
+ 	 * of a same-tool `ctx.invokeTool`. Calls the unwrapped native `execute` directly with the loop's
+@@ -707,6 +714,7 @@
+ 		this.#getContextUsageFn = contextActions.getContextUsage;
+ 		this.#compactFn = contextActions.compact;
+ 		this.#getSystemPromptFn = contextActions.getSystemPrompt;
++		this.setTodoContext(contextActions.todos);
+ 
+ 		// Command context actions (optional, only for interactive mode)
+ 		if (commandContextActions) {
+@@ -1198,6 +1206,7 @@
+ 			hasUI: this.hasUI(),
+ 			cwd: this.cwd,
+ 			sessionManager: this.sessionManager,
++			todos: this.#todos,
+ 			modelRegistry: this.modelRegistry,
+ 			isProjectTrusted: () => true,
+ 			get model() {
+--- a/packages/coding-agent/src/extensibility/extensions/types.ts	2026-10-29 13:27:09.843403388 -0400
++++ b/packages/coding-agent/src/extensibility/extensions/types.ts	2026-11-02 19:25:33.289696831 -0500
+@@ -85,6 +85,11 @@
+ import type { CompactMode } from "../../session/compact-modes";
+ import type { CustomMessagePayload } from "../../session/messages";
+ import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
++import type {
++	NativeTodoSnapshot,
++	NativeTodoTransitionReceipt,
++	NativeTodoTransitionRequest,
++} from "../../session/todo-snapshot";
+ import type { BashToolInput, GlobToolInput, GrepToolInput, ReadToolInput, WriteToolInput } from "../../tools";
+ import type { GlobToolDetails } from "@oh-my-pi/pi-tui/tools/glob";
+ import type { GrepToolDetails } from "@oh-my-pi/pi-tui/tools/grep";
+@@ -429,6 +434,12 @@
+ /** Runtime host mode exposed to Pi-compatible extensions. */
+ export type ExtensionMode = "tui" | "rpc" | "json" | "print";
+ 
++/** Snapshot and guarded durable writes for the owning session's native todo tracker. */
++export interface ExtensionTodoContext {
++	readonly snapshot: () => Promise<NativeTodoSnapshot>;
++	readonly apply: (request: NativeTodoTransitionRequest) => Promise<NativeTodoTransitionReceipt>;
++}
++
+ export interface ExtensionContext {
+ 	/** UI methods for user interaction */
+ 	ui: ExtensionUIContext;
+@@ -446,6 +457,8 @@
+ 	cwd: string;
+ 	/** Session manager (read-only) */
+ 	sessionManager: ReadonlySessionManager;
++	/** Native todo capability; undefined when the host has not bound an owning session. */
++	readonly todos?: ExtensionTodoContext;
+ 	/** Model registry for API key resolution */
+ 	modelRegistry: ModelRegistry;
+ 	/** Calling session's `local://` root mapping for external tool bridges. */
+@@ -1701,6 +1714,7 @@
+ 	getContextUsage: () => ContextUsage | undefined;
+ 	compact: (instructionsOrOptions?: string | CompactOptions) => Promise<void>;
+ 	getSystemPrompt: () => string[];
++	todos?: ExtensionTodoContext;
+ }
+ 
+ /** Actions for ExtensionCommandContext (ctx.* in command handlers). */
+--- a/packages/coding-agent/src/index.ts	2026-10-29 13:20:35.413818108 -0400
++++ b/packages/coding-agent/src/index.ts	2026-11-02 19:13:51.592337768 -0500
+@@ -52,6 +52,7 @@
+ export * from "./session/session-migrations";
+ export * from "./session/session-storage";
+ export * from "./session/sql-session-storage";
++export * from "./session/todo-snapshot";
+ export * from "./task/executor";
+ export type * from "./task/types";
+ export type {
+--- a/packages/coding-agent/src/modes/acp/acp-agent.ts	2026-10-29 13:14:52.024821711 -0400
++++ b/packages/coding-agent/src/modes/acp/acp-agent.ts	2026-11-02 19:38:45.598957762 -0500
+@@ -88,6 +88,7 @@
+ import {
+ 	extractAssistantMessageText,
+ 	mapAgentSessionEventToAcpSessionUpdates,
++	mapTodoPhasesToPlanUpdate,
+ 	normalizeReplayToolArguments,
+ } from "./acp-event-mapper";
+ import { ACP_TERMINAL_AUTH_FLAG } from "./terminal-auth";
+@@ -1363,13 +1364,20 @@
+ 	}
+ 
+ 	async #handleLifetimeEvent(record: ManagedSessionRecord, event: AgentSessionEvent): Promise<void> {
+-		if (event.type !== "thinking_level_changed" && event.type !== "model_changed") {
++		if (event.type !== "thinking_level_changed" && event.type !== "model_changed" && event.type !== "todo_updated") {
+ 			return;
+ 		}
+ 		try {
+-			await this.#pushConfigOptionUpdate(record);
++			if (event.type === "todo_updated") {
++				await this.#connection.sessionUpdate({
++					sessionId: record.session.sessionId,
++					update: mapTodoPhasesToPlanUpdate(record.session.getTodoPhases()),
++				});
++			} else {
++				await this.#pushConfigOptionUpdate(record);
++			}
+ 		} catch (error) {
+-			logger.warn("Failed to push config_option_update after a lifetime event", {
++			logger.warn("Failed to push session update after a lifetime event", {
+ 				sessionId: record.session.sessionId,
+ 				eventType: event.type,
+ 				error,
+@@ -2605,6 +2613,10 @@
+ 				shutdown: () => {},
+ 				getContextUsage: () => record.session.getContextUsage(),
+ 				getSystemPrompt: () => record.session.systemPrompt,
++				todos: {
++					snapshot: () => record.session.getTodoSnapshot(),
++					apply: request => record.session.applyTodoTransition(request),
++				},
+ 				compact: instructionsOrOptions => runExtensionCompact(record.session, instructionsOrOptions),
+ 			},
+ 			{
+--- a/packages/coding-agent/src/modes/acp/acp-event-mapper.ts	2026-10-29 13:14:52.024977880 -0400
++++ b/packages/coding-agent/src/modes/acp/acp-event-mapper.ts	2026-11-02 19:38:45.594957765 -0500
+@@ -425,6 +425,11 @@
+ 	if (!Array.isArray(phases)) {
+ 		return undefined;
+ 	}
++	return mapTodoPhasesToPlanUpdate(phases);
++}
++
++/** Share the native plan projection between tool completions and idle external edits. */
++export function mapTodoPhasesToPlanUpdate(phases: unknown[]): SessionUpdate {
+ 	return {
+ 		sessionUpdate: "plan",
+ 		entries: extractTodoEntries(phases).map(todo => ({
+--- a/packages/coding-agent/src/modes/controllers/event-controller.ts	2026-10-29 13:14:52.025558167 -0400
++++ b/packages/coding-agent/src/modes/controllers/event-controller.ts	2026-11-02 19:26:21.234651987 -0500
+@@ -23,7 +23,7 @@
+ import type { InteractiveModeContext } from "../../modes/types";
+ import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+ import idleRecapPrompt from "../../prompts/system/recap-user.md" with { type: "text" };
+-import type { AgentSessionEvent } from "../../session/agent-session";
++import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
+ import {
+ 	isSilentAbort,
+ 	isUserInvokedSkillPrompt,
+@@ -80,7 +80,10 @@
+ }
+ 
+ type AgentSessionEventHandlers = {
+-	[E in AgentSessionEventKind]: (event: Extract<AgentSessionEvent, { type: E }>) => Promise<void>;
++	[E in AgentSessionEventKind]: (
++		event: Extract<AgentSessionEvent, { type: E }>,
++		source: AgentSession,
++	) => Promise<void>;
+ };
+ interface ApprovalPreviewGate {
+ 	promise: Promise<void>;
+@@ -277,6 +280,7 @@
+ 			ttsr_triggered: e => this.#handleTtsrTriggered(e),
+ 			todo_reminder: e => this.#handleTodoReminder(e),
+ 			todo_auto_clear: e => this.#handleTodoAutoClear(e),
++			todo_updated: (_event, source) => this.#handleTodoUpdated(source),
+ 			irc_message: e => this.#handleIrcMessage(e),
+ 			notice: e => this.#handleNotice(e),
+ 			model_changed: async () => {
+@@ -601,7 +605,8 @@
+ 		// the listener's first await, preserving the timing the coalescing
+ 		// tests assert on. `message_update` enqueue is itself synchronous and
+ 		// needs no serialization.
+-		this.ctx.unsubscribe = this.ctx.session.subscribe(async (event: AgentSessionEvent) => {
++		const source = this.ctx.session;
++		this.ctx.unsubscribe = source.subscribe(async (event: AgentSessionEvent) => {
+ 			// Coalesce the cumulative `message_update` deltas of a streaming turn
+ 			// into at most one handler run per window. `#handleMessageUpdate` is
+ 			// synchronous, so without this every token re-runs the whole
+@@ -617,7 +622,7 @@
+ 			}
+ 			await this.#runSerialized(async () => {
+ 				await this.#flushPendingMessageUpdate();
+-				await this.handleEvent(event);
++				await this.handleEvent(event, source);
+ 			});
+ 		});
+ 	}
+@@ -798,7 +803,7 @@
+ 		}
+ 	}
+ 
+-	async handleEvent(event: AgentSessionEvent): Promise<void> {
++	async handleEvent(event: AgentSessionEvent, source: AgentSession = this.ctx.viewSession): Promise<void> {
+ 		if (!this.ctx.isInitialized) {
+ 			await this.ctx.init();
+ 		}
+@@ -810,8 +815,8 @@
+ 		// is awaiting, then the handler's own final requestRender schedules a
+ 		// second identical frame. Removing it lets the render cadence follow real
+ 		// state changes rather than event volume (issue #4353).
+-		const run = this.#handlers[event.type] as (e: AgentSessionEvent) => Promise<void>;
+-		await run(event);
++		const run = this.#handlers[event.type] as (e: AgentSessionEvent, source: AgentSession) => Promise<void>;
++		await run(event, source);
+ 	}
+ 
+ 	#setTerminalProgress(active: boolean): void {
+@@ -2368,6 +2373,13 @@
+ 		await this.ctx.reloadTodos();
+ 	}
+ 
++	async #handleTodoUpdated(source: AgentSession): Promise<void> {
++		// The subscription captures the owner. Queued events from a previous view
++		// must not overwrite the focused session, and receipts are not HUD state.
++		if (source !== this.ctx.viewSession) return;
++		await this.ctx.reloadTodos(source);
++	}
++
+ 	#cancelIdleCompaction(): void {
+ 		if (this.#idleCompactionTimer) {
+ 			clearTimeout(this.#idleCompactionTimer);
+--- a/packages/coding-agent/src/modes/controllers/extension-ui-controller.ts	2026-10-29 17:42:45.721048774 -0400
++++ b/packages/coding-agent/src/modes/controllers/extension-ui-controller.ts	2026-11-02 19:26:02.118669867 -0500
+@@ -224,6 +224,10 @@
+ 			getContextUsage: () => this.ctx.session.getContextUsage(),
+ 			compact: instructionsOrOptions => this.#compactSession(instructionsOrOptions),
+ 			getSystemPrompt: () => this.ctx.session.systemPrompt,
++			todos: {
++				snapshot: () => this.ctx.session.getTodoSnapshot(),
++				apply: request => this.ctx.session.applyTodoTransition(request),
++			},
+ 		};
+ 		const commandActions: ExtensionCommandContextActions = {
+ 			getContextUsage: () => this.ctx.session.getContextUsage(),
+@@ -462,6 +466,10 @@
+ 			getContextUsage: () => this.ctx.session.getContextUsage(),
+ 			compact: instructionsOrOptions => this.#compactSession(instructionsOrOptions),
+ 			getSystemPrompt: () => this.ctx.session.systemPrompt,
++			todos: {
++				snapshot: () => this.ctx.session.getTodoSnapshot(),
++				apply: request => this.ctx.session.applyTodoTransition(request),
++			},
+ 		};
+ 		const commandActions: ExtensionCommandContextActions = {
+ 			getContextUsage: () => this.ctx.session.getContextUsage(),
+--- a/packages/coding-agent/src/modes/controllers/session-focus-controller.ts	2026-10-29 13:14:52.025917993 -0400
++++ b/packages/coding-agent/src/modes/controllers/session-focus-controller.ts	2026-11-02 19:26:21.245651977 -0500
+@@ -205,7 +205,7 @@
+ 					if (generation !== this.#attachGeneration) return;
+ 				}
+ 				if (event.type === "message_end" && event.message.role === "assistant") assistantStreamSynced = false;
+-				await this.ctx.eventController.handleEvent(event);
++				await this.ctx.eventController.handleEvent(event, target);
+ 			});
+ 
+ 			await target.settleInFlightMessagePersistence();
+--- a/packages/coding-agent/src/modes/controllers/todo-command-controller.ts	2026-10-29 13:14:52.025917993 -0400
++++ b/packages/coding-agent/src/modes/controllers/todo-command-controller.ts	2026-11-02 19:43:47.389684839 -0500
+@@ -1,13 +1,14 @@
+ import * as fs from "node:fs/promises";
+ import {
+ 	applyOpsToPhases,
++	createTodoEditReminder,
+ 	getLatestTodoPhasesFromEntries,
+ 	markdownToPhases,
+ 	phasesToMarkdown,
+ 	resolveTodoMarkdownPath,
+ 	USER_TODO_EDIT_CUSTOM_TYPE,
+ } from "../../tools/todo";
+-import { type TodoItem, type TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
++import { type TodoItem, type TodoOperation, type TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+ import { copyToClipboard } from "../../utils/clipboard";
+ import { getEditorCommand, openInEditor } from "../../utils/external-editor";
+ import type { InteractiveModeContext } from "../types";
+@@ -113,24 +114,6 @@
+ 	return undefined;
+ }
+ 
+-// =============================================================================
+-// Build system reminder
+-// =============================================================================
+-
+-function buildSystemReminder(action: string, phases: TodoPhase[], removed = false): string {
+-	const md = phases.length === 0 ? "(empty)" : phasesToMarkdown(phases).trimEnd();
+-	const lines = ["<system-reminder>", `The user manually modified the todo list (${action}).`];
+-	if (removed) {
+-		lines.push(
+-			phases.length === 0
+-				? "The user intentionally cleared the todo list. Do NOT recreate or re-populate it unless the user explicitly asks; continue the current request without a todo list."
+-				: "The user intentionally removed the entries no longer shown below. Do NOT re-add them unless the user explicitly asks.",
+-		);
+-	}
+-	lines.push("Current todo list:", "", md, "</system-reminder>");
+-	return lines.join("\n");
+-}
+-
+ export class TodoCommandController {
+ 	constructor(private readonly ctx: InteractiveModeContext) {}
+ 
+@@ -255,7 +238,7 @@
+ 			this.ctx.showError(`Could not parse ${source}:\n  ${errors.join("\n  ")}`);
+ 			return;
+ 		}
+-		this.#commit(phases, `/todo import ${source}`);
++		this.#commit(phases, `/todo import ${source}`, { operation: "init" });
+ 		const taskCount = phases.reduce((sum, p) => sum + p.tasks.length, 0);
+ 		this.ctx.showStatus(`Imported ${phases.length} phase(s), ${taskCount} task(s) from ${source}.`);
+ 	}
+@@ -302,7 +285,7 @@
+ 			status: "pending",
+ 		});
+ 
+-		this.#commit(next, `/todo append → ${targetPhase.name}`);
++		this.#commit(next, `/todo append → ${targetPhase.name}`, { operation: "append" });
+ 		this.ctx.showStatus(`Appended to ${targetPhase.name}: ${finalContent}`);
+ 	}
+ 
+@@ -324,7 +307,7 @@
+ 			this.ctx.showError(errors.join("; "));
+ 			return;
+ 		}
+-		this.#commit(phases, `/todo start ${hit.task.content}`);
++		this.#commit(phases, `/todo start ${hit.task.content}`, { operation: "start" });
+ 		this.ctx.showStatus(`Started: ${hit.task.content}`);
+ 	}
+ 
+@@ -339,7 +322,7 @@
+ 				this.ctx.showError(errors.join("; "));
+ 				return;
+ 			}
+-			this.#commit(phases, `/todo ${op} (all)`);
++			this.#commit(phases, `/todo ${op} (all)`, { operation: op });
+ 			this.ctx.showStatus(`Marked all tasks ${target}.`);
+ 			return;
+ 		}
+@@ -351,7 +334,7 @@
+ 				this.ctx.showError(errors.join("; "));
+ 				return;
+ 			}
+-			this.#commit(phases, `/todo ${op} ${taskHit.task.content}`);
++			this.#commit(phases, `/todo ${op} ${taskHit.task.content}`, { operation: op });
+ 			this.ctx.showStatus(`Marked ${target}: ${taskHit.task.content}`);
+ 			return;
+ 		}
+@@ -363,7 +346,7 @@
+ 				this.ctx.showError(errors.join("; "));
+ 				return;
+ 			}
+-			this.#commit(phases, `/todo ${op} ${phaseHit.name}`);
++			this.#commit(phases, `/todo ${op} ${phaseHit.name}`, { operation: op });
+ 			this.ctx.showStatus(`Marked phase ${phaseHit.name} ${target}.`);
+ 			return;
+ 		}
+@@ -375,7 +358,7 @@
+ 		const current = this.#currentPhases();
+ 		const trimmed = rest.trim();
+ 		if (!trimmed) {
+-			this.#commit([], "/todo rm (all)", { removed: true });
++			this.#commit([], "/todo rm (all)", { removed: true, operation: "rm" });
+ 			this.ctx.showStatus("Cleared all todos.");
+ 			return;
+ 		}
+@@ -386,7 +369,7 @@
+ 				this.ctx.showError(errors.join("; "));
+ 				return;
+ 			}
+-			this.#commit(phases, `/todo rm ${taskHit.task.content}`, { removed: true });
++			this.#commit(phases, `/todo rm ${taskHit.task.content}`, { removed: true, operation: "rm" });
+ 			this.ctx.showStatus(`Removed: ${taskHit.task.content}`);
+ 			return;
+ 		}
+@@ -397,7 +380,7 @@
+ 				this.ctx.showError(errors.join("; "));
+ 				return;
+ 			}
+-			this.#commit(phases, `/todo rm ${phaseHit.name}`, { removed: true });
++			this.#commit(phases, `/todo rm ${phaseHit.name}`, { removed: true, operation: "rm" });
+ 			this.ctx.showStatus(`Removed phase: ${phaseHit.name}`);
+ 			return;
+ 		}
+@@ -442,22 +425,19 @@
+ 		}
+ 	}
+ 
+-	#commit(nextPhases: TodoPhase[], action: string, opts?: { removed?: boolean }): void {
+-		// Persist first so HUD visibility binds to the new canonical source.
+-		this.ctx.session.setTodoPhases(nextPhases);
+-		this.ctx.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases: nextPhases });
++	#commit(nextPhases: TodoPhase[], action: string, opts?: { removed?: boolean; operation?: TodoOperation }): void {
++		// Persist before updating the HUD so visibility binds to the new canonical source.
++		this.ctx.session.setTodoPhases(nextPhases, opts?.operation);
++		this.ctx.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, {
++			phases: nextPhases,
++			...(opts?.operation ? { op: opts.operation } : {}),
++		});
+ 		this.ctx.setTodos(nextPhases);
+ 
+ 		// 3. Inject system reminder so the agent learns about the change next turn.
+ 		//    Removals carry explicit intent so the agent does not rebuild the
+ 		//    cleared/removed items on its next turn (issue #5258).
+-		const reminderText = buildSystemReminder(action, nextPhases, opts?.removed ?? false);
+-		const message = {
+-			role: "developer" as const,
+-			content: [{ type: "text" as const, text: reminderText }],
+-			attribution: "user" as const,
+-			timestamp: Date.now(),
+-		};
++		const message = createTodoEditReminder(action, nextPhases, opts?.removed ?? false);
+ 		this.ctx.agent.appendMessage(message);
+ 		this.ctx.sessionManager.appendMessage(message);
+ 	}
+--- a/packages/coding-agent/src/modes/rpc/rpc-client.ts	2026-10-29 13:14:52.027645667 -0400
++++ b/packages/coding-agent/src/modes/rpc/rpc-client.ts	2026-11-02 19:26:21.229651992 -0500
+@@ -151,6 +151,7 @@
+ 	"ttsr_triggered",
+ 	"todo_reminder",
+ 	"todo_auto_clear",
++	"todo_updated",
+ 	"irc_message",
+ 	"notice",
+ 	"thinking_level_changed",
+--- a/packages/coding-agent/src/modes/runtime-init.ts	2026-10-29 13:14:52.027645667 -0400
++++ b/packages/coding-agent/src/modes/runtime-init.ts	2026-11-02 19:26:02.107669877 -0500
+@@ -125,6 +125,10 @@
+ 			shutdown,
+ 			getContextUsage: () => session.getContextUsage(),
+ 			getSystemPrompt: () => session.systemPrompt,
++			todos: {
++				snapshot: () => session.getTodoSnapshot(),
++				apply: request => session.applyTodoTransition(request),
++			},
+ 			compact: instructionsOrOptions => runExtensionCompact(session, instructionsOrOptions),
+ 		},
+ 		// ExtensionCommandContextActions — commands invokable via prompt("/command")
+--- a/packages/coding-agent/src/prompts/system/todo-edit-reminder.md	1969-12-31 19:00:00.000000000 -0500
++++ b/packages/coding-agent/src/prompts/system/todo-edit-reminder.md	2026-11-02 19:30:30.368418953 -0500
+@@ -0,0 +1,13 @@
++<system-reminder>
++The user manually modified the todo list ({{{action}}}).
++{{#if removed}}
++{{#if empty}}
++The user intentionally cleared the todo list. Do NOT recreate or re-populate it unless the user explicitly asks; continue the current request without a todo list.
++{{else}}
++The user intentionally removed the entries no longer shown below. Do NOT re-add them unless the user explicitly asks.
++{{/if}}
++{{/if}}
++Current todo list:
++
++{{{markdown}}}
++</system-reminder>
+--- a/packages/coding-agent/src/sdk.ts	2026-10-29 13:20:35.334818591 -0400
++++ b/packages/coding-agent/src/sdk.ts	2026-11-02 19:26:02.105669879 -0500
+@@ -1916,8 +1916,12 @@
+ 			},
+ 			getFileMutationVersion: path => fileMutationVersions.get(path) ?? 0,
+ 			getTodoPhases: () => session.getTodoPhases(),
+-			setTodoPhases: phases => session.setTodoPhases(phases),
+-			persistTodoPhases: phases => sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases }),
++			setTodoPhases: (phases, operation) => session.setTodoPhases(phases, operation),
++			persistTodoPhases: (phases, operation) =>
++				sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, {
++					phases,
++					...(operation ? { op: operation } : {}),
++				}),
+ 			getWorkPoolYieldItems: () => session?.getWorkPoolYieldItems() ?? [],
+ 			getLastAssistantText: () => session?.getLastAssistantText(),
+ 			setWorkPoolYieldItems: items => session.setWorkPoolYieldItems(items),
+@@ -3975,6 +3979,10 @@
+ 			titleSystemPrompt: options.titleSystemPrompt,
+ 		});
+ 		hasSession = true;
++		extensionRunner.setTodoContext({
++			snapshot: () => session.getTodoSnapshot(),
++			apply: request => session.applyTodoTransition(request),
++		});
+ 		// Backfill the resumed advisor spend without blocking startup: the scan
+ 		// runs after the session is live, so `--resume` no longer scales with the
+ 		// advisor transcript size (issue #9553).
+--- a/packages/coding-agent/src/session/agent-session-events.ts	2026-10-29 13:14:52.035375568 -0400
++++ b/packages/coding-agent/src/session/agent-session-events.ts	2026-11-02 19:26:21.228651993 -0500
+@@ -55,6 +55,7 @@
+ 	| { type: "ttsr_triggered"; rules: Rule[] }
+ 	| { type: "todo_reminder"; todos: TodoItem[]; attempt: number; maxAttempts: number }
+ 	| { type: "todo_auto_clear" }
++	| { type: "todo_updated" }
+ 	| { type: "irc_message"; message: CustomMessage }
+ 	| { type: "notice"; level: "info" | "warning" | "error"; message: string; source?: string }
+ 	| {
+--- a/packages/coding-agent/src/session/agent-session.ts	2026-10-29 13:20:35.441817937 -0400
++++ b/packages/coding-agent/src/session/agent-session.ts	2026-11-02 19:43:47.405684825 -0500
+@@ -230,7 +230,7 @@
+ } from "../tools/resolve";
+ import { PROPOSE_DEVICE_NAME } from "@oh-my-pi/pi-tui/tools/resolve";
+ import { supportsExternalThinking } from "../tools/think";
+-import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
++import type { TodoOperation, TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+ import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+ import type { WorkPoolYieldItem } from "../task/workpool-yield";
+ import type { AgentDefinition } from "../task/types";
+@@ -403,6 +403,7 @@
+ 
+ import { LoopGuards, type StreamGuardsHost, StreamingEditGuard } from "./stream-guards";
+ import { TodoTracker, type TodoTrackerHost } from "./todo-tracker";
++import type { NativeTodoSnapshot, NativeTodoTransitionReceipt, NativeTodoTransitionRequest } from "./todo-snapshot";
+ import { TtsrCoordinator, type TtsrCoordinatorHost } from "./ttsr-coordinator";
+ 
+ const PLAN_MODE_REMINDER_MAX = 3;
+@@ -1389,6 +1390,24 @@
+ 			planModeEnabled: () => this.#planModeState?.enabled === true,
+ 			prewalkWillHandoff: () => this.#prewalk.willHandoff,
+ 			consumeLastServedToolChoiceLabel: () => this.#toolChoiceQueue.consumeLastServedLabel(),
++			externalWriteUnavailableReason: () => {
++				if (this.#isDisposed || !this.settings.get("todo.enabled")) return "source_unavailable";
++				if (
++					this.isStreaming ||
++					this.#admittedSubmissionCount > 0 ||
++					this.#sessionTransitionDepth > 0 ||
++					this.agent.state.pendingToolCalls.size > 0 ||
++					this.isBashRunning ||
++					this.isEvalRunning ||
++					this.isCompacting ||
++					this.isGeneratingHandoff ||
++					this.isRetrying ||
++					this.#abortInProgress
++				)
++					return "busy";
++				return null;
++			},
++			emitTodoUpdated: () => this.#emit({ type: "todo_updated" }),
+ 		};
+ 		this.#todo = new TodoTracker(todoHost);
+ 		this.#modelMentions = new ModelMentionRegistry({
+@@ -7060,6 +7079,10 @@
+ 			},
+ 			getContextUsage: () => this.getContextUsage(),
+ 			getAsyncJobSnapshot: () => this.getAsyncJobSnapshot(),
++			todos: {
++				snapshot: () => this.getTodoSnapshot(),
++				apply: request => this.applyTodoTransition(request),
++			},
+ 			waitForIdle: () => this.waitForIdle(),
+ 			newSession: async options => {
+ 				const success = await this.newSession({ parentSession: options?.parentSession });
+@@ -7936,8 +7959,16 @@
+ 		return this.#todo.phases;
+ 	}
+ 
+-	setTodoPhases(phases: TodoPhase[]): void {
+-		this.#todo.setPhases(phases);
++	getTodoSnapshot(): Promise<NativeTodoSnapshot> {
++		return this.#todo.snapshot();
++	}
++
++	applyTodoTransition(request: NativeTodoTransitionRequest): Promise<NativeTodoTransitionReceipt> {
++		return this.#todo.apply(request);
++	}
++
++	setTodoPhases(phases: TodoPhase[], operation?: TodoOperation): void {
++		this.#todo.setPhases(phases, operation);
+ 	}
+ 
+ 	/** Active item labels accepted by this pooled turn's incremental yield tool. */
+@@ -8352,7 +8383,7 @@
+ 
+ 			this.#clearSessionScopedToolState();
+ 			this.#clearCheckpointRuntimeState();
+-			this.setTodoPhases([]);
++			this.#todo.syncFromBranch();
+ 			this.#freshProviderSessionId = undefined;
+ 			this.#clearInheritedProviderPromptCacheKey();
+ 			this.#syncAgentSessionId();
+@@ -8473,6 +8504,7 @@
+ 			}
+ 			this.#bash.markSessionTransition(bashTransition);
+ 			this.#bash.finishSessionTransition(bashTransition, true);
++			this.#todo.syncFromBranch();
+ 			// The fork clones the transcript and keeps this recovery state running
+ 			// under a fresh id, so the work already produced is still this session's.
+ 			this.#recovery.reanchorServedAttribution(previousSessionId);
+--- a/packages/coding-agent/src/session/session-manager.ts	2026-10-29 13:14:52.037917920 -0400
++++ b/packages/coding-agent/src/session/session-manager.ts	2026-11-02 19:19:40.652025070 -0500
+@@ -702,6 +702,8 @@
+ 	#hasTitleSlot = true;
+ 	#entries: SessionEntry[] = [];
+ 	#index = new SessionEntryIndex();
++	/** Non-append activation counter; entry IDs alone cannot distinguish returning to a branch. */
++	#branchActivation = 0;
+ 
+ 	/** File reflects all current entries; appends can go incrementally. */
+ 	#fileIsCurrent = false;
+@@ -1465,6 +1467,7 @@
+ 	}
+ 
+ 	#resetToNewSession(options?: NewSessionOptions, forcedSessionFile?: string): string | undefined {
++		this.#branchActivation++;
+ 		this.#diskTail = Promise.resolve();
+ 		this.#clearDiskError();
+ 		this.#expectedDiskSize = null;
+@@ -1524,6 +1527,7 @@
+ 	}
+ 
+ 	#applyEntries(header: SessionHeader, entries: SessionEntry[]): void {
++		this.#branchActivation++;
+ 		this.#header = header;
+ 		this.#entries = entries;
+ 		this.#sessionId = header.id;
+@@ -1542,6 +1546,7 @@
+ 	}
+ 
+ 	#setLeaf(id: string | null): void {
++		this.#branchActivation++;
+ 		this.#index.setLeaf(id);
+ 		const batch = this.#atomicEntryBatch;
+ 		if (batch && !batch.collecting) {
+@@ -1582,6 +1587,7 @@
+ 		const restoredLeaf = retainedAncestor(batch.externalLeafChanged ? batch.externalLeafId : batch.preBatchLeafId);
+ 		this.#entries = retained;
+ 		this.#index.rebuild(retained);
++		this.#branchActivation++;
+ 		this.#index.setLeaf(restoredLeaf && this.#index.has(restoredLeaf) ? restoredLeaf : null);
+ 	}
+ 
+@@ -1798,9 +1804,6 @@
+ 			);
+ 		}
+ 
+-		this.#sessionFile = resolvedSessionFile;
+-		this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
+-
+ 		const { entries: fileEntries, titleSlot } = loaded;
+ 		if (fileEntries.length === 0) {
+ 			if (options?.throwIfMissing) {
+@@ -1846,6 +1849,10 @@
+ 			this.#fallbackRuntimeOnly = false;
+ 		}
+ 
++		// Publish path and transcript identity together after asynchronous hydration.
++		// Read-only observers must never pair the old branch with the incoming file.
++		this.#sessionFile = resolvedSessionFile;
++		this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
+ 		this.#applyEntries(header, fileEntries.slice(1) as SessionEntry[]);
+ 		this.#expectedDiskSize = sourceSize;
+ 		this.#additionalDirectories = header.additionalDirectories ?? [];
+@@ -1898,6 +1905,7 @@
+ 
+ 		const timestamp = nowIso();
+ 		this.#sessionId = mintSessionId();
++		this.#branchActivation++;
+ 		this.#sessionFile = path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
+ 		this.#expectedDiskSize = null;
+ 		this.#header = {
+@@ -2336,6 +2344,7 @@
+ 	 */
+ 	releaseRetainedEntries(): void {
+ 		this.seal();
++		this.#branchActivation++;
+ 		this.#entries = [];
+ 		this.#index.clear();
+ 		this.#closeWriterEventually();
+@@ -2508,6 +2517,25 @@
+ 		return this.#sessionFile;
+ 	}
+ 
++	/** Changes on session load/replacement and explicit tree navigation, never ordinary appends. */
++	getBranchActivation(): number {
++		return this.#branchActivation;
++	}
++
++	/** Read after flush(): existence alone does not prove the current journal was published. */
++	isJournalDurable(): boolean {
++		return (
++			this.#persist &&
++			!!this.#sessionFile &&
++			!this.#released &&
++			this.#fileIsCurrent &&
++			!this.#rewriteRequired &&
++			!this.#atomicEntryBatch &&
++			!this.#diskFailure &&
++			this.isSessionOnDisk()
++		);
++	}
++
+ 	/**
+ 	 * Whether the current session has actually been materialized to durable
+ 	 * storage (the JSONL exists on disk / in the active storage backend).
+@@ -3223,6 +3251,7 @@
+ 		this.#titleUpdatedAt = timestamp;
+ 		this.#hasTitleSlot = true;
+ 		this.#index.rebuild(this.#entries);
++		this.#branchActivation++;
+ 		this.#artifactManager = null;
+ 		this.#artifactManagerSessionFile = null;
+ 		this.#forceFileCreation = this.#persist;
+--- a/packages/coding-agent/src/session/todo-snapshot.ts	1969-12-31 19:00:00.000000000 -0500
++++ b/packages/coding-agent/src/session/todo-snapshot.ts	2026-11-02 19:43:47.388684840 -0500
+@@ -0,0 +1,159 @@
++import type { TodoOperation, TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
++import { isRecord, stableStringifyJson } from "@oh-my-pi/pi-utils";
++import {
++	canonicalTodoPhases,
++	type TodoParams,
++	todoOperation,
++	todoPhasesFingerprint,
++	todoSchema,
++	USER_TODO_EDIT_CUSTOM_TYPE,
++} from "../tools/todo";
++import type { SessionEntry } from "./session-entries";
++
++/** A read of one owning AgentSession, not an independently writable todo list. */
++export interface NativeTodoSnapshot {
++	protocolVersion: 1;
++	sourceInstanceId: string;
++	sessionId: string;
++	sessionFile: string | null;
++	/** Activation identity: returning to the same tree node still creates a new identity. */
++	branchId: string;
++	/** Opaque token covering live writes and canonical todo journal identity/content. */
++	revision: string;
++	generationId: string | null;
++	/** Session-local entry ID; always interpret together with sessionId. */
++	sourceEntryId: string | null;
++	/** An explicit empty list is present; a branch without a todo record is absent. */
++	present: boolean;
++	phases: TodoPhase[];
++	/** Committed means storage flush + unchanged-state revalidation, not fsync/power-loss durability. */
++	durability: "committed" | "pending" | "memory";
++	/** Sanitized diagnostic; no underlying storage error, transcript, or credentials. */
++	error: string | null;
++}
++
++export interface NativeTodoTransitionRequest {
++	requestId: string;
++	sourceInstanceId: string;
++	sessionId: string;
++	branchId: string;
++	generationId: string | null;
++	expectedRevision: string;
++	operation: TodoParams;
++}
++
++export interface NativeTodoTransitionReceipt {
++	requestId: string;
++	outcome: "applied" | "replayed" | "rejected" | "uncertain";
++	reason: string | null;
++	acceptedSourceEntryId: string | null;
++	/** Current authoritative state at acknowledgement, not the historical result of this request. */
++	snapshot: NativeTodoSnapshot;
++}
++
++/** Receipt identity is the containing canonical entry ID; request and phases publish together. */
++export interface NativeTodoTransitionRecord {
++	protocolVersion: 1;
++	request: NativeTodoTransitionRequest;
++}
++
++export function isNativeTodoTransitionRequest(value: unknown): value is NativeTodoTransitionRequest {
++	return (
++		isRecord(value) &&
++		typeof value.requestId === "string" &&
++		/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value.requestId) &&
++		typeof value.sourceInstanceId === "string" &&
++		value.sourceInstanceId.length > 0 &&
++		typeof value.sessionId === "string" &&
++		value.sessionId.length > 0 &&
++		typeof value.branchId === "string" &&
++		value.branchId.length > 0 &&
++		(value.generationId === null || typeof value.generationId === "string") &&
++		typeof value.expectedRevision === "string" &&
++		value.expectedRevision.length > 0 &&
++		todoSchema.allows(value.operation)
++	);
++}
++
++/** Search the entire current session journal, including inactive branches, before checking authority. */
++export function findNativeTodoTransition(
++	entries: readonly SessionEntry[],
++	request: NativeTodoTransitionRequest,
++): { entryId: string; matches: boolean } | undefined {
++	let found: { entryId: string; matches: boolean } | undefined;
++	const fingerprint = stableStringifyJson(request);
++	for (const entry of entries) {
++		if (entry.type !== "custom" || entry.customType !== USER_TODO_EDIT_CUSTOM_TYPE || !isRecord(entry.data)) continue;
++		const record = entry.data.nativeTransition;
++		if (!isRecord(record) || record.protocolVersion !== 1 || !isNativeTodoTransitionRequest(record.request)) continue;
++		if (record.request.requestId !== request.requestId || record.request.sessionId !== request.sessionId) continue;
++		const matches = canonicalTodoPhases(entry) !== undefined && stableStringifyJson(record.request) === fingerprint;
++		if (!matches) return { entryId: entry.id, matches: false };
++		found ??= { entryId: entry.id, matches: true };
++	}
++	return found;
++}
++
++export interface NativeTodoJournal {
++	phases: TodoPhase[];
++	sourceEntryId: string | null;
++	generationId: string | null;
++	revision: string;
++}
++
++/** Exact positional identity only. No fuzzy rename matching or normalization of manual state. */
++export function sameTodoStructure(left: readonly TodoPhase[], right: readonly TodoPhase[]): boolean {
++	return (
++		left.length === right.length &&
++		left.every((phase, index) => {
++			const other = right[index];
++			return (
++				phase.name === other.name &&
++				phase.tasks.length === other.tasks.length &&
++				phase.tasks.every((task, taskIndex) => task.content === other.tasks[taskIndex].content)
++			);
++		})
++	);
++}
++
++/** Reads only the canonical todo subset; unrelated messages/secrets never enter the digest. */
++export function readNativeTodoJournal(entries: readonly SessionEntry[], sessionId: string): NativeTodoJournal {
++	let phases: TodoPhase[] = [];
++	let sourceEntryId: string | null = null;
++	let generationId: string | null = null;
++	const calls = new Map<string, TodoOperation>();
++	const digest = new Bun.CryptoHasher("sha256");
++	for (const entry of entries) {
++		if (entry.type === "message" && entry.message.role === "assistant") {
++			for (const block of entry.message.content) {
++				if (block.type !== "toolCall" || block.name !== "todo" || !isRecord(block.arguments)) continue;
++				const operation = todoOperation(block.arguments.op);
++				if (operation) calls.set(block.id, operation);
++			}
++		}
++		const next = canonicalTodoPhases(entry);
++		if (!next) continue;
++		let operation: TodoOperation | undefined;
++		if (entry.type === "custom" && isRecord(entry.data)) operation = todoOperation(entry.data.op);
++		if (entry.type === "message" && entry.message.role === "toolResult") {
++			const details = entry.message.details;
++			operation = (isRecord(details) ? todoOperation(details.op) : undefined) ?? calls.get(entry.message.toolCallId);
++		}
++		// Historical results without detail.op can still be a pure view. They must not
++		// become a commit merely because their result includes the displayed phases.
++		if (operation === "view") continue;
++		const fingerprint = todoPhasesFingerprint(next);
++		digest.update(JSON.stringify([entry.id, operation ?? null, fingerprint]));
++		// Native init is an unconditional replacement, even with identical text. Other
++		// native ops carry lineage. Legacy/manual records have no task IDs: status and
++		// blocker-only edits retain lineage, but any structural ambiguity starts anew.
++		// An identical legacy/manual replacement without op metadata is unknowable;
++		// its sourceEntryId/revision still changes, but no text-based guess is made.
++		if (!generationId || operation === "init" || (!operation && !sameTodoStructure(phases, next))) {
++			generationId = `todo:${sessionId}:${entry.id}`;
++		}
++		phases = next;
++		sourceEntryId = entry.id;
++	}
++	return { phases, sourceEntryId, generationId, revision: digest.digest("hex") };
++}
+--- a/packages/coding-agent/src/session/todo-tracker.ts
++++ b/packages/coding-agent/src/session/todo-tracker.ts
+@@ -1,16 +1,32 @@
+ import type { Agent, AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
+ import type { AssistantMessage, Message, Model, TextContent, ToolChoice } from "@oh-my-pi/pi-ai";
+-import { isRecord, logger, prompt, stringProperty } from "@oh-my-pi/pi-utils";
++import { isRecord, logger, prompt, stableStringifyJson, stringProperty } from "@oh-my-pi/pi-utils";
+ import type { OutstandingWorkSummary } from "../extensibility/shared-events";
+ import type { Settings } from "../config/settings";
+ import eagerTaskPrompt from "../prompts/system/eager-task.md" with { type: "text" };
+ import eagerTodoPrompt from "../prompts/system/eager-todo.md" with { type: "text" };
+ import midRunTodoNudgePrompt from "../prompts/system/mid-run-todo-nudge.md" with { type: "text" };
+-import { getLatestTodoPhasesFromEntries, isTodoPhase } from "../tools/todo";
+-import { type TodoItem, type TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
++import {
++	createTodoEditReminder,
++	evaluateTodoTransition,
++	isTodoPhase,
++	todoPhasesFingerprint,
++	USER_TODO_EDIT_CUSTOM_TYPE,
++} from "../tools/todo";
++import { type TodoItem, type TodoOperation, type TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+ import { buildNamedToolChoice } from "../utils/tool-choice";
+ import type { AgentSessionEvent } from "./agent-session-events";
+ import type { SessionManager } from "./session-manager";
++import {
++	findNativeTodoTransition,
++	isNativeTodoTransitionRequest,
++	type NativeTodoSnapshot,
++	type NativeTodoTransitionReceipt,
++	type NativeTodoTransitionRecord,
++	type NativeTodoTransitionRequest,
++	readNativeTodoJournal,
++	sameTodoStructure,
++} from "./todo-snapshot";
+ 
+ const MID_RUN_NUDGE_MUTATION_THRESHOLD = 12;
+ const MID_RUN_NUDGE_MAX_PER_CYCLE = 2;
+@@ -62,12 +78,21 @@
+ 	/** Whether prewalk will hand off after its plan nudge owns todo creation. */
+ 	prewalkWillHandoff(): boolean;
+ 	consumeLastServedToolChoiceLabel(): string | undefined;
++	externalWriteUnavailableReason(): "source_unavailable" | "busy" | null;
++	emitTodoUpdated(): void;
+ }
+ 
+ /** Owns canonical todo state, eager preludes, and completion reminders. */
+ export class TodoTracker {
+ 	readonly #host: TodoTrackerHost;
+ 	#phases: TodoPhase[] = [];
++	readonly #sourceInstanceId = crypto.randomUUID();
++	#liveActivation = 0;
++	#liveRevision = 0;
++	#present = false;
++	#livePending = false;
++	#journalSourceAtLiveWrite: string | null = null;
++	#generationId: string | null = null;
+ 	#reminderCount = 0;
+ 	#reminderAwaitingProgress = false;
+ 	#mutationsSinceLastTouch = 0;
+@@ -75,6 +100,7 @@
+ 
+ 	constructor(host: TodoTrackerHost) {
+ 		this.#host = host;
++		this.#liveActivation = host.sessionManager.getBranchActivation();
+ 	}
+ 
+ 	/** Returns a defensive clone of the current todo phases. */
+@@ -107,14 +133,266 @@
+ 		};
+ 	}
+ 
+-	/** Replaces todo phases with a defensive clone. */
+-	setPhases(phases: TodoPhase[]): void {
++	/** Replaces live phases without normalization. The journal may land before or after this call. */
++	setPhases(phases: TodoPhase[], operation?: TodoOperation): void {
++		const manager = this.#host.sessionManager;
++		const journal = readNativeTodoJournal(manager.getBranch(), manager.getSessionId());
++		const currentMatchesJournal =
++			todoPhasesFingerprint(this.#phases) === todoPhasesFingerprint(journal.phases) &&
++			(!this.#livePending || journal.sourceEntryId !== this.#journalSourceAtLiveWrite);
++		const generation = currentMatchesJournal ? journal.generationId : this.#generationId;
++		const alreadyJournaled =
++			operation !== "init" &&
++			journal.sourceEntryId !== this.#journalSourceAtLiveWrite &&
++			todoPhasesFingerprint(phases) === todoPhasesFingerprint(journal.phases);
++		this.#liveRevision++;
++		this.#generationId = alreadyJournaled
++			? journal.generationId
++			: !generation || operation === "init" || (!operation && !sameTodoStructure(this.#phases, phases))
++				? `live:${this.#sourceInstanceId}:${this.#liveRevision}`
++				: generation;
+ 		this.#phases = this.#clonePhases(phases);
+-	}
+-
+-	/** Rehydrates todo phases from the current transcript branch. */
++		this.#present = true;
++		this.#livePending = !alreadyJournaled;
++		this.#journalSourceAtLiveWrite = journal.sourceEntryId;
++		this.#liveActivation = manager.getBranchActivation();
++	}
++
++	/** Rehydrates at the native branch boundary, never as a side effect of snapshot(). */
+ 	syncFromBranch(): void {
+-		this.setPhases(getLatestTodoPhasesFromEntries(this.#host.sessionManager.getBranch()));
++		const manager = this.#host.sessionManager;
++		const journal = readNativeTodoJournal(manager.getBranch(), manager.getSessionId());
++		const activation = manager.getBranchActivation();
++		// Maintenance may rewrite unrelated tool results on the same branch. Rehydrating
++		// an already-canonical list is not a native edit and must preserve pending CAS guards.
++		const unchanged =
++			activation === this.#liveActivation &&
++			this.#present === (journal.sourceEntryId !== null) &&
++			todoPhasesFingerprint(this.#phases) === todoPhasesFingerprint(journal.phases) &&
++			(!this.#livePending || journal.sourceEntryId !== this.#journalSourceAtLiveWrite);
++		this.#phases = this.#clonePhases(journal.phases);
++		this.#present = journal.sourceEntryId !== null;
++		this.#generationId = journal.generationId;
++		this.#journalSourceAtLiveWrite = journal.sourceEntryId;
++		this.#livePending = false;
++		this.#liveActivation = activation;
++		if (!unchanged) this.#liveRevision++;
++	}
++
++	/**
++	 * Flush only already-scheduled persistence, then re-read both live and journal
++	 * state. A racing mutation is pending, not retried indefinitely or advertised
++	 * as committed. This never appends, normalizes, materializes a lazy session,
++	 * executes a tool, or updates the HUD.
++	 */
++	async snapshot(): Promise<NativeTodoSnapshot> {
++		return (await this.#flushSnapshot()).snapshot;
++	}
++
++	async #flushSnapshot(): Promise<{ snapshot: NativeTodoSnapshot; confirmed: boolean }> {
++		const before = this.#captureSnapshot();
++		if (!before.snapshot.sessionFile) return { snapshot: before.snapshot, confirmed: false };
++		let persistenceError = false;
++		try {
++			await this.#host.sessionManager.flush();
++		} catch {
++			// Storage exceptions may contain paths, credentials, or transcript bytes.
++			persistenceError = true;
++		}
++		const after = this.#captureSnapshot();
++		const confirmed =
++			!persistenceError &&
++			before.snapshot.sessionId === after.snapshot.sessionId &&
++			before.snapshot.sessionFile === after.snapshot.sessionFile &&
++			this.#host.sessionManager.isJournalDurable();
++		if (!after.snapshot.sessionFile) return { snapshot: after.snapshot, confirmed: false };
++		if (persistenceError) {
++			after.snapshot.error = "Todo session persistence could not be confirmed.";
++		} else if (before.snapshot.revision !== after.snapshot.revision) {
++			after.snapshot.error = "Todo state changed during persistence confirmation.";
++		} else if (after.canonicalMatches && !after.snapshot.error && confirmed) {
++			after.snapshot.durability = "committed";
++		}
++		return { snapshot: after.snapshot, confirmed };
++	}
++
++	/** No tool execution, model turn, or scheduled continuation is involved in this capability. */
++	async apply(request: NativeTodoTransitionRequest): Promise<NativeTodoTransitionReceipt> {
++		// Detach before the first await: callers cannot change an admitted request while
++		// storage drains. The journal stores this exact JSON payload, not normalized ops.
++		let detached: unknown;
++		try {
++			detached = JSON.parse(stableStringifyJson(structuredClone(request)));
++		} catch {
++			detached = null;
++		}
++		const requestId = isRecord(request) && typeof request.requestId === "string" ? request.requestId : "";
++		const manager = this.#host.sessionManager;
++		// Only entries already present when the drain starts are covered by it.
++		// Indexed backends expose later appends optimistically before publication.
++		const historicalBeforeFlush =
++			isNativeTodoTransitionRequest(detached) && detached.sessionId === manager.getSessionId()
++				? findNativeTodoTransition(manager.getEntries(), detached)
++				: undefined;
++		const flushed = await this.#flushSnapshot();
++		let snapshot = this.#snapshotAfterConfirmation(flushed.snapshot);
++		const reject = (reason: string): NativeTodoTransitionReceipt => ({
++			requestId,
++			outcome: "rejected",
++			reason,
++			acceptedSourceEntryId: null,
++			snapshot,
++		});
++		if (!isNativeTodoTransitionRequest(detached)) return reject("invalid_request");
++		request = detached;
++		if (request.sessionId !== snapshot.sessionId) return reject("session_changed");
++		const historical = findNativeTodoTransition(manager.getEntries(), request);
++		if (historical) {
++			if (!historical.matches) return reject("request_id_conflict");
++			const confirmed =
++				historicalBeforeFlush?.matches === true &&
++				historicalBeforeFlush.entryId === historical.entryId &&
++				flushed.confirmed &&
++				manager.isJournalDurable();
++			return {
++				requestId,
++				outcome: confirmed ? "replayed" : "uncertain",
++				reason: confirmed ? null : "persistence_unconfirmed",
++				acceptedSourceEntryId: historical.entryId,
++				snapshot,
++			};
++		}
++		const unavailable = this.#host.externalWriteUnavailableReason();
++		if (unavailable) return reject(unavailable);
++		if (request.sourceInstanceId !== snapshot.sourceInstanceId) return reject("source_changed");
++		if (request.branchId !== snapshot.branchId) return reject("branch_changed");
++		if (request.generationId !== snapshot.generationId) return reject("generation_changed");
++		if (request.expectedRevision !== snapshot.revision) return reject("revision_changed");
++		if (!snapshot.sessionFile) return reject("memory_only");
++		if (snapshot.durability !== "committed" || !manager.isJournalDurable()) return reject("persistence_unconfirmed");
++		if (request.operation.op === "view") return reject("read_only_operation");
++		const transition = evaluateTodoTransition(this.#phases, request.operation);
++		if (!transition.params || transition.errors.length > 0) return reject("invalid_operation");
++
++		// The final CAS above, native evaluation, live replacement, and single canonical
++		// append are synchronous. In particular, do not use the rollback-capable atomic
++		// batch helper: a failed disk publish must never undo later manual/native work.
++		const nativeTransition: NativeTodoTransitionRecord = { protocolVersion: 1, request };
++		this.setPhases(transition.phases, transition.params.op);
++		const acceptedSourceEntryId = manager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, {
++			op: transition.params.op,
++			phases: transition.phases,
++			nativeTransition,
++		});
++		// Notify the next turn, without scheduling one. The canonical entry already
++		// contains the request receipt, so a crash/retry cannot duplicate the edit.
++		// A synchronous append observer may have switched branches or made a newer
++		// edit; never append an obsolete reminder to that owner's current history.
++		const committed = this.#captureSnapshot().snapshot;
++		if (
++			committed.sessionId === request.sessionId &&
++			committed.branchId === request.branchId &&
++			committed.sourceEntryId === acceptedSourceEntryId &&
++			this.#host.externalWriteUnavailableReason() !== "source_unavailable"
++		) {
++			const reminder = createTodoEditReminder("todo.apply", transition.phases, transition.params.op === "rm");
++			this.#host.agent.appendMessage(reminder);
++			manager.appendMessage(reminder);
++		}
++		const acknowledgement = await this.#flushSnapshot();
++		snapshot = this.#snapshotAfterConfirmation(acknowledgement.snapshot);
++		let currentSource =
++			request.sourceInstanceId === snapshot.sourceInstanceId &&
++			request.sessionId === snapshot.sessionId &&
++			request.branchId === snapshot.branchId &&
++			this.#host.externalWriteUnavailableReason() !== "source_unavailable";
++		if (currentSource) {
++			this.#host.emitTodoUpdated();
++			// Synchronous event listeners may themselves edit or navigate. A receipt
++			// never overwrites their work or returns the pre-notification snapshot.
++			snapshot = this.#snapshotAfterConfirmation(acknowledgement.snapshot);
++			currentSource =
++				request.sourceInstanceId === snapshot.sourceInstanceId &&
++				request.sessionId === snapshot.sessionId &&
++				request.branchId === snapshot.branchId &&
++				this.#host.externalWriteUnavailableReason() !== "source_unavailable";
++		}
++		const retained =
++			request.sessionId === snapshot.sessionId &&
++			findNativeTodoTransition(manager.getEntries(), request)?.entryId === acceptedSourceEntryId;
++		const confirmed = currentSource && retained && acknowledgement.confirmed && manager.isJournalDurable();
++		return {
++			requestId,
++			outcome: confirmed ? "applied" : "uncertain",
++			reason: confirmed ? null : currentSource ? "persistence_unconfirmed" : "source_changed",
++			acceptedSourceEntryId,
++			snapshot,
++		};
++	}
++
++	/** Revalidate after promise/event boundaries without flushing or overwriting live work. */
++	#snapshotAfterConfirmation(confirmed: NativeTodoSnapshot): NativeTodoSnapshot {
++		const current = this.#captureSnapshot().snapshot;
++		if (current.revision === confirmed.revision) {
++			current.error = confirmed.error;
++			if (confirmed.durability === "committed" && this.#host.sessionManager.isJournalDurable()) {
++				current.durability = "committed";
++			}
++		}
++		return current;
++	}
++
++	#captureSnapshot(): { snapshot: NativeTodoSnapshot; canonicalMatches: boolean } {
++		const manager = this.#host.sessionManager;
++		const sessionId = manager.getSessionId();
++		const sessionFile = manager.getSessionFile() ?? null;
++		const activation = manager.getBranchActivation();
++		const branchId = `${this.#sourceInstanceId}:${activation}`;
++		const journal = readNativeTodoJournal(manager.getBranch(), sessionId);
++		const active = activation === this.#liveActivation;
++		// During the short manager-switch / tracker-rehydration gap, report only
++		// the new branch's canonical native state, marked pending. Never attach the
++		// outgoing branch's live phases to the incoming session's identity.
++		const phases = active ? this.#phases : journal.phases;
++		const present = active ? this.#present : journal.sourceEntryId !== null;
++		const fingerprint = todoPhasesFingerprint(phases);
++		const canonicalMatches =
++			active &&
++			present === (journal.sourceEntryId !== null) &&
++			fingerprint === todoPhasesFingerprint(journal.phases) &&
++			(!this.#livePending || journal.sourceEntryId !== this.#journalSourceAtLiveWrite);
++		const generationId = canonicalMatches || !active ? journal.generationId : this.#generationId;
++		const revision = new Bun.CryptoHasher("sha256")
++			.update(
++				JSON.stringify([
++					branchId,
++					sessionId,
++					sessionFile,
++					this.#liveRevision,
++					journal.revision,
++					present,
++					fingerprint,
++					generationId,
++				]),
++			)
++			.digest("hex");
++		return {
++			canonicalMatches,
++			snapshot: {
++				protocolVersion: 1,
++				sourceInstanceId: this.#sourceInstanceId,
++				sessionId,
++				sessionFile,
++				branchId,
++				revision,
++				generationId,
++				sourceEntryId: canonicalMatches || !active ? journal.sourceEntryId : null,
++				present,
++				phases: this.#clonePhases(phases),
++				durability: sessionFile ? "pending" : "memory",
++				error: active ? null : "Todo branch activation is awaiting native tracker rehydration.",
++			},
++		};
+ 	}
+ 
+ 	/** Returns a defensive clone suitable for snapshots and branch state. */
+--- a/packages/coding-agent/src/slash-commands/helpers/todo.ts	2026-10-29 13:14:52.040734901 -0400
++++ b/packages/coding-agent/src/slash-commands/helpers/todo.ts	2026-11-02 19:20:40.590970590 -0500
+@@ -1,4 +1,4 @@
+-import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
++import type { TodoOperation, TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+ import {
+ 	applyOpsToPhases,
+ 	getLatestTodoPhasesFromEntries,
+@@ -95,9 +95,9 @@
+ 	return fromEntries.length > 0 ? fromEntries : runtime.session.getTodoPhases();
+ }
+ 
+-function commitTodos(runtime: SlashCommandRuntime, phases: TodoPhase[]): void {
+-	runtime.session.setTodoPhases(phases);
+-	runtime.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases });
++function commitTodos(runtime: SlashCommandRuntime, phases: TodoPhase[], operation: TodoOperation): void {
++	runtime.session.setTodoPhases(phases, operation);
++	runtime.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases, op: operation });
+ }
+ 
+ const TODO_HELP_TEXT = [
+@@ -151,7 +151,7 @@
+ 	}
+ 	const { phases, errors } = markdownToPhases(content);
+ 	if (errors.length > 0) return usage(`Could not parse ${target}:\n  ${errors.join("\n  ")}`, runtime);
+-	commitTodos(runtime, phases);
++	commitTodos(runtime, phases, "init");
+ 	const taskCount = phases.reduce((sum, phase) => sum + phase.tasks.length, 0);
+ 	await runtime.output(`Imported ${phases.length} phase(s), ${taskCount} task(s) from ${target}.`);
+ 	return commandConsumed();
+@@ -180,7 +180,7 @@
+ 
+ 	const finalContent = titleCaseSentence(content);
+ 	targetPhase.tasks.push({ content: finalContent, status: "pending" });
+-	commitTodos(runtime, next);
++	commitTodos(runtime, next, "append");
+ 	await runtime.output(`Appended to ${targetPhase.name}: ${finalContent}`);
+ 	return commandConsumed();
+ }
+@@ -192,7 +192,7 @@
+ 	const hit = findTaskFuzzy(current, query);
+ 	if (!hit) return usage(`No task matched "${restArgs}". Use /todo to list current tasks.`, runtime);
+ 	const { phases } = applyOpsToPhases(current, [{ op: "start", task: hit.task.content }]);
+-	commitTodos(runtime, phases);
++	commitTodos(runtime, phases, "start");
+ 	await runtime.output(`Started: ${hit.task.content}`);
+ 	return commandConsumed();
+ }
+@@ -206,12 +206,12 @@
+ 	const trimmedArg = restArgs.trim();
+ 	if (!trimmedArg) {
+ 		if (verb === "rm") {
+-			commitTodos(runtime, []);
++			commitTodos(runtime, [], "rm");
+ 			await runtime.output("Cleared all todos.");
+ 			return commandConsumed();
+ 		}
+ 		const { phases } = applyOpsToPhases(current, [{ op: verb }]);
+-		commitTodos(runtime, phases);
++		commitTodos(runtime, phases, verb);
+ 		await runtime.output(verb === "done" ? "Marked all tasks completed." : "Marked all tasks abandoned.");
+ 		return commandConsumed();
+ 	}
+@@ -219,7 +219,7 @@
+ 	const taskHit = findTaskFuzzy(current, trimmedArg);
+ 	if (taskHit) {
+ 		const { phases } = applyOpsToPhases(current, [{ op: verb, task: taskHit.task.content }]);
+-		commitTodos(runtime, phases);
++		commitTodos(runtime, phases, verb);
+ 		const label = verb === "done" ? "Marked completed" : verb === "drop" ? "Marked abandoned" : "Removed";
+ 		await runtime.output(`${label}: ${taskHit.task.content}`);
+ 		return commandConsumed();
+@@ -228,7 +228,7 @@
+ 	const phaseHit = findPhaseFuzzy(current, trimmedArg);
+ 	if (phaseHit) {
+ 		const { phases } = applyOpsToPhases(current, [{ op: verb, phase: phaseHit.name }]);
+-		commitTodos(runtime, phases);
++		commitTodos(runtime, phases, verb);
+ 		const message =
+ 			verb === "done"
+ 				? `Marked phase ${phaseHit.name} completed.`
+--- a/packages/coding-agent/src/task/executor.ts	2026-10-29 13:20:35.348818506 -0400
++++ b/packages/coding-agent/src/task/executor.ts	2026-11-02 19:26:02.126669859 -0500
+@@ -4030,6 +4030,10 @@
+ 						shutdown: () => {},
+ 						getContextUsage: () => session.getContextUsage(),
+ 						getSystemPrompt: () => session.systemPrompt,
++						todos: {
++							snapshot: () => session.getTodoSnapshot(),
++							apply: request => session.applyTodoTransition(request),
++						},
+ 						compact: instructionsOrOptions => runExtensionCompact(session, instructionsOrOptions),
+ 					},
+ 				);
+--- a/packages/coding-agent/src/tools/index.ts	2026-10-29 13:19:07.154357837 -0400
++++ b/packages/coding-agent/src/tools/index.ts	2026-11-02 19:14:26.032306914 -0500
+@@ -64,7 +64,7 @@
+ import type { PlanProposalHandler } from "./resolve";
+ import { SecurityScanTool } from "./security-scan";
+ import { supportsExternalThinking, ThinkTool } from "./think";
+-import { type TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
++import { type TodoOperation, type TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+ import { TodoTool } from "./todo";
+ import { WriteTool } from "./write";
+ import { isMountableUnderXdev, type XdevState } from "./xdev";
+@@ -416,13 +416,13 @@
+ 	/** Get cached todo phases for this session. */
+ 	getTodoPhases?: () => TodoPhase[];
+ 	/** Replace cached todo phases for this session. */
+-	setTodoPhases?: (phases: TodoPhase[]) => void;
++	setTodoPhases?: (phases: TodoPhase[], operation?: TodoOperation) => void;
+ 	/**
+ 	 * Record todo phases on the session branch. Direct `todo` calls persist via
+ 	 * their toolResult entry; callers that produce none (the eval bridge) use this
+ 	 * so branch rehydration agrees with the in-memory list.
+ 	 */
+-	persistTodoPhases?: (phases: TodoPhase[]) => void;
++	persistTodoPhases?: (phases: TodoPhase[], operation?: TodoOperation) => void;
+ 	/** Active workpool items whose incremental yields complete the current turn. */
+ 	getWorkPoolYieldItems?: () => readonly WorkPoolYieldItem[];
+ 	/**
+--- a/packages/coding-agent/src/tools/todo.ts	2026-10-29 13:14:52.050028095 -0400
++++ b/packages/coding-agent/src/tools/todo.ts	2026-11-02 19:43:47.388684840 -0500
+@@ -8,11 +8,12 @@
+ } from "@oh-my-pi/pi-tui/tools/todo";
+ import { type } from "@oh-my-pi/omptype";
+ import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
+-import type { ToolExample } from "@oh-my-pi/pi-ai";
++import type { DeveloperMessage, ToolExample } from "@oh-my-pi/pi-ai";
+ 
+ import { isRecord, prompt } from "@oh-my-pi/pi-utils";
+ 
+ import todoDescription from "../prompts/tools/todo.md" with { type: "text" };
++import todoEditReminderPrompt from "../prompts/system/todo-edit-reminder.md" with { type: "text" };
+ import type { ToolSession } from "../sdk";
+ import type { SessionEntry } from "../session/session-entries";
+ 
+@@ -29,7 +30,8 @@
+ 				task.status === "in_progress" ||
+ 				task.status === "completed" ||
+ 				task.status === "abandoned" ||
+-				task.status === "blocked"),
++				task.status === "blocked") &&
++			(task.blocker === undefined || typeof task.blocker === "string"),
+ 	);
+ }
+ 
+@@ -60,7 +62,7 @@
+ 	items: type("string").describe("task content").array().atLeastLength(1).describe("tasks for this phase"),
+ });
+ 
+-const todoSchema = type({
++export const todoSchema = type({
+ 	op: TodoOp,
+ 	"list?": InitListEntry.array().describe("phased task list (init)"),
+ 	"task?": type("string").describe("task content"),
+@@ -72,7 +74,7 @@
+ 	"reason?": type("string").describe("blocker note (block op)"),
+ }).describe("apply a single todo operation");
+ 
+-type TodoParams = TodoSchema;
++export type TodoParams = TodoSchema;
+ type TodoSchema = typeof todoSchema.infer;
+ /** A single todo op entry (the params object itself). */
+ type TodoOpEntryValue = TodoParams;
+@@ -89,8 +91,17 @@
+ 	return undefined;
+ }
+ 
+-function findPhaseByName(phases: TodoPhase[], name: string): TodoPhase | undefined {
+-	return phases.find(phase => phase.name === name);
++function findPhaseByName(phases: TodoPhase[], name: string, errors: string[]): TodoPhase | undefined {
++	let found: TodoPhase | undefined;
++	for (const phase of phases) {
++		if (phase.name !== name) continue;
++		if (found) {
++			errors.push(`Ambiguous phase "${name}" — more than one phase has this name`);
++			return undefined;
++		}
++		found = phase;
++	}
++	return found;
+ }
+ 
+ function cloneTask(task: TodoItem): TodoItem {
+@@ -159,6 +170,26 @@
+ 
+ export const USER_TODO_EDIT_CUSTOM_TYPE = "user_todo_edit";
+ 
++/** Shared next-turn notification for manual commands and acknowledged external todo edits. */
++export function createTodoEditReminder(action: string, phases: TodoPhase[], removed = false): DeveloperMessage {
++	return {
++		role: "developer",
++		content: [
++			{
++				type: "text",
++				text: prompt.render(todoEditReminderPrompt, {
++					action,
++					removed,
++					empty: phases.length === 0,
++					markdown: phases.length === 0 ? "(empty)" : phasesToMarkdown(phases).trimEnd(),
++				}),
++			},
++		],
++		attribution: "user",
++		timestamp: Date.now(),
++	};
++}
++
+ export const TODO_HUD_STATE_CUSTOM_TYPE = "todo_hud_state";
+ 
+ export type TodoHudVisibility = "dismissed" | "revealed";
+@@ -172,7 +203,7 @@
+ 	visibility: TodoHudVisibility;
+ }
+ 
+-function todoPhasesFingerprint(phases: readonly TodoPhase[]): string {
++export function todoPhasesFingerprint(phases: readonly TodoPhase[]): string {
+ 	return JSON.stringify(
+ 		phases.map(phase => ({
+ 			name: phase.name,
+@@ -185,22 +216,33 @@
+ 	);
+ }
+ 
+-function canonicalTodoPhases(entry: SessionEntry): TodoPhase[] | undefined {
++export function canonicalTodoPhases(entry: SessionEntry): TodoPhase[] | undefined {
+ 	if (entry.type === "custom" && entry.customType === USER_TODO_EDIT_CUSTOM_TYPE) {
+-		const phases = (entry.data as { phases?: unknown } | undefined)?.phases;
+-		return Array.isArray(phases) ? (phases as TodoPhase[]) : undefined;
++		const phases = isRecord(entry.data) ? entry.data.phases : undefined;
++		return Array.isArray(phases) && phases.every(isTodoPhase) ? phases : undefined;
+ 	}
+ 	if (entry.type !== "message") return undefined;
+-	const message = entry.message as {
+-		role?: string;
+-		toolName?: string;
+-		details?: { op?: unknown; phases?: unknown };
+-		isError?: boolean;
+-	};
+-	if (message.role !== "toolResult" || message.toolName !== "todo" || message.isError) return undefined;
+-	if (message.details?.op === "view") return undefined;
+-	const phases = message.details?.phases;
+-	return Array.isArray(phases) ? (phases as TodoPhase[]) : undefined;
++	const message = entry.message;
++	if (message.role !== "toolResult" || message.toolName !== "todo") return undefined;
++	return committedTodoPhases(message);
++}
++
++/** Parse operation metadata without trusting persisted extension/custom payloads. */
++export function todoOperation(value: unknown): TodoOperation | undefined {
++	switch (value) {
++		case "init":
++		case "start":
++		case "done":
++		case "rm":
++		case "drop":
++		case "block":
++		case "unblock":
++		case "append":
++		case "view":
++			return value;
++		default:
++			return undefined;
++	}
+ }
+ 
+ /** Identify the latest durable canonical todo snapshot on the active branch. */
+@@ -269,7 +311,17 @@
+ 		errors.push("Missing task content");
+ 		return undefined;
+ 	}
+-	const hit = findTaskByContent(phases, content);
++	let hit: { task: TodoItem; phase: TodoPhase } | undefined;
++	for (const phase of phases) {
++		for (const task of phase.tasks) {
++			if (task.content !== content) continue;
++			if (hit) {
++				errors.push(`Ambiguous task "${content}" — more than one task has this content`);
++				return undefined;
++			}
++			hit = { task, phase };
++		}
++	}
+ 	if (!hit) {
+ 		if (/^task-\d+$/.test(content)) {
+ 			errors.push(
+@@ -289,8 +341,9 @@
+ 		errors.push("Missing phase name");
+ 		return undefined;
+ 	}
+-	const phase = findPhaseByName(phases, name);
+-	if (!phase) errors.push(`Phase "${name}" not found`);
++	const errorCount = errors.length;
++	const phase = findPhaseByName(phases, name, errors);
++	if (!phase && errors.length === errorCount) errors.push(`Phase "${name}" not found`);
+ 	return phase;
+ }
+ 
+@@ -323,8 +376,8 @@
+ 		errors.push("Missing list for init operation");
+ 		return [];
+ 	}
+-	// Duplicate phase names / task contents would be permanently unaddressable
+-	// (every targeting op resolves the first match), so reject them up front.
++	// Duplicate phase names / task contents are ambiguous for exact targeting.
++	// Reject them up front; imported manual lists are checked at resolution time.
+ 	const seenPhases = new Set<string>();
+ 	const seenTasks = new Set<string>();
+ 	for (const listEntry of list) {
+@@ -368,7 +421,9 @@
+ 	}
+ 	if (hasDuplicate) return phases;
+ 
+-	let phase = findPhaseByName(phases, entry.phase);
++	const errorCount = errors.length;
++	let phase = findPhaseByName(phases, entry.phase, errors);
++	if (errors.length !== errorCount) return phases;
+ 	if (!phase) {
+ 		phase = { name: entry.phase, tasks: [] };
+ 		phases.push(phase);
+@@ -518,6 +573,25 @@
+ 	return { phases: next, errors };
+ }
+ 
++/** The native tool and guarded external writes share validation, targeting, and normalization. */
++export function evaluateTodoTransition(
++	currentPhases: TodoPhase[],
++	raw: unknown,
++): { params: TodoParams | null; phases: TodoPhase[]; errors: string[]; completedTasks: TodoCompletionTransition[] } {
++	const params = resolveTodoParams(raw, currentPhases.length > 0);
++	if (typeof params === "string") {
++		return { params: null, phases: clonePhases(currentPhases), errors: [params], completedTasks: [] };
++	}
++	if (params.op === "view") {
++		return { params, phases: clonePhases(currentPhases), errors: [], completedTasks: [] };
++	}
++	const { phases, errors } = applyParams(clonePhases(currentPhases), params);
++	if (errors.length > 0) {
++		return { params, phases: clonePhases(currentPhases), errors, completedTasks: [] };
++	}
++	return { params, phases, errors, completedTasks: getCompletionTransitions(currentPhases, phases) };
++}
++
+ /** Apply an array of `todo`-style ops to existing phases. Used by /todo slash command. */
+ export function applyOpsToPhases(
+ 	currentPhases: TodoPhase[],
+@@ -781,35 +855,24 @@
+ 		_onUpdate?: AgentToolUpdateCallback<TodoToolDetails>,
+ 		_context?: AgentToolContext,
+ 	): Promise<AgentToolResult<TodoToolDetails>> {
+-		const previousPhases = clonePhases(this.session.getTodoPhases?.() ?? []);
++		const previousPhases = this.session.getTodoPhases?.() ?? [];
+ 		const storage = this.session.getSessionFile() ? "session" : "memory";
+-		const resolved = resolveTodoParams(params, previousPhases.length > 0);
+-		if (typeof resolved === "string") {
++		const { params: entry, phases, errors, completedTasks } = evaluateTodoTransition(previousPhases, params);
++		if (!entry) {
+ 			return {
+-				content: [{ type: "text", text: resolved }],
+-				details: { phases: previousPhases, storage },
++				content: [{ type: "text", text: errors.join("\n") }],
++				details: { phases, storage },
+ 				isError: true,
+ 			};
+ 		}
+-		const entry = resolved;
+ 		const op = entry.op;
+-		// Pure-view calls are reads: no normalization, no state write.
+ 		const readOnly = op === "view";
+-		const { phases: updated, errors } = readOnly
+-			? { phases: previousPhases, errors: [] as string[] }
+-			: applyParams(clonePhases(previousPhases), entry);
+-		// A batch with any error is discarded wholesale: persisting a
+-		// half-applied batch makes the natural retry hit "already exists" for
+-		// the ops that did land. State and rendered summary stay at previous.
+-		const failed = errors.length > 0;
+-		const effective = failed ? previousPhases : updated;
+-		const completedTasks = readOnly || failed ? [] : getCompletionTransitions(previousPhases, updated);
+-		if (!readOnly && !failed) this.session.setTodoPhases?.(updated);
+-		const details: TodoToolDetails = { op, phases: effective, storage };
++		if (!readOnly && errors.length === 0) this.session.setTodoPhases?.(phases, op);
++		const details: TodoToolDetails = { op, phases, storage };
+ 		if (completedTasks.length > 0) details.completedTasks = completedTasks;
+ 
+ 		return {
+-			content: [{ type: "text", text: formatSummary(effective, errors, readOnly) }],
++			content: [{ type: "text", text: formatSummary(phases, errors, readOnly) }],
+ 			details,
+ 			isError: errors.length > 0 ? true : undefined,
+ 		};
+--- a/packages/coding-agent/test/acp-agent.test.ts	2026-10-29 13:14:52.056917804 -0400
++++ b/packages/coding-agent/test/acp-agent.test.ts	2026-11-02 19:43:47.398684831 -0500
+@@ -3,6 +3,7 @@
+ import * as os from "node:os";
+ import * as path from "node:path";
+ import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
++import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+ import type { Model } from "@oh-my-pi/pi-ai";
+ import { buildModel } from "@oh-my-pi/pi-catalog/build";
+ import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+@@ -152,6 +153,10 @@
+ 	usageFallbackConfirmer: ((confirmation: UsageFallbackConfirmation) => Promise<boolean>) | undefined;
+ 	retryResult = false;
+ 	retryCalls = 0;
++	todoPhases: TodoPhase[] = [];
++	getTodoPhases(): TodoPhase[] {
++		return structuredClone(this.todoPhases);
++	}
+ 	#listeners = new Set<(event: AgentSessionEvent) => void>();
+ 
+ 	constructor(
+@@ -881,6 +886,39 @@
+ 		await Bun.sleep(0);
+ 	});
+ 
++	it("publishes idle external todo changes and removal only to their owning client session", async () => {
++		const harness = await createHarness();
++		vi.useFakeTimers();
++		const first = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
++		const second = await harness.agent.newSession({ cwd: harness.cwdB, mcpServers: [] });
++		await advanceBootstrapGuard();
++		const owner = harness.findSession(first.sessionId)!;
++		const other = harness.findSession(second.sessionId)!;
++		owner.todoPhases = [{ name: "Work", tasks: [{ content: "External change", status: "in_progress" }] }];
++		other.todoPhases = [{ name: "Private", tasks: [{ content: "Other session", status: "pending" }] }];
++		const before = harness.updates.length;
++		for (const listener of owner.listeners()) listener({ type: "todo_updated" });
++		owner.todoPhases = [];
++		for (const listener of owner.listeners()) listener({ type: "todo_updated" });
++		const plans = harness.updates.slice(before).filter(notification => notification.update.sessionUpdate === "plan");
++		expect(plans).toEqual([
++			{
++				sessionId: first.sessionId,
++				update: {
++					sessionUpdate: "plan",
++					entries: [{ content: "External change", priority: "medium", status: "in_progress" }],
++				},
++			},
++			{ sessionId: first.sessionId, update: { sessionUpdate: "plan", entries: [] } },
++		]);
++		expect(owner.promptCalls).toEqual([]);
++		expect(other.promptCalls).toEqual([]);
++		expectAcpNotifications(plans);
++		vi.useRealTimers();
++		harness.abortController.abort();
++		await harness.agent.dispose();
++	});
++
+ 	it("pushes config_option_update when thinking level changes internally", async () => {
+ 		// Internal callers (slash commands, model auto-adjust, extension UI) call
+ 		// AgentSession.setThinkingLevel directly without going through the ACP
+--- /dev/null
++++ b/packages/coding-agent/test/agent-session-todo-snapshot.test.ts
+@@ -0,0 +1,784 @@
++import { afterEach, describe, expect, it, spyOn } from "bun:test";
++import { Agent } from "@oh-my-pi/pi-agent-core";
++import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
++import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
++import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
++import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
++import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
++import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
++import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
++import {
++	IndexedSessionStorage,
++	type SessionStorageBackend,
++	type SessionStorageIndexEntry,
++} from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
++import { MemorySessionStorage, SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
++import type { NativeTodoSnapshot, NativeTodoTransitionRequest } from "@oh-my-pi/pi-coding-agent/session/todo-snapshot";
++import type { TodoParams } from "@oh-my-pi/pi-coding-agent/tools/todo";
++import { TodoTool, USER_TODO_EDIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/tools/todo";
++import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
++
++const cleanups: Array<() => Promise<void>> = [];
++afterEach(async () => {
++	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
++});
++
++/** Real indexed storage queues writes against this explicitly gated backing store. */
++class GatedTodoBackend implements SessionStorageBackend {
++	readonly files = new Map<string, string>();
++	readonly appendStarted = Promise.withResolvers<void>();
++	readonly releaseAppend = Promise.withResolvers<void>();
++	gateAppends = false;
++	async init(): Promise<void> {}
++	async loadIndex(): Promise<SessionStorageIndexEntry[]> {
++		return [...this.files].map(([path, content]) => ({ path, size: Buffer.byteLength(content), mtimeMs: 0 }));
++	}
++	async readFull(path: string): Promise<string | null> {
++		return this.files.get(path) ?? null;
++	}
++	async readSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
++		const bytes = Buffer.from(this.files.get(path) ?? "");
++		return [
++			bytes.subarray(0, prefixBytes).toString(),
++			suffixBytes > 0 ? bytes.subarray(-suffixBytes).toString() : "",
++		];
++	}
++	async writeFull(
++		path: string,
++		content: string,
++		_mtime: number,
++		_title?: unknown,
++		expectedSize?: number | null,
++	): Promise<void> {
++		const previous = this.files.get(path);
++		const actual = previous === undefined ? null : Buffer.byteLength(previous);
++		if (expectedSize !== undefined && expectedSize !== actual)
++			throw new SessionWriteConflictError(path, expectedSize, actual);
++		this.files.set(path, content);
++	}
++	async append(path: string, line: string): Promise<void> {
++		if (this.gateAppends) {
++			this.appendStarted.resolve();
++			await this.releaseAppend.promise;
++		}
++		this.files.set(path, (this.files.get(path) ?? "") + line);
++	}
++	async updateSessionTitle(): Promise<void> {
++		throw new Error("Title updates are outside this durability fixture");
++	}
++	async truncate(path: string): Promise<void> {
++		this.files.set(path, "");
++	}
++	async remove(paths: string[]): Promise<void> {
++		for (const path of paths) this.files.delete(path);
++	}
++	async move(source: string, target: string): Promise<void> {
++		const content = this.files.get(source);
++		if (content === undefined) throw new Error("Missing source");
++		this.files.set(target, content);
++		this.files.delete(source);
++	}
++}
++
++async function createSession(manager = SessionManager.inMemory("/native-todo-test")) {
++	const auth = await AuthStorage.create(":memory:");
++	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
++	if (!model) throw new Error("Expected bundled model");
++	const settings = Settings.isolated({ "compaction.enabled": false, "todo.enabled": true, "todo.reminders": false });
++	const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } });
++	const session = new AgentSession({
++		agent,
++		sessionManager: manager,
++		settings,
++		modelRegistry: new ModelRegistry(auth),
++	});
++	cleanups.push(async () => {
++		await session.dispose();
++		auth.close();
++	});
++	const tool = new TodoTool({
++		cwd: "/native-todo-test",
++		hasUI: false,
++		getSessionFile: () => manager.getSessionFile() ?? null,
++		getSessionSpawns: () => "*",
++		settings,
++		getTodoPhases: () => session.getTodoPhases(),
++		setTodoPhases: (phases, operation) => session.setTodoPhases(phases, operation),
++	});
++	return { session, manager, tool };
++}
++
++function appendResult(manager: SessionManager, result: AgentToolResult<unknown>, toolCallId: string): string {
++	return manager.appendMessage({
++		role: "toolResult",
++		toolName: "todo",
++		toolCallId,
++		content: result.content,
++		details: result.details,
++		isError: result.isError ?? false,
++		timestamp: Date.now(),
++	});
++}
++
++function manualCommit(session: AgentSession, manager: SessionManager, phases: TodoPhase[]): string {
++	session.setTodoPhases(phases);
++	return manager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases });
++}
++
++function transitionRequest(snapshot: NativeTodoSnapshot, operation: TodoParams): NativeTodoTransitionRequest {
++	return {
++		requestId: crypto.randomUUID(),
++		sourceInstanceId: snapshot.sourceInstanceId,
++		sessionId: snapshot.sessionId,
++		branchId: snapshot.branchId,
++		generationId: snapshot.generationId,
++		expectedRevision: snapshot.revision,
++		operation,
++	};
++}
++
++async function createDurableSession() {
++	const storage = new MemorySessionStorage();
++	const manager = SessionManager.create("/native-todo-test", "/sessions", storage);
++	await manager.ensureOnDisk();
++	return { ...(await createSession(manager)), storage };
++}
++describe("native readonly todo snapshots", () => {
++	it("distinguishes absent, explicit removal, and memory-only state without appending on read", async () => {
++		const { session, manager, tool } = await createSession();
++		const absent = await session.getTodoSnapshot();
++		expect(absent.present).toBe(false);
++		expect(absent.generationId).toBeNull();
++		expect(absent.durability).toBe("memory");
++		const initialized = await tool.execute("init", { op: "init", items: ["work"] });
++		appendResult(manager, initialized, "init");
++		const before = await session.getTodoSnapshot();
++		const removed = await tool.execute("rm", { op: "rm" });
++		const removalId = appendResult(manager, removed, "rm");
++		const entriesBeforeRead = manager.getEntries().map(entry => entry.id);
++		const empty = await session.getTodoSnapshot();
++		expect(empty.present).toBe(true);
++		expect(empty.phases.flatMap(phase => phase.tasks)).toEqual([]);
++		expect(empty.sourceEntryId).toBe(removalId);
++		expect(empty.generationId).toBe(before.generationId);
++		expect(empty.revision).not.toBe(before.revision);
++		expect(empty.durability).toBe("memory");
++		expect(manager.getEntries().map(entry => entry.id)).toEqual(entriesBeforeRead);
++	});
++
++	it("keeps live changes pending until a matching canonical record is flushed", async () => {
++		const manager = SessionManager.create("/native-todo-test", "/sessions", new MemorySessionStorage());
++		await manager.ensureOnDisk();
++		const { session, tool } = await createSession(manager);
++		const result = await tool.execute("init", { op: "init", items: ["work"] });
++		const pending = await session.getTodoSnapshot();
++		expect(pending.present).toBe(true);
++		expect(pending.durability).toBe("pending");
++		expect(pending.sourceEntryId).toBeNull();
++		const entryId = appendResult(manager, result, "init");
++		const committed = await session.getTodoSnapshot();
++		expect(committed.durability).toBe("committed");
++		expect(committed.sourceEntryId).toBe(entryId);
++		expect(committed.revision).not.toBe(pending.revision);
++		expect(committed.error).toBeNull();
++	});
++
++	it("does not force a lazy journal into existence or claim its custom entry is durable", async () => {
++		const manager = SessionManager.create("/native-todo-test", "/sessions", new MemorySessionStorage());
++		const { session } = await createSession(manager);
++		manualCommit(session, manager, [{ name: "Manual", tasks: [{ content: "work", status: "pending" }] }]);
++		const snapshot = await session.getTodoSnapshot();
++		expect(snapshot.present).toBe(true);
++		expect(snapshot.durability).toBe("pending");
++		expect(manager.isSessionOnDisk()).toBe(false);
++	});
++
++	it("ignores failed and view tool results as canonical commits", async () => {
++		const { session, manager, tool } = await createSession();
++		appendResult(manager, await tool.execute("init", { op: "init", items: ["work"] }), "init");
++		const before = await session.getTodoSnapshot();
++		appendResult(manager, { content: [], isError: true, details: { op: "init", phases: [] } }, "failed");
++		appendResult(manager, { content: [], details: { op: "view", phases: [] } }, "view");
++		const after = await session.getTodoSnapshot();
++		expect(after.sourceEntryId).toBe(before.sourceEntryId);
++		expect(after.generationId).toBe(before.generationId);
++		expect(after.revision).toBe(before.revision);
++		expect(after.phases).toEqual(before.phases);
++	});
++
++	it("detects identical init replacements while preserving native updates and exact manual status edits", async () => {
++		const { session, manager, tool } = await createSession();
++		appendResult(manager, await tool.execute("first", { op: "init", items: ["work"] }), "first");
++		const first = await session.getTodoSnapshot();
++		const replacement = await tool.execute("second", { op: "init", items: ["work"] });
++		const liveReplacement = await session.getTodoSnapshot();
++		expect(liveReplacement.generationId).not.toBe(first.generationId);
++		expect(liveReplacement.sourceEntryId).toBeNull();
++		appendResult(manager, replacement, "second");
++		const second = await session.getTodoSnapshot();
++		expect(second.phases).toEqual(first.phases);
++		expect(second.generationId).not.toBe(first.generationId);
++		const manual = session.getTodoPhases();
++		manual[0].tasks[0].status = "blocked";
++		manual[0].tasks[0].blocker = "waiting";
++		manualCommit(session, manager, manual);
++		expect((await session.getTodoSnapshot()).generationId).toBe(second.generationId);
++		manual[0].tasks[0].content = "work renamed";
++		manualCommit(session, manager, manual);
++		expect((await session.getTodoSnapshot()).generationId).not.toBe(second.generationId);
++	});
++
++	it("returns exact detached copies without normalizing multiple manually active tasks", async () => {
++		const { session, manager } = await createSession();
++		const manual: TodoPhase[] = [
++			{
++				name: "Manual",
++				tasks: [
++					{ content: "first", status: "in_progress", blocker: "retained note" },
++					{ content: "second", status: "in_progress" },
++				],
++			},
++		];
++		manualCommit(session, manager, manual);
++		const snapshot = await session.getTodoSnapshot();
++		expect(snapshot.phases).toEqual(manual);
++		snapshot.phases[0].name = "mutated";
++		snapshot.phases[0].tasks[0].blocker = "mutated";
++		snapshot.phases[0].tasks.push({ content: "foreign", status: "pending" });
++		expect((await session.getTodoSnapshot()).phases).toEqual(manual);
++		expect(session.getTodoPhases()).toEqual(manual);
++	});
++
++	it("rotates activation on tree navigation and restores only that branch's lineage", async () => {
++		const { session, manager } = await createSession();
++		const firstId = manualCommit(session, manager, [{ name: "A", tasks: [{ content: "a", status: "pending" }] }]);
++		const first = await session.getTodoSnapshot();
++		manager.appendCustomEntry("unrelated", { value: true });
++		expect((await session.getTodoSnapshot()).branchId).toBe(first.branchId);
++		const secondId = manualCommit(session, manager, [{ name: "B", tasks: [{ content: "b", status: "pending" }] }]);
++		const second = await session.getTodoSnapshot();
++		await session.navigateTree(firstId, { summarize: false });
++		const returned = await session.getTodoSnapshot();
++		expect(returned.branchId).not.toBe(second.branchId);
++		expect(returned.generationId).toBe(first.generationId);
++		expect(returned.phases).toEqual(first.phases);
++		await session.navigateTree(secondId, { summarize: false });
++		const revisited = await session.getTodoSnapshot();
++		expect(revisited.branchId).not.toBe(returned.branchId);
++		expect(revisited.generationId).toBe(second.generationId);
++		expect(revisited.phases).toEqual(second.phases);
++	});
++
++	it("isolates independent owners even when they share a journal's session and entry IDs", async () => {
++		const root = await createSession();
++		manualCommit(root.session, root.manager, [{ name: "Root", tasks: [{ content: "root", status: "pending" }] }]);
++		const child = await createSession(root.manager.cloneCurrentSession({ persist: false }));
++		const before = await root.session.getTodoSnapshot();
++		const inherited = await child.session.getTodoSnapshot();
++		expect(inherited.sessionId).toBe(before.sessionId);
++		expect(inherited.sourceInstanceId).not.toBe(before.sourceInstanceId);
++		child.session.setTodoPhases([]);
++		expect((await root.session.getTodoSnapshot()).phases).toEqual(before.phases);
++		expect((await child.session.getTodoSnapshot()).phases).toEqual([]);
++	});
++
++	it("fails closed when a live write races the flush and sanitizes flush failures", async () => {
++		const manager = SessionManager.create("/native-todo-test", "/sessions", new MemorySessionStorage());
++		await manager.ensureOnDisk();
++		const { session } = await createSession(manager);
++		manualCommit(session, manager, [{ name: "A", tasks: [{ content: "a", status: "pending" }] }]);
++		const started = Promise.withResolvers<void>();
++		const release = Promise.withResolvers<void>();
++		const flush = manager.flush.bind(manager);
++		const heldFlush = spyOn(manager, "flush").mockImplementation(async () => {
++			started.resolve();
++			await release.promise;
++			await flush();
++		});
++		try {
++			const reading = session.getTodoSnapshot();
++			await started.promise;
++			manualCommit(session, manager, [{ name: "B", tasks: [{ content: "b", status: "pending" }] }]);
++			release.resolve();
++			const raced = await reading;
++			expect(raced.durability).toBe("pending");
++			expect(raced.phases[0].name).toBe("B");
++		} finally {
++			release.resolve();
++			heldFlush.mockRestore();
++		}
++		expect((await session.getTodoSnapshot()).durability).toBe("committed");
++		const failedFlush = spyOn(manager, "flush").mockRejectedValue(new Error("secret-storage-token"));
++		try {
++			const failed = await session.getTodoSnapshot();
++			expect(failed.durability).toBe("pending");
++			expect(failed.error).not.toBeNull();
++			expect(JSON.stringify(failed)).not.toContain("secret-storage-token");
++		} finally {
++			failedFlush.mockRestore();
++		}
++	});
++});
++
++describe("native guarded todo transitions", () => {
++	it("keeps a guarded native edit valid across unrelated history pruning", async () => {
++		const { session, manager } = await createDurableSession();
++		const initialized = await session.applyTodoTransition(
++			transitionRequest(await session.getTodoSnapshot(), { op: "init", items: ["work"] }),
++		);
++		expect(initialized.outcome).toBe("applied");
++		const completion = transitionRequest(initialized.snapshot, { op: "done", task: "work" });
++		const usage = {
++			input: 0,
++			output: 0,
++			cacheRead: 0,
++			cacheWrite: 0,
++			totalTokens: 0,
++			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
++		};
++		manager.appendMessage({
++			role: "assistant",
++			content: [{ type: "toolCall", id: "obsolete-read", name: "read", arguments: { path: "marker.txt" } }],
++			api: "anthropic-messages",
++			provider: "anthropic",
++			model: "claude-sonnet-4-5",
++			stopReason: "toolUse",
++			usage,
++			timestamp: Date.now(),
++		});
++		manager.appendMessage({
++			role: "toolResult",
++			toolCallId: "obsolete-read",
++			toolName: "read",
++			content: [{ type: "text", text: "obsolete context\n".repeat(20000) }],
++			isError: false,
++			useless: true,
++			timestamp: Date.now(),
++		});
++		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
++		const terminal = {
++			role: "assistant" as const,
++			content: [{ type: "text" as const, text: "Work complete." }],
++			api: "anthropic-messages" as const,
++			provider: "anthropic",
++			model: "claude-sonnet-4-5",
++			stopReason: "stop" as const,
++			usage,
++			timestamp: Date.now(),
++		};
++		session.agent.emitExternalEvent({ type: "message_end", message: terminal });
++		session.agent.emitExternalEvent({ type: "agent_end", messages: [terminal] });
++		await session.waitForIdle();
++		const completed = await session.applyTodoTransition(completion);
++		expect(completed.outcome).toBe("applied");
++		expect(completed.snapshot.phases[0].tasks[0].status).toBe("completed");
++	});
++
++	it("does not acknowledge a concurrent receipt appended after the retry's persistence barrier", async () => {
++		const backend = new GatedTodoBackend();
++		const storage = new IndexedSessionStorage(backend);
++		await storage.initialize();
++		const manager = SessionManager.create("/native-todo-test", "/sessions", storage);
++		await manager.ensureOnDisk();
++		const { session } = await createSession(manager);
++		const request = transitionRequest(await session.getTodoSnapshot(), { op: "init", items: ["Durable once"] });
++		const drained = Promise.withResolvers<void>();
++		const releaseRetry = Promise.withResolvers<void>();
++		const flush = manager.flush.bind(manager);
++		let calls = 0;
++		const heldFlush = spyOn(manager, "flush").mockImplementation(async () => {
++			const call = ++calls;
++			await flush();
++			if (call === 1) {
++				drained.resolve();
++				await releaseRetry.promise;
++			}
++		});
++		backend.gateAppends = true;
++		const retry = session.applyTodoTransition(request);
++		await drained.promise;
++		const first = session.applyTodoTransition(request);
++		try {
++			await backend.appendStarted.promise;
++			releaseRetry.resolve();
++			const raced = await retry;
++			const file = manager.getSessionFile();
++			if (!file) throw new Error("Expected persistent session");
++			expect(backend.files.get(file)).not.toContain(request.requestId);
++			expect(raced.outcome).toBe("uncertain");
++			expect(raced.snapshot.durability).toBe("pending");
++		} finally {
++			releaseRetry.resolve();
++			backend.releaseAppend.resolve();
++			await first;
++			await retry;
++			heldFlush.mockRestore();
++		}
++		expect((await session.applyTodoTransition(request)).outcome).toBe("replayed");
++	});
++
++	it("uses native normalization without reopening abandonment or dropping blocker notes, and survives resume", async () => {
++		const { session, manager, storage, tool } = await createDurableSession();
++		manualCommit(session, manager, [
++			{
++				name: "Work",
++				tasks: [
++					{ content: "done next", status: "pending" },
++					{ content: "waiting", status: "blocked", blocker: "external approval" },
++					{ content: "discarded", status: "abandoned" },
++					{ content: "next", status: "pending" },
++				],
++			},
++		]);
++		const before = await session.getTodoSnapshot();
++		const request = transitionRequest(before, { op: "done", task: "done next" });
++		const receipt = await session.applyTodoTransition(request);
++		expect(receipt.outcome).toBe("applied");
++		expect(receipt.snapshot.durability).toBe("committed");
++		expect(receipt.acceptedSourceEntryId).toBe(receipt.snapshot.sourceEntryId);
++		expect(receipt.snapshot.generationId).toBe(before.generationId);
++		expect(receipt.snapshot.phases[0].tasks).toEqual([
++			{ content: "done next", status: "completed" },
++			{ content: "waiting", status: "blocked", blocker: "external approval" },
++			{ content: "discarded", status: "abandoned" },
++			{ content: "next", status: "in_progress" },
++		]);
++		const native = await tool.execute("view", { op: "view" });
++		expect(native.details?.phases).toEqual(receipt.snapshot.phases);
++		const file = manager.getSessionFile();
++		if (!file) throw new Error("Expected durable session");
++		const resumed = await createSession(await SessionManager.open(file, "/sessions", storage));
++		const replay = await resumed.session.applyTodoTransition(request);
++		expect(replay.outcome).toBe("replayed");
++		expect(replay.acceptedSourceEntryId).toBe(receipt.acceptedSourceEntryId);
++		expect(replay.snapshot.phases).toEqual(receipt.snapshot.phases);
++		expect(replay.snapshot.sourceInstanceId).not.toBe(request.sourceInstanceId);
++		expect((await resumed.session.applyTodoTransition({ ...request, requestId: crypto.randomUUID() })).reason).toBe(
++			"source_changed",
++		);
++	});
++
++	it("rejects stale same-content replacements and altered duplicate payloads while replaying current authoritative state", async () => {
++		const { session, manager, tool } = await createDurableSession();
++		const initial = await tool.execute("init", { op: "init", items: ["work", "later"] });
++		appendResult(manager, initial, "init");
++		const before = await session.getTodoSnapshot();
++		const stale = transitionRequest(before, { op: "done", task: "work" });
++		manualCommit(session, manager, before.phases);
++		const rejected = await session.applyTodoTransition(stale);
++		expect(rejected.reason).toBe("revision_changed");
++		expect(rejected.snapshot.phases).toEqual(before.phases);
++		const request = transitionRequest(rejected.snapshot, { op: "done", task: "work" });
++		const receipt = await session.applyTodoTransition(request);
++		expect(receipt.outcome).toBe("applied");
++		const conflict = await session.applyTodoTransition({ ...request, operation: { op: "done", task: "later" } });
++		expect(conflict.reason).toBe("request_id_conflict");
++		expect(conflict.snapshot.phases[0].tasks[1].status).toBe("in_progress");
++		const replacement = [
++			{ name: "New", tasks: [{ content: "replacement", status: "blocked" as const, blocker: "wait" }] },
++		];
++		manualCommit(session, manager, replacement);
++		const replay = await session.applyTodoTransition(request);
++		expect(replay.outcome).toBe("replayed");
++		expect(replay.acceptedSourceEntryId).toBe(receipt.acceptedSourceEntryId);
++		expect(replay.snapshot.phases).toEqual(replacement);
++		expect(replay.snapshot.sourceEntryId).not.toBe(receipt.acceptedSourceEntryId);
++	});
++
++	it("rejects identical native init generations and revisited branch activations", async () => {
++		const { session, manager, tool } = await createDurableSession();
++		const firstId = appendResult(manager, await tool.execute("first", { op: "init", items: ["work"] }), "first");
++		const before = await session.getTodoSnapshot();
++		const request = transitionRequest(before, { op: "done", task: "work" });
++		appendResult(manager, await tool.execute("second", { op: "init", items: ["work"] }), "second");
++		expect((await session.applyTodoTransition(request)).reason).toBe("generation_changed");
++		await session.navigateTree(firstId, { summarize: false });
++		const revisited = await session.applyTodoTransition(request);
++		expect(revisited.reason).toBe("branch_changed");
++		expect(revisited.snapshot.phases).toEqual(before.phases);
++	});
++
++	it("rejects ambiguous imported task and phase labels through both native and external paths", async () => {
++		const { session, manager, tool } = await createDurableSession();
++		const duplicateTasks: TodoPhase[] = [
++			{ name: "A", tasks: [{ content: "same", status: "pending" }] },
++			{ name: "B", tasks: [{ content: "same", status: "abandoned" }] },
++		];
++		manualCommit(session, manager, duplicateTasks);
++		const taskRequest = transitionRequest(await session.getTodoSnapshot(), { op: "done", task: "same" });
++		expect((await session.applyTodoTransition(taskRequest)).reason).toBe("invalid_operation");
++		expect((await tool.execute("done", { op: "done", task: "same" })).isError).toBe(true);
++		expect(session.getTodoPhases()).toEqual(duplicateTasks);
++		const duplicatePhases: TodoPhase[] = [
++			{ name: "same", tasks: [{ content: "first", status: "pending" }] },
++			{ name: "same", tasks: [{ content: "second", status: "blocked", blocker: "wait" }] },
++		];
++		manualCommit(session, manager, duplicatePhases);
++		const phaseRequest = transitionRequest(await session.getTodoSnapshot(), {
++			op: "append",
++			phase: "same",
++			items: ["new"],
++		});
++		expect((await session.applyTodoTransition(phaseRequest)).reason).toBe("invalid_operation");
++		expect((await tool.execute("done", { op: "done", phase: "same" })).isError).toBe(true);
++		expect(session.getTodoPhases()).toEqual(duplicatePhases);
++	});
++
++	it("rejects memory, unmaterialized, busy, and retired owners without appending", async () => {
++		const memory = await createSession();
++		const memoryRequest = transitionRequest(await memory.session.getTodoSnapshot(), { op: "init", items: ["work"] });
++		expect((await memory.session.applyTodoTransition(memoryRequest)).reason).toBe("memory_only");
++		expect(memory.manager.getEntries()).toEqual([]);
++		const lazy = await createSession(SessionManager.create("/native-todo-test", "/lazy", new MemorySessionStorage()));
++		const lazyRequest = transitionRequest(await lazy.session.getTodoSnapshot(), { op: "init", items: ["work"] });
++		expect((await lazy.session.applyTodoTransition(lazyRequest)).reason).toBe("persistence_unconfirmed");
++		expect(lazy.manager.isSessionOnDisk()).toBe(false);
++		expect(lazy.manager.getEntries()).toEqual([]);
++		const { session, manager } = await createDurableSession();
++		const request = transitionRequest(await session.getTodoSnapshot(), { op: "init", items: ["work"] });
++		session.agent.state.pendingToolCalls.add("active");
++		try {
++			expect((await session.applyTodoTransition(request)).reason).toBe("busy");
++		} finally {
++			session.agent.state.pendingToolCalls.delete("active");
++		}
++		session.beginDispose();
++		expect((await session.applyTodoTransition(request)).reason).toBe("source_unavailable");
++		expect(manager.getEntries()).toEqual([]);
++	});
++
++	it("rechecks CAS after flush and never applies a stale write over a concurrent same-content manual edit", async () => {
++		const { session, manager } = await createDurableSession();
++		manualCommit(session, manager, [{ name: "Work", tasks: [{ content: "work", status: "pending" }] }]);
++		const snapshot = await session.getTodoSnapshot();
++		const request = transitionRequest(snapshot, { op: "done", task: "work" });
++		const started = Promise.withResolvers<void>();
++		const release = Promise.withResolvers<void>();
++		const flush = manager.flush.bind(manager);
++		const held = spyOn(manager, "flush").mockImplementation(async () => {
++			started.resolve();
++			await release.promise;
++			await flush();
++		});
++		try {
++			const applying = session.applyTodoTransition(request);
++			await started.promise;
++			const manualId = manualCommit(session, manager, snapshot.phases);
++			release.resolve();
++			const receipt = await applying;
++			expect(receipt.reason).toBe("revision_changed");
++			expect(receipt.snapshot.sourceEntryId).toBe(manualId);
++			expect(receipt.snapshot.phases).toEqual(snapshot.phases);
++		} finally {
++			release.resolve();
++			held.mockRestore();
++		}
++	});
++
++	it("commits only once for simultaneous identical retries and freezes caller arguments before awaiting storage", async () => {
++		const { session, manager } = await createDurableSession();
++		const snapshot = await session.getTodoSnapshot();
++		const request = transitionRequest(snapshot, { op: "init", items: ["original"] });
++		const retry = structuredClone(request);
++		const first = session.applyTodoTransition(request);
++		request.operation = { op: "init", items: ["tampered"] };
++		const receipts = await Promise.all([first, session.applyTodoTransition(retry)]);
++		expect(receipts.filter(receipt => receipt.outcome === "applied")).toHaveLength(1);
++		for (const receipt of receipts) expect(["applied", "replayed", "uncertain"]).toContain(receipt.outcome);
++		expect((await session.applyTodoTransition(retry)).outcome).toBe("replayed");
++		expect(receipts[0].acceptedSourceEntryId).toBe(receipts[1].acceptedSourceEntryId);
++		expect(session.getTodoPhases()[0].tasks[0].content).toBe("original");
++		expect(
++			manager
++				.getEntries()
++				.filter(entry => entry.type === "custom" && entry.customType === USER_TODO_EDIT_CUSTOM_TYPE),
++		).toHaveLength(1);
++	});
++
++	it("keeps an uncertain commit visible and replays it after resume when disk write preceded acknowledgement failure", async () => {
++		const { session, manager, storage } = await createDurableSession();
++		const request = transitionRequest(await session.getTodoSnapshot(), { op: "init", items: ["work"] });
++		const flush = manager.flush.bind(manager);
++		let calls = 0;
++		const failed = spyOn(manager, "flush").mockImplementation(async () => {
++			await flush();
++			if (++calls === 2) throw new Error("secret-storage-token");
++		});
++		let acceptedSourceEntryId: string | null;
++		try {
++			const receipt = await session.applyTodoTransition(request);
++			acceptedSourceEntryId = receipt.acceptedSourceEntryId;
++			expect(receipt.outcome).toBe("uncertain");
++			expect(receipt.reason).toBe("persistence_unconfirmed");
++			expect(receipt.snapshot.phases[0].tasks[0].content).toBe("work");
++			expect(receipt.snapshot.durability).toBe("pending");
++			expect(JSON.stringify(receipt)).not.toContain("secret-storage-token");
++		} finally {
++			failed.mockRestore();
++		}
++		const file = manager.getSessionFile();
++		if (!file) throw new Error("Expected durable session");
++		const resumed = await createSession(await SessionManager.open(file, "/sessions", storage));
++		const replay = await resumed.session.applyTodoTransition(request);
++		expect(replay.outcome).toBe("replayed");
++		expect(replay.acceptedSourceEntryId).toBe(acceptedSourceEntryId);
++		expect(
++			resumed.manager
++				.getEntries()
++				.filter(entry => entry.type === "custom" && entry.customType === USER_TODO_EDIT_CUSTOM_TYPE),
++		).toHaveLength(1);
++	});
++
++	it("does not roll back later manual work when post-commit persistence fails", async () => {
++		const { session, manager } = await createDurableSession();
++		const request = transitionRequest(await session.getTodoSnapshot(), { op: "init", items: ["work"] });
++		const flush = manager.flush.bind(manager);
++		const later: TodoPhase[] = [{ name: "Later", tasks: [{ content: "keep", status: "abandoned" }] }];
++		let calls = 0;
++		const failed = spyOn(manager, "flush").mockImplementation(async () => {
++			if (++calls === 2) {
++				manualCommit(session, manager, later);
++				throw new Error("storage failed");
++			}
++			await flush();
++		});
++		try {
++			const receipt = await session.applyTodoTransition(request);
++			expect(receipt.outcome).toBe("uncertain");
++			expect(receipt.snapshot.phases).toEqual(later);
++			expect(session.getTodoPhases()).toEqual(later);
++			expect(receipt.snapshot.sourceEntryId).not.toBe(receipt.acceptedSourceEntryId);
++		} finally {
++			failed.mockRestore();
++		}
++		const replay = await session.applyTodoTransition(request);
++		expect(replay.outcome).toBe("replayed");
++		expect(replay.snapshot.phases).toEqual(later);
++	});
++
++	it("returns the current branch and withholds stale HUD events when navigation races acknowledgement", async () => {
++		const { session, manager } = await createDurableSession();
++		const originalId = manualCommit(session, manager, [
++			{ name: "Original", tasks: [{ content: "work", status: "pending" }] },
++		]);
++		const request = transitionRequest(await session.getTodoSnapshot(), { op: "done", task: "work" });
++		const events: string[] = [];
++		const unsubscribe = session.subscribe(event => events.push(event.type));
++		const flush = manager.flush.bind(manager);
++		let calls = 0;
++		const navigating = spyOn(manager, "flush").mockImplementation(async () => {
++			await flush();
++			if (++calls === 2) await session.navigateTree(originalId, { summarize: false });
++		});
++		try {
++			const receipt = await session.applyTodoTransition(request);
++			expect(receipt.outcome).toBe("uncertain");
++			expect(receipt.reason).toBe("source_changed");
++			expect(receipt.snapshot.phases[0].tasks[0].status).toBe("pending");
++			expect(receipt.snapshot.branchId).not.toBe(request.branchId);
++			expect(events).not.toContain("todo_updated");
++		} finally {
++			navigating.mockRestore();
++			unsubscribe();
++		}
++		const replay = await session.applyTodoTransition(request);
++		expect(replay.outcome).toBe("replayed");
++		expect(replay.snapshot.phases[0].tasks[0].status).toBe("pending");
++	});
++
++	it("publishes a payload-free HUD notification and acknowledges edits made by its listener", async () => {
++		const { session, manager } = await createDurableSession();
++		const request = transitionRequest(await session.getTodoSnapshot(), { op: "init", items: ["work"] });
++		const later: TodoPhase[] = [
++			{ name: "Current", tasks: [{ content: "manual", status: "blocked", blocker: "wait" }] },
++		];
++		const events: unknown[] = [];
++		const unsubscribe = session.subscribe(event => {
++			if (event.type !== "todo_updated") return;
++			events.push(event);
++			manualCommit(session, manager, later);
++		});
++		try {
++			const receipt = await session.applyTodoTransition(request);
++			expect(receipt.outcome).toBe("applied");
++			expect(events).toEqual([{ type: "todo_updated" }]);
++			expect(receipt.snapshot.phases).toEqual(later);
++			expect(receipt.snapshot.sourceEntryId).not.toBe(receipt.acceptedSourceEntryId);
++		} finally {
++			unsubscribe();
++		}
++	});
++
++	it("retains one accepted mutation when actual append and recovery publication fail", async () => {
++		const { session, manager, storage } = await createDurableSession();
++		const request = transitionRequest(await session.getTodoSnapshot(), { op: "init", items: ["work"] });
++		const failedAppend = spyOn(storage, "appendSync").mockImplementation(() => {
++			throw new Error("storage full");
++		});
++		const failedRewrite = spyOn(storage, "writeTextSync").mockImplementation(() => {
++			throw new Error("storage full");
++		});
++		let acceptedSourceEntryId: string | null = null;
++		try {
++			const receipt = await session.applyTodoTransition(request);
++			acceptedSourceEntryId = receipt.acceptedSourceEntryId;
++			expect(receipt.outcome).toBe("uncertain");
++			expect(receipt.snapshot.phases[0].tasks[0].content).toBe("work");
++			const retry = await session.applyTodoTransition(request);
++			expect(retry.outcome).toBe("uncertain");
++			expect(retry.acceptedSourceEntryId).toBe(acceptedSourceEntryId);
++			expect(
++				manager
++					.getEntries()
++					.filter(entry => entry.type === "custom" && entry.customType === USER_TODO_EDIT_CUSTOM_TYPE),
++			).toHaveLength(1);
++		} finally {
++			failedAppend.mockRestore();
++			failedRewrite.mockRestore();
++			await manager.recoverPersistenceFromCurrentState();
++		}
++		const replay = await session.applyTodoTransition(request);
++		expect(replay.outcome).toBe("replayed");
++		expect(replay.acceptedSourceEntryId).toBe(acceptedSourceEntryId);
++	});
++
++	it("rejects invalid schemas and precommit flush failures without changing native phases or notifying the next turn", async () => {
++		const { session, manager } = await createDurableSession();
++		const request = transitionRequest(await session.getTodoSnapshot(), { op: "init", items: ["work"] });
++		const invalid = structuredClone(request);
++		Reflect.set(invalid.operation, "items", [42]);
++		expect((await session.applyTodoTransition(invalid)).reason).toBe("invalid_request");
++		const failed = spyOn(manager, "flush").mockRejectedValue(new Error("storage unavailable"));
++		try {
++			const receipt = await session.applyTodoTransition(request);
++			expect(receipt.outcome).toBe("rejected");
++			expect(receipt.reason).toBe("persistence_unconfirmed");
++			expect(receipt.acceptedSourceEntryId).toBeNull();
++			expect(session.getTodoPhases()).toEqual([]);
++			expect(manager.getEntries()).toEqual([]);
++			expect(session.agent.state.messages).toEqual([]);
++		} finally {
++			failed.mockRestore();
++		}
++	});
++
++	it("notifies the next turn once about accepted removals without starting a model turn or duplicating reminders on replay", async () => {
++		const { session, manager } = await createDurableSession();
++		manualCommit(session, manager, [{ name: "Work", tasks: [{ content: "remove", status: "pending" }] }]);
++		const request = transitionRequest(await session.getTodoSnapshot(), { op: "rm" });
++		const first = await session.applyTodoTransition(request);
++		expect(first.outcome).toBe("applied");
++		const messages = session.agent.state.messages;
++		expect(messages).toHaveLength(1);
++		const message = messages[0];
++		if (message.role !== "developer") throw new Error("Expected a next-turn developer notification");
++		expect(message.attribution).toBe("user");
++		const entries = manager.getEntries();
++		const canonicalIndex = entries.findIndex(entry => entry.id === first.acceptedSourceEntryId);
++		expect(entries[canonicalIndex + 1]).toMatchObject({ type: "message", message: messages[0] });
++		expect(session.isStreaming).toBe(false);
++		expect((await session.applyTodoTransition(request)).outcome).toBe("replayed");
++		expect(session.agent.state.messages).toHaveLength(1);
++		expect(manager.getEntries()).toEqual(entries);
++	});
++});
+--- a/packages/coding-agent/test/event-controller-todo-reminder.test.ts	2026-10-29 13:14:52.072987320 -0400
++++ b/packages/coding-agent/test/event-controller-todo-reminder.test.ts	2026-11-02 19:28:20.456540480 -0500
+@@ -2,6 +2,7 @@
+ import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
+ import { initTheme } from "@oh-my-pi/pi-tui/theme";
+ import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
++import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+ import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
+ 
+ beforeAll(async () => {
+@@ -90,4 +91,41 @@
+ 		} as Extract<AgentSessionEvent, { type: "message_end" }>);
+ 		expect(ctx.setTodos).not.toHaveBeenCalled();
+ 	});
++
++	it("rereads current native phases for external updates without adding reminder history", async () => {
++		let phases: TodoPhase[] = [{ name: "Work", tasks: [{ content: "before", status: "pending" }] }];
++		let visible: TodoPhase[] = [];
++		const ctx = createInteractiveModeContext({
++			session: { getTodoPhases: () => phases },
++			reloadTodos: async source => {
++				if (source) visible = source.getTodoPhases();
++			},
++		});
++		const controller = new EventController(ctx);
++		// A native edit newer than the acknowledged operation must be what the HUD sees.
++		phases = [{ name: "Work", tasks: [{ content: "latest", status: "completed" }] }];
++		await controller.handleEvent({ type: "todo_updated" }, ctx.session);
++		expect(visible).toEqual(phases);
++		expect(ctx.present).not.toHaveBeenCalled();
++		controller.dispose();
++	});
++
++	it("does not let a queued main-session update replace the focused subagent's HUD", async () => {
++		const childPhases: TodoPhase[] = [{ name: "Child", tasks: [{ content: "child task", status: "in_progress" }] }];
++		let visible: TodoPhase[] = childPhases;
++		const ctx = createInteractiveModeContext({
++			session: { getTodoPhases: () => [{ name: "Main", tasks: [{ content: "main task", status: "pending" }] }] },
++			viewSession: { getTodoPhases: () => childPhases },
++			reloadTodos: async source => {
++				if (source) visible = source.getTodoPhases();
++			},
++		});
++		const controller = new EventController(ctx);
++		await controller.handleEvent({ type: "todo_updated" }, ctx.session);
++		expect(visible).toEqual(childPhases);
++		visible = [];
++		await controller.handleEvent({ type: "todo_updated" }, ctx.viewSession);
++		expect(visible).toEqual(childPhases);
++		controller.dispose();
++	});
+ });
+--- a/packages/coding-agent/test/extension-todo-context.test.ts	1969-12-31 19:00:00.000000000 -0500
++++ b/packages/coding-agent/test/extension-todo-context.test.ts	2026-11-02 19:43:47.387684841 -0500
+@@ -0,0 +1,123 @@
++import { afterEach, describe, expect, it } from "bun:test";
++import * as fs from "node:fs/promises";
++import * as os from "node:os";
++import * as path from "node:path";
++import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
++import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
++import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
++import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
++import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
++import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
++import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
++import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
++import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
++import type {
++	NativeTodoTransitionReceipt,
++	NativeTodoTransitionRequest,
++} from "@oh-my-pi/pi-coding-agent/session/todo-snapshot";
++
++const cleanups: Array<() => Promise<void>> = [];
++afterEach(async () => {
++	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
++});
++
++async function createOwner(handler: (ctx: ExtensionContext) => Promise<void>, persistent = true) {
++	const root = await fs.mkdtemp(path.join(os.tmpdir(), "native-todo-extension-"));
++	cleanups.push(() => fs.rm(root, { recursive: true, force: true }));
++	const authStorage = await AuthStorage.create(":memory:");
++	cleanups.push(async () => authStorage.close());
++	const modelRegistry = new ModelRegistry(authStorage);
++	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
++	if (!model) throw new Error("Expected bundled model");
++	const manager = persistent
++		? SessionManager.create(root, path.join(root, "sessions"))
++		: SessionManager.inMemory(root);
++	if (persistent) await manager.ensureOnDisk();
++	const { session } = await createAgentSession({
++		cwd: root,
++		agentDir: path.join(root, "agent"),
++		authStorage,
++		modelRegistry,
++		model,
++		sessionManager: manager,
++		settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": true, "todo.reminders": false }),
++		extensions: [api => api.on("session_start", (_event, ctx) => handler(ctx))],
++		disableExtensionDiscovery: true,
++		preloadedCustomToolPaths: [],
++		skills: [],
++		rules: [],
++		contextFiles: [],
++		promptTemplates: [],
++		slashCommands: [],
++		enableMCP: false,
++		enableLsp: false,
++		enableIrc: false,
++		skipPythonPreflight: true,
++		toolNames: ["todo"],
++		autoApprove: true,
++	});
++	cleanups.push(() => session.dispose());
++	const runner = session.extensionRunner;
++	if (!runner) throw new Error("Expected extension runner");
++	return { session, manager, runner, modelRegistry, root };
++}
++
++describe("extension native todo capability", () => {
++	it("applies through a real SDK extension and replays without duplicating native work", async () => {
++		let request: NativeTodoTransitionRequest | undefined;
++		const receipts: NativeTodoTransitionReceipt[] = [];
++		const owner = await createOwner(async ctx => {
++			if (!ctx.todos) throw new Error("Missing owning todo capability");
++			const before = await ctx.todos.snapshot();
++			request ??= {
++				requestId: crypto.randomUUID(),
++				sourceInstanceId: before.sourceInstanceId,
++				sessionId: before.sessionId,
++				branchId: before.branchId,
++				generationId: before.generationId,
++				expectedRevision: before.revision,
++				operation: { op: "init", items: ["Ship native writes"] },
++			};
++			receipts.push(await ctx.todos.apply(request));
++		});
++		await owner.runner.emit({ type: "session_start" });
++		await owner.runner.emit({ type: "session_start" });
++		expect(receipts.map(receipt => receipt.outcome)).toEqual(["applied", "replayed"]);
++		expect(receipts[1].acceptedSourceEntryId).toBe(receipts[0].acceptedSourceEntryId);
++		expect(owner.session.getTodoPhases().flatMap(phase => phase.tasks.map(task => task.content))).toEqual([
++			"Ship native writes",
++		]);
++		expect(receipts[1].snapshot.durability).toBe("committed");
++
++		const other = await createOwner(async ctx => {
++			if (!ctx.todos || !request) throw new Error("Missing request or capability");
++			receipts.push(await ctx.todos.apply(request));
++		});
++		await other.runner.emit({ type: "session_start" });
++		expect(receipts[2].outcome).toBe("rejected");
++		expect(other.session.getTodoPhases()).toEqual([]);
++		expect(owner.session.getTodoPhases()[0].tasks[0].content).toBe("Ship native writes");
++	});
++
++	it("rejects memory-only writes and exposes no synthetic capability on an unbound runner", async () => {
++		let receipt: NativeTodoTransitionReceipt | undefined;
++		const owner = await createOwner(async ctx => {
++			if (!ctx.todos) throw new Error("Missing owning todo capability");
++			const before = await ctx.todos.snapshot();
++			receipt = await ctx.todos.apply({
++				requestId: crypto.randomUUID(),
++				sourceInstanceId: before.sourceInstanceId,
++				sessionId: before.sessionId,
++				branchId: before.branchId,
++				generationId: before.generationId,
++				expectedRevision: before.revision,
++				operation: { op: "init", items: ["Must not be persisted"] },
++			});
++		}, false);
++		await owner.runner.emit({ type: "session_start" });
++		expect(receipt?.outcome).toBe("rejected");
++		expect(owner.session.getTodoPhases()).toEqual([]);
++		const unbound = new ExtensionRunner([], new ExtensionRuntime(), owner.root, owner.manager, owner.modelRegistry);
++		expect(unbound.createContext().todos).toBeUndefined();
++	});
++});
+--- a/packages/coding-agent/test/modes/controllers/todo-command-controller.test.ts	2026-10-29 13:14:52.094917572 -0400
++++ b/packages/coding-agent/test/modes/controllers/todo-command-controller.test.ts	2026-11-02 19:21:21.035932762 -0500
+@@ -5,7 +5,8 @@
+ import { TodoCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/todo-command-controller";
+ import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+ import { type TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+-import { USER_TODO_EDIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/tools";
++import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
++import { readNativeTodoJournal } from "@oh-my-pi/pi-coding-agent/session/todo-snapshot";
+ import { removeWithRetries } from "@oh-my-pi/pi-utils";
+ 
+ function createContext(cwd: string, phases: TodoPhase[]): InteractiveModeContext {
+@@ -15,14 +16,11 @@
+ 		},
+ 		session: {
+ 			getTodoPhases: () => phases,
+-			setTodoPhases: vi.fn(),
+-		},
+-		sessionManager: {
+-			appendCustomEntry: vi.fn(),
+-			appendMessage: vi.fn(),
+-			getBranch: () => [],
+-			getCwd: () => cwd,
++			setTodoPhases: vi.fn((next: TodoPhase[]) => {
++				phases = next;
++			}),
+ 		},
++		sessionManager: SessionManager.inMemory(cwd),
+ 		setTodos: vi.fn(),
+ 		showError: vi.fn(),
+ 		showStatus: vi.fn(),
+@@ -87,15 +85,12 @@
+ 		await controller.handleTodoCommand("import");
+ 
+ 		const expected: TodoPhase[] = [{ name: "Imported", tasks: [{ content: "From cwd", status: "in_progress" }] }];
+-		expect(ctx.session.setTodoPhases).toHaveBeenCalledWith(expected);
+-		expect(ctx.setTodos).toHaveBeenCalledWith(expected);
+-		expect(ctx.sessionManager.appendCustomEntry).toHaveBeenCalledWith(USER_TODO_EDIT_CUSTOM_TYPE, {
+-			phases: expected,
+-		});
+-		expect(ctx.agent.appendMessage).toHaveBeenCalledWith(expect.objectContaining({ role: "developer" }));
+-		expect(ctx.sessionManager.appendMessage).toHaveBeenCalledWith(expect.objectContaining({ role: "developer" }));
+-		expect(ctx.showStatus).toHaveBeenCalledWith(`Imported 1 phase(s), 1 task(s) from ${target}.`);
+-		expect(ctx.showError).not.toHaveBeenCalled();
++		expect(ctx.session.getTodoPhases()).toEqual(expected);
++		const first = readNativeTodoJournal(ctx.sessionManager.getBranch(), ctx.sessionManager.getSessionId());
++		await controller.handleTodoCommand("import");
++		const second = readNativeTodoJournal(ctx.sessionManager.getBranch(), ctx.sessionManager.getSessionId());
++		expect(second.phases).toEqual(first.phases);
++		expect(second.generationId).not.toBe(first.generationId);
+ 	});
+ 
+ 	it("imports a quoted path with spaces", async () => {
+@@ -110,9 +105,7 @@
+ 		const expected: TodoPhase[] = [
+ 			{ name: "Quoted", tasks: [{ content: "From quoted path", status: "in_progress" }] },
+ 		];
+-		expect(ctx.session.setTodoPhases).toHaveBeenCalledWith(expected);
+-		expect(ctx.showStatus).toHaveBeenCalledWith(`Imported 1 phase(s), 1 task(s) from ${target}.`);
+-		expect(ctx.showError).not.toHaveBeenCalled();
++		expect(ctx.session.getTodoPhases()).toEqual(expected);
+ 	});
+ 
+ 	it("reports import parse errors without committing", async () => {

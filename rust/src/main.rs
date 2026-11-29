@@ -1,0 +1,372 @@
+use std::{
+    env,
+    fs::{self, File, OpenOptions},
+    net::SocketAddr,
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, bail, ensure};
+use clap::Parser;
+use herdr_trackr::{
+    api::{self, AppState},
+    idle_inhibit,
+    launcher::prepare_save_directory,
+    store,
+};
+
+#[derive(Debug, Parser)]
+#[command(about = "Trackr HTTP service")]
+struct Args {
+    /// Absolute SQLite path (or TASK_TRACKER_DB); database and .lock must be private, user-owned, singly linked regular files (use 0600).
+    #[arg(long)]
+    database: Option<PathBuf>,
+    /// Loopback-only, unauthenticated listener. Any local account may reach it; use only on trusted single-user hosts.
+    #[arg(long, default_value = "127.0.0.1:8000")]
+    listen: SocketAddr,
+    #[arg(long)]
+    workdir: Option<PathBuf>,
+    /// Project snapshot directory (default: the project working directory/saves).
+    #[arg(long)]
+    save_directory: Option<PathBuf>,
+    /// Optional ordinary-extension state file; omitted retains legacy observations.
+    #[arg(long)]
+    extension_state: Option<PathBuf>,
+    /// Migrate and integrity-check an updater's private SQLite backup, then exit without starting services or recovering execution state. Never use on the live database.
+    #[arg(long, conflicts_with = "recover_prelaunch_runtimes")]
+    migrate_database_only: bool,
+    /// Updater-only offline cleanup of confirmed prelaunch tabs. Requires this exact maintenance UUID and exclusive database ownership; starts no services or execution.
+    #[arg(long, value_name = "MAINTENANCE_UUID")]
+    recover_prelaunch_runtimes: Option<uuid::Uuid>,
+}
+struct DatabaseLock {
+    // Retain both descriptors: closing them releases their advisory locks.
+    _database: File,
+    _sidecar: File,
+}
+
+impl DatabaseLock {
+    fn acquire(database: &Path) -> anyhow::Result<Self> {
+        let database_file = Self::open_private(database)?;
+        Self::lock(&database_file)?;
+        let mut path = database.as_os_str().to_owned();
+        path.push(".lock");
+        let sidecar = Self::open_private(Path::new(&path))?;
+        Self::lock(&sidecar)?;
+        Ok(Self {
+            _database: database_file,
+            _sidecar: sidecar,
+        })
+    }
+
+    fn open_private(path: &Path) -> anyhow::Result<File> {
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .with_context(|| {
+                format!(
+                    "Open database ownership file without following symlinks: {}",
+                    path.display()
+                )
+            })?;
+        let metadata = file.metadata()?;
+        ensure!(
+            metadata.is_file()
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.mode() & 0o077 == 0
+                && metadata.nlink() == 1,
+            "Database and .lock must be user-owned, singly linked regular files with no group/other permissions (use mode 0600): {}",
+            path.display()
+        );
+        Ok(file)
+    }
+
+    fn lock(file: &File) -> anyhow::Result<()> {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                bail!("Another Trackr backend owns this database");
+            }
+            return Err(error).context("Lock backend database ownership");
+        }
+        Ok(())
+    }
+}
+
+fn migrate_database(database: &Path) -> anyhow::Result<()> {
+    let _lock = DatabaseLock::acquire(database)?;
+    store::initialize_checked(database)?;
+    println!(
+        "Database migration and integrity checks succeeded: {}",
+        database.display()
+    );
+    Ok(())
+}
+
+fn main() -> anyhow::Result<()> {
+    herdr_trackr::handle_workflow_guard();
+    serve()
+}
+
+#[tokio::main]
+async fn serve() -> anyhow::Result<()> {
+    herdr_trackr::set_process_name()?;
+    let args = Args::parse();
+    if !args.migrate_database_only && !args.listen.ip().is_loopback() {
+        bail!("Trackr may only listen on a loopback address");
+    }
+    let database = args
+        .database
+        .or_else(|| env::var_os("TASK_TRACKER_DB").map(PathBuf::from))
+        .context("Set TASK_TRACKER_DB to an absolute SQLite file path")?;
+    if !database.is_absolute() {
+        bail!("TASK_TRACKER_DB must be an absolute SQLite file path");
+    }
+    if args.migrate_database_only {
+        return migrate_database(&database);
+    }
+    if let Some(owner) = args.recover_prelaunch_runtimes {
+        ensure!(database.is_file(), "Recovery requires an existing database");
+        let _lock = DatabaseLock::acquire(&database)?;
+        ensure!(
+            herdr_trackr::maintenance::get(&database)?.operation_id == Some(owner),
+            "Offline runtime recovery requires the exact maintenance owner"
+        );
+        let workdir = args.workdir.context("Offline runtime recovery requires --workdir")?;
+        ensure!(workdir.is_absolute(), "--workdir must be absolute");
+        let executor = herdr_trackr::executor::VerifiedOmpExecutor::new(
+            database, workdir, herdr_trackr::usage::UsageGuard::disabled(), String::new(),
+        );
+        executor.recover_prelaunch_runtimes().await.map_err(anyhow::Error::msg)?;
+        println!("Confirmed prelaunch runtime cleanup completed; maintenance remains held.");
+        return Ok(());
+    }
+    if args
+        .extension_state
+        .as_ref()
+        .is_some_and(|path| !path.is_absolute())
+    {
+        bail!("--extension-state must be an absolute path");
+    }
+    // Reserve the endpoint before creating files, migrating or recovering state.
+    let listener = tokio::net::TcpListener::bind(args.listen).await?;
+    if let Some(parent) = database.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let database = if database.exists() {
+        database.canonicalize()?
+    } else {
+        database
+            .parent()
+            .context("Database path must have a parent directory")?
+            .canonicalize()?
+            .join(
+                database
+                    .file_name()
+                    .context("Database path must name a file")?,
+            )
+    };
+    let _lock = DatabaseLock::acquire(&database)?;
+    herdr_trackr::retain_workflow_database_lock(&_lock._database)?;
+    let workdir = args
+        .workdir
+        .or_else(|| env::var_os("TASK_TRACKER_WORKDIR").map(PathBuf::from))
+        .unwrap_or(env::current_dir()?);
+    let save_directory = match args
+        .save_directory
+        .or_else(|| env::var_os("TASK_TRACKER_SAVE_DIRECTORY").map(PathBuf::from))
+    {
+        Some(path) => path,
+        None if workdir.is_absolute() => workdir.join("saves"),
+        None => env::current_dir()?.join(&workdir).join("saves"),
+    };
+    prepare_save_directory(&save_directory)?;
+    store::initialize(&database)?;
+    herdr_trackr::questions::recover(&database)?;
+    herdr_trackr::todos::recover(&database)?;
+    store::interrupt_all_running(
+        &database,
+        "Execution interrupted by a backend restart; press Play to retry",
+    )?;
+    let api_url = format!("http://{}", listener.local_addr()?);
+    println!("Trackr listening on {api_url}");
+    let state = AppState::new(
+        database,
+        workdir,
+        save_directory,
+        api_url,
+        args.extension_state,
+    );
+    let queue = state.queue.clone();
+    let usage = state.usage.clone();
+    let (release_inhibitors, inhibitor_stop) = tokio::sync::oneshot::channel();
+    let inhibitors = tokio::spawn(idle_inhibit::run(
+        queue.subscribe_playback(),
+        inhibitor_stop,
+    ));
+    let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = async move {
+        axum::serve(listener, api::router(state))
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+    };
+    tokio::pin!(server);
+    let result = tokio::select! {
+        result = &mut server => {
+            let cleaned = queue.shutdown().await;
+            usage.shutdown().await;
+            cleaned.context("Could not safely stop owned task agents")
+                .and_then(|()| result.context("HTTP service failed"))
+        }
+        _ = shutdown_signal() => {
+            queue.begin_shutdown();
+            let _ = shutdown.send(());
+            let (served, cleaned) = tokio::join!(&mut server, queue.shutdown());
+            usage.shutdown().await;
+            cleaned.context("Could not safely stop owned task agents")
+                .and_then(|()| served.context("HTTP service failed"))
+        }
+    };
+    let _ = release_inhibitors.send(());
+    inhibitors
+        .await
+        .context("Idle/sleep inhibitor monitor stopped unexpectedly")?;
+    result
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {},
+                    _ = terminate.recv() => {},
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn database_and_lock_creation_are_private() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("tasks.sqlite3");
+        let _owner = DatabaseLock::acquire(&database).unwrap();
+        for path in [&database, &database.with_extension("sqlite3.lock")] {
+            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
+        }
+    }
+
+    #[test]
+    fn database_hardlink_cannot_create_another_owner() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("tasks.sqlite3");
+        fs::write(&database, b"preserved").unwrap();
+        fs::set_permissions(&database, fs::Permissions::from_mode(0o600)).unwrap();
+        let _owner = DatabaseLock::acquire(&database).unwrap();
+        let alias = directory.path().join("alias.sqlite3");
+        fs::hard_link(&database, &alias).unwrap();
+        assert!(DatabaseLock::acquire(&alias).is_err());
+        assert_eq!(fs::read(&database).unwrap(), b"preserved");
+    }
+
+    #[test]
+    fn removing_sidecar_does_not_release_database_ownership() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("tasks.sqlite3");
+        let owner = DatabaseLock::acquire(&database).unwrap();
+        fs::remove_file(database.with_extension("sqlite3.lock")).unwrap();
+        assert!(DatabaseLock::acquire(&database).is_err());
+        drop(owner);
+        let _next_owner = DatabaseLock::acquire(&database).unwrap();
+    }
+
+    #[test]
+    fn database_lock_does_not_follow_sidecar_symlinks() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("tasks.sqlite3");
+        let target = directory.path().join("unrelated");
+        fs::write(&target, b"preserved").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&target, database.with_extension("sqlite3.lock")).unwrap();
+        assert!(DatabaseLock::acquire(&database).is_err());
+        assert_eq!(fs::read(target).unwrap(), b"preserved");
+    }
+
+    #[test]
+    fn database_lock_rejects_fifo_sidecars() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("tasks.sqlite3");
+        let path = std::ffi::CString::new(
+            database
+                .with_extension("sqlite3.lock")
+                .as_os_str()
+                .as_encoded_bytes(),
+        )
+        .unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        assert!(DatabaseLock::acquire(&database).is_err());
+    }
+
+    #[test]
+    fn existing_non_private_database_and_sidecar_are_not_adopted() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("tasks.sqlite3");
+        fs::write(&database, b"preserved").unwrap();
+        fs::set_permissions(&database, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(DatabaseLock::acquire(&database).is_err());
+        fs::set_permissions(&database, fs::Permissions::from_mode(0o600)).unwrap();
+        let sidecar = database.with_extension("sqlite3.lock");
+        fs::write(&sidecar, b"preserved lock").unwrap();
+        fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(DatabaseLock::acquire(&database).is_err());
+        assert_eq!(fs::read(database).unwrap(), b"preserved");
+        assert_eq!(fs::read(sidecar).unwrap(), b"preserved lock");
+    }
+
+    #[test]
+    fn offline_integrity_failure_preserves_preexisting_schema_and_version() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("tasks.sqlite3");
+        let db = rusqlite::Connection::open(&database).unwrap();
+        fs::set_permissions(&database, fs::Permissions::from_mode(0o600)).unwrap();
+        db.execute_batch("CREATE TABLE sentinel(a INTEGER CHECK(a=1));
+            PRAGMA ignore_check_constraints=ON;
+            INSERT INTO sentinel VALUES(42);
+            PRAGMA ignore_check_constraints=OFF;").unwrap();
+        let check = || db.query_row("SELECT COUNT(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'",
+            [], |row| row.get::<_, i64>(0)).unwrap();
+        let error = migrate_database(&database).unwrap_err().to_string();
+        assert!(error.contains("CHECK constraint failed in sentinel"), "{error}");
+        assert!(error.contains("no migration committed"), "{error}");
+        assert_eq!(check(), 1);
+        assert_eq!(db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(db.query_row("SELECT a FROM sentinel", [], |row| row.get::<_, i64>(0)).unwrap(), 42);
+        db.execute("UPDATE sentinel SET a=1", []).unwrap();
+        migrate_database(&database).unwrap();
+        assert!(check() > 1);
+        assert_eq!(db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 1);
+    }
+}

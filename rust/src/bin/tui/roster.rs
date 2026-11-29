@@ -1,0 +1,4646 @@
+use std::{
+    collections::{HashMap, HashSet},
+    sync::mpsc::Sender,
+};
+
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use herdr_trackr::types::{
+    AvailableAgent, ExecutionState, HerdrHierarchy, ManagedAgent, NativeAgentTarget,
+    NativeTaskActivity, Project, Status, Task, TaskExecutionActivity, UpdateNativeAgent,
+    WorkspaceBindingStatus,
+};
+use ratatui::{
+    Frame,
+    layout::Rect,
+    style::Color,
+    text::Line,
+    widgets::{Block, Borders, Paragraph, Wrap},
+};
+use serde_json::{Value, json};
+use unicode_width::UnicodeWidthStr;
+
+use super::{
+    Clipboard,
+    form::{Field, Form},
+    input::Input,
+    menu_layout::{self, BandGeometry, band_geometry},
+    models::Model,
+    network::{Failure, Work},
+    view,
+};
+
+pub enum Request {
+    Create(Value),
+    Edit(uuid::Uuid, Value),
+    Delete(uuid::Uuid),
+    Playback(uuid::Uuid, bool),
+}
+
+pub enum NativeRequest {
+    Edit(String, UpdateNativeAgent),
+    Delete(String, NativeAgentTarget, uuid::Uuid),
+    Focus(u64, String, NativeAgentTarget),
+}
+
+pub enum Change {
+    Saved(ManagedAgent),
+    Deleted(uuid::Uuid),
+}
+
+struct Draft {
+    id: Option<uuid::Uuid>,
+    native: Option<NativeAgent>,
+    name: Input,
+    color: Input,
+    model: Form,
+    focus: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Action {
+    Select(uuid::Uuid),
+    SelectNative(usize),
+    Details,
+    New,
+    Edit,
+    Delete,
+    Playback(uuid::Uuid, bool),
+    ProjectPlayback,
+    Close,
+    LimitFocus(bool),
+    ParallelStep(bool),
+    CapacityStep(bool),
+    Color(bool),
+    ColorFocus,
+    Field(usize),
+    Model(bool),
+    Save,
+    Cancel,
+}
+
+const HEX_COMPONENT: i8 = 2;
+const FOCUS_NONE: usize = usize::MAX;
+const HEADING_CONTROL_OFFSET: u16 = 1;
+
+fn owned_attempt(task: &Task, agent: &ManagedAgent) -> bool {
+    task.native_source.is_none()
+        && task.project_id == agent.project_id
+        && task.agent_id == Some(agent.id)
+        && task.status == Status::Doing
+        && task.execution_state == ExecutionState::Running
+}
+
+fn agent_activity(agent: &ManagedAgent, tasks: &[Task]) -> &'static str {
+    let mut retained = false;
+    let mut unknown = false;
+    for task in tasks.iter().filter(|task| owned_attempt(task, agent)) {
+        retained = true;
+        match task.execution_activity {
+            Some(TaskExecutionActivity::Running) => {
+                return if agent.paused {
+                    "Paused · Running"
+                } else {
+                    "Permitted · Running"
+                };
+            }
+            None => unknown = true,
+            Some(TaskExecutionActivity::Paused | TaskExecutionActivity::Waiting) => {}
+        }
+    }
+    match (!agent.paused, retained, unknown) {
+        (true, true, true) => "Permitted · Unknown",
+        (false, true, true) => "Paused · Unknown",
+        (true, true, false) => "Permitted · Armed",
+        (false, _, _) => "Paused",
+        (true, false, _) => "Permitted · Idle",
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NativeKey {
+    project: uuid::Uuid,
+    endpoint: String,
+    durable_id: Option<uuid::Uuid>,
+    workspace_id: String,
+    server_incarnation: String,
+    agent_id: String,
+    tab_id: String,
+    occupancy_id: Option<uuid::Uuid>,
+}
+
+#[derive(Clone, Debug)]
+struct NativeAgent {
+    key: NativeKey,
+    name: String,
+    mutable: bool,
+    model: String,
+    activity: Option<NativeTaskActivity>,
+}
+
+impl NativeAgent {
+    fn status(&self) -> &'static str {
+        match self.activity {
+            Some(NativeTaskActivity::Working) => "Native · Working",
+            Some(NativeTaskActivity::Blocked) => "Native · Blocked",
+            Some(NativeTaskActivity::Idle) => "Native · Idle",
+            Some(NativeTaskActivity::Offline) => "Native · Offline",
+            Some(NativeTaskActivity::Archived) => "Native · Archived",
+            None => "Native · Available",
+        }
+    }
+}
+
+/// Presentation only: task bindings corroborate a current live runtime, never adoption.
+pub(super) fn live_display_agent<'a>(
+    project: &Project,
+    hierarchy: &HerdrHierarchy,
+    tasks: &[Task],
+    agents: &'a [ManagedAgent],
+    live: &AvailableAgent,
+) -> Option<&'a ManagedAgent> {
+    let binding = &project.workspace_binding;
+    hierarchy.workspaces.iter().find(|workspace| {
+        binding.status == WorkspaceBindingStatus::Ready
+            && binding.workspace_id.as_deref() == Some(workspace.id.as_str())
+            && binding.endpoint.as_deref() == Some(workspace.endpoint.as_str())
+            && binding.server_incarnation.as_deref() == Some(workspace.server_incarnation.as_str())
+            && workspace.id == live.workspace_id
+    })?;
+    let owner = |id| {
+        agents
+            .iter()
+            .find(|agent| agent.project_id == project.id && agent.id == id)
+    };
+    // An explicit annotation is authoritative, including an unknown/foreign owner:
+    // never replace it with conflicting historical task evidence.
+    if let Some(id) = live.managed_agent_id {
+        return owner(id);
+    }
+    let mut resolved = None;
+    for task in tasks
+        .iter()
+        .filter(|task| task.project_id == project.id && task.native_source.is_none())
+    {
+        let Some(runtime) = task.agent_binding.as_ref() else {
+            continue;
+        };
+        if runtime.agent_id != live.id
+            || runtime.agent_id != live.pane_id
+            || runtime.tab_id != live.tab_id
+        {
+            continue;
+        }
+        let Some(id) = task.agent_id else {
+            continue;
+        };
+        if task
+            .assigned_agent
+            .as_ref()
+            .is_some_and(|agent| agent.id != id || agent.project_id != project.id)
+        {
+            return None;
+        }
+        let candidate = owner(id)?;
+        if resolved.is_some_and(|agent: &ManagedAgent| agent.id != candidate.id) {
+            return None;
+        }
+        resolved = Some(candidate);
+    }
+    resolved
+}
+
+fn native_agents(
+    project: Option<&Project>,
+    hierarchy: &HerdrHierarchy,
+    tasks: &[Task],
+    agents: &[ManagedAgent],
+) -> Vec<NativeAgent> {
+    let Some(project) = project else {
+        return Vec::new();
+    };
+    let binding = &project.workspace_binding;
+    let Some(endpoint) = binding.endpoint.as_deref() else {
+        return Vec::new();
+    };
+    fn identity(agent: &AvailableAgent) -> (&str, &str) {
+        (&agent.id, &agent.tab_id)
+    }
+    let workspace = hierarchy.workspaces.iter().find(|workspace| {
+        binding.status == WorkspaceBindingStatus::Ready
+            && binding.workspace_id.as_deref() == Some(workspace.id.as_str())
+            && endpoint == workspace.endpoint
+            && binding.server_incarnation.as_deref() == Some(workspace.server_incarnation.as_str())
+    });
+    let live: Vec<_> = hierarchy
+        .agents
+        .iter()
+        .filter(|agent| workspace.is_some_and(|workspace| workspace.id == agent.workspace_id))
+        .collect();
+    let excluded: HashSet<_> = live
+        .iter()
+        .filter(|agent| {
+            agent.managed_agent_id.is_some()
+                || live_display_agent(project, hierarchy, tasks, agents, agent).is_some()
+        })
+        .map(|agent| identity(agent))
+        .collect();
+    let key = |agent: &AvailableAgent| NativeKey {
+        project: project.id,
+        endpoint: endpoint.to_owned(),
+        durable_id: binding.durable_id,
+        workspace_id: binding.workspace_id.clone().unwrap_or_default(),
+        server_incarnation: binding.server_incarnation.clone().unwrap_or_default(),
+        agent_id: agent.id.clone(),
+        tab_id: agent.tab_id.clone(),
+        occupancy_id: agent.occupancy_id,
+    };
+    let mut result: Vec<NativeAgent> = Vec::new();
+    let mut present = HashSet::new();
+    for agent in live {
+        if excluded.contains(&identity(agent)) || !present.insert(agent.id.as_str()) {
+            continue;
+        }
+        result.push(NativeAgent {
+            key: key(agent),
+            name: agent.name.clone(),
+            mutable: agent.native_mutable,
+            model: String::new(),
+            activity: None,
+        });
+    }
+    // Task history enriches exact current runtimes; it never creates inventory.
+    // Later observations replace metadata without overriding hierarchy names.
+    let mut latest = HashMap::new();
+    for task in tasks.iter().filter(|task| task.project_id == project.id) {
+        let Some(source) = &task.native_source else {
+            continue;
+        };
+        if source.agent_deleted
+            || source.endpoint != endpoint
+            || Some(source.workspace_durable_id) != binding.durable_id
+            || excluded.contains(&(source.agent_id.as_str(), source.tab_id.as_str()))
+        {
+            continue;
+        }
+        latest.insert((source.agent_id.as_str(), source.tab_id.as_str()), task);
+    }
+    for row in &mut result {
+        let Some(task) = latest.get(&(row.key.agent_id.as_str(), row.key.tab_id.as_str())) else {
+            continue;
+        };
+        let Some(source) = &task.native_source else {
+            continue;
+        };
+        row.model = task.model.clone().unwrap_or_default();
+        row.activity = Some(source.activity);
+    }
+    result
+}
+
+enum RosterRow<'a> {
+    Managed(&'a ManagedAgent),
+    Native(&'a NativeAgent, usize),
+}
+
+fn roster_rows<'a>(
+    agents: &'a [ManagedAgent],
+    natives: &'a [NativeAgent],
+) -> impl Iterator<Item = RosterRow<'a>> {
+    agents.iter().map(RosterRow::Managed).chain(
+        natives
+            .iter()
+            .enumerate()
+            .map(|(index, agent)| RosterRow::Native(agent, index)),
+    )
+}
+
+impl<'a> RosterRow<'a> {
+    fn name(&self) -> &'a str {
+        match self {
+            Self::Managed(agent) => &agent.name,
+            Self::Native(agent, _) => &agent.name,
+        }
+    }
+    fn label(&self) -> std::borrow::Cow<'a, str> {
+        let model = match self {
+            Self::Managed(agent) => agent.model.as_str(),
+            Self::Native(agent, _) => agent.model.as_str(),
+        };
+        herdr_trackr::model_catalog::agent_display_label(self.name(), model)
+    }
+    fn model(&self) -> &str {
+        match self {
+            Self::Managed(agent) => &agent.model,
+            Self::Native(agent, _) => if agent.model.is_empty() { "Not reported" } else { &agent.model },
+        }
+    }
+    fn color(&self) -> Color {
+        match self {
+            Self::Managed(agent) => color(&agent.color).unwrap_or(PURPLE),
+            Self::Native(_, _) => PURPLE,
+        }
+    }
+    fn status(&self, tasks: &[Task]) -> &'static str {
+        match self {
+            Self::Managed(agent) => agent_activity(agent, tasks),
+            Self::Native(agent, _) => agent.status(),
+        }
+    }
+    fn paused(&self) -> bool {
+        matches!(self, Self::Managed(agent) if agent.paused)
+    }
+}
+
+#[derive(Default)]
+pub struct State {
+    pub active: bool,
+    selected: Option<uuid::Uuid>,
+    selected_native: Option<NativeKey>,
+    row_picked: bool,
+    suppress_default_row: bool,
+    natives: Vec<NativeAgent>,
+    native_binding: Option<(uuid::Uuid, herdr_trackr::types::WorkspaceBinding)>,
+    native_dirty: bool,
+    hierarchy_unavailable: bool,
+    native_reconcile: bool,
+    draft: Option<Draft>,
+    focus: usize,
+    pending: bool,
+    uncertain: bool,
+    error: String,
+    hits: Vec<(Rect, Action)>,
+    button_hits: Vec<Rect>,
+    pointer: Option<(u16, u16)>,
+    pressed: Option<Action>,
+    elapsed_ms: u128,
+    project: Option<uuid::Uuid>,
+    capacity: Option<u16>,
+    parallelism: u16,
+    component: i8,
+    palette_available: bool,
+    limit_pending: bool,
+    limit_uncertain: bool,
+    details_open: bool,
+    summary_hover: Option<Rect>,
+    project_playback_requested: bool,
+    pub project_playback_available: bool,
+    pub(super) band: Option<BandGeometry>,
+    above_roster: usize,
+}
+
+pub fn color(value: &str) -> Option<Color> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 7
+        || bytes[0] != b'#'
+        || !bytes[1..]
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+    {
+        return None;
+    }
+    let rgb = u32::from_str_radix(&value[1..], 16).ok()?;
+    Some(Color::Rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8))
+}
+
+const PASTELS: [&str; 10] = [
+    "#89b4fa", "#cba6f7", "#f5c2e7", "#f38ba8", "#fab387", "#f9e2af", "#a6e3a1", "#94e2d5",
+    "#89dceb", "#b4befe",
+];
+const PURPLE: Color = Color::Rgb(137, 112, 180);
+
+fn clipped(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_owned();
+    }
+    let mut result = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let next = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + next >= width {
+            break;
+        }
+        result.push(ch);
+        used += next;
+    }
+    if width > 0 {
+        result.push('…');
+    }
+    result
+}
+
+fn draw_control(
+    frame: &mut Frame,
+    scene: &mut super::graphics::Scene,
+    rect: Rect,
+    text: &str,
+    focused: bool,
+    pressed: bool,
+    enabled: bool,
+    compact: bool,
+    hovered: bool,
+    elapsed_ms: u128,
+) {
+    let animation = (hovered && enabled).then_some(view::MenuTextAnimation::Neutral);
+    let color = if compact && focused {
+        view::MENU_SELECTED_BORDER
+    } else {
+        Color::Reset
+    };
+    super::menu::scene_button(
+        frame,
+        scene,
+        view::menu_control_line(text, color, animation, elapsed_ms),
+        rect,
+        super::menu::ButtonState::new(focused, pressed),
+        enabled,
+        compact,
+    );
+}
+
+fn project_playback_action(playing: bool, hovered: bool, elapsed_ms: u128) -> Line<'static> {
+    view::playback_line(
+        if playing {
+            "⏸ Pause project"
+        } else {
+            "▶ Play project"
+        },
+        playing,
+        hovered,
+        elapsed_ms,
+    )
+}
+
+impl State {
+    pub(super) fn clear_button_press(&mut self) {
+        self.pressed = None;
+    }
+
+    pub fn take_project_playback(&mut self) -> bool {
+        std::mem::take(&mut self.project_playback_requested)
+    }
+
+    pub fn feedback(&mut self, message: &str) {
+        self.error = message.to_owned();
+    }
+
+    pub fn sync_project(&mut self, project: Option<&Project>) {
+        let binding = project.map(|project| (project.id, &project.workspace_binding));
+        if self
+            .native_binding
+            .as_ref()
+            .map(|(id, binding)| (*id, binding))
+            != binding
+        {
+            self.native_binding = binding.map(|(id, binding)| (id, binding.clone()));
+            self.native_dirty = true;
+        }
+        self.project = project.map(|project| project.id);
+        self.capacity = project.map(|project| project.max_agents);
+        self.parallelism = project.map_or(1, |project| project.max_parallel_tasks);
+    }
+
+    pub fn receive_project(&mut self, id: uuid::Uuid, result: &Result<Project, Failure>) {
+        if self.project != Some(id) || !self.limit_pending {
+            return;
+        }
+        self.limit_pending = false;
+        match result {
+            Ok(project) if project.id == id => {
+                self.capacity = Some(project.max_agents);
+                self.parallelism = project.max_parallel_tasks;
+                self.limit_uncertain = false;
+                self.error.clear();
+            }
+            Ok(_) => {
+                self.limit_uncertain = true;
+                self.error =
+                    "Unexpected project response. Close and refresh before retrying.".into();
+            }
+            Err(error) => {
+                self.limit_uncertain = error.uncertain;
+                self.error = if error.uncertain {
+                    format!(
+                        "{} Outcome unknown. Close and refresh before retrying.",
+                        error.message
+                    )
+                } else {
+                    error.message.clone()
+                };
+            }
+        }
+    }
+
+    pub fn projects_refreshed(&mut self) {
+        if !self.limit_pending && self.limit_uncertain {
+            self.limit_uncertain = false;
+            self.error.clear();
+        }
+    }
+
+    fn at_capacity(&self, count: usize) -> bool {
+        self.capacity
+            .is_some_and(|capacity| count >= usize::from(capacity))
+    }
+
+    fn limit_restriction(&self) -> Option<&'static str> {
+        if self.pending || self.limit_pending {
+            Some("A change is saving. Wait for its result before changing limits.")
+        } else if self.limit_uncertain {
+            Some("Limit outcome unknown. Close and refresh before retrying.")
+        } else if self.project.is_none() {
+            Some("Select an available project before changing limits.")
+        } else {
+            None
+        }
+    }
+
+    pub fn animation_active(&self) -> bool {
+        self.active
+            && !self.pending
+            && self.pointer.is_some_and(|(x, y)| {
+                self.button_hits
+                    .iter()
+                    .chain(self.summary_hover.iter())
+                    .any(|rect| view::contains(*rect, x, y))
+                    || self.hits.iter().any(|(rect, action)| {
+                        matches!(
+                            action,
+                            Action::Model(_)
+                                | Action::Color(_)
+                                | Action::ParallelStep(_)
+                                | Action::CapacityStep(_)
+                        ) && view::contains(*rect, x, y)
+                    })
+            })
+    }
+
+    pub fn header_close_visible(&self) -> bool {
+        self.draft.is_some()
+    }
+
+    pub fn close_focused(&self) -> bool {
+        self.draft.as_ref().is_some_and(|draft| draft.focus == 5)
+    }
+
+    pub fn open(&mut self) {
+        self.active = true;
+        self.clear_hits();
+        self.details_open = false;
+        self.pointer = None;
+    }
+
+    pub fn receive(&mut self, result: &Result<Change, Failure>) {
+        self.pending = false;
+        match result {
+            Ok(change) => {
+                // Keep a deleted identity selected but unavailable until the user picks
+                // another row. A held Delete key must never cascade to its neighbor.
+                self.selected = Some(match change {
+                    Change::Saved(agent) => agent.id,
+                    Change::Deleted(id) => *id,
+                });
+                self.selected_native = None;
+                self.pointer = None;
+                self.draft = None;
+                self.uncertain = false;
+                self.error.clear();
+                self.focus = 0;
+            }
+            Err(error) => {
+                self.uncertain = error.uncertain;
+                self.error = if error.uncertain {
+                    format!(
+                        "{} Outcome unknown. Cancel, close and refresh before trying again.",
+                        error.message
+                    )
+                } else {
+                    error.message.clone()
+                };
+            }
+        }
+    }
+    pub fn clear_hits(&mut self) {
+        self.hits.clear();
+        self.button_hits.clear();
+        self.summary_hover = None;
+        self.band = None;
+    }
+    pub fn refreshed(&mut self) {
+        if !self.pending && self.draft.is_none() && self.uncertain {
+            self.uncertain = false;
+            self.error.clear();
+        }
+    }
+
+    pub fn invalidate_native(&mut self) {
+        self.native_dirty = true;
+    }
+
+    pub fn hierarchy_received(&mut self, available: bool) {
+        self.hierarchy_unavailable = !available;
+        if available {
+            self.native_reconcile = false;
+        }
+        self.invalidate_native();
+    }
+
+    pub fn sync_native(
+        &mut self,
+        project: Option<&Project>,
+        hierarchy: &HerdrHierarchy,
+        tasks: &[Task],
+        agents: &[ManagedAgent],
+    ) {
+        if self.native_dirty {
+            // A hierarchy/task refresh invalidates index-based mouse hit boxes.
+            self.clear_hits();
+            let unavailable = HerdrHierarchy::default();
+            let hierarchy = if self.hierarchy_unavailable {
+                &unavailable
+            } else {
+                hierarchy
+            };
+            self.natives = native_agents(project, hierarchy, tasks, agents);
+            self.native_dirty = false;
+        }
+    }
+
+    pub(super) fn take_pick(&mut self) -> Option<super::KanbanAgent> {
+        if !std::mem::take(&mut self.row_picked) {
+            return None;
+        }
+        if let Some(key) = &self.selected_native {
+            Some(super::KanbanAgent::Native(key.agent_id.clone()))
+        } else {
+            self.selected.map(super::KanbanAgent::Managed)
+        }
+    }
+
+    /// Reflect another surface's owner without generating input or stealing keyboard focus.
+    pub(super) fn reflect_owner(&mut self, owner: &super::KanbanAgent) {
+        self.suppress_default_row = true;
+        match owner {
+            super::KanbanAgent::Managed(id) => {
+                self.selected = Some(*id);
+                self.selected_native = None;
+            }
+            super::KanbanAgent::Native(id) => {
+                // A passive focus echo that reuses the same pane ID cannot
+                // replace the selected occupancy's mutation authority.
+                if self.selected_native.as_ref().is_none_or(|key| &key.agent_id != id) {
+                    self.selected_native = self.natives.iter()
+                        .find(|agent| &agent.key.agent_id == id)
+                        .map(|agent| agent.key.clone());
+                }
+                self.selected = None;
+            }
+            super::KanbanAgent::Unassigned => {
+                self.selected = None;
+                self.selected_native = None;
+            }
+        }
+    }
+
+    pub(super) fn hierarchy_available(&self) -> bool {
+        !self.hierarchy_unavailable && !self.native_reconcile
+    }
+
+    pub(super) fn editing_or_saving(&self) -> bool {
+        self.draft.is_some() || self.pending || self.limit_pending
+    }
+
+    fn initialize_selection(&mut self, agents: &[ManagedAgent]) {
+        if !self.suppress_default_row && self.selected.is_none() && self.selected_native.is_none() {
+            if let Some(agent) = agents.first() {
+                self.selected = Some(agent.id);
+            } else if let Some(agent) = self.natives.first() {
+                self.selected_native = Some(agent.key.clone());
+            }
+        }
+    }
+
+    fn selected_index(&self, agents: &[ManagedAgent]) -> Option<usize> {
+        if let Some(key) = &self.selected_native {
+            self.natives
+                .iter()
+                .position(|agent| agent.key == *key)
+                .map(|index| agents.len() + index)
+        } else {
+            self.selected
+                .and_then(|id| agents.iter().position(|agent| agent.id == id))
+        }
+    }
+
+    fn select_index(&mut self, index: usize, agents: &[ManagedAgent]) {
+        if let Some(agent) = agents.get(index) {
+            self.selected = Some(agent.id);
+            self.selected_native = None;
+            self.row_picked = true;
+        } else if let Some(agent) = index
+            .checked_sub(agents.len())
+            .and_then(|index| self.natives.get(index))
+        {
+            self.selected_native = Some(agent.key.clone());
+            self.selected = None;
+            self.row_picked = true;
+        }
+    }
+
+    fn selected<'a>(&self, agents: &'a [ManagedAgent]) -> Option<&'a ManagedAgent> {
+        if self.selected_native.is_some() {
+            return None;
+        }
+        self.selected
+            .and_then(|id| agents.iter().find(|agent| agent.id == id))
+    }
+
+    fn mutable_native(&self) -> Option<&NativeAgent> {
+        self.deletable_native().filter(|agent| agent.mutable)
+    }
+
+    fn deletable_native(&self) -> Option<&NativeAgent> {
+        let key = self.selected_native.as_ref()?;
+        let (project, binding) = self.native_binding.as_ref()?;
+        if self.native_dirty
+            || self.hierarchy_unavailable
+            || self.native_reconcile
+            || self.project != Some(key.project)
+            || *project != key.project
+            || binding.status != WorkspaceBindingStatus::Ready
+            || binding.endpoint.as_deref() != Some(key.endpoint.as_str())
+            || binding.durable_id != key.durable_id
+            || binding.workspace_id.as_deref() != Some(key.workspace_id.as_str())
+            || binding.server_incarnation.as_deref() != Some(key.server_incarnation.as_str())
+        {
+            return None;
+        }
+        self.natives.iter().find(|agent| &agent.key == key && key.occupancy_id.is_some())
+    }
+
+    fn native_current(&self, target: &NativeAgent) -> bool {
+        self.mutable_native()
+            .is_some_and(|agent| agent.key == target.key && agent.name == target.name)
+    }
+
+    pub(super) fn send_native(&mut self, project: uuid::Uuid, request: NativeRequest, work: &Sender<Work>) {
+        if self.pending || self.uncertain {
+            return;
+        }
+        match work.send(Work::NativeAgent(project, request)) {
+            Ok(()) => {
+                self.pending = true;
+                self.error.clear();
+            }
+            Err(_) => self.error = "The API worker stopped. Restart the dashboard.".into(),
+        }
+    }
+
+    pub fn receive_native(&mut self, result: &Result<HerdrHierarchy, Failure>) {
+        self.pending = false;
+        match result {
+            Ok(_) => {
+                self.pointer = None;
+                self.draft = None;
+                self.uncertain = false;
+                self.error.clear();
+                self.focus = 0;
+            }
+            Err(error) => {
+                self.uncertain = error.uncertain;
+                self.native_reconcile |= error.uncertain;
+                self.error = if error.uncertain {
+                    format!(
+                        "{} Outcome unknown. Hierarchy readback requested; cancel and inspect before trying again.",
+                        error.message
+                    )
+                } else {
+                    error.message.clone()
+                };
+            }
+        }
+    }
+    pub(super) fn send(&mut self, request: Request, work: &Sender<Work>) {
+        if self.pending || self.uncertain {
+            return;
+        }
+        match work.send(Work::ManagedAgent(request)) {
+            Ok(()) => {
+                self.pending = true;
+                self.error.clear();
+            }
+            Err(_) => self.error = "The API worker stopped. Restart the dashboard.".into(),
+        }
+    }
+
+    fn action(
+        &mut self,
+        action: Action,
+        agents: &[ManagedAgent],
+        models: &[Model],
+        work: &Sender<Work>,
+    ) {
+        if self.pending {
+            if matches!(
+                action,
+                Action::LimitFocus(_) | Action::ParallelStep(_) | Action::CapacityStep(_)
+            ) {
+                self.error =
+                    "A change is saving. Wait for its result before changing limits.".into();
+            }
+            return;
+        }
+        if matches!(
+            action,
+            Action::New | Action::Edit | Action::Delete | Action::Close | Action::Cancel
+        ) {
+            self.pointer = None;
+        }
+        match action {
+            Action::Select(id) => {
+                self.selected_native = None;
+                self.selected = Some(id);
+                self.row_picked = true;
+                self.focus = 0;
+                self.component = 0;
+            }
+            Action::SelectNative(index) => {
+                if let Some(agent) = self.natives.get(index) {
+                    self.selected_native = Some(agent.key.clone());
+                    self.selected = None;
+                    self.row_picked = true;
+                    self.focus = 0;
+                    self.component = 0;
+                }
+            }
+            Action::Details => self.details_open = !self.details_open,
+            Action::ProjectPlayback => {
+                self.focus = 9;
+                self.component = 0;
+                if self.draft.is_none()
+                    && self.project.is_some()
+                    && self.project_playback_available
+                {
+                    self.project_playback_requested = true;
+                }
+            }
+            Action::New | Action::Edit => {
+                self.component = 0;
+                if matches!(action, Action::New) && self.at_capacity(agents.len()) {
+                    self.error =
+                        "Project Agent Limit reached. Raise Project Agent Limit before adding an agent."
+                            .into();
+                    return;
+                }
+                let native = if matches!(action, Action::Edit) && self.selected_native.is_some() {
+                    let Some(agent) = self.mutable_native() else {
+                        return;
+                    };
+                    Some(agent.clone())
+                } else {
+                    None
+                };
+                let edit = if matches!(action, Action::Edit) && native.is_none() {
+                    let Some(agent) = self.selected(agents) else {
+                        return;
+                    };
+                    Some(agent)
+                } else {
+                    None
+                };
+                self.draft = Some(Draft {
+                    id: edit.map(|agent| agent.id),
+                    native: native.clone(),
+                    name: Input::new(
+                        native
+                            .as_ref()
+                            .map(|agent| agent.name.clone())
+                            .or_else(|| edit.map(|agent| agent.name.clone()))
+                            .unwrap_or_default(),
+                    ),
+                    color: Input::new(
+                        edit.map(|agent| agent.color.clone())
+                            .unwrap_or_else(|| "#89b4fa".into()),
+                    ),
+                    model: Form::connection_context(
+                        edit.map(|agent| agent.model.clone())
+                            .or_else(|| models.first().map(|model| model.selector.clone())),
+                        HerdrHierarchy::default(),
+                        models,
+                    ),
+                    focus: 0,
+                });
+                self.error.clear();
+                self.uncertain = false;
+            }
+            Action::Delete => {
+                if self.draft.is_some() || self.uncertain {
+                    return;
+                }
+                if let Some(agent) = self.deletable_native() {
+                    let request = NativeRequest::Delete(
+                        agent.key.agent_id.clone(),
+                        NativeAgentTarget {
+                            workspace_id: agent.key.workspace_id.clone(),
+                            tab_id: agent.key.tab_id.clone(),
+                            expected_name: agent.name.clone(),
+                        },
+                        agent.key.occupancy_id.expect("guarded live selection"),
+                    );
+                    self.send_native(agent.key.project, request, work);
+                } else if let Some(agent) = self.selected(agents) {
+                    self.send(Request::Delete(agent.id), work);
+                }
+            }
+            Action::Playback(id, playing) => {
+                if self.draft.is_none()
+                    && self
+                        .selected(agents)
+                        .is_some_and(|agent| agent.id == id && agent.paused == playing)
+                {
+                    self.send(Request::Playback(id, playing), work);
+                }
+            }
+            Action::LimitFocus(parallel) => {
+                self.focus = if parallel { 5 } else { 6 };
+                self.component = 0;
+            }
+            Action::ParallelStep(forward) | Action::CapacityStep(forward) => {
+                if self.draft.is_some() {
+                    return;
+                }
+                let parallel = matches!(action, Action::ParallelStep(_));
+                if !parallel && self.capacity.is_none() {
+                    return;
+                }
+                self.focus = if parallel { 5 } else { 6 };
+                self.component = if forward { 1 } else { -1 };
+                if let Some(reason) = self.limit_restriction() {
+                    self.error = reason.into();
+                    return;
+                }
+                let Some(id) = self.project else { return };
+                let current = if parallel {
+                    self.parallelism
+                } else {
+                    let Some(capacity) = self.capacity else {
+                        return;
+                    };
+                    capacity
+                };
+                let maximum = if parallel { 16 } else { u16::MAX };
+                let next = if forward {
+                    current.saturating_add(1).min(maximum)
+                } else {
+                    current.saturating_sub(1).max(1)
+                };
+                if next == current {
+                    self.error = if parallel {
+                        "Project Concurrency must stay between 1 and 16."
+                    } else {
+                        "Project Agent Limit must stay between 1 and 65535."
+                    }
+                    .into();
+                    return;
+                }
+                if !parallel && usize::from(next) < agents.len() {
+                    self.error =
+                        "Project Agent Limit cannot be lower than the current roster.".into();
+                    return;
+                }
+                let request = if parallel {
+                    Work::ProjectParallelism(id, next)
+                } else {
+                    Work::ProjectAgentLimit(id, next)
+                };
+                match work.send(request) {
+                    Ok(()) => {
+                        self.limit_pending = true;
+                        self.error.clear();
+                    }
+                    Err(_) => self.error = "The API worker stopped. Restart the dashboard.".into(),
+                }
+            }
+            Action::Color(forward) => {
+                if let Some(draft) = &mut self.draft {
+                    let current = PASTELS.iter().position(|color| *color == draft.color.text);
+                    let next = match current {
+                        Some(index) => {
+                            (index + if forward { 1 } else { PASTELS.len() - 1 }) % PASTELS.len()
+                        }
+                        None => {
+                            if forward {
+                                0
+                            } else {
+                                PASTELS.len() - 1
+                            }
+                        }
+                    };
+                    draft.color = Input::new(PASTELS[next]);
+                    draft.focus = 2;
+                    self.component = if forward { 1 } else { -1 };
+                }
+            }
+            Action::Close => {
+                self.active = false;
+                self.hits.clear();
+            }
+            Action::Cancel => {
+                self.draft = None;
+                self.uncertain = false;
+                self.error.clear();
+                self.focus = 0;
+                self.component = 0;
+            }
+            Action::ColorFocus => {
+                if let Some(draft) = &mut self.draft {
+                    draft.focus = 2;
+                    self.component = 0;
+                }
+            }
+            Action::Field(index) => {
+                self.component = if index == 2 { HEX_COMPONENT } else { 0 };
+                if let Some(draft) = &mut self.draft {
+                    draft.focus = index;
+                }
+            }
+            Action::Model(forward) => {
+                if let Some(draft) = &mut self.draft {
+                    draft.focus = 1;
+                    self.component = if forward { 1 } else { -1 };
+                    draft.model.change(Field::Model, forward, models);
+                }
+            }
+            Action::Save => {
+                let Some(draft) = &self.draft else {
+                    return;
+                };
+                if let Some(agent) = &draft.native {
+                    if !self.native_current(agent) {
+                        self.error = "This native identity changed or is no longer mutable. Cancel and inspect the refreshed hierarchy.".into();
+                        return;
+                    }
+                    let name = draft.name.text.as_str();
+                    if name.is_empty()
+                        || name.chars().count() > 512
+                        || name.chars().any(char::is_control)
+                    {
+                        self.error =
+                            "Enter a name of 1–512 characters without control characters.".into();
+                        return;
+                    }
+                    let request = NativeRequest::Edit(
+                        agent.key.agent_id.clone(),
+                        UpdateNativeAgent {
+                            workspace_id: agent.key.workspace_id.clone(),
+                            tab_id: agent.key.tab_id.clone(),
+                            expected_name: agent.name.clone(),
+                            expected_occupancy_id: agent.key.occupancy_id.expect("guarded live selection"),
+                            name: name.to_owned(),
+                        },
+                    );
+                    self.send_native(agent.key.project, request, work);
+                    return;
+                }
+                if draft.id.is_none() && self.at_capacity(agents.len()) {
+                    self.error = "Project Agent Limit reached. Cancel and raise Project Agent Limit before adding.".into();
+                    return;
+                }
+                let name = draft.name.text.trim();
+                let color = draft.color.text.as_str();
+                if name.is_empty()
+                    || name.chars().count() > 100
+                    || name.chars().any(char::is_control)
+                {
+                    self.error =
+                        "Enter a name of 1–100 characters without control characters.".into();
+                    return;
+                }
+                if self::color(color).is_none() {
+                    self.error = "Color must be lowercase #rrggbb, such as #89b4fa.".into();
+                    return;
+                }
+                let Some(model) = &draft.model.model else {
+                    self.error =
+                        "Select an available model. Close and Refresh if model discovery failed."
+                            .into();
+                    return;
+                };
+                if !models.iter().any(|available| available.selector == *model) {
+                    self.error = "Select a credential-available model.".into();
+                    return;
+                }
+                let body = json!({"name": name, "model": model, "color": color});
+                let request = if let Some(id) = draft.id {
+                    Request::Edit(id, body)
+                } else {
+                    Request::Create(body)
+                };
+                self.send(request, work);
+            }
+        }
+    }
+
+    fn focus_is_visible(&self, focus: usize) -> bool {
+        self.hits.iter().any(|(_, action)| match focus {
+            0 => matches!(action, Action::Select(_) | Action::SelectNative(_)),
+            1 => matches!(action, Action::New),
+            2 => matches!(action, Action::Details),
+            3 => matches!(action, Action::Delete),
+            4 => matches!(action, Action::Playback(_, _)),
+            5 => matches!(action, Action::LimitFocus(true)),
+            6 => matches!(action, Action::LimitFocus(false)),
+            7 => matches!(action, Action::Close),
+            8 => matches!(action, Action::Edit),
+            9 => matches!(action, Action::ProjectPlayback),
+            FOCUS_NONE => true,
+            _ => false,
+        })
+    }
+
+    fn fallback_focus(&self) -> usize {
+        [8, 4, 2, 1, 3, 7, 0]
+            .into_iter()
+            .find(|focus| self.focus_is_visible(*focus))
+            .unwrap_or(FOCUS_NONE)
+    }
+
+    pub fn key(
+        &mut self,
+        key: KeyEvent,
+        agents: &[ManagedAgent],
+        models: &[Model],
+        work: &Sender<Work>,
+        clipboard: &mut Clipboard,
+    ) {
+        if self.pending {
+            return;
+        }
+        if key.code == KeyCode::Esc {
+            self.action(
+                if self.draft.is_some() {
+                    Action::Cancel
+                } else {
+                    Action::Close
+                },
+                agents,
+                models,
+                work,
+            );
+            return;
+        }
+        if let Some(draft) = &mut self.draft {
+            if let Some(forward) = view::selector_adjustment(key)
+                && (draft.focus == 1
+                    || draft.focus == 2
+                        && self.component != HEX_COMPONENT
+                        && self.palette_available)
+            {
+                let action = if draft.focus == 1 {
+                    Action::Model(forward)
+                } else {
+                    Action::Color(forward)
+                };
+                let component = self.component;
+                self.action(action, agents, models, work);
+                self.component = component;
+                return;
+            }
+            if draft.focus == 2
+                && key.modifiers == KeyModifiers::ALT
+                && matches!(key.code, KeyCode::Left | KeyCode::Right)
+            {
+                let component = self.component;
+                self.action(
+                    Action::Color(key.code == KeyCode::Right),
+                    agents,
+                    models,
+                    work,
+                );
+                self.component = component;
+                return;
+            }
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key.code, KeyCode::Char('s' | 'S'))
+            {
+                self.action(Action::Save, agents, models, work);
+                return;
+            }
+            if key.modifiers.is_empty()
+                && matches!(
+                    key.code,
+                    KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down
+                )
+            {
+                let input = match draft.focus {
+                    0 => Some(&draft.name),
+                    2 if self.component == HEX_COMPONENT => Some(&draft.color),
+                    _ => None,
+                };
+                let caret_moves = input.is_some_and(|input| match key.code {
+                    KeyCode::Left => input.cursor > 0 || input.selection().is_some(),
+                    KeyCode::Right => {
+                        input.cursor < input.text.chars().count() || input.selection().is_some()
+                    }
+                    _ => false,
+                });
+                if !caret_moves {
+                    match key.code {
+                        KeyCode::Up => {
+                            draft.focus = if draft.focus == 0 {
+                                5
+                            } else if draft.native.is_some() && matches!(draft.focus, 3 | 4) {
+                                0
+                            } else if draft.focus == 5 {
+                                5
+                            } else {
+                                draft.focus - 1
+                            };
+                            self.component = if draft.focus == 2 && !self.palette_available {
+                                HEX_COMPONENT
+                            } else {
+                                0
+                            };
+                        }
+                        KeyCode::Down => {
+                            draft.focus = if draft.focus == 5 {
+                                0
+                            } else if draft.native.is_some() && draft.focus == 0 {
+                                3
+                            } else {
+                                (draft.focus + 1).min(4)
+                            };
+                            self.component = if draft.focus == 2 && !self.palette_available {
+                                HEX_COMPONENT
+                            } else {
+                                0
+                            };
+                        }
+                        KeyCode::Left | KeyCode::Right => {
+                            let forward = key.code == KeyCode::Right;
+                            if matches!(draft.focus, 1 | 2) {
+                                let (minimum, maximum) = if draft.focus == 1 {
+                                    (-1, 1)
+                                } else if self.palette_available {
+                                    (-1, HEX_COMPONENT)
+                                } else {
+                                    (HEX_COMPONENT, HEX_COMPONENT)
+                                };
+                                self.component = (self.component + if forward { 1 } else { -1 })
+                                    .clamp(minimum, maximum);
+                            } else if matches!(draft.focus, 3 | 4) {
+                                draft.focus = if forward { 4 } else { 3 };
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+            }
+            if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+                let forward =
+                    key.code == KeyCode::Tab && !key.modifiers.contains(KeyModifiers::SHIFT);
+                draft.focus = if draft.native.is_some() {
+                    let order = [0, 3, 4];
+                    let index = order
+                        .iter()
+                        .position(|focus| *focus == draft.focus)
+                        .unwrap_or(0);
+                    order[(index + if forward { 1 } else { 2 }) % 3]
+                } else {
+                    (draft.focus + if forward { 1 } else { 4 }) % 5
+                };
+                self.component = if draft.focus == 2 && !self.palette_available {
+                    HEX_COMPONENT
+                } else {
+                    0
+                };
+                return;
+            }
+            if key.code == KeyCode::Enter {
+                let action = match draft.focus {
+                    1 => Some(Action::Model(self.component >= 0)),
+                    2 if self.component != HEX_COMPONENT => {
+                        Some(Action::Color(self.component >= 0))
+                    }
+                    3 => Some(Action::Save),
+                    4 | 5 => Some(Action::Cancel),
+                    _ => None,
+                };
+                if let Some(action) = action {
+                    self.action(action, agents, models, work);
+                    return;
+                }
+            }
+            match draft.focus {
+                0 | 2 if draft.focus == 0 || self.component == HEX_COMPONENT => {
+                    let maximum = if draft.focus == 0 {
+                        if draft.native.is_some() { 512 } else { 100 }
+                    } else {
+                        7
+                    };
+                    let input = if draft.focus == 0 {
+                        &mut draft.name
+                    } else {
+                        &mut draft.color
+                    };
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        && matches!(key.code, KeyCode::Char('c' | 'C' | 'x' | 'X' | 'v' | 'V'))
+                    {
+                        if matches!(key.code, KeyCode::Char('v' | 'V')) {
+                            match clipboard.paste() {
+                                Ok(text) => input.insert(&text, maximum, false),
+                                Err(error) => self.error = error,
+                            }
+                        } else if let Some(text) = input.selected_text() {
+                            match clipboard.copy(&text) {
+                                Ok(()) => {
+                                    if matches!(key.code, KeyCode::Char('x' | 'X')) {
+                                        input.delete_selection();
+                                    }
+                                }
+                                Err(error) => self.error = error,
+                            }
+                        }
+                    } else {
+                        input.key(key, maximum, false);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if let Some(forward) = view::selector_adjustment(key)
+            && matches!(self.focus, 5 | 6)
+        {
+            let component = self.component;
+            self.action(
+                if self.focus == 5 {
+                    Action::ParallelStep(forward)
+                } else {
+                    Action::CapacityStep(forward)
+                },
+                agents,
+                models,
+                work,
+            );
+            self.component = component;
+            return;
+        }
+        let delete_letter = matches!(key.code, KeyCode::Char('d' | 'D'));
+        if delete_letter || key.code == KeyCode::Delete || key.code == KeyCode::Enter && self.focus == 3 {
+            // Do not initialize a default selection as a side effect of a destructive key.
+            if key.kind == KeyEventKind::Press
+                && (key.modifiers.is_empty() || delete_letter && key.modifiers == KeyModifiers::SHIFT)
+            {
+                self.action(Action::Delete, agents, models, work);
+            }
+            return;
+        }
+        self.initialize_selection(agents);
+        let count = agents.len() + self.natives.len();
+        let action = match key.code {
+            KeyCode::Char('i' | 'I') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.details_open = !self.details_open;
+                if !self.details_open && matches!(self.focus, 4 | 8) {
+                    self.focus = 2;
+                }
+                None
+            }
+            KeyCode::Char('n' | 'N') => Some(Action::New),
+            KeyCode::Char('e' | 'E') => Some(Action::Edit),
+            KeyCode::Char(' ') if key.modifiers.is_empty() => {
+                if self.focus == 9 {
+                    Some(Action::ProjectPlayback)
+                } else if self.focus == 4
+                    && self.details_open
+                    && self
+                        .hits
+                        .iter()
+                        .any(|(_, action)| matches!(action, Action::Playback(_, _)))
+                {
+                    self.selected(agents)
+                        .map(|agent| Action::Playback(agent.id, agent.paused))
+                } else if self.focus == 0 {
+                    self.selected(agents)
+                        .map(|agent| Action::Playback(agent.id, agent.paused))
+                } else {
+                    None
+                }
+            }
+            KeyCode::Left | KeyCode::Right if key.modifiers.is_empty() => {
+                let forward = key.code == KeyCode::Right;
+                if matches!(self.focus, 5 | 6) {
+                    self.component += if forward { 1 } else { -1 };
+                    if self.component > 1 && self.focus == 5 {
+                        self.focus = 6;
+                        self.component = -1;
+                    } else if self.component > 1 && self.focus == 6 {
+                        self.focus = 9;
+                        self.component = 0;
+                    } else if self.component < -1 && self.focus == 6 {
+                        self.focus = 5;
+                        self.component = 1;
+                    }
+                    self.component = self.component.clamp(-1, 1);
+                } else if self.focus == 9 {
+                    if !forward {
+                        self.focus = 6;
+                        self.component = 1;
+                    }
+                } else if self.focus == 8 {
+                    self.focus = if forward {
+                        3
+                    } else if self
+                        .hits
+                        .iter()
+                        .any(|(_, action)| matches!(action, Action::Playback(_, _)))
+                    {
+                        4
+                    } else {
+                        2
+                    };
+                } else if self.focus == 4 {
+                    self.focus = if forward {
+                        3
+                    } else if self
+                        .hits
+                        .iter()
+                        .any(|(_, action)| matches!(action, Action::Edit))
+                    {
+                        8
+                    } else {
+                        2
+                    };
+                } else if self.focus != 0 {
+                    self.focus = if forward {
+                        match self.focus {
+                            1..=3 => self.focus + 1,
+                            _ => 7,
+                        }
+                    } else {
+                        match self.focus {
+                            2..=4 => self.focus - 1,
+                            7 => 4,
+                            _ => 1,
+                        }
+                    };
+                    if self.selected_native.is_some() && self.focus == 4 {
+                        self.focus = if forward {
+                            7
+                        } else if self.deletable_native().is_some() {
+                            3
+                        } else {
+                            2
+                        };
+                    } else if self.selected_native.is_some()
+                        && self.focus == 3
+                        && self.deletable_native().is_none()
+                    {
+                        self.focus = if forward { 7 } else { 2 };
+                    }
+                }
+                let focus_visible = self.focus_is_visible(self.focus);
+                if !focus_visible {
+                    self.focus = self.fallback_focus();
+                }
+                None
+            }
+            KeyCode::Up | KeyCode::Down => {
+                let down = key.code == KeyCode::Down;
+                let was_row = self.focus == 0;
+                if matches!(self.focus, 5 | 6 | 9) {
+                    if down {
+                        self.focus = if count == 0 { 1 } else { 0 };
+                    }
+                } else if self.focus == 0 {
+                    let Some(index) = self.selected_index(agents) else {
+                        if count > 0 {
+                            self.select_index(0, agents);
+                        } else {
+                            self.focus = if down { 1 } else { self.above_roster };
+                        }
+                        return;
+                    };
+                    if down && index + 1 >= count {
+                        self.focus = 1;
+                    } else if !down && index == 0 {
+                        self.focus = if self.above_roster == FOCUS_NONE {
+                            self.fallback_focus()
+                        } else if self.above_roster == 9 {
+                            9
+                        } else {
+                            5
+                        };
+                        self.component = 0;
+                    } else {
+                        let next = if down { index + 1 } else { index - 1 };
+                        self.select_index(next, agents);
+                    }
+                } else if !down {
+                    self.focus = if count == 0 {
+                        if self.above_roster == FOCUS_NONE {
+                            self.fallback_focus()
+                        } else {
+                            self.above_roster
+                        }
+                    } else {
+                        0
+                    };
+                }
+                if !was_row && self.focus == 0 {
+                    self.row_picked = self.selected_index(agents).is_some();
+                }
+                None
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                let mut order = [0; 10];
+                let mut order_len = 0;
+                for focus in [5, 6, 9, 0, 1, 2, 8, 4, 3, 7] {
+                    if self.focus_is_visible(focus) {
+                        order[order_len] = focus;
+                        order_len += 1;
+                    }
+                }
+                if order_len > 0 {
+                    let forward =
+                        key.code == KeyCode::Tab && !key.modifiers.contains(KeyModifiers::SHIFT);
+                    let index = order[..order_len]
+                        .iter()
+                        .position(|focus| *focus == self.focus)
+                        .unwrap_or(if forward { order_len - 1 } else { 0 });
+                    self.focus =
+                        order[(index + if forward { 1 } else { order_len - 1 }) % order_len];
+                    self.component = 0;
+                }
+                None
+            }
+            // Enter explicitly re-selects the row (and retains its existing Edit/Details action).
+            KeyCode::Enter if self.focus == 0 => {
+                self.row_picked = self.selected_index(agents).is_some();
+                Some(if self.selected_native.is_some() && self.mutable_native().is_none() {
+                    Action::Details
+                } else {
+                    Action::Edit
+                })
+            }
+            KeyCode::Enter => match self.focus {
+                1 => Some(Action::New),
+                4 if self.details_open
+                    && self
+                        .hits
+                        .iter()
+                        .any(|(_, action)| matches!(action, Action::Playback(_, _))) =>
+                {
+                    self.selected(agents)
+                        .map(|agent| Action::Playback(agent.id, agent.paused))
+                }
+                5 if self.component != 0 => Some(Action::ParallelStep(self.component > 0)),
+                6 if self.component != 0 => Some(Action::CapacityStep(self.component > 0)),
+                5 | 6 => None,
+                7 => Some(Action::Close),
+                8 if self.details_open
+                    && self
+                        .hits
+                        .iter()
+                        .any(|(_, action)| matches!(action, Action::Edit)) =>
+                {
+                    Some(Action::Edit)
+                }
+                FOCUS_NONE => None,
+                9 => Some(Action::ProjectPlayback),
+                2 => Some(Action::Details),
+                _ => Some(Action::Edit),
+            },
+            _ => None,
+        };
+        if let Some(action) = action {
+            self.action(action, agents, models, work);
+        }
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        if self.pending {
+            return;
+        }
+        if let Some(draft) = &mut self.draft {
+            match draft.focus {
+                0 => draft
+                    .name
+                    .insert(text, if draft.native.is_some() { 512 } else { 100 }, false),
+                2 => draft.color.insert(text, 7, false),
+                _ => {}
+            }
+        }
+    }
+
+    pub fn mouse(
+        &mut self,
+        mouse: MouseEvent,
+        agents: &[ManagedAgent],
+        models: &[Model],
+        work: &Sender<Work>,
+    ) {
+        if mouse.kind == MouseEventKind::Moved {
+            self.pointer = Some((mouse.column, mouse.row));
+            return;
+        }
+        if self.pending {
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                self.error =
+                    "A change is saving. Wait for its result before changing limits.".into();
+            }
+            return;
+        }
+        if let Some(draft) = &mut self.draft
+            && matches!(
+                mouse.kind,
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+            )
+        {
+            let forward = mouse.kind == MouseEventKind::ScrollDown;
+            draft.focus = if draft.native.is_some() {
+                match (forward, draft.focus) {
+                    (true, 0 | 5) => 3,
+                    (true, _) => 4,
+                    (false, 4) => 3,
+                    (false, _) => 0,
+                }
+            } else if forward {
+                (draft.focus + 1).min(4)
+            } else {
+                draft.focus.saturating_sub(1)
+            };
+            self.component = if draft.focus == 2 && !self.palette_available {
+                HEX_COMPONENT
+            } else {
+                0
+            };
+            return;
+        }
+        if self.draft.is_none()
+            && matches!(
+                mouse.kind,
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+            )
+        {
+            let index = self.selected_index(agents).unwrap_or(0);
+            let next = if mouse.kind == MouseEventKind::ScrollDown {
+                (index + 1).min((agents.len() + self.natives.len()).saturating_sub(1))
+            } else {
+                index.saturating_sub(1)
+            };
+            self.select_index(next, agents);
+            self.focus = 0;
+            return;
+        }
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+            if let Some((rect, action)) = self
+                .hits
+                .iter()
+                .rev()
+                .find(|(rect, _)| view::contains(*rect, mouse.column, mouse.row))
+                .copied()
+            {
+                self.pressed = Some(action);
+                self.focus = match action {
+                    Action::Edit => 8,
+                    Action::Details => 2,
+                    Action::New => 1,
+                    Action::Delete => 3,
+                    Action::Playback(_, _) => 4,
+                    Action::Close => 7,
+                    Action::ProjectPlayback => 9,
+                    _ => self.focus,
+                };
+                if action == Action::Save && let Some(draft) = &mut self.draft {
+                    draft.focus = 3;
+                    self.component = 0;
+                }
+                self.action(action, agents, models, work);
+                if let Action::Field(index @ (0 | 2)) = action
+                    && let Some(draft) = &mut self.draft
+                {
+                    let input = if index == 0 {
+                        &mut draft.name
+                    } else {
+                        &mut draft.color
+                    };
+                    let padding = u16::from(rect.height >= view::MENU_CONTROL_HEIGHT);
+                    let lines = input.lines(usize::from(rect.width.saturating_sub(padding * 2)));
+                    let (row, _) = input.cursor_position(&lines);
+                    input.place_cursor_selecting(
+                        &lines,
+                        row,
+                        usize::from(mouse.column.saturating_sub(rect.x + padding)),
+                        mouse.modifiers.contains(KeyModifiers::SHIFT),
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn draw(
+        &mut self,
+        frame: &mut Frame,
+        scene: &mut super::graphics::Scene,
+        agents: &[ManagedAgent],
+        tasks: &[Task],
+        models: &[Model],
+        loading: bool,
+        project_playing: bool,
+        parallelism: u16,
+    ) {
+        self.clear_hits();
+        self.elapsed_ms = scene.elapsed_ms;
+        let editing = self.header_close_visible();
+        // Creation and editing mirror their action artwork; only Agents keeps the bot.
+        let (title, icon) = if let Some(draft) = &self.draft {
+            if draft.id.is_some() || draft.native.is_some() {
+                (" EDIT AGENT ", super::graphics::IconKind::Edit)
+            } else {
+                (" NEW AGENT ", super::graphics::IconKind::New)
+            }
+        } else {
+            (" AGENTS ", super::graphics::IconKind::BotCompact)
+        };
+        let inner = view::editor_header(
+            frame,
+            scene,
+            Line::styled(title, view::normal()),
+            Some(icon),
+            editing.then_some(!self.pending),
+        );
+        if editing && !self.pending {
+            self.hits
+                .push((view::editor_close(frame.area()), Action::Cancel));
+        }
+        if inner.is_empty() {
+            return;
+        }
+        let compact = inner.height < 24;
+        let control_height = if compact {
+            1
+        } else {
+            view::MENU_CONTROL_HEIGHT
+        };
+        let compact_footer = compact && inner.width < 64;
+        let padding = if compact_footer {
+            0
+        } else if !editing && inner.width >= 96 {
+            0
+        } else if inner.width >= 96 {
+            2
+        } else {
+            1
+        };
+        let hint = if self
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.native.is_some())
+        {
+            "↑↓←→ focus · Tab · Ctrl-S save · Esc cancel"
+        } else if self.draft.is_some() {
+            "↑↓←→ focus · Shift←/→ / </> adjust · Enter · Ctrl-S save · Esc"
+        } else if compact && inner.width < 64 {
+            "N/E/D · Space · I · Esc"
+        } else {
+            "↑↓←→ / Tab / Shift+Tab: focus · Enter: Select/activate · Shift←/→: adjust · Space: Play/Pause · I: Details · Esc: Close"
+        };
+        let hint_width = inner.width.saturating_sub(padding * 2);
+        let minimum_body = if self.draft.is_some() {
+            2.min(
+                inner
+                    .height
+                    .saturating_sub(control_height + 1 + super::menu::FOOTER_ACTION_BLANK_ROWS),
+            )
+        } else {
+            0
+        };
+        let hint_rows = super::keycaps::hint_rows(hint, hint_width);
+        let status = if !self.error.is_empty() {
+            self.error.as_str()
+        } else if self.pending || self.limit_pending {
+            "Saving…"
+        } else {
+            ""
+        };
+        let status_text = Paragraph::new(status)
+            .style(view::normal().fg(if self.error.is_empty() {
+                view::MUTED
+            } else {
+                Color::Rgb(243, 139, 168)
+            }))
+            .wrap(Wrap { trim: false });
+        let feedback_rows = if status.is_empty() {
+            0
+        } else {
+            status_text
+                .line_count(inner.width.saturating_sub(padding * 2).max(1))
+                .min(u16::MAX as usize) as u16
+        };
+        let layout = menu_layout::action_bar(inner, feedback_rows, hint_rows, minimum_body);
+        debug_assert_eq!(layout.compact, compact);
+        let status_height = layout.feedback.height;
+        let status_y = layout.feedback.y;
+        let divider = layout.divider;
+        if !divider.is_empty() {
+            frame.render_widget(
+                Block::default()
+                    .borders(Borders::TOP)
+                    .border_style(view::normal().fg(view::MENU_DIVIDER)),
+                divider,
+            );
+        }
+        let mut hint_rect = layout.hints;
+        hint_rect.x = inner.x + padding;
+        hint_rect.width = hint_width;
+        if scene.enabled {
+            super::keycaps::draw_scene_hint(frame, scene, hint_rect, hint);
+        } else {
+            super::keycaps::draw_hint(frame, hint_rect, hint);
+        }
+        frame.render_widget(
+            status_text,
+            Rect::new(
+                inner.x + padding,
+                status_y,
+                inner.width.saturating_sub(padding * 2),
+                status_height,
+            ),
+        );
+        let action_width = (inner.width.saturating_sub(3) / 2).min(16);
+        let actions_y = layout.actions.y;
+        let actions_height = layout.actions.height;
+        let cancel_rect = Rect::new(
+            inner.right().saturating_sub(action_width + padding),
+            actions_y,
+            action_width,
+            actions_height,
+        );
+        let save_rect = Rect::new(
+            cancel_rect.x.saturating_sub(action_width + 1),
+            actions_y,
+            action_width,
+            actions_height,
+        );
+        let mut body = layout.body;
+        body.x = inner.x + padding;
+        body.width = inner.width.saturating_sub(padding * 2);
+        self.palette_available = body.width >= 24;
+        if !self.palette_available && self.draft.as_ref().is_some_and(|draft| draft.focus == 2) {
+            self.component = HEX_COMPONENT;
+        }
+        if let Some(draft) = &self.draft {
+            let focus = draft.focus;
+            let edit = draft.id.is_some() || draft.native.is_some();
+            let field_height = control_height + 2;
+            let visible = usize::from(body.height / field_height).max(1);
+            let fields = if draft.native.is_some() { 1 } else { 3 };
+            let start = focus.min(fields - 1).saturating_sub(visible - 1);
+            for index in start..fields.min(start + visible) {
+                let y = body.y + (index - start) as u16 * field_height;
+                let label = match index {
+                    0 => view::menu_label(
+                        "Name",
+                        Some("Required"),
+                        Some((
+                            draft.name.text.chars().count(),
+                            if draft.native.is_some() { 512 } else { 100 },
+                            "",
+                        )),
+                        body.width,
+                    ),
+                    1 => view::menu_label("Model Selection", None, None, body.width),
+                    _ => view::menu_label(
+                        "Color (HEX)",
+                        Some("Required"),
+                        Some((draft.color.text.chars().count(), 7, "")),
+                        body.width,
+                    ),
+                };
+                frame.render_widget(
+                    Paragraph::new(label).style(view::normal().fg(view::MUTED)),
+                    Rect::new(body.x, y, body.width, 1).intersection(body),
+                );
+                let rect = Rect::new(body.x, y + 1, body.width, control_height).intersection(body);
+                if rect.is_empty() {
+                    continue;
+                }
+                let input_focused =
+                    focus == index && (index != 2 || self.component == HEX_COMPONENT);
+                let group_enabled = !self.pending && !self.uncertain;
+                if index == 1 {
+                    let model = draft.model.selector(Field::Model, models, loading);
+                    let text = if model.1.is_empty() { model.0 } else { model.1 };
+                    let [left, middle, right] = view::editor_selector(rect);
+                    for (control, label, component) in
+                        [(left, "‹", -1), (middle, text.as_str(), 0), (right, "›", 1)]
+                    {
+                        let hovered = component != 0
+                            && group_enabled
+                            && self
+                                .pointer
+                                .is_some_and(|(x, y)| view::contains(control, x, y));
+                        draw_control(
+                            frame,
+                            scene,
+                            control,
+                            label,
+                            focus == index,
+                            self.pressed == Some(if component == 0 { Action::Field(index) } else { Action::Model(component > 0) }),
+                            group_enabled,
+                            compact,
+                            hovered,
+                            self.elapsed_ms,
+                        );
+                    }
+                    if group_enabled {
+                        self.hits.extend([
+                            (middle, Action::Field(index)),
+                            (left, Action::Model(false)),
+                            (right, Action::Model(true)),
+                        ]);
+                    }
+                    continue;
+                }
+                let input_focused = input_focused && !self.pending && !self.uncertain;
+                let border = view::normal().fg(view::button_border(input_focused));
+                let input = if index == 0 {
+                    &draft.name
+                } else {
+                    &draft.color
+                };
+                let input_rect = if index == 2 && rect.width >= 24 {
+                    let palette = Rect::new(rect.x, rect.y, 21, rect.height);
+                    let [left, swatch, right] = view::editor_selector(palette);
+                    let group_selected =
+                        focus == index && self.component != HEX_COMPONENT && group_enabled;
+                    for (control, label) in [(left, "‹"), (right, "›")] {
+                        let hovered = group_enabled
+                            && self
+                                .pointer
+                                .is_some_and(|(x, y)| view::contains(control, x, y));
+                        draw_control(
+                            frame,
+                            scene,
+                            control,
+                            label,
+                            group_selected,
+                            self.pressed == Some(Action::Color(control == right)),
+                            group_enabled,
+                            compact,
+                            hovered,
+                            self.elapsed_ms,
+                        );
+                    }
+                    super::menu::scene_button(
+                        frame,
+                        scene,
+                        Line::styled(
+                            "██",
+                            view::normal().fg(color(&input.text).unwrap_or(view::MUTED)),
+                        ),
+                        swatch,
+                        super::menu::ButtonState::new(group_selected, self.pressed == Some(Action::ColorFocus)),
+                        group_enabled,
+                        compact,
+                    );
+                    if group_enabled {
+                        self.hits.extend([
+                            (left, Action::Color(false)),
+                            (swatch, Action::ColorFocus),
+                            (right, Action::Color(true)),
+                        ]);
+                    }
+                    Rect::new(
+                        palette.right() + 1,
+                        rect.y,
+                        rect.width.saturating_sub(22),
+                        rect.height,
+                    )
+                } else {
+                    rect
+                };
+                let content = if compact {
+                    input_rect
+                } else {
+                    view::rounded().inner(input_rect)
+                };
+                if !compact {
+                    frame.render_widget(view::rounded().border_style(border), input_rect);
+                }
+                let lines = input.lines(usize::from(content.width.max(1)));
+                let (row, column) = input.cursor_position(&lines);
+                if let Some(line) = lines.get(row) {
+                    frame.render_widget(
+                        Paragraph::new(view::input_line(&input.text, line, input.selection(), 0))
+                            .style(view::normal()),
+                        content,
+                    );
+                }
+                if input_focused && !self.pending && !content.is_empty() {
+                    frame.set_cursor_position((
+                        content.x + (column as u16).min(content.width - 1),
+                        content.y,
+                    ));
+                }
+                if group_enabled {
+                    self.hits.push((input_rect, Action::Field(index)));
+                }
+            }
+            self.button(
+                scene,
+                frame,
+                save_rect,
+                if edit { "Save" } else { "Add Agent" },
+                Action::Save,
+                focus == 3,
+                agents,
+            );
+            self.button(
+                scene,
+                frame,
+                cancel_rect,
+                "Cancel",
+                Action::Cancel,
+                focus == 4,
+                agents,
+            );
+            return;
+        }
+        let managed_label = match self.capacity {
+            Some(capacity) => format!("Managed agents: ({} / {}),", agents.len(), capacity),
+            None => format!("Managed agents: ({}/unavailable),", agents.len()),
+        };
+        let playback_line = project_playback_action(project_playing, false, self.elapsed_ms);
+        let playback_width = playback_line.width().saturating_add(2) as u16;
+        let managed_label_width = managed_label.width().min(usize::from(u16::MAX)) as u16;
+        let third_group_width = playback_width.max(managed_label_width);
+        let hide_configuration_band = compact && self.details_open && inner.width < 64;
+        self.above_roster = if hide_configuration_band {
+            FOCUS_NONE
+        } else {
+            5
+        };
+        let mut project_playback_rendered = false;
+        if !body.is_empty() && !hide_configuration_band {
+            let selector_minimum = "Project concurrency:"
+                .width()
+                .max("Project agent limit:".width())
+                .min(usize::from(u16::MAX)) as u16;
+            let inline_minimum = selector_minimum
+                .saturating_mul(2)
+                .saturating_add(third_group_width)
+                .saturating_add(4);
+            let inline = body.width >= inline_minimum;
+            let compact_inline = compact && !inline && body.width >= 32;
+            let stacked = !inline && !compact_inline;
+            let group_rows = menu_layout::POLICY_CONTROL_OFFSET + control_height;
+            let policy_rows = group_rows + u16::from(stacked);
+            let group_count = if stacked { 3 } else { 1 };
+            let policy_height = if compact_inline {
+                4
+            } else if stacked {
+                policy_rows * group_count - 1
+            } else {
+                group_rows
+            };
+            let band = (!compact).then(|| {
+                band_geometry(
+                    u32::from(body.y.saturating_sub(1)) * 2 + 1,
+                    u32::from(policy_height) * 2 - 1,
+                )
+            });
+            let label_y = menu_layout::after_divider(body).y;
+            debug_assert!(band.is_none_or(|band| { (band.label_top / 2) as u16 == label_y }));
+            let limit_enabled = self.limit_restriction().is_none();
+            let groups = [
+                ("Project concurrency:", Some(parallelism), 5usize),
+                ("Project agent limit:", self.capacity, 6usize),
+                (managed_label.as_str(), None, 9usize),
+            ];
+            let selector_widths = if inline {
+                let available = body.width.saturating_sub(third_group_width + 4);
+                let width = (available / 2).min(30);
+                [width, width]
+            } else {
+                [body.width, body.width]
+            };
+            for (index, (label, value, focus)) in groups.iter().enumerate() {
+                let (label_rect, control) = if compact_inline {
+                    match index {
+                        0 | 1 => {
+                            let y = label_y + index as u16;
+                            let label_width = (label.width().min(usize::from(body.width))) as u16;
+                            let control_x = body.x + label_width + 1;
+                            (
+                                Rect::new(body.x, y, label_width, 1),
+                                Rect::new(
+                                    control_x,
+                                    y,
+                                    body.right().saturating_sub(control_x),
+                                    control_height,
+                                ),
+                            )
+                        }
+                        _ => (
+                            Rect::new(body.x, label_y + 2, body.width, 1),
+                            Rect::new(
+                                body.x,
+                                label_y + 3,
+                                playback_width.min(body.width),
+                                control_height,
+                            ),
+                        ),
+                    }
+                } else {
+                    let y = label_y
+                        + if stacked {
+                            index as u16 * policy_rows
+                        } else {
+                            0
+                        };
+                    let (x, width) = if !stacked && index == 1 {
+                        (body.x + selector_widths[0] + 2, selector_widths[1])
+                    } else if !stacked && index == 2 {
+                        (
+                            body.x + selector_widths[0] + selector_widths[1] + 4,
+                            body.right().saturating_sub(
+                                body.x + selector_widths[0] + selector_widths[1] + 4,
+                            ),
+                        )
+                    } else {
+                        (body.x, selector_widths[0])
+                    };
+                    (
+                        Rect::new(x, y, width, 1).intersection(body),
+                        Rect::new(
+                            x,
+                            y + menu_layout::POLICY_CONTROL_OFFSET,
+                            width,
+                            control_height,
+                        )
+                        .intersection(body),
+                    )
+                };
+                let label_rect = label_rect.intersection(body);
+                let control = control.intersection(body);
+                frame.render_widget(
+                    Paragraph::new(*label).style(view::normal().fg(view::MUTED)),
+                    label_rect.intersection(body),
+                );
+                if index == 2 {
+                    let playback = Rect::new(
+                        control.x,
+                        control.y,
+                        playback_width.min(third_group_width).min(control.width),
+                        control.height,
+                    );
+                    project_playback_rendered = !playback.is_empty();
+                    self.draw_project_playback(scene, frame, playback, project_playing);
+                    continue;
+                }
+                let [left, middle, right] = view::editor_selector(control);
+                let Some(value) = value else {
+                    super::menu::scene_button(
+                        frame,
+                        scene,
+                        Line::styled("Unavailable", view::normal().fg(view::MUTED)),
+                        control,
+                        false,
+                        false,
+                        compact,
+                    );
+                    continue;
+                };
+                let value_text = value.to_string();
+                let parts = [
+                    (-1i8, left, "‹"),
+                    (0, middle, value_text.as_str()),
+                    (1, right, "›"),
+                ];
+                let enabled = parts.map(|(part, rect, _)| {
+                    !rect.is_empty()
+                        && limit_enabled
+                        && match part {
+                            -1 => *value > 1 && (index == 0 || usize::from(*value) > agents.len()),
+                            1 => *value < if index == 0 { 16 } else { u16::MAX },
+                            _ => true,
+                        }
+                });
+                let content = [0, 1, 2].map(|part_index| {
+                    let (part, rect, text) = parts[part_index];
+                    let hovered = enabled[part_index]
+                        && part != 0
+                        && self
+                            .pointer
+                            .is_some_and(|(px, py)| view::contains(rect, px, py));
+                    view::menu_control_line(
+                        text,
+                        if enabled[part_index] {
+                            Color::White
+                        } else {
+                            view::MUTED
+                        },
+                        hovered.then_some(view::MenuTextAnimation::Neutral),
+                        self.elapsed_ms,
+                    )
+                });
+                for (part_index, ((part, rect, _), line)) in parts.into_iter().zip(content).enumerate() {
+                    let action = if part == 0 {
+                        Action::LimitFocus(index == 0)
+                    } else if index == 0 {
+                        Action::ParallelStep(part > 0)
+                    } else {
+                        Action::CapacityStep(part > 0)
+                    };
+                    let state = super::menu::ButtonState::new(
+                        self.focus == *focus && limit_enabled,
+                        self.pressed == Some(action),
+                    );
+                    super::menu::scene_button(frame, scene, line, rect, state, enabled[part_index], compact);
+                    if enabled[part_index] {
+                        self.hits.push((rect, action));
+                    }
+                }
+            }
+            let next_y = (label_y + policy_height).min(body.bottom());
+            body.height = body.bottom().saturating_sub(next_y);
+            body.y = next_y;
+            if let Some(band) = band {
+                debug_assert!(
+                    (band.label_top + band.group_bottom)
+                        .abs_diff(band.upper_rule + band.lower_rule)
+                        <= 1
+                );
+                debug_assert_eq!(
+                    u32::from(band.headings_top) * 2 - band.lower_rule,
+                    band.clearance
+                );
+                view::menu_divider_at(frame, scene, body, band.lower_rule);
+                let next_y = band.headings_top.min(body.bottom()).max(body.y);
+                body.height = body.bottom().saturating_sub(next_y);
+                body.y = next_y;
+                self.band = Some(band);
+            }
+        }
+        let model_x = body.x + body.width * 42 / 100;
+        let status_x = body.right().saturating_sub(22);
+        let wide = body.width >= 72;
+        if !compact && wide && body.height > 1 {
+            let heading_rows = HEADING_CONTROL_OFFSET.min(body.height);
+            let divider_y = body.y.saturating_add(heading_rows);
+            let columns = [
+                (
+                    "AGENT",
+                    Rect::new(body.x + 2, body.y, body.width * 42 / 100 - 2, heading_rows),
+                ),
+                (
+                    "MODEL",
+                    Rect::new(
+                        model_x,
+                        body.y,
+                        status_x.saturating_sub(model_x + 1),
+                        heading_rows,
+                    ),
+                ),
+                (
+                    "STATUS",
+                    Rect::new(
+                        status_x,
+                        body.y,
+                        body.right().saturating_sub(status_x),
+                        heading_rows,
+                    ),
+                ),
+            ];
+            body = super::menu::table_heading(
+                frame,
+                scene,
+                body,
+                HEADING_CONTROL_OFFSET,
+                &columns,
+                u32::from(divider_y) * 2 + 1,
+            );
+        }
+        self.initialize_selection(agents);
+        let selected_index = self.selected_index(agents);
+        let selected = selected_index.unwrap_or(0);
+        let natives = self.natives.as_slice();
+        let rows: Vec<_> = roster_rows(agents, natives)
+            .map(|agent| {
+                let label = agent.label();
+                (agent, label)
+            })
+            .collect();
+        let model_width = if wide {
+            status_x.saturating_sub(model_x + 1)
+        } else {
+            body.width.saturating_sub(if compact { 2 } else { 4 })
+        };
+        let model_rows = roster_rows(agents, natives)
+            .map(|agent| {
+                Paragraph::new(agent.model())
+                    .wrap(Wrap { trim: false })
+                    .line_count(model_width.max(1))
+                    .min(u16::MAX as usize) as u16
+            })
+            .max()
+            .unwrap_or(1);
+        let name_rows = if wide {
+            1
+        } else {
+            let width = body
+                .width
+                .saturating_sub(if compact { 2 } else { 4 })
+                .max(1);
+            rows.iter()
+                .map(|(_, label)| {
+                    Paragraph::new(label.as_ref())
+                        .wrap(Wrap { trim: false })
+                        .line_count(width)
+                        .min(u16::MAX as usize) as u16
+                })
+                .max()
+                .unwrap_or(1)
+        };
+        let status_rows = if wide {
+            1
+        } else {
+            Paragraph::new("Permitted · Unknown")
+                .wrap(Wrap { trim: false })
+                .line_count(
+                    body.width
+                        .saturating_sub(if compact { 2 } else { 4 })
+                        .max(1),
+                )
+                .min(u16::MAX as usize) as u16
+        };
+        let row_height = if wide {
+            model_rows.max(if compact { 1 } else { 3 }) | 1
+        } else {
+            model_rows
+                .saturating_add(name_rows)
+                .saturating_add(status_rows)
+        }
+        .saturating_add(if compact { 0 } else { 2 });
+        // Compact shells keep a selectable owner even when only its name fits.
+        // Details retains the full model/status and owner-scoped actions.
+        let row_height = if compact {
+            row_height.min(body.height.max(1))
+        } else {
+            row_height
+        };
+        let mut details_rect = None;
+        if self.details_open {
+            // Keep at least one real table row and its scrolling selection.
+            let detail_controls_height = if compact {
+                1
+            } else {
+                view::MENU_CONTROL_HEIGHT
+            };
+            let detail_height = body
+                .height
+                .saturating_sub(row_height)
+                .min(6 + detail_controls_height);
+            if detail_height >= detail_controls_height + 1 {
+                details_rect = Some(Rect::new(
+                    body.x,
+                    body.bottom() - detail_height,
+                    body.width,
+                    detail_height,
+                ));
+                body.height -= detail_height;
+            }
+        }
+        let visible = usize::from(body.height / row_height);
+        let start = selected.saturating_sub(visible.saturating_sub(1));
+        if agents.is_empty() && natives.is_empty() {
+            frame.render_widget(
+                Paragraph::new("No agents yet. N creates an idle Herdr agent in this workspace without starting tasks or playback.")
+                    .style(view::normal())
+                    .wrap(Wrap { trim: true }),
+                body,
+            );
+        }
+        for (row, (agent, label)) in rows.into_iter()
+            .skip(start)
+            .take(visible)
+            .enumerate()
+        {
+            let rect = Rect::new(
+                body.x,
+                body.y + row as u16 * row_height,
+                body.width,
+                row_height,
+            );
+            let selected = self.focus == 0 && selected_index == Some(start + row);
+            let style = view::normal().bg(if selected {
+                Color::Rgb(30, 25, 41)
+            } else {
+                Color::Reset
+            });
+            let content = super::menu::table_row(frame, scene, rect, selected, compact);
+            let identity_width = if wide {
+                body.width * 42 / 100 - if compact { 2 } else { 7 }
+            } else {
+                content.width.saturating_sub(2)
+            };
+            let identity_x = if wide && !compact {
+                content.x + 6
+            } else {
+                content.x + 2
+            };
+            let balanced = scene.enabled && wide && !compact;
+            let identity_height = if wide { 1 } else { name_rows };
+            let identity_y = content.y + if wide { content.height / 2 } else { 0 };
+            let swatch = Rect::new(
+                content.x + u16::from(!compact),
+                if balanced { content.y } else { identity_y },
+                if balanced { 4 } else { 1 },
+                if balanced { content.height } else { 1 },
+            )
+            .intersection(content);
+            if scene.enabled && wide && !compact {
+                scene.icons.push(super::graphics::Icon {
+                    heading: false,
+                    rect: swatch,
+                    kind: super::graphics::IconKind::Bot,
+                    color: agent.color(),
+                    background: style.bg.unwrap_or(Color::Reset),
+                    gradient: None,
+                });
+            } else {
+                frame.render_widget(Paragraph::new("●").style(style.fg(agent.color())), swatch);
+            }
+            let name = if wide || content.height < name_rows {
+                Paragraph::new(clipped(&label, usize::from(identity_width)))
+            } else {
+                Paragraph::new(label).wrap(Wrap { trim: false })
+            };
+            frame.render_widget(
+                name.style(style),
+                Rect::new(identity_x, identity_y, identity_width, identity_height)
+                    .intersection(content),
+            );
+            let status = agent.status(tasks);
+            let status_x = if wide { status_x } else { content.x + 2 };
+            let status_width = content.right().saturating_sub(status_x);
+            let status_style = style.fg(if agent.paused() {
+                Color::Rgb(249, 226, 175)
+            } else {
+                Color::Rgb(165, 175, 135)
+            });
+            frame.render_widget(
+                Paragraph::new(status)
+                    .style(status_style)
+                    .wrap(Wrap { trim: false }),
+                Rect::new(
+                    status_x,
+                    if wide {
+                        content.y + content.height / 2
+                    } else {
+                        content.y + name_rows + model_rows
+                    },
+                    status_width,
+                    status_rows,
+                )
+                .intersection(content),
+            );
+            let model_rect = if wide {
+                let width = model_width;
+                let rows = Paragraph::new(agent.model())
+                    .wrap(Wrap { trim: false })
+                    .line_count(width.max(1))
+                    .min(usize::from(content.height)) as u16;
+                let y = content.y + content.height.saturating_sub(rows) / 2;
+                Rect::new(
+                    body.x + body.width * 42 / 100,
+                    y,
+                    width,
+                    content.bottom().saturating_sub(y),
+                )
+            } else {
+                Rect::new(
+                    content.x + 2,
+                    content.y + name_rows,
+                    content.width.saturating_sub(2),
+                    model_rows.min(content.height.saturating_sub(name_rows)),
+                )
+            };
+            frame.render_widget(
+                Paragraph::new(agent.model())
+                    .style(style)
+                    .wrap(Wrap { trim: false }),
+                model_rect,
+            );
+            self.hits.push((
+                rect,
+                match agent {
+                    RosterRow::Managed(agent) => Action::Select(agent.id),
+                    RosterRow::Native(_, index) => Action::SelectNative(index),
+                },
+            ));
+        }
+        if let Some(details_rect) = details_rect {
+            self.draw_details(scene, frame, details_rect, agents, tasks, compact);
+        }
+        let controls = [
+            ("New (N)", Some(Action::New), 1),
+            ("Details (I)", Some(Action::Details), 2),
+            ("Delete (D)", Some(Action::Delete), 3),
+            ("Close", Some(Action::Close), 7),
+        ];
+        let widths = if inner.width >= 96 {
+            [18u16, 18, 18, 18]
+        } else if compact_footer {
+            [
+                "New (N)".width() as u16 + 1,
+                "Details (I)".width() as u16 + 1,
+                "Delete (D)".width() as u16 + 1,
+                "Close".width() as u16,
+            ]
+        } else {
+            [13u16, 13, 14, 10]
+        };
+        let total: u16 = widths.iter().sum();
+        let available = inner.width.saturating_sub(padding * 2);
+        let start = if available < total {
+            controls
+                .iter()
+                .position(|item| item.2 == self.focus)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let mut x = inner.x + padding;
+        for (index, (label, action, focus)) in controls.into_iter().enumerate().skip(start) {
+            if index == 3 && available >= total {
+                x = inner.right().saturating_sub(padding + widths[index]);
+            }
+            let width = widths[index].min(inner.right().saturating_sub(padding + x));
+            if let Some(action) = action {
+                self.button(
+                    scene,
+                    frame,
+                    Rect::new(
+                        x,
+                        actions_y,
+                        if compact_footer && index == 3 {
+                            width
+                        } else {
+                            width.saturating_sub(1)
+                        },
+                        control_height,
+                    ),
+                    label,
+                    action,
+                    self.focus == focus,
+                    agents,
+                );
+            }
+            x += width;
+        }
+        if !self.pending
+            && !self.limit_pending
+            && !(self.focus == 9 && project_playback_rendered)
+            && !self.focus_is_visible(self.focus)
+        {
+            self.focus = self.fallback_focus();
+        }
+    }
+
+    fn draw_project_playback(
+        &mut self,
+        scene: &mut super::graphics::Scene,
+        frame: &mut Frame,
+        state_rect: Rect,
+        playing: bool,
+    ) {
+        if state_rect.is_empty() {
+            return;
+        }
+        let enabled = !self.pending && self.project.is_some() && self.project_playback_available;
+        let hovered = enabled
+            && self
+                .pointer
+                .is_some_and(|(x, y)| view::contains(state_rect, x, y));
+        let line = project_playback_action(playing, hovered, self.elapsed_ms);
+        super::menu::scene_button(
+            frame,
+            scene,
+            line,
+            state_rect,
+            super::menu::ButtonState::new(self.focus == 9, playing || self.pressed == Some(Action::ProjectPlayback)),
+            enabled,
+            false,
+        );
+        if enabled {
+            self.summary_hover = Some(state_rect);
+            self.hits.push((state_rect, Action::ProjectPlayback));
+        }
+    }
+
+    fn draw_details(
+        &mut self,
+        scene: &mut super::graphics::Scene,
+        frame: &mut Frame,
+        rect: Rect,
+        agents: &[ManagedAgent],
+        tasks: &[Task],
+        compact: bool,
+    ) {
+        let mut content_rect = rect;
+        let control_height = if compact {
+            1
+        } else {
+            view::MENU_CONTROL_HEIGHT
+        };
+        if rect.height >= control_height + 1 {
+            let edit_label = "Edit (E)";
+            let edit_width = edit_label.width() as u16 + 2;
+            if let Some(agent) = self.selected(agents) {
+                let playback_label = if agent.paused {
+                    "Play agent"
+                } else {
+                    "Pause agent"
+                };
+                let playback_width = playback_label.width() as u16 + 2;
+                let total_width = edit_width + 1 + playback_width;
+                if total_width <= rect.width {
+                    let edit_x = rect.right() - total_width;
+                    self.button(
+                        scene,
+                        frame,
+                        Rect::new(edit_x, rect.y, edit_width, control_height),
+                        edit_label,
+                        Action::Edit,
+                        self.focus == 8,
+                        agents,
+                    );
+                    let playback_x = edit_x + edit_width + 1;
+                    self.button(
+                        scene,
+                        frame,
+                        Rect::new(playback_x, rect.y, playback_width, control_height),
+                        playback_label,
+                        Action::Playback(agent.id, agent.paused),
+                        self.focus == 4,
+                        agents,
+                    );
+                    content_rect.y += control_height;
+                    content_rect.height -= control_height;
+                }
+            } else if self.selected_native.is_some() && edit_width <= rect.width {
+                let edit_x = rect.right() - edit_width;
+                self.button(
+                    scene,
+                    frame,
+                    Rect::new(edit_x, rect.y, edit_width, control_height),
+                    edit_label,
+                    Action::Edit,
+                    self.focus == 8,
+                    agents,
+                );
+                content_rect.y += control_height;
+                content_rect.height -= control_height;
+            }
+        }
+        if let Some(key) = &self.selected_native {
+            if let Some(agent) = self.natives.iter().find(|agent| agent.key == *key) {
+                let provenance = if agent.activity.is_some() {
+                    "Current hierarchy name/tab; model/activity from latest task observation"
+                } else {
+                    "Current hierarchy only; model/activity not reported"
+                };
+                frame.render_widget(
+                    Paragraph::new(format!(
+                        "Details · {} · {} (I hides)\nAgent: {} · Tab: {}\n{}\n{}\nWorkspace: {} · {}\n{}",
+                        RosterRow::Native(agent, 0).label(),
+                        if self.native_current(agent) { "Native" } else { "Native read-only" },
+                        agent.key.agent_id, agent.key.tab_id, RosterRow::Native(agent, 0).model(), provenance,
+                        agent.key.durable_id.map_or_else(|| "Not reported".into(), |id| id.to_string()),
+                        agent.key.endpoint,
+                        if self.native_current(agent) {
+                            "Name can be edited in place; Delete closes this exact pane, including active work. Model, color and playback are not editable."
+                        } else {
+                            "Protected runtime: rename is unavailable. Delete requires verified Herdr guards and exact ownership; saved task/session history is retained."
+                        },
+                    )).style(view::normal()).wrap(Wrap { trim: false }),
+                    content_rect,
+                );
+                return;
+            }
+        }
+        let Some(agent) = self.selected(agents) else {
+            frame.render_widget(
+                Paragraph::new("Details · No selected agent (I hides)")
+                    .style(view::normal().fg(view::MUTED)),
+                content_rect,
+            );
+            return;
+        };
+        let retained = tasks.iter().filter(|task| owned_attempt(task, agent));
+        let count = retained.clone().count();
+        let heading = format!(
+            "Details · {} · {} retained attempts (I hides)",
+            RosterRow::Managed(agent).label(), count
+        );
+        frame.render_widget(
+            Paragraph::new(clipped(&heading, usize::from(content_rect.width)))
+                .style(view::normal().fg(view::MUTED)),
+            Rect::new(content_rect.x, content_rect.y, content_rect.width, 1),
+        );
+        let slots = usize::from(content_rect.height.saturating_sub(1));
+        if count == 0 {
+            frame.render_widget(
+                Paragraph::new("Retained tasks: None").style(view::normal()),
+                Rect::new(content_rect.x, content_rect.y + 1, content_rect.width, 1),
+            );
+            return;
+        }
+        let mut y = content_rect.y + 1;
+        let mut shown = 0;
+        for task in retained {
+            let activity = match task.execution_activity {
+                Some(TaskExecutionActivity::Running) => "Running",
+                Some(TaskExecutionActivity::Paused) => "Paused at boundary",
+                Some(TaskExecutionActivity::Waiting) => "Waiting",
+                None => "Unknown",
+            };
+            let text = format!(
+                "{}\nDoing · {} · {activity}",
+                task.title,
+                task.execution_state.as_str()
+            );
+            let paragraph = Paragraph::new(text)
+                .style(view::normal())
+                .wrap(Wrap { trim: false });
+            let rows = (paragraph
+                .line_count(content_rect.width.max(1))
+                .min(u16::MAX as usize) as u16)
+                .min(content_rect.bottom().saturating_sub(y));
+            // Preserve one overflow row when other retained attempts cannot fit.
+            let rows = if shown + 1 < count && rows >= content_rect.bottom().saturating_sub(y) {
+                rows.saturating_sub(1)
+            } else {
+                rows
+            };
+            if rows == 0 {
+                break;
+            }
+            frame.render_widget(
+                paragraph,
+                Rect::new(content_rect.x, y, content_rect.width, rows),
+            );
+            shown += 1;
+            y += rows;
+            if y >= content_rect
+                .bottom()
+                .saturating_sub(u16::from(shown < count))
+            {
+                break;
+            }
+        }
+        if shown < count && shown < slots && y < content_rect.bottom() {
+            frame.render_widget(
+                Paragraph::new(format!("+{} more owned retained tasks", count - shown))
+                    .style(view::normal().fg(view::MUTED)),
+                Rect::new(content_rect.x, y, content_rect.width, 1),
+            );
+        }
+    }
+
+    fn button(
+        &mut self,
+        scene: &mut super::graphics::Scene,
+        frame: &mut Frame,
+        rect: Rect,
+        label: &str,
+        action: Action,
+        focused: bool,
+        agents: &[ManagedAgent],
+    ) {
+        let horizontal_padding = if rect.height >= view::MENU_CONTROL_HEIGHT {
+            2
+        } else {
+            0
+        };
+        if rect.width < label.width() as u16 + horizontal_padding || rect.is_empty() {
+            return;
+        }
+        let enabled = !self.pending
+            && (!matches!(
+                action,
+                Action::Playback(_, _) | Action::Save | Action::Delete
+            ) || !self.uncertain)
+            && (!matches!(action, Action::Edit | Action::Delete)
+                || self.selected(agents).is_some()
+                || if matches!(action, Action::Delete) {
+                    self.deletable_native().is_some()
+                } else {
+                    self.mutable_native().is_some()
+                })
+            && (!matches!(action, Action::New) || !self.at_capacity(agents.len()))
+            && (!matches!(action, Action::Save)
+                || self.draft.as_ref().is_none_or(|draft| {
+                    draft.id.is_some()
+                        || draft.native.is_some()
+                        || !self.at_capacity(agents.len())
+                }));
+        let target = match action {
+            Action::New => view::Target::New,
+            Action::Edit => view::Target::Edit,
+            Action::Delete => view::Target::Delete,
+            Action::Playback(_, _) => view::Target::Play,
+            Action::Save => view::Target::Save,
+            _ => view::Target::Cancel,
+        };
+        let (label_color, _) = view::toolbar_control_colors(&target, enabled);
+        let hovered = enabled
+            && self
+                .pointer
+                .is_some_and(|(x, y)| view::contains(rect, x, y));
+        let mut content = if hovered {
+            view::standard_hover_line(label, self.elapsed_ms)
+        } else {
+            Line::from(label)
+        };
+        for span in &mut content.spans {
+            if span.style.fg.is_none() {
+                span.style = span.style.fg(label_color);
+            }
+        }
+        let latched = action == Action::Details && self.details_open
+            || matches!(action, Action::Playback(_, false));
+        let state = super::menu::ButtonState::new(focused, latched || self.pressed == Some(action));
+        super::menu::scene_button(frame, scene, content, rect, state, enabled, false);
+        if enabled {
+            self.button_hits.push(rect);
+            self.hits.push((rect, action));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+    use std::sync::mpsc;
+
+    fn agent(id: u128) -> ManagedAgent {
+        ManagedAgent {
+            id: uuid::Uuid::from_u128(id),
+            project_id: herdr_trackr::types::DEFAULT_PROJECT_ID,
+            name: "Same name".into(),
+            model: "provider/same".into(),
+            color: "#89b4fa".into(),
+            paused: false,
+        }
+    }
+
+    fn models() -> [Model; 2] {
+        [
+            Model {
+                selector: "provider/same".into(),
+                name: "Same".into(),
+            },
+            Model {
+                selector: "provider/other".into(),
+                name: "Other".into(),
+            },
+        ]
+    }
+
+    fn key(state: &mut State, code: KeyCode, agents: &[ManagedAgent], work: &Sender<Work>) {
+        state.key(
+            KeyEvent::new(code, KeyModifiers::NONE),
+            agents,
+            &models(),
+            work,
+            &mut Clipboard::Memory(String::new()),
+        );
+    }
+
+    #[test]
+    fn overview_has_no_hidden_header_close_and_footer_close_stays_reachable() {
+        let (work, requests) = mpsc::channel();
+        let mut state = State {
+            active: true,
+            focus: 5,
+            ..Default::default()
+        };
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| {
+                state.draw(
+                    frame,
+                    &mut Default::default(),
+                    &[],
+                    &[],
+                    &[],
+                    false,
+                    false,
+                    1,
+                )
+            })
+            .unwrap();
+        let former_close = view::editor_close(Rect::new(0, 0, 120, 40));
+        state.mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: former_close.x + former_close.width / 2,
+                row: former_close.y + former_close.height / 2,
+                modifiers: KeyModifiers::NONE,
+            },
+            &[],
+            &models(),
+            &work,
+        );
+        assert!(state.active, "the empty header corner cannot close Agents");
+        key(&mut state, KeyCode::Up, &[], &work);
+        key(&mut state, KeyCode::Enter, &[], &work);
+        assert!(state.active, "Up cannot focus an invisible header control");
+        key(&mut state, KeyCode::BackTab, &[], &work);
+        key(&mut state, KeyCode::Enter, &[], &work);
+        assert!(!state.active, "the footer Close remains keyboard reachable");
+        assert!(requests.try_recv().is_err(),);
+    }
+
+    #[test]
+    fn space_controls_exact_owner_and_never_retargets_a_missing_selection() {
+        let (work, requests) = mpsc::channel();
+        let mut agents = [agent(1), agent(2)];
+        let mut state = State {
+            selected: Some(agents[1].id),
+            ..State::default()
+        };
+        key(&mut state, KeyCode::Char(' '), &agents, &work);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Work::ManagedAgent(Request::Playback(id, false))) if id == agents[1].id
+        ));
+        key(&mut state, KeyCode::Char(' '), &agents, &work);
+        assert!(
+            requests.try_recv().is_err(),
+            "pending control is not duplicated"
+        );
+        agents[1].paused = true;
+        state.receive(&Ok(Change::Saved(agents[1].clone())));
+        key(&mut state, KeyCode::Char(' '), &agents, &work);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Work::ManagedAgent(Request::Playback(id, true))) if id == agents[1].id
+        ));
+        state.receive(&Ok(Change::Saved(agents[1].clone())));
+        key(&mut state, KeyCode::Char(' '), &agents[..1], &work);
+        assert!(
+            requests.try_recv().is_err(),
+            "missing owner must not target its neighbor"
+        );
+        assert_eq!(state.selected, Some(agents[1].id));
+    }
+
+    #[test]
+    fn editor_space_never_controls_playback_and_failures_keep_drafts() {
+        let (work, requests) = mpsc::channel();
+        let agents = [agent(1)];
+        let mut state = State {
+            selected: Some(agents[0].id),
+            ..State::default()
+        };
+        key(&mut state, KeyCode::Char('e'), &agents, &work);
+        state.draft.as_mut().unwrap().name = Input::new("Keep");
+        key(&mut state, KeyCode::End, &agents, &work);
+        key(&mut state, KeyCode::Char(' '), &agents, &work);
+        assert_eq!(state.draft.as_ref().unwrap().name.text, "Keep ");
+        assert!(requests.try_recv().is_err());
+        state.action(Action::Save, &agents, &models(), &work);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Work::ManagedAgent(Request::Edit(id, _))) if id == agents[0].id
+        ));
+        state.receive(&Err(Failure {
+            message: "Rejected".into(),
+            uncertain: false,
+        }));
+        assert_eq!(state.draft.as_ref().unwrap().name.text, "Keep ");
+        key(&mut state, KeyCode::Delete, &agents, &work);
+        assert!(state.draft.is_some());
+        assert!(requests.try_recv().is_err(), "text editing never deletes the owner");
+    }
+
+    #[test]
+    fn one_delete_activation_targets_only_the_selected_managed_owner() {
+        let (work, requests) = mpsc::channel();
+        let agents = [agent(1), agent(2)];
+        key(&mut State::default(), KeyCode::Delete, &agents, &work);
+        assert!(requests.try_recv().is_err(), "Delete cannot pick an owner");
+        for (code, focus) in [(KeyCode::Char('d'), 0), (KeyCode::Delete, 0), (KeyCode::Enter, 3)] {
+            let mut state = State { selected: Some(agents[1].id), focus, ..State::default() };
+            for ignored in [
+                KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Repeat),
+                KeyEvent::new(code, KeyModifiers::CONTROL),
+            ] {
+                state.key(ignored, &agents, &[], &work, &mut Clipboard::Memory(String::new()));
+            }
+            assert!(requests.try_recv().is_err());
+            key(&mut state, code, &agents, &work);
+            assert!(matches!(
+                requests.try_recv(),
+                Ok(Work::ManagedAgent(Request::Delete(id))) if id == agents[1].id
+            ));
+            key(&mut state, code, &agents, &work);
+            assert!(requests.try_recv().is_err(), "a pending delete is not repeated");
+            state.receive(&Ok(Change::Deleted(agents[1].id)));
+            render_roster(&mut state, &agents[..1], &[], (120, 40));
+            key(&mut state, KeyCode::Delete, &agents[..1], &work);
+            assert!(requests.try_recv().is_err(), "a removed owner never targets its neighbor");
+            assert!(!state.hits.iter().any(|(_, hit)| *hit == Action::Delete));
+            key(&mut state, KeyCode::Down, &agents[..1], &work);
+            assert_eq!(state.selected, Some(agents[0].id));
+        }
+    }
+
+    #[test]
+    fn edited_identity_selects_model_and_submits_complete_replacement_without_retargeting() {
+        let (work, requests) = mpsc::channel();
+        let agents = [agent(1)];
+        let mut state = State {
+            selected: Some(agents[0].id),
+            ..State::default()
+        };
+        key(&mut state, KeyCode::Char('e'), &agents, &work);
+        key(&mut state, KeyCode::Down, &agents, &work);
+        key(&mut state, KeyCode::Right, &agents, &work);
+        assert!(requests.try_recv().is_err());
+        key(&mut state, KeyCode::Enter, &agents, &work);
+        key(&mut state, KeyCode::Down, &agents, &work);
+        key(&mut state, KeyCode::Down, &agents, &work);
+        key(&mut state, KeyCode::Enter, &agents, &work);
+        let Work::ManagedAgent(Request::Edit(id, body)) = requests.try_recv().unwrap() else {
+            panic!("edit expected")
+        };
+        assert_eq!(id, agents[0].id);
+        assert_eq!(
+            body,
+            json!({"name":"Same name","color":"#89b4fa","model":"provider/other"})
+        );
+    }
+
+    #[test]
+    fn playback_mouse_hit_requires_visible_control_current_identity_and_known_outcome() {
+        let (work, requests) = mpsc::channel();
+        let agents = [agent(1), agent(2)];
+        let mut state = State {
+            selected: Some(agents[1].id),
+            details_open: true,
+            ..State::default()
+        };
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| {
+                state.draw(
+                    frame,
+                    &mut Default::default(),
+                    &agents,
+                    &[],
+                    &[],
+                    false,
+                    false,
+                    1,
+                )
+            })
+            .unwrap();
+        let rect = state
+            .hits
+            .iter()
+            .find_map(|(rect, action)| matches!(action, Action::Playback(_, _)).then_some(*rect))
+            .unwrap();
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x + 1,
+            row: rect.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        state.selected = Some(agents[0].id);
+        state.mouse(click, &agents, &[], &work);
+        assert!(
+            requests.try_recv().is_err(),
+            "stale hit cannot control a different owner"
+        );
+        state.selected = Some(agents[1].id);
+        state.mouse(click, &agents, &[], &work);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Work::ManagedAgent(Request::Playback(id, false))) if id == agents[1].id
+        ));
+        state.receive(&Err(Failure {
+            message: "Timeout".into(),
+            uncertain: true,
+        }));
+        key(&mut state, KeyCode::Char(' '), &agents, &work);
+        assert!(requests.try_recv().is_err());
+        terminal
+            .draw(|frame| {
+                state.draw(
+                    frame,
+                    &mut Default::default(),
+                    &agents,
+                    &[],
+                    &[],
+                    false,
+                    false,
+                    1,
+                )
+            })
+            .unwrap();
+        assert!(
+            !state
+                .hits
+                .iter()
+                .any(|(_, action)| matches!(action, Action::Playback(_, _)))
+        );
+        state.refreshed();
+        state.focus = 4;
+        terminal
+            .draw(|frame| {
+                state.draw(
+                    frame,
+                    &mut Default::default(),
+                    &agents,
+                    &[],
+                    &[],
+                    false,
+                    false,
+                    1,
+                )
+            })
+            .unwrap();
+        key(&mut state, KeyCode::Char(' '), &agents, &work);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Work::ManagedAgent(Request::Playback(_, false)))
+        ));
+        state.receive(&Ok(Change::Saved(agents[1].clone())));
+        let mut tiny = Terminal::new(TestBackend::new(40, 8)).unwrap();
+        state.focus = 4;
+        tiny.draw(|frame| {
+            state.draw(
+                frame,
+                &mut Default::default(),
+                &agents,
+                &[],
+                &[],
+                false,
+                false,
+                1,
+            )
+        })
+        .unwrap();
+        assert!(
+            !state
+                .hits
+                .iter()
+                .any(|(_, action)| matches!(action, Action::Playback(_, _)))
+        );
+        assert_eq!(
+            state.focus, 2,
+            "hidden playback focus moves to visible Details"
+        );
+        assert!(
+            state
+                .hits
+                .iter()
+                .any(|(_, action)| matches!(action, Action::Details))
+        );
+        key(&mut state, KeyCode::Char(' '), &[], &work);
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn selected_scene_button_keeps_rounded_fill_out_of_ansi_corners() {
+        let mut scene = super::super::graphics::Scene::default();
+        scene.enabled = true;
+        let rect = Rect::new(2, 1, 12, 3);
+        let mut terminal = Terminal::new(TestBackend::new(16, 6)).unwrap();
+        terminal
+            .draw(|frame| {
+                super::super::menu::scene_button(
+                    frame,
+                    &mut scene,
+                    Line::from("Selected"),
+                    rect,
+                    true,
+                    true,
+                    false,
+                )
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(
+            buffer[(rect.x, rect.y)].bg,
+            Color::Reset,
+            "the SIXEL renderer owns the rounded selected fill"
+        );
+        assert_eq!(
+            buffer[(rect.x + 1, rect.y + 1)].bg,
+            super::super::menu::FOCUSED_FILL
+        );
+        assert_eq!(
+            scene.buttons[0].background,
+            super::super::menu::FOCUSED_FILL
+        );
+    }
+
+    #[test]
+    fn compact_details_actions_remain_visible_and_keep_exact_owner() {
+        let owner = agent(2);
+        let agents = [agent(1), owner.clone()];
+        for size in [(80, 24), (40, 16)] {
+            let (work, requests) = mpsc::channel();
+            let mut state = State {
+                selected: Some(owner.id),
+                details_open: true,
+                focus: 4,
+                ..State::default()
+            };
+            let _ = render_roster(&mut state, &agents, &[], size);
+            for expected in [Action::Edit, Action::Playback(owner.id, owner.paused)] {
+                let rect = state
+                    .hits
+                    .iter()
+                    .find_map(|(rect, action)| (*action == expected).then_some(*rect))
+                    .expect("compact Details action remains visible");
+                assert!(rect.right() <= size.0 && rect.bottom() <= size.1);
+            }
+            assert!(
+                state
+                    .hits
+                    .iter()
+                    .any(|(_, action)| *action == Action::Select(owner.id)),
+                "the selected owner row remains visible while Details is open"
+            );
+            assert_eq!(state.focus, 4, "visible owner playback retains focus");
+            key(&mut state, KeyCode::Enter, &agents, &work);
+            assert!(matches!(
+                requests.try_recv(),
+                Ok(Work::ManagedAgent(Request::Playback(id, false))) if id == owner.id
+            ));
+        }
+    }
+
+    #[test]
+    fn compact_overview_keeps_scrollable_owner_row_and_all_footer_actions() {
+        let mut owner = agent(2);
+        owner.model = "openai-codex/gpt-6-astra".into();
+        let agents = [agent(1), owner.clone()];
+        let mut state = State {
+            selected: Some(owner.id),
+            project: Some(owner.project_id),
+            capacity: Some(16),
+            ..State::default()
+        };
+        let mut terminal = Terminal::new(TestBackend::new(40, 16)).unwrap();
+        let mut scene = super::super::graphics::Scene::default();
+        scene.enabled = true;
+        terminal
+            .draw(|frame| state.draw(frame, &mut scene, &agents, &[], &models(), false, false, 1))
+            .unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        let selected_row = state
+            .hits
+            .iter()
+            .find_map(|(rect, action)| (*action == Action::Select(owner.id)).then_some(*rect))
+            .expect("compact overview keeps the selected owner row visible");
+        assert!(selected_row.right() <= 40 && selected_row.bottom() <= 16);
+        assert!(rendered.contains(owner.name.as_str()));
+        for action in [Action::New, Action::Details, Action::Delete, Action::Close] {
+            assert!(
+                state.hits.iter().any(|(_, hit)| *hit == action),
+                "compact footer action {action:?} remains available"
+            );
+        }
+        assert_eq!(state.selected, Some(owner.id));
+    }
+
+    #[test]
+    fn unavailable_capacity_is_visible_without_fabricated_limit_actions() {
+        let owner = agent(1);
+        let agents = [owner];
+        let mut state = State {
+            project: Some(herdr_trackr::types::DEFAULT_PROJECT_ID),
+            selected: Some(agents[0].id),
+            ..State::default()
+        };
+        let rendered = render_roster(&mut state, &agents, &[], (120, 40));
+        assert!(rendered.contains("Managed agents: (1/unavailable)"));
+        assert!(rendered.contains("Unavailable"));
+        assert!(
+            state
+                .hits
+                .iter()
+                .any(|(_, action)| matches!(action, Action::New)),
+            "an unavailable limit does not fabricate a cap that blocks creation"
+        );
+        assert!(state.hits.iter().all(|(_, action)| !matches!(
+            action,
+            Action::LimitFocus(false) | Action::CapacityStep(_)
+        )));
+    }
+
+    #[test]
+    fn keyboard_traverses_visible_details_and_numeric_controls() {
+        let (work, requests) = mpsc::channel();
+        let agents = [agent(1), agent(2), agent(3)];
+        let mut state = State {
+            project: Some(herdr_trackr::types::DEFAULT_PROJECT_ID),
+            capacity: Some(16),
+            parallelism: 4,
+            selected: Some(agents[0].id),
+            details_open: true,
+            ..State::default()
+        };
+        let _ = render_roster(&mut state, &agents, &[], (80, 24));
+        key(&mut state, KeyCode::Down, &agents, &work);
+        key(&mut state, KeyCode::Down, &agents, &work);
+        assert_eq!(state.selected, Some(agents[2].id));
+        let _ = render_roster(&mut state, &agents, &[], (80, 24));
+        for (focus, action) in [
+            (1, Action::New),
+            (2, Action::Details),
+            (8, Action::Edit),
+            (4, Action::Playback(agents[2].id, false)),
+        ] {
+            key(&mut state, KeyCode::Tab, &agents, &work);
+            assert_eq!(state.focus, focus);
+            assert!(state.focus_is_visible(state.focus));
+            assert!(state.hits.iter().any(|(_, hit)| *hit == action));
+        }
+        key(&mut state, KeyCode::Enter, &agents, &work);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Work::ManagedAgent(Request::Playback(id, false))) if id == agents[2].id
+        ));
+        state.receive(&Ok(Change::Saved(agents[2].clone())));
+        for _ in 0..3 {
+            key(&mut state, KeyCode::Up, &agents, &work);
+        }
+        assert_eq!(state.focus, 5);
+        key(&mut state, KeyCode::Left, &agents, &work);
+        assert!(requests.try_recv().is_err());
+        key(&mut state, KeyCode::Enter, &agents, &work);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Work::ProjectParallelism(_, 3))
+        ));
+        key(&mut state, KeyCode::Enter, &agents, &work);
+        assert!(
+            requests.try_recv().is_err(),
+            "pending limit writes are not duplicated"
+        );
+    }
+
+    #[test]
+    fn numeric_group_focus_fills_all_enabled_controls_and_retains_exact_owner() {
+        let owner = agent(1);
+        for component in [-1, 0, 1] {
+            let mut state = State {
+                project: Some(owner.project_id),
+                capacity: Some(16),
+                selected: Some(owner.id),
+                focus: 5,
+                component,
+                ..Default::default()
+            };
+            let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            terminal
+                .draw(|frame| {
+                    state.draw(
+                        frame,
+                        &mut Default::default(),
+                        std::slice::from_ref(&owner),
+                        &[],
+                        &[],
+                        false,
+                        false,
+                        4,
+                    )
+                })
+                .unwrap();
+            for action in [
+                Action::ParallelStep(false),
+                Action::LimitFocus(true),
+                Action::ParallelStep(true),
+            ] {
+                let rect = state
+                    .hits
+                    .iter()
+                    .find_map(|(rect, target)| (*target == action).then_some(*rect))
+                    .unwrap();
+                assert_eq!(
+                    terminal.backend().buffer()[(rect.x, rect.y)].fg,
+                    view::MENU_SELECTED_BORDER,
+                    "all enabled controls in one numeric group share the selected outline"
+                );
+                assert_eq!(
+                    terminal.backend().buffer()[(rect.x + rect.width / 2, rect.y + 1)].bg,
+                    super::super::menu::FOCUSED_FILL,
+                    "all enabled controls in one numeric group share the selected fill"
+                );
+            }
+            let owner_rect = state
+                .hits
+                .iter()
+                .find_map(|(rect, target)| (*target == Action::Select(owner.id)).then_some(*rect))
+                .unwrap();
+            assert_ne!(
+                terminal.backend().buffer()[(owner_rect.x, owner_rect.y)].fg,
+                view::MENU_SELECTED_BORDER
+            );
+            assert_eq!(
+                state.selected,
+                Some(owner.id),
+                "numeric focus retains the exact details/action owner"
+            );
+        }
+
+        let mut state = State {
+            project: Some(owner.project_id),
+            capacity: Some(16),
+            selected: Some(owner.id),
+            focus: 5,
+            ..Default::default()
+        };
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| {
+                state.draw(
+                    frame,
+                    &mut Default::default(),
+                    std::slice::from_ref(&owner),
+                    &[],
+                    &[],
+                    false,
+                    false,
+                    16,
+                )
+            })
+            .unwrap();
+        assert!(
+            state
+                .hits
+                .iter()
+                .all(|(_, action)| !matches!(action, Action::ParallelStep(true))),
+            "the increment at its numeric limit has no actionable hit target"
+        );
+    }
+
+    #[test]
+    fn compact_agent_editor_reveals_each_focused_field_and_palette() {
+        let (work, _) = mpsc::channel();
+        for (width, height) in [(80, 24), (40, 16)] {
+            let mut state = State::default();
+            state.action(Action::New, &[], &models(), &work);
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            for focus in 0..3 {
+                let mut scene = super::super::graphics::Scene::default();
+                scene.enabled = true;
+                terminal
+                    .draw(|frame| {
+                        state.draw(frame, &mut scene, &[], &[], &models(), false, false, 4)
+                    })
+                    .unwrap();
+                let field = state
+                    .hits
+                    .iter()
+                    .find_map(|(rect, action)| (*action == Action::Field(focus)).then_some(*rect))
+                    .unwrap();
+                assert!(
+                    !field.is_empty(),
+                    "the focused editor field must stay visible"
+                );
+                if focus == 2 {
+                    for forward in [false, true] {
+                        assert!(
+                            state.hits.iter().any(|(rect, action)| !rect.is_empty()
+                                && *action == Action::Color(forward))
+                        );
+                    }
+                }
+                key(&mut state, KeyCode::Down, &[], &work);
+            }
+        }
+    }
+
+    #[test]
+    fn shifted_limit_adjustment_keeps_confirmation_pending_unknown_and_bound_fences() {
+        let (work, requests) = mpsc::channel();
+        let id = herdr_trackr::types::DEFAULT_PROJECT_ID;
+        let mut state = State {
+            project: Some(id),
+            parallelism: 4,
+            focus: 5,
+            ..Default::default()
+        };
+        let mut clipboard = Clipboard::Memory(String::new());
+        let shift_left = KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT);
+        state.key(shift_left, &[], &[], &work, &mut clipboard);
+        assert!(
+            matches!(requests.try_recv(), Ok(Work::ProjectParallelism(owner, 3)) if owner == id)
+        );
+        assert_eq!(state.parallelism, 4, "display waits for confirmation");
+        state.key(shift_left, &[], &[], &work, &mut clipboard);
+        assert!(requests.try_recv().is_err(), "pending write cannot repeat");
+        state.receive_project(
+            id,
+            &Err(Failure {
+                message: "Lost response".into(),
+                uncertain: true,
+            }),
+        );
+        key(&mut state, KeyCode::Char('<'), &[], &work);
+        assert!(
+            requests.try_recv().is_err(),
+            "unknown outcome requires reconciliation"
+        );
+        state.projects_refreshed();
+        state.sync_project(Some(&Project {
+            id,
+            name: "Project".into(),
+            max_parallel_tasks: 1,
+            max_agents: 16,
+            workspace_binding: Default::default(),
+        }));
+        state.key(shift_left, &[], &[], &work, &mut clipboard);
+        assert!(requests.try_recv().is_err(), "lower bound cannot wrap");
+        state.parallelism = 16;
+        state.key(
+            KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT),
+            &[],
+            &[],
+            &work,
+            &mut clipboard,
+        );
+        assert!(requests.try_recv().is_err(), "upper bound cannot wrap");
+        state.parallelism = 4;
+        state.project = None;
+        key(&mut state, KeyCode::Char('>'), &[], &work);
+        assert!(
+            requests.try_recv().is_err(),
+            "unavailable project cannot own adjustment"
+        );
+    }
+
+    #[test]
+    fn shifted_model_cycles_preserve_text_selection_and_plain_arrow_navigation() {
+        let (work, requests) = mpsc::channel();
+        let agents = [agent(1)];
+        let mut state = State {
+            selected: Some(agents[0].id),
+            ..Default::default()
+        };
+        let mut clipboard = Clipboard::Memory(String::new());
+        key(&mut state, KeyCode::Char('e'), &agents, &work);
+        state.key(
+            KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT),
+            &agents,
+            &models(),
+            &work,
+            &mut clipboard,
+        );
+        assert_eq!(
+            state
+                .draft
+                .as_ref()
+                .unwrap()
+                .name
+                .selected_text()
+                .as_deref(),
+            Some("e")
+        );
+        key(&mut state, KeyCode::Down, &agents, &work);
+        key(&mut state, KeyCode::Right, &agents, &work);
+        assert_eq!(
+            state.draft.as_ref().unwrap().model.model.as_deref(),
+            Some("provider/same")
+        );
+        state.key(
+            KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT),
+            &agents,
+            &models(),
+            &work,
+            &mut clipboard,
+        );
+        assert_eq!(
+            state.draft.as_ref().unwrap().model.model.as_deref(),
+            Some("provider/other")
+        );
+        state.key(
+            KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+            &agents,
+            &models(),
+            &work,
+            &mut clipboard,
+        );
+        assert_eq!(
+            state.draft.as_ref().unwrap().model.model.as_deref(),
+            Some("provider/other")
+        );
+        key(&mut state, KeyCode::Char('<'), &agents, &work);
+        assert_eq!(
+            state.draft.as_ref().unwrap().model.model.as_deref(),
+            Some("provider/same")
+        );
+        assert!(
+            requests.try_recv().is_err(),
+            "selector adjustment does not submit the draft"
+        );
+    }
+
+    #[test]
+    fn pastel_value_adjustment_is_separate_from_hex_text_selection() {
+        let (work, requests) = mpsc::channel();
+        let mut state = State::default();
+        let mut clipboard = Clipboard::Memory(String::new());
+        state.action(Action::New, &[], &models(), &work);
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| {
+                state.draw(
+                    frame,
+                    &mut Default::default(),
+                    &[],
+                    &[],
+                    &models(),
+                    false,
+                    false,
+                    1,
+                )
+            })
+            .unwrap();
+        key(&mut state, KeyCode::Down, &[], &work);
+        key(&mut state, KeyCode::Down, &[], &work);
+        state.key(
+            KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT),
+            &[],
+            &models(),
+            &work,
+            &mut clipboard,
+        );
+        assert_eq!(state.draft.as_ref().unwrap().color.text, "#cba6f7");
+        key(&mut state, KeyCode::Char('>'), &[], &work);
+        assert_eq!(state.draft.as_ref().unwrap().color.text, "#f5c2e7");
+        state.action(Action::Field(2), &[], &models(), &work);
+        state.key(
+            KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT),
+            &[],
+            &models(),
+            &work,
+            &mut clipboard,
+        );
+        let color = &state.draft.as_ref().unwrap().color;
+        assert_eq!(color.text, "#f5c2e7");
+        assert_eq!(color.selected_text().as_deref(), Some("7"));
+        assert!(
+            requests.try_recv().is_err(),
+            "editing must not save the draft"
+        );
+    }
+
+    #[test]
+    fn limit_guards_keep_confirmed_values_and_require_refresh_after_unknown_outcome() {
+        let (work, requests) = mpsc::channel();
+        let id = herdr_trackr::types::DEFAULT_PROJECT_ID;
+        let mut project = Project {
+            id,
+            name: "Project".into(),
+            max_parallel_tasks: 4,
+            max_agents: 16,
+            workspace_binding: Default::default(),
+        };
+        let mut state = State::default();
+        state.sync_project(Some(&project));
+        state.action(Action::ParallelStep(true), &[], &[], &work);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Work::ProjectParallelism(owner, 5)) if owner == id
+        ));
+        assert_eq!(
+            state.parallelism, 4,
+            "requests do not optimistically alter values"
+        );
+        state.receive_project(uuid::Uuid::from_u128(999), &Ok(project.clone()));
+        state.action(Action::CapacityStep(true), &[], &[], &work);
+        assert!(
+            requests.try_recv().is_err(),
+            "another project cannot clear the pending fence"
+        );
+        state.receive_project(
+            id,
+            &Err(Failure {
+                message: "Lost response".into(),
+                uncertain: true,
+            }),
+        );
+        state.open();
+        state.action(Action::CapacityStep(true), &[], &[], &work);
+        assert!(
+            requests.try_recv().is_err(),
+            "reopening does not clear uncertainty"
+        );
+        project.max_parallel_tasks = 5;
+        state.projects_refreshed();
+        state.sync_project(Some(&project));
+        state.action(Action::ParallelStep(true), &[], &[], &work);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Work::ProjectParallelism(owner, 6)) if owner == id
+        ));
+        let _ = render_roster(&mut state, &[], &[], (120, 40));
+        project.max_parallel_tasks = 6;
+        state.receive_project(id, &Ok(project));
+        assert_eq!(state.parallelism, 6);
+        key(&mut state, KeyCode::Char('>'), &[], &work);
+        assert!(
+            matches!(
+                requests.try_recv(),
+                Ok(Work::ProjectParallelism(owner, 7)) if owner == id
+            ),
+            "a pending redraw must preserve keyboard adjustment after confirmation"
+        );
+    }
+
+    #[test]
+    fn limit_bounds_and_roster_capacity_block_invalid_requests() {
+        let (work, requests) = mpsc::channel();
+        let agents = [agent(1), agent(2)];
+        let mut state = State {
+            project: Some(herdr_trackr::types::DEFAULT_PROJECT_ID),
+            ..State::default()
+        };
+        for (value, forward) in [(1, false), (16, true)] {
+            state.parallelism = value;
+            state.action(Action::ParallelStep(forward), &agents, &[], &work);
+            assert!(requests.try_recv().is_err());
+        }
+        for (value, forward) in [(1, false), (u16::MAX, true), (2, false)] {
+            state.capacity = Some(value);
+            state.action(Action::CapacityStep(forward), &agents, &[], &work);
+            assert!(requests.try_recv().is_err());
+        }
+        state.project = None;
+        state.capacity = Some(16);
+        state.action(Action::CapacityStep(true), &agents, &[], &work);
+        assert!(
+            requests.try_recv().is_err(),
+            "an unavailable project cannot own a write"
+        );
+    }
+
+    #[test]
+    fn errors_stay_above_actions_without_replacing_keyboard_hints() {
+        for editor in [false, true] {
+            let agents = [agent(1)];
+            let mut state = State {
+                selected: Some(agents[0].id),
+                ..State::default()
+            };
+            let (work, _) = mpsc::channel();
+            if editor {
+                state.action(Action::New, &agents, &[], &work);
+            }
+            let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            terminal
+                .draw(|frame| {
+                    state.draw(
+                        frame,
+                        &mut Default::default(),
+                        &agents,
+                        &[],
+                        &[],
+                        false,
+                        false,
+                        1,
+                    )
+                })
+                .unwrap();
+            let before = terminal.backend().buffer().clone();
+            state.error = "A distinctive failure".into();
+            terminal
+                .draw(|frame| {
+                    state.draw(
+                        frame,
+                        &mut Default::default(),
+                        &agents,
+                        &[],
+                        &[],
+                        false,
+                        false,
+                        1,
+                    )
+                })
+                .unwrap();
+            let after = terminal.backend().buffer();
+            let hints_y = state
+                .button_hits
+                .iter()
+                .map(|rect| rect.bottom())
+                .max()
+                .unwrap();
+            for x in after.area.x..after.area.right() {
+                assert_eq!(before[(x, hints_y)], after[(x, hints_y)]);
+            }
+            let actions_y = state.button_hits.iter().map(|rect| rect.y).min().unwrap();
+            let row_text = |y| {
+                (after.area.x..after.area.right())
+                    .map(|x| after[(x, y)].symbol())
+                    .collect::<String>()
+            };
+            assert!((after.area.y..actions_y).any(|y| row_text(y).contains(&state.error)));
+        }
+    }
+
+    #[test]
+    fn live_evidence_distinguishes_permission_retention_and_draining_work() {
+        let mut owner = agent(1);
+        let mut task: Task = serde_json::from_value(json!({
+            "id": uuid::Uuid::from_u128(2),
+            "project_id": owner.project_id,
+            "agent_id": owner.id,
+            "title": "Retained paused work",
+            "task_kind": "standard", "status": "doing", "execution_state": "running"
+        }))
+        .unwrap();
+        assert_eq!(
+            agent_activity(&owner, std::slice::from_ref(&task)),
+            "Permitted · Unknown"
+        );
+        task.execution_activity = Some(TaskExecutionActivity::Paused);
+        assert_eq!(
+            agent_activity(&owner, std::slice::from_ref(&task)),
+            "Permitted · Armed"
+        );
+        task.execution_activity = Some(TaskExecutionActivity::Running);
+        owner.paused = true;
+        assert_eq!(
+            agent_activity(&owner, std::slice::from_ref(&task)),
+            "Paused · Running"
+        );
+        task.execution_activity = Some(TaskExecutionActivity::Waiting);
+        assert_eq!(
+            agent_activity(&owner, std::slice::from_ref(&task)),
+            "Paused"
+        );
+        task.execution_activity = None;
+        assert_eq!(
+            agent_activity(&owner, std::slice::from_ref(&task)),
+            "Paused · Unknown"
+        );
+        owner.paused = false;
+        task.execution_activity = Some(TaskExecutionActivity::Running);
+        assert_eq!(
+            agent_activity(&owner, std::slice::from_ref(&task)),
+            "Permitted · Running"
+        );
+        task.project_id = uuid::Uuid::from_u128(99);
+        assert_eq!(
+            agent_activity(&owner, std::slice::from_ref(&task)),
+            "Permitted · Idle"
+        );
+        task.project_id = owner.project_id;
+        task.agent_id = Some(uuid::Uuid::from_u128(99));
+        assert_eq!(
+            agent_activity(&owner, std::slice::from_ref(&task)),
+            "Permitted · Idle"
+        );
+        task.agent_id = Some(owner.id);
+        task.status = Status::Done;
+        assert_eq!(
+            agent_activity(&owner, std::slice::from_ref(&task)),
+            "Permitted · Idle"
+        );
+    }
+
+    #[test]
+    fn details_keep_the_exact_armed_owner_while_another_control_has_focus() {
+        let owner = agent(1);
+        let task: Task = serde_json::from_value(json!({
+            "id": uuid::Uuid::from_u128(2),
+            "project_id": owner.project_id, "agent_id": owner.id,
+            "title": "Retained paused work",
+            "task_kind": "standard", "status": "doing", "execution_state": "running",
+            "execution_activity": "paused"
+        }))
+        .unwrap();
+        let mut foreign = task.clone();
+        foreign.id = uuid::Uuid::from_u128(3);
+        foreign.agent_id = Some(uuid::Uuid::from_u128(9));
+        foreign.title = "Wrong same-name owner".into();
+        let mut state = State {
+            selected: Some(owner.id),
+            focus: 5,
+            ..Default::default()
+        };
+        let agents = [owner];
+        let tasks = [task, foreign];
+        let mut scene = super::super::graphics::Scene::default();
+        let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        terminal
+            .draw(|frame| {
+                state.draw_details(
+                    &mut scene,
+                    frame,
+                    Rect::new(0, 0, 100, 12),
+                    &agents,
+                    &tasks,
+                    false,
+                )
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let text = (0..12)
+            .map(|y| {
+                (0..100)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Retained paused work"));
+        assert!(text.contains("Doing · running · Paused at boundary"));
+        assert!(!text.contains("Wrong same-name owner"));
+    }
+
+    #[test]
+    fn band_centers_label_through_box_and_reuses_actual_clearance_for_headings() {
+        let band = band_geometry(
+            11,
+            2 * u32::from(menu_layout::POLICY_CONTROL_OFFSET + view::MENU_CONTROL_HEIGHT) - 1,
+        );
+        assert!(
+            (band.label_top + band.group_bottom).abs_diff(band.upper_rule + band.lower_rule) <= 1
+        );
+        assert_eq!(band.upper_rule % 2, band.lower_rule % 2);
+        let policy_label_inset = band.label_top - band.upper_rule;
+        let roster_header_inset = u32::from(band.headings_top) * 2 - band.lower_rule;
+        assert_eq!(policy_label_inset, band.clearance);
+        assert_eq!(
+            roster_header_inset, policy_label_inset,
+            "AGENT MODEL STATUS uses the same top inset as Project concurrency"
+        );
+    }
+
+    #[test]
+    fn policy_band_aligns_three_controls() {
+        let agents = [agent(1), agent(2), agent(3)];
+        for graphics in [false, true] {
+            let mut state = State {
+                active: true,
+                project: Some(herdr_trackr::types::DEFAULT_PROJECT_ID),
+                capacity: Some(7),
+                project_playback_available: true,
+                focus: 5,
+                ..Default::default()
+            };
+            let mut scene = super::super::graphics::Scene::default();
+            scene.reset(graphics);
+            let mut terminal = Terminal::new(TestBackend::new(160, 50)).unwrap();
+            terminal
+                .draw(|frame| {
+                    state.draw(frame, &mut scene, &agents, &[], &[], false, false, 1);
+                })
+                .unwrap();
+            let rendered: Vec<String> = (0..50)
+                .map(|y| {
+                    (0..160)
+                        .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                        .collect()
+                })
+                .collect();
+            let row = |text: &str| {
+                rendered
+                    .iter()
+                    .position(|line| line.contains(text))
+                    .unwrap_or_else(|| panic!("missing rendered text {text:?}"))
+            };
+            let policy_label = row("Project concurrency:");
+            assert_eq!(policy_label, row("Project agent limit:"));
+            assert_eq!(policy_label, row("Managed agents: (3 / 7),"));
+            let selector = state
+                .hits
+                .iter()
+                .find_map(|(rect, action)| {
+                    matches!(action, Action::LimitFocus(true)).then_some(*rect)
+                })
+                .expect("Project concurrency selector");
+            let limit_selector = state
+                .hits
+                .iter()
+                .find_map(|(rect, action)| {
+                    matches!(action, Action::LimitFocus(false)).then_some(*rect)
+                })
+                .expect("Project agent limit selector");
+            let pause = state
+                .hits
+                .iter()
+                .find_map(|(rect, action)| {
+                    matches!(action, Action::ProjectPlayback).then_some(*rect)
+                })
+                .expect("Project Play control");
+            let stepper_right = state
+                .hits
+                .iter()
+                .find_map(|(rect, action)| {
+                    matches!(action, Action::ParallelStep(true)).then_some(*rect)
+                })
+                .expect("enabled concurrency increment");
+            assert_eq!(selector.width, limit_selector.width);
+            assert_eq!(
+                pause.width,
+                project_playback_action(false, false, state.elapsed_ms).width() as u16 + 2,
+                "project playback occupies only its compact-left control width"
+            );
+            let buffer = terminal.backend().buffer();
+            for rect in [selector, stepper_right] {
+                if graphics {
+                    let button = scene
+                        .buttons
+                        .iter()
+                        .find(|button| button.rect == rect)
+                        .expect("selected numeric control appears in the rounded scene");
+                    assert_eq!(button.background, super::super::menu::FOCUSED_FILL);
+                    assert_eq!(button.border, view::MENU_SELECTED_BORDER);
+                } else {
+                    assert_eq!(
+                        buffer[(rect.x + rect.width / 2, rect.y + rect.height / 2)].bg,
+                        super::super::menu::FOCUSED_FILL
+                    );
+                    assert_eq!(buffer[(rect.x, rect.y)].fg, view::MENU_SELECTED_BORDER);
+                }
+            }
+            assert_eq!(pause.y, selector.y, "play button shares selector row");
+            assert_eq!(pause.height, selector.height);
+            assert_eq!(row("Play project"), usize::from(selector.y + 1));
+            assert_eq!(
+                policy_label + 1,
+                usize::from(selector.y),
+                "labels immediately precede the controls"
+            );
+            let band = state.band.expect("full-size policy band");
+            assert_eq!(band.lower_rule - band.upper_rule, 14);
+        }
+    }
+
+    #[test]
+    fn project_limit_none_is_visible_and_disables_its_selector() {
+        let owner = agent(1);
+        let mut state = State {
+            project: Some(owner.project_id),
+            capacity: None,
+            selected: Some(owner.id),
+            focus: 6,
+            ..Default::default()
+        };
+        let rendered = render_roster(&mut state, std::slice::from_ref(&owner), &[], (120, 40));
+        assert!(rendered.contains("Project agent limit:"));
+        assert!(rendered.contains("Unavailable"));
+        assert!(
+            !state.hits.iter().any(|(_, action)| matches!(
+                action,
+                Action::LimitFocus(false) | Action::CapacityStep(_)
+            )),
+            "an absent project limit has no focusable or actionable selector"
+        );
+        assert_ne!(state.focus, 6);
+    }
+
+    fn native_fixture() -> (Project, HerdrHierarchy) {
+        use herdr_trackr::types::{AvailableAgent, AvailableSpace, WorkspaceBinding};
+        let project = Project {
+            id: herdr_trackr::types::DEFAULT_PROJECT_ID,
+            name: "Native workspace".into(),
+            max_agents: 1,
+            max_parallel_tasks: 1,
+            workspace_binding: WorkspaceBinding {
+                status: WorkspaceBindingStatus::Ready,
+                endpoint: Some("http://native".into()),
+                server_incarnation: Some("incarnation".into()),
+                workspace_id: Some("workspace".into()),
+                durable_id: Some(uuid::Uuid::from_u128(100)),
+                ..Default::default()
+            },
+        };
+        let hierarchy = HerdrHierarchy {
+            workspaces: vec![AvailableSpace {
+                id: "workspace".into(),
+                name: "Native workspace".into(),
+                endpoint: "http://native".into(),
+                server_incarnation: "incarnation".into(),
+            }],
+            agents: vec![
+                AvailableAgent {
+                    id: "native-a".into(),
+                    workspace_id: "workspace".into(),
+                    tab_id: "tab-a".into(),
+                    pane_id: "pane-a".into(),
+                    name: "Live Ada".into(),
+                    managed_agent_id: None,
+                    native_mutable: true,
+                    occupancy_id: Some(uuid::Uuid::from_u128(101)),
+                    native_session_file: None,
+                },
+                AvailableAgent {
+                    id: "native-b".into(),
+                    workspace_id: "workspace".into(),
+                    tab_id: "tab-b".into(),
+                    pane_id: "pane-b".into(),
+                    name: "Live Bex".into(),
+                    managed_agent_id: None,
+                    native_mutable: true,
+                    occupancy_id: Some(uuid::Uuid::from_u128(102)),
+                    native_session_file: None,
+                },
+            ],
+            ..Default::default()
+        };
+        (project, hierarchy)
+    }
+
+    fn native_task(id: u128, native_id: &str, name: &str) -> Task {
+        serde_json::from_value(json!({
+            "id": uuid::Uuid::from_u128(id),
+            "project_id": herdr_trackr::types::DEFAULT_PROJECT_ID,
+            "title": "Observed native task",
+            "task_kind": "standard", "status": "done", "execution_state": "succeeded",
+            "model": "provider/observed",
+            "native_source": {
+                "endpoint": "http://native", "workspace_durable_id": uuid::Uuid::from_u128(100),
+                "session_id": "session", "prompt_id": format!("prompt-{id}"),
+                "session_file": "/native/session.jsonl", "agent_id": native_id,
+                "tab_id": "observed-tab", "agent_name": name, "activity": "offline"
+            }
+        }))
+        .unwrap()
+    }
+
+    fn render_roster(
+        state: &mut State,
+        agents: &[ManagedAgent],
+        tasks: &[Task],
+        size: (u16, u16),
+    ) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
+        terminal
+            .draw(|frame| {
+                state.draw(
+                    frame,
+                    &mut Default::default(),
+                    agents,
+                    tasks,
+                    &models(),
+                    false,
+                    false,
+                    1,
+                )
+            })
+            .unwrap();
+        (0..size.1)
+            .map(|y| {
+                let line: String = (0..size.0)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect();
+                line
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn roster_labels_refresh_without_decorating_edit_names_or_native_guards() {
+        let (project, mut hierarchy) = native_fixture();
+        let mut managed = [agent(1)];
+        let mut tasks = [native_task(1, "native-a", "Historical name")];
+        tasks[0].native_source.as_mut().unwrap().tab_id = "tab-a".into();
+        let mut state = State::default();
+        state.sync_project(Some(&project));
+        for (name, model, expected) in [
+            ("Architecture", "openai-codex/gpt-6.2-astra", "Architecture (Astra)"),
+            ("Engineering", "openai-codex/gpt-6-sol", "Engineering (Sol)"),
+            ("Quality", "provider/custom", "Quality (provider/custom)"),
+            ("Quality", "", "Quality"),
+        ] {
+            managed[0].name = name.into();
+            managed[0].model = model.into();
+            hierarchy.agents[0].name = name.into();
+            tasks[0].model = (!model.is_empty()).then(|| model.to_owned());
+            state.invalidate_native();
+            state.sync_native(Some(&project), &hierarchy, &tasks, &managed);
+            let rendered = render_roster(&mut state, &managed, &tasks, (160, 60));
+            assert!(rendered.matches(expected).count() >= 2);
+            assert_eq!(state.natives[0].name, name);
+            assert_eq!(state.natives[0].model, model);
+            assert_eq!(managed[0].name, name);
+            let (work, requests) = mpsc::channel();
+            state.reflect_owner(&super::super::KanbanAgent::Managed(managed[0].id));
+            state.action(Action::Edit, &managed, &models(), &work);
+            assert_eq!(state.draft.as_ref().unwrap().name.text, name);
+            state.action(Action::Cancel, &managed, &models(), &work);
+            state.reflect_owner(&super::super::KanbanAgent::Native("native-a".into()));
+            state.action(Action::Edit, &managed, &models(), &work);
+            assert_eq!(state.draft.as_ref().unwrap().name.text, name);
+            state.draft.as_mut().unwrap().name = Input::new("Renamed");
+            state.action(Action::Save, &managed, &models(), &work);
+            let Work::NativeAgent(_, NativeRequest::Edit(_, body)) = requests.try_recv().unwrap() else {
+                panic!("native rename expected");
+            };
+            assert_eq!(body.expected_name, name);
+            assert_eq!(body.name, "Renamed");
+            state.receive_native(&Ok(hierarchy.clone()));
+        }
+    }
+
+    #[test]
+    fn native_only_roster_renders_names_and_keeps_creation_available_at_managed_capacity() {
+        let (project, hierarchy) = native_fixture();
+        let (work, requests) = mpsc::channel();
+        for size in [(120, 40), (60, 40), (80, 24)] {
+            let mut state = State::default();
+            state.sync_project(Some(&project));
+            state.sync_native(Some(&project), &hierarchy, &[], &[]);
+            let rendered = render_roster(&mut state, &[], &[], size);
+            assert!(rendered.contains("Live Ada"));
+            key(&mut state, KeyCode::Down, &[], &work);
+            let next = render_roster(&mut state, &[], &[], size);
+            assert!(
+                next.contains("Live Bex"),
+                "native rows remain reachable when the body scrolls"
+            );
+            assert!(!rendered.contains("No agents yet"));
+            assert!(
+                state
+                    .hits
+                    .iter()
+                    .any(|(_, action)| matches!(action, Action::New))
+            );
+            assert!(
+                !state
+                    .hits
+                    .iter()
+                    .any(|(_, action)| matches!(action, Action::Playback(_, _)))
+            );
+            key(&mut state, KeyCode::Char('n'), &[], &work);
+            assert!(
+                state.draft.is_some(),
+                "native observations do not consume managed capacity"
+            );
+            assert!(requests.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn native_roster_history_only_enriches_current_inventory() {
+        let (project, hierarchy) = native_fixture();
+        let mut tasks = vec![
+            native_task(1, "native-c", "Historical Cora"),
+            native_task(2, "native-a", "Old Ada"),
+            native_task(3, "native-d", "Historical Dara"),
+            native_task(4, "native-a", "Latest Ada"),
+        ];
+        for index in [1, 3] {
+            tasks[index].native_source.as_mut().unwrap().tab_id = "tab-a".into();
+        }
+        tasks[3].model = Some("provider/latest".into());
+        tasks[3].native_source.as_mut().unwrap().activity = NativeTaskActivity::Idle;
+        let before = serde_json::to_value(&tasks).unwrap();
+        let mut state = State::default();
+        state.sync_project(Some(&project));
+        state.sync_native(Some(&project), &hierarchy, &tasks, &[]);
+        assert_eq!(
+            state
+                .natives
+                .iter()
+                .map(|row| row.key.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["native-a", "native-b"]
+        );
+        assert_eq!(state.natives[0].name, "Live Ada");
+        assert_eq!(state.natives[0].model, "provider/latest");
+        assert_eq!(state.natives[0].activity, Some(NativeTaskActivity::Idle));
+        let rendered = render_roster(&mut state, &[], &tasks, (160, 60));
+        assert!(rendered.contains("Live Ada"));
+        assert!(rendered.contains("Live Bex"));
+        assert!(!rendered.contains("Historical"));
+        state.hierarchy_received(false);
+        state.sync_native(Some(&project), &hierarchy, &tasks, &[]);
+        assert!(
+            state.natives.is_empty(),
+            "unavailable hierarchy cannot become history-only inventory"
+        );
+        assert_eq!(
+            serde_json::to_value(&tasks).unwrap(),
+            before,
+            "inventory must not erase or tombstone history"
+        );
+    }
+
+    #[test]
+    fn native_roster_fences_current_scope_and_observation_enrichment() {
+        let (project, mut hierarchy) = native_fixture();
+        let mut foreign_workspace = hierarchy.agents[0].clone();
+        foreign_workspace.id = "foreign".into();
+        foreign_workspace.workspace_id = "other-workspace".into();
+        hierarchy.agents.push(foreign_workspace);
+        let mut observation = native_task(1, "native-a", "Old Ada");
+        observation.native_source.as_mut().unwrap().tab_id = "tab-a".into();
+        for invalid in 0..6 {
+            let mut task = observation.clone();
+            match invalid {
+                0 => task.project_id = uuid::Uuid::from_u128(999),
+                1 => task.native_source.as_mut().unwrap().endpoint = "http://other".into(),
+                2 => {
+                    task.native_source.as_mut().unwrap().workspace_durable_id =
+                        uuid::Uuid::from_u128(999)
+                }
+                3 => task.native_source.as_mut().unwrap().tab_id = "reused-tab".into(),
+                4 => task.native_source.as_mut().unwrap().agent_deleted = true,
+                _ => {}
+            }
+            let rows = native_agents(Some(&project), &hierarchy, &[task], &[]);
+            assert_eq!(
+                rows.iter()
+                    .map(|row| row.key.agent_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["native-a", "native-b"]
+            );
+            assert_eq!(
+                rows[0].activity.is_some(),
+                invalid == 5,
+                "only exact scoped history may enrich a live row"
+            );
+        }
+        for invalid in 0..4 {
+            let mut scoped = project.clone();
+            match invalid {
+                0 => scoped.workspace_binding.endpoint = Some("http://other-server".into()),
+                1 => scoped.workspace_binding.server_incarnation = Some("old-incarnation".into()),
+                2 => scoped.workspace_binding.workspace_id = Some("other-workspace".into()),
+                _ => scoped.workspace_binding.status = WorkspaceBindingStatus::Disconnected,
+            }
+            assert!(
+                native_agents(
+                    Some(&scoped),
+                    &hierarchy,
+                    std::slice::from_ref(&observation),
+                    &[]
+                )
+                .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn native_roster_excludes_owned_idle_agent_without_task_evidence() {
+        let (project, mut hierarchy) = native_fixture();
+        hierarchy.agents[0].name = "Owned idle agent".into();
+        hierarchy.agents[0].managed_agent_id = Some(uuid::Uuid::from_u128(1));
+        let mut state = State::default();
+        state.sync_project(Some(&project));
+        state.sync_native(Some(&project), &hierarchy, &[], &[]);
+        let rendered = render_roster(&mut state, &[], &[], (160, 60));
+        assert!(!rendered.contains("Owned idle agent"));
+        assert!(rendered.contains("Live Bex"));
+    }
+
+    #[test]
+    fn completed_owner_followups_hide_only_exact_live_native_runtime() {
+        use herdr_trackr::types::TaskAgentBinding;
+        let (project, mut hierarchy) = native_fixture();
+        hierarchy.agents[0].pane_id = "native-a".into();
+        hierarchy.agents[1].name = "Live Ada".into();
+        let managed = [agent(1)];
+        let mut owned = native_task(1, "unused", "unused");
+        owned.native_source = None;
+        owned.agent_id = Some(managed[0].id);
+        owned.agent_binding = Some(TaskAgentBinding {
+            agent_id: "native-a".into(),
+            tab_id: "tab-a".into(),
+            name: "Live Ada".into(),
+            model: "provider/owned".into(),
+        });
+        let mut followup = native_task(2, "native-a", "Live Ada");
+        followup.native_source.as_mut().unwrap().tab_id = "tab-a".into();
+        let tasks = [owned, followup];
+        let mut state = State::default();
+        state.sync_project(Some(&project));
+        state.sync_native(Some(&project), &hierarchy, &tasks, &managed);
+        assert_eq!(
+            state
+                .natives
+                .iter()
+                .map(|row| row.key.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["native-b"]
+        );
+
+        // Reused pane IDs with different tabs remain task history, not inventory.
+        let mut history = tasks[1].clone();
+        history.native_source.as_mut().unwrap().tab_id = "old-tab".into();
+        history.native_source.as_mut().unwrap().agent_name = "Historical owner".into();
+        let with_history = [tasks[0].clone(), tasks[1].clone(), history];
+        state.invalidate_native();
+        state.sync_native(Some(&project), &hierarchy, &with_history, &managed);
+        assert_eq!(state.natives.len(), 1);
+        assert_eq!(state.natives[0].key.agent_id, "native-b");
+
+        // Missing runtime evidence never removes a durable managed roster owner.
+        state.hierarchy_received(false);
+        state.sync_native(Some(&project), &hierarchy, &tasks, &managed);
+        assert!(state.natives.is_empty());
+        assert_eq!(roster_rows(&managed, &state.natives).count(), 1);
+        assert!(render_roster(&mut state, &managed, &tasks, (160, 60)).contains(&managed[0].name));
+    }
+
+    #[test]
+    fn native_name_edit_keeps_exact_identity_and_rejects_changed_sources() {
+        let (project, mut hierarchy) = native_fixture();
+        let managed = [agent(1)];
+        let (work, requests) = mpsc::channel();
+        let mut state = State::default();
+        state.sync_project(Some(&project));
+        state.sync_native(Some(&project), &hierarchy, &[], &[]);
+        render_roster(&mut state, &managed, &[], (160, 60));
+        key(&mut state, KeyCode::Down, &managed, &work);
+        let identity = state.selected_native.clone().unwrap();
+        key(&mut state, KeyCode::Enter, &managed, &work);
+        state.draft.as_mut().unwrap().name = Input::new("  Native renamed  ");
+        key(&mut state, KeyCode::Tab, &managed, &work);
+        key(&mut state, KeyCode::Enter, &managed, &work);
+        let Work::NativeAgent(project_id, NativeRequest::Edit(id, body)) =
+            requests.try_recv().unwrap()
+        else {
+            panic!("native rename expected");
+        };
+        assert_eq!(project_id, project.id);
+        assert_eq!(id, "native-a");
+        assert_eq!(body.workspace_id, "workspace");
+        assert_eq!(body.tab_id, "tab-a");
+        assert_eq!(body.expected_name, "Live Ada");
+        assert_eq!(body.name, "  Native renamed  ");
+        hierarchy.agents[0].name = body.name;
+        state.receive_native(&Ok(hierarchy.clone()));
+        state.hierarchy_received(true);
+        state.sync_native(Some(&project), &hierarchy, &[], &[]);
+        assert_eq!(state.selected_native.as_ref(), Some(&identity));
+        for change in 0..7 {
+            let mut fresh = hierarchy.clone();
+            let mut current_project = project.clone();
+            key(&mut state, KeyCode::Char('e'), &managed, &work);
+            assert!(state.draft.is_some());
+            match change {
+                0 => fresh.agents[0].name = "Changed elsewhere".into(),
+                1 => fresh.agents[0].tab_id = "replacement-tab".into(),
+                2 => fresh.agents[0].native_mutable = false,
+                3 => {
+                    fresh.agents.remove(0);
+                }
+                4 => {
+                    current_project.workspace_binding.server_incarnation =
+                        Some("replacement".into())
+                }
+                5 => fresh.agents[0].occupancy_id = Some(uuid::Uuid::new_v4()),
+                _ => current_project.id = uuid::Uuid::from_u128(999),
+            };
+            state.sync_project(Some(&current_project));
+            state.invalidate_native();
+            state.sync_native(Some(&current_project), &fresh, &[], &[]);
+            if change == 5 {
+                state.reflect_owner(&super::super::KanbanAgent::Native("native-a".into()));
+                assert_eq!(state.selected_native.as_ref(), Some(&identity));
+                assert!(state.mutable_native().is_none());
+                assert!(state.deletable_native().is_none());
+            }
+            state.action(Action::Save, &managed, &models(), &work);
+            assert!(requests.try_recv().is_err());
+            state.action(Action::Cancel, &managed, &models(), &work);
+            state.sync_project(Some(&project));
+            state.invalidate_native();
+            state.sync_native(Some(&project), &hierarchy, &[], &[]);
+        }
+        // Disappearance invalidates selection; history cannot recreate a mutation target.
+        hierarchy.agents.clear();
+        state.invalidate_native();
+        state.sync_native(
+            Some(&project),
+            &hierarchy,
+            &[native_task(10, "native-a", "Old")],
+            &managed,
+        );
+        state.action(Action::SelectNative(0), &managed, &models(), &work);
+        for code in [KeyCode::Char('e'), KeyCode::Char(' ')] {
+            key(&mut state, code, &managed, &work);
+        }
+        assert!(state.draft.is_none());
+        assert!(state.selected(&managed).is_none());
+        key(&mut state, KeyCode::Delete, &managed, &work);
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn native_mouse_edit_delete_and_unknown_outcomes_keep_exact_target() {
+        let (project, mut hierarchy) = native_fixture();
+        let managed = [agent(1)];
+        let (work, requests) = mpsc::channel();
+        let mut state = State::default();
+        state.sync_project(Some(&project));
+        state.sync_native(Some(&project), &hierarchy, &[], &[]);
+        render_roster(&mut state, &managed, &[], (160, 60));
+        let click = |rect: Rect| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x + 1,
+            row: rect.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        let hit = |state: &State, target: Action| {
+            state
+                .hits
+                .iter()
+                .find_map(|(rect, action)| (*action == target).then_some(*rect))
+                .unwrap()
+        };
+        state.mouse(
+            click(hit(&state, Action::SelectNative(1))),
+            &managed,
+            &models(),
+            &work,
+        );
+        render_roster(&mut state, &managed, &[], (160, 60));
+        state.mouse(
+            click(hit(&state, Action::Details)),
+            &managed,
+            &models(),
+            &work,
+        );
+        render_roster(&mut state, &managed, &[], (160, 60));
+        state.mouse(click(hit(&state, Action::Edit)), &managed, &models(), &work);
+        render_roster(&mut state, &managed, &[], (160, 60));
+        assert!(state.hits.iter().all(|(_, action)| !matches!(
+            action,
+            Action::Model(_) | Action::Color(_) | Action::Field(1 | 2)
+        )));
+        key(&mut state, KeyCode::Esc, &managed, &work);
+        // A shared worker may not be renamed, but its exact owner can be deleted.
+        hierarchy.agents[1].native_mutable = false;
+        state.invalidate_native();
+        state.sync_native(Some(&project), &hierarchy, &[], &managed);
+        render_roster(&mut state, &managed, &[], (160, 60));
+        state.mouse(
+            click(hit(&state, Action::Delete)),
+            &managed,
+            &models(),
+            &work,
+        );
+        let Work::NativeAgent(project_id, NativeRequest::Delete(id, target, _)) =
+            requests.try_recv().unwrap()
+        else {
+            panic!("native delete expected");
+        };
+        assert_eq!(project_id, project.id);
+        assert_eq!(id, "native-b");
+        assert_eq!(target.workspace_id, "workspace");
+        assert_eq!(target.tab_id, "tab-b");
+        assert_eq!(target.expected_name, "Live Bex");
+        state.receive_native(&Err(Failure {
+            message: "Disconnected".into(),
+            uncertain: true,
+        }));
+        key(&mut state, KeyCode::Enter, &managed, &work);
+        key(&mut state, KeyCode::Delete, &managed, &work);
+        assert!(requests.try_recv().is_err(), "unknown outcome requires hierarchy readback");
+        let mut fresh = hierarchy.clone();
+        fresh.agents.pop();
+        state.hierarchy_received(true);
+        state.sync_native(Some(&project), &fresh, &[], &managed);
+        state.refreshed();
+        key(&mut state, KeyCode::Delete, &managed, &work);
+        key(&mut state, KeyCode::Char(' '), &managed, &work);
+        assert!(
+            requests.try_recv().is_err(),
+            "removed selection never retargets a managed agent"
+        );
+        let mut reused = hierarchy;
+        reused.agents[1].tab_id = "different-tab".into();
+        state.hierarchy_received(true);
+        state.sync_native(Some(&project), &reused, &[], &managed);
+        key(&mut state, KeyCode::Delete, &managed, &work);
+        assert!(requests.try_recv().is_err(), "a reused ID in another tab is a different owner");
+    }
+}

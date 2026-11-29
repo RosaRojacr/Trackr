@@ -1,0 +1,352 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Trackr</title><link rel="stylesheet" href="/static/style.css"><script defer src="/static/image-composer.js"></script><script defer src="/static/app.js"></script>
+</head>
+<body>
+  <button id="project-tab" class="project-tab" type="button" aria-controls="project-switcher" aria-expanded="false" aria-keyshortcuts="F2">Projects</button>
+  <aside id="project-switcher" class="project-switcher" aria-label="Project switcher" aria-hidden="true" inert>
+    <div class="section-heading"><h2>Projects</h2><button id="project-close" type="button" aria-label="Close project switcher">Close</button></div>
+    <p class="muted">Browsing never focuses Herdr. Each project has one Herdr workspace. New project creates both immediately with the native Workspace N name; rename changes both names. Project membership does not grant execution authorization.</p>
+    <div id="project-list" role="list" aria-label="Persisted projects"></div>
+    <section id="project-settings" aria-label="Selected project settings" hidden>
+      <h3 id="project-settings-heading">Project</h3>
+      <p id="project-operation-message" role="status" aria-live="polite"></p>
+      <form id="project-rename"><label>Project / workspace name <input id="project-rename-name" required maxlength="100" autocomplete="off"></label><button type="submit">Rename</button></form>
+      <button id="project-operation-replay" type="button" hidden>Retry same rename operation</button>
+      <button id="project-delete" class="danger" type="button">Delete Workspace</button>
+      <button id="project-reconnect" type="button">Reconnect</button>
+    </section>
+    <p id="project-message" role="status" aria-live="polite"></p>
+    <p id="project-create-message" role="status" aria-live="polite"></p>
+    <button id="project-create" type="button">New project</button>
+    <button id="project-create-replay" type="button" hidden>Retry same creation operation</button>
+    <button id="project-status-refresh" type="button">Refresh project status</button>
+  </aside>
+  <header>
+    <h1>Trackr</h1>
+    <div class="header-group" role="group" aria-label="Project files">
+      <button id="project-save" type="button" disabled><svg class="outline-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h12l4 4v12a2 2 0 0 1-2 2Z"/><path d="M7 3v6h10V3M7 21v-8h10v8"/></svg>Save</button>
+      <button id="project-load" type="button" aria-haspopup="dialog" aria-controls="project-load-dialog"><svg class="outline-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10V5a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v2M3 10h18l-3 11H3Z"/></svg>Load</button>
+    </div>
+    <span class="header-separator" aria-hidden="true">|</span>
+    <!-- Coffee and keyboard icons: Lucide, ISC License.
+    Copyright (c) 2026 Lucide Icons and Contributors
+
+    Permission to use, copy, modify, and/or distribute this software for any
+    purpose with or without fee is hereby granted, provided that the above
+    copyright notice and this permission notice appear in all copies.
+
+    THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+    WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+    MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+    ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+    WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+    ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+    OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE. -->
+    <div id="presence-control" class="header-group" role="group" aria-label="User presence">
+      <button id="presence-afk" type="button" data-segment="afk" aria-pressed="false" disabled><svg class="outline-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 2v2M14 2v2M16 8a1 1 0 0 1 1 1v8a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4V9a1 1 0 0 1 1-1h14a4 4 0 1 1 0 8h-1M6 2v2"/></svg>AFK</button>
+      <button id="presence-active" type="button" data-segment="active" aria-pressed="false" disabled><svg class="outline-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M10 8h.01M12 12h.01M14 8h.01M16 12h.01M18 8h.01M6 8h.01M7 16h10M8 12h.01"/></svg>Active</button>
+    </div>
+    <span class="header-separator" aria-hidden="true">|</span>
+    <nav id="view-control" class="header-group" aria-label="Workspace view">
+      <button id="view-kanban" data-segment="kanban" aria-pressed="true"><svg class="outline-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18M15 3v18M5.5 7h1M11.5 7h1M17.5 7h1M5.5 11h1M11.5 11h1"/></svg>Kanban</button>
+      <button id="view-dag" data-segment="dag" aria-pressed="false"><svg class="outline-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="2" width="8" height="6" rx="1"/><rect x="2" y="16" width="7" height="6" rx="1"/><rect x="15" y="16" width="7" height="6" rx="1"/><path d="M12 8v4M5.5 16v-4h13v4"/></svg>Graph</button>
+    </nav>
+    <span id="snapshot" class="muted" aria-live="polite"></span>
+  </header>
+  <div class="project-tab-row"><nav id="project-tabs" class="project-tabs" aria-label="Projects; scroll horizontally to browse"></nav><button id="project-add" type="button" aria-label="New project and workspace">+</button></div>
+  <p id="project-authority" class="inherited-binding" data-project-authority role="status" aria-live="polite"></p>
+  <p id="project-source-message" role="status" aria-live="polite" hidden></p>
+  <main>
+    <section class="workspace-toolbar" aria-label="Shared workspace controls">
+      <div id="top-actions" class="button-row"><button id="new-task" class="standard-toolbar-button">New Task</button><button id="connect" class="standard-toolbar-button" aria-pressed="false">Connect</button><button id="edit-task" class="standard-toolbar-button" aria-keyshortcuts="E" disabled>Edit</button><button id="duplicate-task" class="standard-toolbar-button" title="Create a fresh ordinary task without changing the original">Duplicate</button><button id="delete-task" class="danger">Delete</button><button id="orchestrate">Orchestrate</button><button id="decisions" aria-haspopup="dialog" aria-controls="intervention-dialog" disabled>! Decisions</button><button id="refresh" class="standard-toolbar-button">Refresh</button><span id="play-help"><button id="play" aria-describedby="play-reason">Play</button><span id="play-reason" class="sr-only"></span></span></div>
+      <div class="workspace-options"><button id="open-todos" type="button" aria-controls="inspector-todos">Todos</button><details id="workflows"><summary>Workflows</summary><div class="scope-row"><label>Scope <select id="scope"><option value="">Ordinary task queue</option></select></label><button id="scope-editor">Definition / new scope</button><label id="run-label" hidden>Run <select id="run"><option value="">Saved definition only</option></select></label></div></details><label class="inline"><input id="auto-refresh" type="checkbox" checked> Read-only refresh</label></div>
+      <section id="queue-activity" class="queue-activity" aria-label="Active project tasks"><p id="queue-activity-status" role="status" aria-live="polite"></p><ul id="queue-active-tasks"></ul></section>
+      <div class="board-status-row">
+        <div id="agent-filter-control" class="agent-filter-control" role="group" aria-label="Agent navigation">
+          <button id="agent-filter-prev" type="button" aria-label="Previous agent"><svg class="control-icon" viewBox="0 0 16 16" aria-hidden="true"><defs><linearGradient id="agent-filter-prev-gradient"><stop class="control-icon-low" offset="0"/><stop class="control-icon-high" offset=".5"/><stop class="control-icon-low" offset="1"/></linearGradient></defs><path d="m10 4-4 4 4 4"/></svg></button>
+          <label class="sr-only" for="agent-filter">Agent</label><select id="agent-filter" aria-describedby="agent-filter-status" aria-keyshortcuts="B"><option value="" disabled>Select agent</option></select>
+          <button id="agent-filter-next" type="button" aria-label="Next agent"><svg class="control-icon" viewBox="0 0 16 16" aria-hidden="true"><defs><linearGradient id="agent-filter-next-gradient"><stop class="control-icon-low" offset="0"/><stop class="control-icon-high" offset=".5"/><stop class="control-icon-low" offset="1"/></linearGradient></defs><path d="m6 4 4 4-4 4"/></svg></button>
+          <p id="agent-filter-status" class="sr-only" role="status" aria-live="polite"></p>
+        </div>
+        <span id="board-active-agents" class="muted" role="status">0 Active Agents</span>
+        <span id="board-completion" class="muted" role="status">0% complete</span>
+        <span id="board-task-counts" role="status">To do 0 · Doing 0 · Done 0</span>
+      </div>
+    </section>
+    <section id="usage-status" class="usage-status" aria-label="Provider quota guard">
+      <strong id="usage-heading" role="status" aria-live="polite">Checking usage…</strong>
+      <p id="usage-intent"></p><p id="usage-timing" class="muted"></p>
+      <ul id="usage-windows" aria-label="Reported provider quota windows"></ul>
+      <p id="usage-error" class="warning" hidden></p>
+    </section>
+    <p id="message" role="status" aria-live="polite">Loading workspace…</p>
+    <div class="workspace-layout">
+      <section class="board-panel" aria-label="Unified workspace"><div class="section-heading"><h2 id="board-heading">Ordinary task queue</h2><div class="button-row"><button id="zoom-out" aria-label="Zoom out">−</button><button id="zoom-reset">100%</button><button id="zoom-in" aria-label="Zoom in">+</button></div></div><p id="board-help" class="muted">Select a card or saved arrow, then Edit (E). Click blank board space to clear selection. In the ordinary task graph, the direction control below zoom or G switches between top-to-bottom and left-to-right task blocks; checklists remain upright.</p><p id="board-native-status" class="muted" role="status"></p><div class="graph-viewport"><div id="board" class="graph-scroll" tabindex="0" role="region" aria-label="Task workspace; scroll horizontally to see all columns" aria-describedby="board-help board-native-status"></div><div id="graph-navigation" hidden><div id="graph-zoom" class="header-group" role="img" aria-label="Graph zoom 100%"><span class="header-value"><svg class="outline-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><span id="graph-zoom-value" class="control-label">100%</span></span></div><button id="graph-direction" class="header-group" type="button" aria-label="Rotate graph horizontal (G)" aria-keyshortcuts="G" hidden><span class="header-value"><svg id="graph-direction-icon" class="outline-icon control-icon" viewBox="0 0 24 24" aria-hidden="true"><defs><linearGradient id="graph-direction-gradient" x1="0%" y1="0%" x2="100%" y2="35%"><stop class="control-icon-low" offset="0%"/><stop class="control-icon-high" offset="35%"/><stop class="control-icon-low" offset="65%"/><stop class="control-icon-high" offset="100%"/></linearGradient></defs><g id="graph-direction-paths"></g></svg><span class="control-label">Rotate</span></span></button></div></div><div id="edge-list" class="edge-list" aria-label="Accessible connection selection"></div></section>
+      <aside id="inspector" aria-label="Shared inspector">
+        <div id="inspector-resize" role="separator" aria-label="Resize inspector" aria-orientation="horizontal" aria-controls="inspector" aria-keyshortcuts="ArrowUp ArrowDown Alt+ArrowUp Alt+ArrowDown" tabindex="0"><span aria-hidden="true"></span></div>
+        <div class="inspector-tabs" role="tablist" aria-label="Task inspector">
+          <button id="inspector-tab-details" type="button" role="tab" aria-selected="true" aria-controls="inspector-details" data-inspector-tab="details">☷ Details</button>
+          <button id="inspector-tab-connections" type="button" role="tab" aria-selected="false" aria-controls="inspector-connections" tabindex="-1" data-inspector-tab="connections">♧ Connections <span id="inspector-connection-count">(0)</span></button>
+          <button id="inspector-tab-context" type="button" role="tab" aria-selected="false" aria-controls="inspector-context" tabindex="-1" data-inspector-tab="context">▤ Context</button>
+          <button id="inspector-tab-activity" type="button" role="tab" aria-selected="false" aria-controls="inspector-activity" tabindex="-1" data-inspector-tab="activity">◷ Activity</button>
+          <button id="inspector-tab-todos" type="button" role="tab" aria-selected="false" aria-controls="inspector-todos" tabindex="-1" data-inspector-tab="todos">Todos</button>
+        </div>
+        <div class="inspector-heading"><span id="selected-number"></span><h3 id="selected-title">Nothing selected</h3><span id="selected-status"></span><details id="inspector-tools"><summary>More controls</summary><div class="inspector-tools-content"><button id="inspector-connect" type="button">Connect selected task</button>          <details class="inspector-advanced"><summary>Task status and source data</summary><p id="selected-summary" class="muted"></p><div id="task-status-row" hidden><label>Task status <select id="task-status"><option value="todo">To do</option><option value="doing">Doing</option><option value="done">Done</option></select></label><p class="muted">Doing starts this task and enables playback when capacity, ownership and prerequisites permit. At limit 1 it preempts the current ordinary task; in parallel mode only a conflicting same-owner task may be preempted, never unrelated owners. Moving active work to To do or Done cancels only that task and pauses new admission. Setting Done is not an execution receipt.</p><button id="set-status">Set status</button></div><pre id="selected-output"></pre><div id="selected-connection"></div></details>
+        <details><summary>Connection decisions</summary><label>Decision receipt <select id="decision-select"><option value="">Select a receipt</option></select></label><p id="decision-binding" class="muted"></p><p id="decision-message"></p><form id="decision-form"><label>Exclusive choice <select id="decision-choice"><option value="">Select a choice</option></select></label><button id="decision-resolve" type="submit" disabled>Confirm this receipt’s choice</button><label>Reconciliation evidence <textarea id="decision-evidence"></textarea></label><div class="button-row"><button id="decision-retry" type="button">Retry evaluation</button><button id="decision-cancel" type="button" class="danger">Cancel decision</button></div></form><details><summary>Immutable context and receipt</summary><pre id="decision-context">No receipt selected.</pre></details></details>
+        <details id="execution-panel"><summary>Execution and recovery controls</summary><p id="execution-summary" class="muted"></p><div id="ordinary-controls"><form id="human-form" hidden><p id="human-prompt"></p><label>Add a note (optional): <textarea id="human-response" maxlength="5000"></textarea></label><p id="human-binding" class="muted"></p><div class="button-row"><button id="human-submit" type="submit">Complete</button></div></form></div>
+          <div id="workflow-controls" hidden><label>Start inputs JSON <textarea id="run-inputs" class="small-json">{}</textarea></label><button id="start-run">Start saved definition (paused)</button><div class="button-row"><button data-run-action="resume">Resume</button><button data-run-action="pause">Pause</button><button data-run-action="step">Step once</button><button data-run-action="cancel" class="danger">Cancel run</button></div><label>Reconciliation evidence <textarea id="run-evidence" placeholder="Reconcile prior effects before retrying"></textarea></label><div class="button-row"><button data-run-action="retry">Retry selected node</button><button data-run-action="invalidate">Invalidate node + descendants</button></div><label>Saved revision to adopt <input id="adopt-revision" type="number" min="1" step="1"></label><button data-run-action="revise">Adopt revision into paused run</button><form id="manual-form"><h4>Manual completion</h4><label>Waiting attempt <select id="manual-attempt"><option value="">Select a waiting attempt</option></select></label><p id="manual-prompt" class="muted"></p><label>Output JSON <textarea id="manual-output" class="small-json">{}</textarea></label><label>Error (optional) <input id="manual-error"></label><button id="manual-submit" type="submit">Submit fenced completion</button></form></div>
+        </details>
+        <details><summary>History, edges and retained outputs</summary><div id="history"></div></details>
+        <details id="project-archives"><summary>Imported project archives</summary><p class="muted">Read-only source evidence, not live execution. Loading never resumes an archived attempt.</p><p id="project-history-message" role="status" aria-live="polite">Open to inspect this project’s imported history.</p><button id="project-history-refresh" type="button">Refresh archives</button><div id="project-history"></div></details></div></details><button id="inspector-edit" type="button">✎ Edit</button><label id="activity-filter-label" class="activity-filter-label" hidden><span class="sr-only">Filter activity</span><select id="activity-filter"><option value="all">All Events</option><option value="execution">Execution</option><option value="routing">Routing</option><option value="error">Errors</option></select></label></div>
+        <section id="inspector-details" role="tabpanel" aria-labelledby="inspector-tab-details">
+          <div class="inspector-split inspector-detail-split"><fieldset class="inspector-description"><legend>Description</legend><div id="selected-description" class="preserve-lines"></div></fieldset><section class="inspector-metadata"><h4>Task Metadata</h4><dl id="selected-metadata"></dl></section></div>
+          <section id="selected-prerequisites" aria-label="Explicit task prerequisites" hidden><h4>Explicit prerequisites</h4><p id="selected-prerequisite-status" role="status"></p><p class="muted">Every declared prerequisite requires Done, including explicitly setting Done. Manual Doing and conditional connections cannot bypass prerequisites. Deleting a Done prerequisite removes its link, not the dependent task. Referenced unfinished tasks cannot be deleted. [] means no explicit prerequisites; conditions remain separate.</p><ul id="selected-prerequisite-list"></ul></section>
+          <section id="selected-todo" aria-label="Selected task checklist" hidden><h4>Todo checklist</h4><p id="selected-todo-status" role="status"></p><button id="selected-todo-open" type="button">Inspect exact native checklist</button><details id="selected-todo-preview"><summary>Full authored plan · preview, not native acknowledgement</summary></details></section>
+          <section id="selected-subagents" aria-label="Selected task subagents" hidden><h4>OMP subagents</h4><div id="selected-subagent-list"></div></section>
+
+        </section>
+        <section id="inspector-connections" role="tabpanel" aria-labelledby="inspector-tab-connections" hidden><div class="inspector-split"><section><h4 id="incoming-heading">⌄ Incoming (0)</h4><div id="inspector-incoming"></div></section><section><h4 id="outgoing-heading">⌄ Outgoing (0)</h4><div id="inspector-outgoing"></div></section></div>
+
+        </section>
+        <section id="inspector-context" role="tabpanel" aria-labelledby="inspector-tab-context" hidden><h4>Retained context</h4><pre id="selected-context"></pre></section>
+        <section id="inspector-activity" role="tabpanel" aria-labelledby="inspector-tab-activity" hidden><div class="inspector-split inspector-activity-split"><section><h4>Execution Status</h4><p id="selected-execution"></p><p id="dialogue-admission-status" class="dialogue-admission-status" role="status" hidden></p></section><section><div class="activity-heading"><h4 id="activity-heading">▤ Activity Log (0)</h4></div><div id="task-activity"></div></section></div>
+
+
+
+        </section>
+        <section id="inspector-todos" role="tabpanel" aria-labelledby="inspector-tab-todos" hidden>
+          <div class="section-heading"><h3>Native OMP todos</h3><button id="todo-refresh" type="button">Refresh todos</button></div>
+          <p id="todo-project" class="muted preserve-lines"></p>
+          <p>Native OMP owns these lists. Observing does not start work, grant execution authority, or attach a task. Closed means completed plus abandoned, not execution success. Refresh is read-only; mutations require an explicit edit binding and a native receipt.</p>
+          <p id="todo-read-status" role="status" aria-live="polite"></p>
+          <details id="todo-source-panel">
+            <summary>Observed sources and explicit observe / edit bindings</summary>
+            <form id="todo-bind-form">
+              <label>Exact published source <select id="todo-source"><option value="">Select a source explicitly</option></select></label>
+              <pre id="todo-source-identity">No source selected.</pre>
+              <label>Requested capability <select id="todo-capability"><option value="observe">observe — read only</option><option value="edit">edit — guarded native operations</option></select></label>
+              <p class="muted">Source selection is explicit; matching names or directories never bind automatically. Apply accepts only this source, sequence, workspace revision and binding revision. A new native process must be selected separately.</p>
+              <pre id="todo-bind-guards">Select a source to review its guards.</pre>
+              <p id="todo-bind-reason" class="warning" role="status"></p>
+              <p id="todo-bind-message" role="status" aria-live="polite"></p>
+              <p class="muted">Removal deactivates this binding and retains history. Undelivered changes are revoked; already delivered uncertain effects remain visible in transition evidence.</p>
+              <div class="button-row"><button id="todo-bind-review" type="button">Use latest binding guards</button><button id="todo-bind-submit" type="submit">Apply explicit binding</button><button id="todo-unbind" type="button" class="danger">Remove selected source binding</button><button id="todo-bind-replay" type="button" hidden>Replay exact binding request</button></div>
+            </form>
+            <details><summary>Full public source snapshot</summary><pre id="todo-source-snapshot">No source selected.</pre></details>
+            <details><summary>Current and removed project bindings</summary><div id="todo-bindings"></div></details>
+          </details>
+          <div class="todo-selectors">
+            <label>List scope <select id="todo-list-scope"><option value="project">All project lists, including observed sources</option><option value="task">Selected ordinary task only</option></select></label>
+            <label>Exact list <select id="todo-list"><option value="">Select a list to inspect</option></select></label>
+          </div>
+          <p id="todo-list-help" class="muted"></p>
+          <section id="todo-list-inspector" aria-label="Native todo list inspector" hidden>
+            <h4 id="todo-list-heading"></h4>
+            <pre id="todo-list-identity"></pre>
+            <p id="todo-list-counts"></p>
+            <div id="todo-phases"></div>
+            <form id="todo-operation-form">
+              <h4>Guarded native operation</h4>
+              <p id="todo-edit-reason" class="warning" role="status"></p>
+              <details><summary>Native operation format and meanings</summary>
+                <p>Submit a JSON operation with <code>op</code>: <code>init</code>, <code>append</code>, <code>start</code>, <code>done</code>, <code>drop</code>, <code>block</code>, <code>unblock</code>, or <code>rm</code>. Native OMP validates the complete operation. <code>done</code> completes; <code>drop</code> abandons; <code>rm</code> removes. No operation marks a Trackr task successful.</p>
+                <p>Native limits: 256 phases, 4,096 items total, 4,096 UTF-8 bytes per phase title, 32,768 UTF-8 bytes per item, and 1 MiB per snapshot. Configured execution assignments do not change native checklist ownership.</p>
+                <pre id="todo-operation-help"></pre>
+              </details>
+              <label>Native operation JSON draft <textarea id="todo-operation" class="small-json" spellcheck="false" aria-describedby="todo-edit-reason todo-operation-message" placeholder='{"op":"start","task":"Exact full task content"}'></textarea></label>
+              <pre id="todo-operation-guards"></pre>
+              <p id="todo-operation-message" role="status" aria-live="polite"></p>
+              <div class="button-row"><button id="todo-operation-review" type="button">Use latest list guards / new request</button><button id="todo-operation-submit" type="submit">Submit native operation</button><button id="todo-operation-replay" type="button" hidden>Replay exact transition request</button></div>
+            </form>
+            <section aria-labelledby="todo-transition-heading"><h4 id="todo-transition-heading">Durable transitions and native outcomes</h4><p id="todo-transition-status" role="status" aria-live="polite"></p><div id="todo-transitions"></div></section>
+            <details id="todo-history-panel"><summary>Immutable list history</summary><p class="muted">Historical snapshots are evidence only. Reading history never restores removed items or grants edit authority. Pages are read in ascending event order.</p><p id="todo-history-message" role="status" aria-live="polite"></p><div class="button-row"><button id="todo-history-refresh" type="button">Read history from start</button><button id="todo-history-more" type="button" hidden>Read next history page</button></div><div id="todo-history"></div></details>
+          </section>
+        </section>
+      </aside>
+    </div>
+    <footer id="main-footer" aria-label="Workspace keyboard actions">
+      <div id="main-hotkeys" class="button-row">
+        <button type="button" data-main-action="project-tab">Projects</button>
+        <button type="button" data-main-action="edit-task">Edit</button>
+        <button id="footer-agent" type="button" data-main-action="agent-filter-next">Next agent</button>
+        <button type="button" data-main-action="graph-direction">Rotate graph</button>
+      </div>
+      <div id="screenshots-controls" class="workspace-options" role="group" aria-label="Screenshots">
+        <strong>Screenshots</strong>
+        <button id="screenshot-take" type="button" aria-keyshortcuts="Alt+Shift+Z">Take Screenshot · Alt+Shift+Z</button>
+        <button id="screenshot-prompt" type="button" aria-keyshortcuts="Alt+Shift+X" disabled>Prompt Agent with Screenshots · Alt+Shift+X</button>
+        <button id="screenshot-clear" type="button" aria-keyshortcuts="Alt+Shift+C">Clear Screenshots · Alt+Shift+C</button>
+      </div>
+      <span id="screenshots-status" class="muted" role="status" aria-live="polite">Armed screenshots are sent to the header-selected agent; sending or clearing moves them to Archived.</span>
+      <details id="main-footer-help"><summary>Keyboard help</summary><p id="main-keyboard-help"></p></details>
+    </footer>
+  </main>
+  <dialog id="intervention-dialog" aria-labelledby="intervention-heading" aria-describedby="intervention-navigation-help intervention-help">
+    <div class="intervention-header"><h2 id="intervention-heading" tabindex="-1">Shared Questions &amp; Decisions</h2><button class="intervention-close" type="button" data-close="intervention-dialog" aria-label="Close shared questions and decisions"><svg class="outline-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+    
+    <form id="intervention-form">
+      <div class="intervention-content-heading">
+        <p id="intervention-eyebrow" class="intervention-eyebrow" hidden></p><h3 id="intervention-title"></h3><h3 id="intervention-question" class="preserve-lines" hidden></h3>
+      </div>
+      <p id="intervention-navigation-help" class="sr-only">Up and Down or the mouse wheel focus options without changing your answer. Enter, Space or click selects an option. Down from the last option focuses the editor. In the editor, Up at the start returns to the last option and Down at the end focuses the remembered footer action. Left and Right choose a footer action; Up returns to the editor. Enter inserts newlines in the editor. Tab also moves between controls.</p>
+      <div class="intervention-body">
+        <details id="intervention-selector-label" hidden><summary>Pending across projects &amp; OMP sessions</summary><div id="intervention-selector" aria-label="Pending shared questions and decisions"></div></details>
+        <p id="intervention-message" role="status" aria-live="polite"></p>
+        <section id="intervention-human" hidden><div id="intervention-info" class="intervention-info" tabindex="0" role="region" aria-label="Task information"><p id="intervention-instructions" class="preserve-lines"></p></div><div id="intervention-questions"></div></section>
+        <section id="intervention-routing" hidden><div class="intervention-next"><span>Next</span><p id="intervention-destination" aria-live="polite"></p></div><p id="intervention-error" class="failure"></p><fieldset id="intervention-choice" aria-labelledby="intervention-question"><legend>Choose the next step</legend></fieldset></section>
+        <section id="intervention-manual" hidden><p id="intervention-manual-prompt" class="preserve-lines"></p><label>Output JSON <textarea id="intervention-output" class="small-json"></textarea></label><label>Error (optional) <input id="intervention-manual-error"></label></section>
+        <details class="intervention-details"><summary>Request identity &amp; recovery</summary><p id="intervention-binding" class="muted preserve-lines"></p><p id="intervention-owner" class="muted"></p><p id="intervention-help" class="muted"></p><p class="muted">Questions synchronize even when board auto-refresh is off.</p><pre id="intervention-source"></pre><button id="intervention-refresh" type="button">Refresh shared questions</button><button id="intervention-inspect" type="button">Inspect / reconcile source</button></details>
+      </div>
+      <fieldset id="intervention-composer"><legend id="intervention-response-label">Add a note (optional):</legend><div class="intervention-compose-row"><textarea id="intervention-response" aria-labelledby="intervention-response-label" maxlength="5000"></textarea></div></fieldset>
+      <div class="intervention-footer"><span id="intervention-status" class="intervention-status">Awaiting you</span><div class="intervention-actions"><button id="intervention-later" type="button">Later</button><button id="intervention-submit" class="intervention-primary" type="submit" disabled>Done</button></div></div>
+    </form>
+  </dialog>
+  <dialog id="project-load-dialog" class="editor-dialog" aria-labelledby="project-load-heading" aria-describedby="project-load-help">
+    <form id="project-load-form">
+      <div class="section-heading"><h2 id="project-load-heading">Load project</h2><button id="project-load-cancel" type="button" autofocus>Cancel</button></div>
+      <p id="project-load-help">Select a saved project from the server-managed saves directory. Open creates and selects a new project and Herdr workspace each time, with playback paused. Existing projects are not replaced. Workspace membership is assigned automatically; imported history does not grant execution authorization.</p>
+      <p class="muted">Save directory: <span id="project-save-directory">Loading…</span></p>
+      <p id="project-load-message" role="status" aria-live="polite"></p>
+      <div class="save-table-scroll"><table id="project-save-table"><caption>Saved project files</caption><thead><tr><th scope="col">Filename</th><th scope="col">Project</th><th scope="col">Saved</th><th scope="col">Tasks</th></tr></thead><tbody id="project-save-files"></tbody></table></div>
+      <div class="dialog-actions"><button id="project-load-open" type="submit" disabled>Open as new project</button><button id="project-save-list-refresh" type="button">Refresh files</button></div>
+    </form>
+  </dialog>
+  <dialog id="roster-dialog" class="editor-dialog" aria-labelledby="roster-heading">
+    <div class="section-heading"><h2 id="roster-heading">AGENTS</h2><button id="roster-close" class="editor-close" type="button" data-close="roster-dialog" aria-label="Close agents" hidden>×</button></div>
+    <div id="roster-overview" class="editor-body">
+      <div class="roster-limits">
+        <form id="parallelism-form" novalidate>
+          <label for="parallelism-limit" class="menu-label-row">Project Concurrency:</label>
+          <div id="parallelism-stepper" class="limit-stepper" role="group" aria-label="Project Concurrency"><button id="parallelism-less" type="button" aria-label="Decrease Project Concurrency">‹</button><input id="parallelism-limit" type="text" inputmode="numeric" pattern="([1-9]|1[0-6])" autocomplete="off" spellcheck="false" aria-describedby="parallelism-keys parallelism-message"><button id="parallelism-more" type="button" aria-label="Increase Project Concurrency">›</button><button id="parallelism-save" type="submit">Save</button></div>
+        </form>
+        <form id="agent-limit-form" novalidate>
+          <label for="agent-limit" class="menu-label-row">Project Agent Limit:</label>
+          <div id="agent-limit-stepper" class="limit-stepper" role="group" aria-label="Project Agent Limit"><button id="agent-limit-less" type="button" aria-label="Decrease Project Agent Limit">‹</button><input id="agent-limit" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" aria-describedby="agent-limit-help agent-limit-keys agent-limit-availability agent-limit-message"><button id="agent-limit-more" type="button" aria-label="Increase Project Agent Limit">›</button><button id="agent-limit-save" type="submit">Save</button></div>
+        </form>
+        <div id="agent-limit-current"><span id="roster-agent-count" class="roster-agent-count" role="status" aria-live="polite"></span><button id="roster-project-playback" class="roster-project-state" type="button" aria-describedby="roster-playback-help">▶ Play project</button></div>
+      </div>
+      <div class="roster-columns" aria-hidden="true"><span>AGENT</span><span>MODEL</span><span>STATUS</span></div>
+      <div id="roster-list" class="roster-list" aria-label="Managed agents, live native agents and historical native records"></div>
+      <div class="roster-limit-feedback" aria-label="Project limit feedback">
+          <p id="parallelism-message" role="status" aria-live="polite"></p>
+          <p id="parallelism-keys" class="muted roster-keyboard-help"></p>
+          <p id="agent-limit-message" role="status" aria-live="polite"></p>
+          <p id="agent-limit-availability" class="muted" role="status"></p>
+          <p id="agent-limit-keys" class="muted roster-keyboard-help"></p>
+      </div>
+      <details id="roster-details" class="roster-details">
+        <summary>Selected agent details (I)</summary>
+        <div role="status" aria-live="polite">
+          <p id="roster-details-owner" class="muted"></p>
+          <ul id="roster-details-tasks" aria-label="Selected agent evidence and retained owned attempts"></ul>
+        </div>
+        <div id="roster-detail-actions" class="roster-detail-actions" role="group" aria-label="Selected owner actions">
+          <button id="roster-edit-selected" class="standard-toolbar-button" type="button">Edit (E)</button>
+          <button id="roster-pause-selected" class="standard-toolbar-button" type="button">Pause agent</button>
+        </div>
+      </details>
+      <details class="roster-policy">
+        <summary>Agent permissions, ownership and project policy</summary>
+        <p id="roster-help" class="muted">New Task selects the current named owner, or the first roster owner when none is selected. The initial owner is listed first, followed by lane order. Create an agent here if the roster is empty. Existing model-owned tasks keep their ownership until explicitly reassigned; Shared model agent is not a selectable UI mode. The HTTP/MCP/CLI nullable agent_id contract remains available. Named agents are durable identities; creation immediately provisions an idle Herdr agent in this workspace without starting tasks or playback. Distinct owners can work independently, even with the same model.</p>
+        <p class="muted">Live native agents created in Herdr stay native: Edit renames the exact pane in place without restarting its session or making it a managed execution owner. Delete closes only that pane, including active work, while preserving saved session history. Native model, color and playback are not editable here. Historical-only records cannot be edited or deleted from this menu.</p>
+        <p id="roster-delete-help" class="muted">Delete immediately removes the selected agent and stops its active work. Task results, workflows and saved sessions remain. No confirmation follows.</p>
+        <p id="roster-playback-help" class="muted">Agent Play grants permission, not project Play. Agent Pause blocks new work and holds active managed work at the next model/tool boundary without cancellation. Project Pause and quota gates still dominate. A permitted agent with a verified boundary-held or waiting attempt is Permitted · Armed, including while the project is paused. Actual in-flight model/tool work remains Permitted · Running after Project Pause; if that agent's permission is paused while work drains, it is Paused · Running. No owned attempt is Permitted · Idle or Paused. Unknown means an active attempt has no verified live evidence, including older backends; permission never proves activity. Details retain held task titles and execution state while history stays immutable.</p>
+        <button id="parallelism-refresh" type="button">Refresh persisted state</button>
+        <h3>Project Concurrency: 1–16</h3>
+        <p class="muted">Controls this project's ordinary task admission, not a global limit. Project Agent Limit is separate roster capacity.</p>
+        <h3>Project Agent Limit: 1–65535, default 16</h3>
+        <p id="agent-limit-help" class="muted">Remove agents before reducing Project Agent Limit below the roster count.</p>
+        <div class="roster-utilities button-row"><button id="roster-discovery-refresh" type="button">Models</button><button id="roster-refresh" type="button">Refresh</button></div>
+      </details>
+    </div>
+    <p id="roster-message" role="status" aria-live="polite"></p>
+    <form id="roster-form" hidden>
+      <div class="editor-body">
+        <label hidden>Roster agent <select id="roster-selection" aria-describedby="roster-help"><option value="">Create a named agent</option></select></label>
+        <label>Name (Required): <input id="roster-name" required maxlength="100" autocomplete="off" aria-describedby="roster-playback-status"></label>
+        <label>Model Selection: <select id="roster-model" required></select></label>
+        <label id="roster-color-label" for="roster-color" class="menu-label-row">Color · HEX (Required):</label><div id="roster-color-row" class="roster-color-row"><input id="roster-color-picker" type="color" value="#89b4fa" aria-label="Choose agent lane color"><button id="roster-color-prev" type="button" aria-label="Previous pastel color">‹</button><input id="roster-color" value="#89b4fa" required pattern="#[0-9a-f]{6}" maxlength="7" spellcheck="false" aria-label="Color hex" aria-describedby="roster-editor-keys"><button id="roster-color-next" type="button" aria-label="Next pastel color">›</button></div>
+        <p id="roster-playback-status" role="status" aria-live="polite"></p>
+        <div class="button-row"><button id="roster-playback" type="button" aria-describedby="roster-playback-status roster-playback-help" hidden>Pause agent</button><button id="roster-delete" class="danger" type="button" aria-describedby="roster-delete-help" hidden>Delete agent</button></div>
+      </div>
+      <div class="dialog-actions"><button id="roster-cancel" type="button">Cancel</button><button id="roster-save" type="submit">Add</button></div>
+      <p id="roster-editor-keys" class="editor-keyboard-help muted"></p>
+    </form>
+    <div id="roster-actions" class="dialog-actions">
+      <button id="roster-new" class="standard-toolbar-button" type="button">New (N)</button>
+      <button id="roster-details-toggle" class="standard-toolbar-button" type="button" aria-controls="roster-details" aria-expanded="false">Details (I)</button>
+      <button id="roster-delete-selected" class="standard-toolbar-button" type="button" aria-describedby="roster-delete-help">Delete (D)</button>
+      <button id="roster-close-footer" class="standard-toolbar-button" type="button" data-close="roster-dialog">Close</button>
+    </div>
+    <p id="roster-keyboard-help" class="editor-keyboard-help muted"></p>
+  </dialog>
+  <dialog id="task-dialog" class="editor-dialog" aria-labelledby="task-heading"><form id="task-form"><div class="section-heading"><h2 id="task-heading">New Task</h2><button type="button" data-close="task-dialog">Cancel</button></div><p id="task-message" role="status"></p><p class="inherited-binding muted" data-project-authority></p><div id="node-fields" hidden><label>Stable node ID <input id="node-id" maxlength="100"></label><label>Operation <select id="node-operation"><option value="task">Trackr task</option><option value="value">JSON value</option><option value="manual">Manual receipt</option><option value="command">Local command</option></select></label></div><label>Title <input id="task-title" required maxlength="200"></label><label>Description / manual prompt <textarea id="task-description" maxlength="5000"></textarea></label><div id="task-kind-fields"><label>Task kind <select id="task-kind"><option value="standard">Default</option><option value="agentic_loop">Agentic Loop</option><option value="prompt_user_to_complete_task">Prompt User to Complete Task</option><option value="ask_user">Ask User</option></select></label><div class="field-grid"><label>Credential-available model <select id="task-model"></select></label></div><div id="dialog-target-fields" hidden><div class="field-grid"><label>Tab <select id="task-tab"></select></label><label>Agent <select id="task-agent"></select></label></div></div><fieldset id="loop-fields" hidden><legend>Agentic loop</legend><label>Pattern <select id="loop-pattern"><option value="autonomous">Autonomous</option><option value="evaluator_optimizer">Evaluate & Improve</option><option value="retry_recovery">Retry & Recover</option><option value="monitor">Monitor & Respond</option><option value="plan_execute_replan">Plan, Execute & Replan</option><option value="verify_repair">Verify & Repair</option><option value="human_checkpoint">Human Checkpoint</option><option value="escalation_fallback">Escalation & Fallback</option></select></label><label>End condition <textarea id="loop-end"></textarea></label><div class="field-grid"><label>Time limit (minutes, 5–1440) <input id="loop-time" type="number" min="5" max="1440" value="60"></label><label>Maximum iterations (1–100) <input id="loop-iterations" type="number" min="1" max="100" value="10"></label></div><label id="loop-poll-row" hidden>Poll interval (seconds, 5–3600) <input id="loop-poll" type="number" min="5" max="3600" value="30"></label><div id="loop-verify-fields" hidden><label>Verification command <input id="loop-command"></label><label>Verification timeout (seconds, 5–300) <input id="loop-timeout" type="number" min="5" max="300" value="60"></label></div><div id="loop-fallback-fields" hidden><label>Fallback agent <select id="loop-agent"><option>scout</option><option>sonic</option><option selected>task</option><option>reviewer</option><option value="security_reviewer">security reviewer</option></select></label><label>Fallback model <select id="loop-model"></select></label><label>Escalate after iterations <input id="loop-escalate" type="number" min="1" value="5"></label></div></fieldset>
+    <fieldset id="standard-plan-fields" hidden><legend>Standard task plan</legend>
+      <label>Execution plan <select id="standard-plan-mode" aria-controls="todo-definition-plan subagent-definition-plan"><option value="none">Ordinary task</option><option value="todo_list">Todo checklist</option><option value="subagents">OMP subagents</option></select></label>
+      <p class="muted">Only the selected plan is saved. Choose Ordinary task to remove a plan. Switching retains the other draft until you save.</p>
+      <div id="todo-definition-plan" hidden><p id="todo-definition-help">Checklist state belongs to native OMP. Running initializes this exact plan and executes every item sequentially in phase/item order. Items without a specialist assignment run in the owning root agent using the task model; execution: null does not skip work or invent a child specialist. Explicit assignments dispatch exactly the selected specialist and model. Durable native start and completion are required; initialization alone cannot finish a nonempty task. An empty plan is valid initialization-only work. Authored previews are not native acknowledgements.</p><p class="muted">Up to 256 phases and 4,096 items total; each phase needs at least one item. Titles: 4,096 UTF-8 bytes. Full item content: 32,768 UTF-8 bytes. Execution instructions: 5,000 Unicode characters. Complete configuration: 1 MiB. Phase titles and item content must be unique after trimming outer whitespace. Authored UUIDs remain stable on edit and reorder; Duplicate / Load remaps them in the backend. Switching behavior or unchecking specialist assignment retains hidden draft values.</p><p id="todo-definition-counts" role="status" aria-live="polite"></p><div id="todo-definition-phases"></div><button type="button" id="todo-phase-add">Add phase with one root-agent item</button></div>
+      <div id="subagent-definition-plan" hidden><p>Specify 1–16 children. Saving does not launch them. OMP dispatches children when the owning task is admitted (Play). Children are not workspace owners.</p><p class="muted">Give each child a unique name (1–32 ASCII letters or digits, starting with a letter), an exact native role (1–64 ASCII letters, digits, underscores or hyphens), and instructions (1–5,000 characters after trimming).</p><div id="subagent-definition-rows"></div><button id="subagent-add" type="button">Add child</button></div>
+    </fieldset></div><label id="node-value-row" hidden>Value JSON <textarea id="node-value" class="small-json">{}</textarea></label><fieldset id="node-command-fields" hidden><legend>Local command — real process authority</legend><label>Program <input id="node-program"></label><label>Arguments JSON array <textarea id="node-args" class="small-json">[]</textarea></label><p class="muted">Working directory is inherited from the project binding.</p><label>Timeout seconds <input id="node-timeout" type="number" min="1" value="60"></label></fieldset><fieldset id="orchestrate-fields" hidden><legend>Orchestration</legend><label>Compute policy <select id="usage-policy"><option value="luna_only">Lowest Compute</option><option value="economy">Economy</option><option value="balanced" selected>Balanced</option><option value="quality">Quality</option><option value="astra_only">Highest Compute</option></select></label><p class="muted">Type preferences: 0 orchestrator decides, 1 never, 2 essential only, 3 useful, 4 prefer, 5 strongly favor. Default is always available, with an optional authored checklist of phases and specialist assignments. Checklist items execute sequentially: root-agent work by default, or exactly the assigned specialist and model. The preference scale is not an item-count limit.</p><div id="task-preferences" class="field-grid"></div></fieldset><details><summary>Model and Ask User target discovery</summary><p id="discovery-message" class="muted"></p><button type="button" id="discovery-refresh">Refresh models and existing Ask User targets</button></details><div id="task-magic" class="magic" hidden role="status">Orchestrating with the selected model…</div><div class="dialog-actions"><button type="submit" id="task-save">Create Task</button><button type="button" data-close="task-dialog">Cancel</button></div></form></dialog>
+  <dialog id="connection-dialog" class="editor-dialog" aria-labelledby="connection-heading">
+    <form id="connection-form">
+      <div class="section-heading"><h2 id="connection-heading">CONNECTION</h2><button type="button" data-close="connection-dialog">Cancel</button></div>
+      <section class="connection-context connection-band" aria-label="Source"><h3 class="menu-section-title">Source</h3><p id="connection-source"></p><p class="inherited-binding muted" data-project-authority></p></section><p id="connection-message" role="status" aria-live="polite"></p>
+      <p id="connection-replay-help" class="warning" hidden>This creates one fresh managed Standard To-do copy of each observed endpoint’s exact saved prompt and model, then connects those copies. Original observations and OMP sessions remain untouched. Nothing starts or plays automatically. Pre-coded connections generate source before saving.</p>
+      <p id="connection-authority" class="warning" hidden>Save approves local execution after source completion. Code has local process authority, not a security sandbox. Authoring never runs it.</p>
+      <section class="connection-band" aria-labelledby="connection-conditions-heading">
+        <h3 id="connection-conditions-heading" class="menu-section-title">Conditions <small>(Optional)</small></h3>
+        <p id="connection-conditions-help" class="muted">Toggle each condition independently. Turn all off for an unconditional connection; each active condition keeps its own draft.</p>
+        <div id="connection-kinds" class="kind-tabs" role="group" aria-label="Independent connection conditions" aria-describedby="connection-conditions-help">
+          <button type="button" data-connection-kind="human" aria-pressed="true">Human choice</button>
+          <button type="button" data-connection-kind="linked_code" aria-pressed="false">Existing code file</button>
+          <button type="button" data-connection-kind="pre_coded" aria-pressed="false">Generated code</button>
+          <button type="button" data-connection-kind="llm_judge" aria-pressed="false">LLM judge</button>
+        </div>
+        <div id="connection-combination-row"><span id="connection-combination-label" class="menu-label-row">Combine active conditions:</span><div id="connection-combination" role="group" aria-labelledby="connection-combination-label" aria-describedby="connection-combination-help"></div></div>
+        <p id="connection-combination-help" class="muted">With no conditions, destinations become eligible when the parent finishes, subject to their own entry conditions. Saving never starts work.</p>
+      </section>
+      <div id="connection-condition-sections"></div>
+      <p id="connection-validation" role="status" aria-live="polite" hidden></p>
+      <div id="connection-magic" class="magic" hidden role="status">Generating real connection code, then saving the bound source…</div>
+      <div id="connection-discovery-fields"><p id="connection-discovery" class="muted"></p><button id="connection-discovery-refresh" type="button">Refresh credential models</button></div>
+      <div id="connection-generation-controls" class="button-row" hidden><button id="generation-refresh" type="button">Refresh generation status</button><button id="generation-cancel" type="button">Cancel generation</button></div>
+      <fieldset id="connection-destinations" class="connection-band"><legend>Destinations &amp; normal continuation</legend>
+        <p id="connection-routing-help" class="normal-choice"></p>
+        <p class="muted">Connections target the owning task or workflow node, never a child. An admitted destination uses its saved plan. For ordinary task conditions, source.subagents contains read-only OMP child evidence, not proposed children.</p>
+        <label>Normal continuation label (optional) <input id="connection-normal-label" maxlength="1000" aria-describedby="connection-normal-label-help"></label>
+        <p id="connection-normal-label-help" class="muted">Label the existing queue / workflow continuation. Leave empty for “Continue normally”; labels never change routing behavior.</p>
+        <p id="connection-degree-summary" class="muted" role="status"></p>
+        <p id="connection-destination-warning" role="status" aria-live="polite" hidden></p>
+        <div id="connection-options"></div>
+        <button id="connection-add-option" type="button">Add destination · 0/5</button>
+      </fieldset>
+      <div class="dialog-actions"><button id="connection-save" type="submit">Save</button><button id="connection-delete" class="danger" type="button" hidden>Delete Connection</button><button type="button" data-close="connection-dialog">Cancel</button></div>
+    </form>
+  </dialog>
+  <template id="connection-condition-template">
+    <fieldset class="connection-condition">
+      <legend></legend>
+      <label data-condition-field="report-row">Human message:
+        <select data-condition-field="report-mode"><option value="written">Written message</option><option value="generated">Generated report</option></select>
+      </label>
+      <p data-condition-field="report-help" class="muted"></p>
+      <label><span data-condition-field="description-label">Instructions</span><textarea data-condition-field="description" maxlength="16000"></textarea></label>
+      <div data-condition-field="model-row">
+        <label>Model Selection: <select data-condition-field="model"></select></label>
+        <p class="muted">Inherits the project workspace and working directory. No tab or agent selector.</p>
+      </div>
+      <div data-condition-field="code-fields">
+        <label data-condition-field="directory-row">Code directory (Required): <input data-condition-field="directory" autocomplete="off" spellcheck="false" placeholder="Loading managed code directory…"></label>
+        <label data-condition-field="file-row">Code file (Required): <input data-condition-field="file-path" autocomplete="off" spellcheck="false" placeholder="Loading managed file path…"></label>
+        <label>Language: <select data-condition-field="language"></select></label>
+        <p data-condition-field="code-help" class="muted"></p>
+      </div>
+      <div data-condition-field="options"></div>
+    </fieldset>
+  </template>
+  <dialog id="definition-dialog" class="editor-dialog" aria-labelledby="definition-heading"><div class="section-heading"><h2 id="definition-heading">Workflow definition</h2><button data-close="definition-dialog">Close</button></div><p id="definition-message" role="status"></p><p id="definition-binding" class="muted"></p><p class="inherited-binding muted" data-project-authority></p><p id="definition-degree-warning" class="muted" role="status">Each node allows five incoming and five outgoing authored arrows.</p><div class="button-row"><button id="definition-new">New empty definition</button><button id="definition-load">Load selected saved revision</button></div><div class="field-grid"><label>Name <input id="definition-name" maxlength="200"></label><label>Maximum steps <input id="definition-steps" type="number" min="1" value="100"></label><label>Time limit (seconds) <input id="definition-time" type="number" min="1" value="3600"></label></div><h3>Nodes</h3><p class="muted">Add and edit all operation kinds in the shared task form. Changes here remain a draft until saved.</p><div id="definition-nodes"></div><button id="definition-add-node">Add node</button><h3>Edges, joins and bounded loops</h3><div id="definition-edges"></div><button id="definition-add-edge">Add edge</button><details><summary>Advanced JSON — complete definition, metadata and provenance</summary><p class="muted">Historical task workspace fields and command cwd are removed only when loading an editable copy; saved history is unchanged. Raw JSON cannot author task space_id/space_name or command cwd: these fields are rejected, not silently removed. New revisions inherit the project binding. Unapplied JSON is never silently discarded. Validation and save use the current JSON text. Node IDs, ALL/ANY joins, typed predicates, loop membership and metadata are retained.</p><textarea id="definition-json" class="json-editor" spellcheck="false"></textarea><button id="definition-apply-json">Apply JSON to structured draft</button></details><p class="muted">Definitions are immutable revisions. Saving does not execute anything or move an existing run to a newer revision. Commands have local authority; there is no ALMA integration.</p><div class="dialog-actions"><button id="definition-validate">Validate draft</button><button id="definition-create">Create new workflow</button><button id="definition-save">Save revision</button><button id="definition-delete" class="danger">Delete displayed definition</button></div></dialog>
+</body>
+</html>

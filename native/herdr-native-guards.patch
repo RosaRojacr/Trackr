@@ -1,0 +1,1348 @@
+--- a/docs/next/api/herdr-api.schema.json
++++ b/docs/next/api/herdr-api.schema.json
+@@ -805,6 +805,13 @@
+                 "null"
+               ]
+             },
++            "occupancy_id": {
++              "description": "Opaque current foreground agent occupancy; absent when not verifiable.",
++              "type": [
++                "string",
++                "null"
++              ]
++            },
+             "pane_id": {
+               "type": "string"
+             },
+@@ -1242,6 +1249,89 @@
+     },
+     "request": {
+       "$defs": {
++        "AgentCompareAndMutateParams": {
++          "oneOf": [
++            {
++              "additionalProperties": false,
++              "properties": {
++                "action": {
++                  "const": "focus",
++                  "type": "string"
++                },
++                "expected_name": {
++                  "type": "string"
++                },
++                "expected_occupancy_id": {
++                  "type": "string"
++                },
++                "pane_id": {
++                  "type": "string"
++                }
++              },
++              "required": [
++                "action",
++                "pane_id",
++                "expected_occupancy_id",
++                "expected_name"
++              ],
++              "type": "object"
++            },
++            {
++              "additionalProperties": false,
++              "properties": {
++                "action": {
++                  "const": "close",
++                  "type": "string"
++                },
++                "expected_name": {
++                  "type": "string"
++                },
++                "expected_occupancy_id": {
++                  "type": "string"
++                },
++                "pane_id": {
++                  "type": "string"
++                }
++              },
++              "required": [
++                "action",
++                "pane_id",
++                "expected_occupancy_id",
++                "expected_name"
++              ],
++              "type": "object"
++            },
++            {
++              "additionalProperties": false,
++              "properties": {
++                "action": {
++                  "const": "rename",
++                  "type": "string"
++                },
++                "expected_name": {
++                  "type": "string"
++                },
++                "expected_occupancy_id": {
++                  "type": "string"
++                },
++                "name": {
++                  "type": "string"
++                },
++                "pane_id": {
++                  "type": "string"
++                }
++              },
++              "required": [
++                "action",
++                "pane_id",
++                "expected_occupancy_id",
++                "expected_name",
++                "name"
++              ],
++              "type": "object"
++            }
++          ]
++        },
+         "AgentPromptParams": {
+           "properties": {
+             "target": {
+@@ -2424,6 +2514,34 @@
+           ],
+           "type": "object"
+         },
++        "PaneCloseIfIdleParams": {
++          "additionalProperties": false,
++          "properties": {
++            "expected_shell_pid": {
++              "format": "uint32",
++              "minimum": 0,
++              "type": "integer"
++            },
++            "expected_shell_start_ticks": {
++              "format": "uint64",
++              "minimum": 0,
++              "type": "integer"
++            },
++            "expected_terminal_id": {
++              "type": "string"
++            },
++            "pane_id": {
++              "type": "string"
++            }
++          },
++          "required": [
++            "pane_id",
++            "expected_terminal_id",
++            "expected_shell_pid",
++            "expected_shell_start_ticks"
++          ],
++          "type": "object"
++        },
+         "PaneCurrentParams": {
+           "properties": {
+             "caller_pane_id": {
+@@ -4990,6 +5108,22 @@
+         {
+           "properties": {
+             "method": {
++              "const": "agent.compare_and_mutate",
++              "type": "string"
++            },
++            "params": {
++              "$ref": "#/schemas/request/$defs/AgentCompareAndMutateParams"
++            }
++          },
++          "required": [
++            "method",
++            "params"
++          ],
++          "type": "object"
++        },
++        {
++          "properties": {
++            "method": {
+               "const": "agent.view.set",
+               "type": "string"
+             },
+@@ -5571,6 +5705,22 @@
+             },
+             "params": {
+               "$ref": "#/schemas/request/$defs/PaneTarget"
++            }
++          },
++          "required": [
++            "method",
++            "params"
++          ],
++          "type": "object"
++        },
++        {
++          "properties": {
++            "method": {
++              "const": "pane.close_if_idle",
++              "type": "string"
++            },
++            "params": {
++              "$ref": "#/schemas/request/$defs/PaneCloseIfIdleParams"
+             }
+           },
+           "required": [
+@@ -6127,6 +6277,13 @@
+               "type": "boolean"
+             },
+             "name": {
++              "type": [
++                "string",
++                "null"
++              ]
++            },
++            "occupancy_id": {
++              "description": "Opaque current foreground agent occupancy; absent when not verifiable.",
+               "type": [
+                 "string",
+                 "null"
+@@ -7406,6 +7563,13 @@
+                 "null"
+               ]
+             },
++            "occupancy_id": {
++              "description": "Opaque current foreground agent occupancy; absent when not verifiable.",
++              "type": [
++                "string",
++                "null"
++              ]
++            },
+             "pane_id": {
+               "type": "string"
+             },
+--- a/docs/next/website/src/content/docs/ja/socket-api.mdx
++++ b/docs/next/website/src/content/docs/ja/socket-api.mdx
+@@ -102,12 +102,16 @@
+ | ペイン | `pane.split`、`pane.swap`、`pane.move`、`pane.zoom`、`pane.layout`、`pane.process_info`、`pane.neighbor`、`pane.edges`、`pane.focus_direction`、`pane.resize`、`pane.list`、`pane.current`、`pane.get`、`pane.rename`、`pane.send_text`、`pane.send_keys`、`pane.send_input`、`pane.read`、`pane.graphics.info`、`pane.graphics.set`、`pane.graphics.clear`、`pane.graphics.stream`、`pane.report_agent`、`pane.report_agent_session`、`pane.report_metadata`、`pane.clear_agent_authority`、`pane.release_agent`、`pane.close`、`pane.wait_for_output` |
+ | ポップアップ | `popup.close` |
+ | レイアウト | `layout.export`、`layout.apply`、`layout.set_split_ratio` |
+-| エージェント | `agent.list`、`agent.get`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.start` |
++| エージェント | `agent.list`、`agent.get`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.compare_and_mutate`、`agent.start` |
+ | イベント | `events.subscribe`、`events.wait` |
+ | インテグレーション | `integration.install`、`integration.uninstall` |
+ | プラグイン | `plugin.link`、`plugin.list`、`plugin.unlink`、`plugin.enable`、`plugin.disable`、`plugin.action.list`、`plugin.action.invoke`、`plugin.log.list`、`plugin.pane.open`、`plugin.pane.focus`、`plugin.pane.close` |
+ 
+ `agent.wait` はサーバー所有でイベント駆動です。解決したペイン占有者に固定されるため、置換されたエージェントが待機を満たすことはありません。`agent.prompt` は `until` と `timeout_ms` を持つ省略可能な `wait` オブジェクトを受け付けます。これにより、プロンプト送信と待機開始を 1 つのリクエストで行い、別々の呼び出し間の競合を避けられます。
++
++選択済みのエージェントを操作するには、`agent.compare_and_mutate` に正確な公開 `pane_id`、選択時の `expected_occupancy_id` と `expected_name`、および `action`（`focus`、`rename`、`close`）を渡します。`rename` のみ `name` が必須です。ペインとエージェントの `occupancy_id` がない場合や一致しない場合は操作しないでください。名前は `name`、`display_agent`、`agent`、`title`、`terminal_title_stripped`、`pane_id` の順で最初の空でない値です。占有者や名前の変更、検証不能な状態、ワークスペースの最後のペインの閉鎖は、操作を行わず `occupancy_conflict` を返します。別名や通常の無条件な操作に切り替えず、再取得して選択し直してください。
++
++確認済みのアイドルシェルを閉じるには、`pane.close_if_idle` に `pane_id`、`expected_terminal_id`、`expected_shell_pid`（符号なし32ビット）、`expected_shell_start_ticks`（Linuxプロセスの開始時刻、符号なし64ビット）を指定します。使用中、検証不能、識別情報の不一致、またはワークスペースの最後のペインの場合は閉じずに `occupancy_conflict` を返します。
+ 
+ `workspace.move_block` は、順序付きの `workspace_ids` を `before_workspace_id` の前へアトミックに移動します。アンカーを省略するとブロックを末尾へ移動します。id は一意である必要があり、アンカーをブロックに含めることはできません。レスポンスにはサーバーが確定した順序付きワークスペース一覧が含まれます。
+ 
+--- a/docs/next/website/src/content/docs/socket-api.mdx
++++ b/docs/next/website/src/content/docs/socket-api.mdx
+@@ -166,12 +166,18 @@
+ | Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.rename`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.read`, `pane.graphics.info`, `pane.graphics.set`, `pane.graphics.clear`, `pane.graphics.stream`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
+ | Popup | `popup.close` |
+ | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
+-| Agent | `agent.list`, `agent.get`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.start`, `agent.view.set`, `agent.view.clear` |
++| Agent | `agent.list`, `agent.get`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.compare_and_mutate`, `agent.start`, `agent.view.set`, `agent.view.clear` |
+ | Events | `events.subscribe`, `events.wait` |
+ | Integrations | `integration.install`, `integration.uninstall` |
+ | Plugins | `plugin.link`, `plugin.list`, `plugin.unlink`, `plugin.enable`, `plugin.disable`, `plugin.action.list`, `plugin.action.invoke`, `plugin.log.list`, `plugin.pane.open`, `plugin.pane.focus`, `plugin.pane.close` |
+ 
+ `agent.wait` is server-owned and event-driven. It pins the resolved pane occupant so a replacement cannot satisfy the wait. `agent.prompt` accepts an optional `wait` object with `until` and `timeout_ms`; this submits the prompt and starts the wait in one request, avoiding a race between separate calls.
++
++When acting on an agent selected earlier, use `agent.compare_and_mutate` with its exact public `pane_id`, `expected_occupancy_id`, `expected_name` and `action` (`focus`, `rename` or `close`). Only `rename` takes a `name` (required). Take the opaque `occupancy_id` from the selected live pane and agent records; if missing or different, do not act. The selection name is the first nonempty agent field in this order: `name`, `display_agent`, `agent`, `title`, `terminal_title_stripped`, `pane_id`. Pane names, agent aliases and terminal IDs cannot replace the public pane ID.
++
++Focus and rename return `agent_info`; close returns `ok`. A changed or unverifiable occupant or name, a close that cannot safely pin the occupant, or closing the workspace's final pane returns `occupancy_conflict` **without applying the action**. Refresh and explicitly select again; do not substitute the ordinary unguarded methods. A successful rename does not change the occupant token. Occupancy is a live observation, not session persistence or a cross-server identifier.
++
++To retire a previously identified idle shell, use `pane.close_if_idle` with exactly `pane_id`, `expected_terminal_id`, `expected_shell_pid` (unsigned 32-bit) and `expected_shell_start_ticks` (unsigned 64-bit Linux process start time, not wall-clock time). The server verifies the canonical pane, terminal and pinned shell with an empty terminal session. A changed, busy or unverifiable shell, or the final pane of a workspace, returns `occupancy_conflict` before closure. Success returns `ok`. Never substitute unguarded `pane.close` on refusal.
+ 
+ `workspace.move_block` atomically moves the ordered `workspace_ids` before `before_workspace_id`; omit the anchor to move the block to the end. The ids must be unique and the anchor cannot be part of the block. The response contains the authoritative ordered workspace list.
+ 
+--- a/docs/next/website/src/content/docs/zh-cn/socket-api.mdx
++++ b/docs/next/website/src/content/docs/zh-cn/socket-api.mdx
+@@ -102,12 +102,16 @@
+ | 窗格 | `pane.split`、`pane.swap`、`pane.move`、`pane.zoom`、`pane.layout`、`pane.process_info`、`pane.neighbor`、`pane.edges`、`pane.focus_direction`、`pane.resize`、`pane.list`、`pane.current`、`pane.get`、`pane.rename`、`pane.send_text`、`pane.send_keys`、`pane.send_input`、`pane.read`、`pane.graphics.info`、`pane.graphics.set`、`pane.graphics.clear`、`pane.graphics.stream`、`pane.report_agent`、`pane.report_agent_session`、`pane.report_metadata`、`pane.clear_agent_authority`、`pane.release_agent`、`pane.close`、`pane.wait_for_output` |
+ | 弹窗 | `popup.close` |
+ | 布局 | `layout.export`、`layout.apply`、`layout.set_split_ratio` |
+-| 智能体 | `agent.list`、`agent.get`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.start` |
++| 智能体 | `agent.list`、`agent.get`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.compare_and_mutate`、`agent.start` |
+ | 事件 | `events.subscribe`、`events.wait` |
+ | 集成 | `integration.install`、`integration.uninstall` |
+ | 插件 | `plugin.link`、`plugin.list`、`plugin.unlink`、`plugin.enable`、`plugin.disable`、`plugin.action.list`、`plugin.action.invoke`、`plugin.log.list`、`plugin.pane.open`、`plugin.pane.focus`、`plugin.pane.close` |
+ 
+ `agent.wait` 由服务器拥有并由事件驱动。它会固定到已解析的窗格占用者,因此替换后的智能体不能满足该等待。`agent.prompt` 接受可选的 `wait` 对象,其中包含 `until` 和 `timeout_ms`;这样可在一个请求中提交提示并开始等待,避免两个独立调用之间的竞态。
++
++对先前选中的智能体执行操作时，使用 `agent.compare_and_mutate`，传入准确的公开 `pane_id`、选择时的 `expected_occupancy_id` 和 `expected_name`，以及 `action`（`focus`、`rename` 或 `close`）。只有 `rename` 需要且必须提供 `name`。若窗格与智能体记录中的 `occupancy_id` 缺失或不一致，则不要操作。选择名称按 `name`、`display_agent`、`agent`、`title`、`terminal_title_stripped`、`pane_id` 的顺序取第一个非空字段。占用者或名称变化、无法验证占用者，或尝试关闭工作区的最后一个窗格时，返回 `occupancy_conflict`，不执行操作。请刷新并重新选择，不要改用别名或无条件操作。
++
++要关闭已确认的空闲 shell，请向 `pane.close_if_idle` 提供 `pane_id`、`expected_terminal_id`、`expected_shell_pid`（32 位无符号整数）和 `expected_shell_start_ticks`（Linux 进程的启动时刻，64 位无符号整数）。如果 shell 正忙、无法验证、身份已变，或它是工作区的最后一个窗格，服务器将返回 `occupancy_conflict`，不关闭窗格。
+ 
+ `workspace.move_block` 会将有序的 `workspace_ids` 原子地移动到 `before_workspace_id` 之前;省略锚点则将该块移动到末尾。id 必须唯一,且锚点不能属于被移动的块。响应包含服务器确认的有序工作区列表。
+ 
+--- a/src/api/mod.rs
++++ b/src/api/mod.rs
+@@ -43,6 +43,7 @@
+             | Method::LayoutApply(_)
+             | Method::LayoutSetSplitRatio(_)
+             | Method::AgentRename(_)
++            | Method::AgentCompareAndMutate(_)
+             | Method::AgentViewSet(_)
+             | Method::AgentViewClear(_)
+             | Method::AgentFocus(_)
+@@ -69,6 +70,7 @@
+             | Method::PaneClearAgentAuthority(_)
+             | Method::PaneReleaseAgent(_)
+             | Method::PaneClose(_)
++            | Method::PaneCloseIfIdle(_)
+             | Method::PopupClose(_)
+             | Method::PluginUnlink(_)
+             | Method::PluginDisable(_)
+--- a/src/api/schema.rs
++++ b/src/api/schema.rs
+@@ -115,6 +115,8 @@
+     AgentSendKeys(AgentSendKeysParams),
+     #[serde(rename = "agent.rename")]
+     AgentRename(AgentRenameParams),
++    #[serde(rename = "agent.compare_and_mutate")]
++    AgentCompareAndMutate(AgentCompareAndMutateParams),
+     #[serde(rename = "agent.view.set")]
+     AgentViewSet(AgentViewSetParams),
+     #[serde(rename = "agent.view.clear")]
+@@ -201,6 +203,8 @@
+     PaneReleaseAgent(PaneReleaseAgentParams),
+     #[serde(rename = "pane.close")]
+     PaneClose(PaneTarget),
++    #[serde(rename = "pane.close_if_idle")]
++    PaneCloseIfIdle(PaneCloseIfIdleParams),
+     #[serde(rename = "popup.close")]
+     PopupClose(EmptyParams),
+     #[serde(rename = "events.subscribe")]
+--- a/src/api/schema/agents.rs
++++ b/src/api/schema/agents.rs
+@@ -46,6 +46,27 @@
+     /// trailing whitespace, and no control characters. Omit to clear the alias.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub name: Option<String>,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
++#[serde(deny_unknown_fields)]
++pub struct AgentOccupancyTarget {
++    pub pane_id: String,
++    pub expected_occupancy_id: String,
++    pub expected_name: String,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
++#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
++pub enum AgentCompareAndMutateParams {
++    Focus(AgentOccupancyTarget),
++    Close(AgentOccupancyTarget),
++    Rename {
++        pane_id: String,
++        expected_occupancy_id: String,
++        expected_name: String,
++        name: String,
++    },
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+@@ -187,6 +208,9 @@
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+ pub struct AgentInfo {
+     pub terminal_id: String,
++    /// Opaque current foreground agent occupancy; absent when not verifiable.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub occupancy_id: Option<String>,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub name: Option<String>,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+@@ -226,6 +250,22 @@
+     pub revision: u64,
+ }
+ 
++impl AgentInfo {
++    pub(crate) fn selection_name(&self) -> &str {
++        [
++            self.name.as_deref(),
++            self.display_agent.as_deref(),
++            self.agent.as_deref(),
++            self.title.as_deref(),
++            self.terminal_title_stripped.as_deref(),
++        ]
++        .into_iter()
++        .flatten()
++        .find(|value| !value.is_empty())
++        .unwrap_or(&self.pane_id)
++    }
++}
++
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+ pub struct AgentSessionInfo {
+     pub source: String,
+--- a/src/api/schema/panes.rs
++++ b/src/api/schema/panes.rs
+@@ -7,6 +7,15 @@
+ 
+ use super::agents::AgentSessionInfo;
+ use super::common::{AgentStatus, PaneAgentState, ReadFormat, ReadSource, SplitDirection};
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
++#[serde(deny_unknown_fields)]
++pub struct PaneCloseIfIdleParams {
++    pub pane_id: String,
++    pub expected_terminal_id: String,
++    pub expected_shell_pid: u32,
++    pub expected_shell_start_ticks: u64,
++}
+ 
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+ pub struct PaneSplitParams {
+@@ -398,6 +407,9 @@
+ pub struct PaneInfo {
+     pub pane_id: String,
+     pub terminal_id: String,
++    /// Opaque current foreground agent occupancy; absent when not verifiable.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub occupancy_id: Option<String>,
+     pub workspace_id: String,
+     pub tab_id: String,
+     pub focused: bool,
+--- a/src/api/schema/tests.rs
++++ b/src/api/schema/tests.rs
+@@ -1,6 +1,56 @@
+ use std::collections::HashMap;
+ 
+ use super::*;
++
++#[test]
++fn guarded_agent_mutation_wire_contract() {
++    use serde_json::json;
++    let target = json!({"pane_id":"w1:p1", "expected_name":"old", "expected_occupancy_id":"occupant"});
++    for action in ["focus", "rename", "close"] {
++        let mut params = target.clone();
++        params["action"] = json!(action);
++        if action == "rename" { params["name"] = json!("new"); }
++        let wire = json!({"id":"request", "method":"agent.compare_and_mutate", "params":params});
++        let request: Request = serde_json::from_value(wire.clone()).unwrap();
++        assert_eq!(serde_json::to_value(request).unwrap(), wire);
++        for field in ["pane_id", "expected_occupancy_id", "expected_name", "action", "name"] {
++            let mut bad = params.clone();
++            if bad.as_object_mut().unwrap().remove(field).is_some() {
++                assert!(serde_json::from_value::<AgentCompareAndMutateParams>(bad).is_err());
++            }
++        }
++        let mut extra = params.clone();
++        extra["target"] = json!("alias");
++        assert!(serde_json::from_value::<AgentCompareAndMutateParams>(extra).is_err());
++        params["name"] = if action == "rename" { json!(null) } else { json!("unexpected") };
++        assert!(serde_json::from_value::<AgentCompareAndMutateParams>(params).is_err());
++    }
++}
++
++#[test]
++fn guarded_idle_shell_close_wire_contract() {
++    use serde_json::json;
++    let params = json!({
++        "pane_id": "w1:p1", "expected_terminal_id": "term_1",
++        "expected_shell_pid": 123, "expected_shell_start_ticks": 9000000000u64,
++    });
++    let wire = json!({"id":"request", "method":"pane.close_if_idle", "params":params});
++    let request: Request = serde_json::from_value(wire.clone()).unwrap();
++    assert_eq!(serde_json::to_value(request).unwrap(), wire);
++    for field in params.as_object().unwrap().keys() {
++        let mut bad = params.clone();
++        bad.as_object_mut().unwrap().remove(field);
++        assert!(serde_json::from_value::<PaneCloseIfIdleParams>(bad).is_err());
++    }
++    for (field, value) in [
++        ("target", json!("alias")), ("expected_shell_pid", json!(4294967296u64)),
++        ("expected_shell_start_ticks", json!(-1)),
++    ] {
++        let mut bad = params.clone();
++        bad[field] = value;
++        assert!(serde_json::from_value::<PaneCloseIfIdleParams>(bad).is_err());
++    }
++}
+ 
+ fn protocol_schema_entry<T: schemars::JsonSchema>(name: &str) -> serde_json::Value {
+     let mut schema = serde_json::to_value(schemars::schema_for!(T)).unwrap();
+@@ -737,6 +787,7 @@
+             root_pane: PaneInfo {
+                 pane_id: "w_1-1".into(),
+                 terminal_id: "term_1".into(),
++                occupancy_id: None,
+                 workspace_id: "w_1".into(),
+                 tab_id: "w_1:1".into(),
+                 focused: true,
+@@ -1169,6 +1220,7 @@
+             root_pane: PaneInfo {
+                 pane_id: "w_1-3".into(),
+                 terminal_id: "term_example".into(),
++                occupancy_id: None,
+                 workspace_id: "w_1".into(),
+                 tab_id: "w_1:2".into(),
+                 focused: false,
+--- a/src/api/server.rs
++++ b/src/api/server.rs
+@@ -379,6 +379,7 @@
+         Method::AgentExplain(_) => "agent.explain",
+         Method::AgentSendKeys(_) => "agent.send_keys",
+         Method::AgentRename(_) => "agent.rename",
++        Method::AgentCompareAndMutate(_) => "agent.compare_and_mutate",
+         Method::AgentViewSet(_) => "agent.view.set",
+         Method::AgentViewClear(_) => "agent.view.clear",
+         Method::AgentFocus(_) => "agent.focus",
+@@ -420,6 +421,7 @@
+         Method::PaneClearAgentAuthority(_) => "pane.clear_agent_authority",
+         Method::PaneReleaseAgent(_) => "pane.release_agent",
+         Method::PaneClose(_) => "pane.close",
++        Method::PaneCloseIfIdle(_) => "pane.close_if_idle",
+         Method::PopupClose(_) => "popup.close",
+         Method::EventsSubscribe(_) => "events.subscribe",
+         Method::EventsWait(_) => "events.wait",
+@@ -873,6 +875,7 @@
+         crate::api::schema::PaneInfo {
+             pane_id: pane_id.into(),
+             terminal_id: "term_1".into(),
++            occupancy_id: None,
+             workspace_id: "ws_1".into(),
+             tab_id: "tab_1".into(),
+             focused: true,
+--- a/src/api/subscriptions.rs
++++ b/src/api/subscriptions.rs
+@@ -664,6 +664,7 @@
+         PaneInfo {
+             pane_id: "pane_1".into(),
+             terminal_id: "terminal_1".into(),
++            occupancy_id: None,
+             workspace_id: "workspace_1".into(),
+             tab_id: "tab_1".into(),
+             focused: true,
+--- a/src/app/agents.rs
++++ b/src/app/agents.rs
+@@ -75,11 +75,19 @@
+         target: &str,
+     ) -> Result<crate::api::schema::AgentInfo, TerminalTargetError> {
+         let resolved = self.resolve_agent_target(target)?;
+-        self.state
+-            .focus_pane_in_workspace(resolved.ws_idx, resolved.pane_id);
++        self.focus_agent_pane(resolved.ws_idx, resolved.pane_id, target)
++    }
++
++    pub(super) fn focus_agent_pane(
++        &mut self,
++        ws_idx: usize,
++        pane_id: crate::layout::PaneId,
++        target: &str,
++    ) -> Result<crate::api::schema::AgentInfo, TerminalTargetError> {
++        self.state.focus_pane_in_workspace(ws_idx, pane_id);
+         self.state.mark_active_tab_seen();
+         self.state.settle_terminal_mode_after_focus();
+-        self.agent_info(resolved.ws_idx, resolved.pane_id)
++        self.agent_info(ws_idx, pane_id)
+             .ok_or_else(|| TerminalTargetError::NotFound {
+                 target: target.to_string(),
+             })
+@@ -93,6 +101,20 @@
+         let resolved = self
+             .resolve_agent_target(target)
+             .map_err(AgentRenameError::Target)?;
++        self.rename_agent_pane(resolved.ws_idx, resolved.pane_id, target, name)
++    }
++
++    pub(super) fn rename_agent_pane(
++        &mut self,
++        ws_idx: usize,
++        pane_id: crate::layout::PaneId,
++        target: &str,
++        name: Option<String>,
++    ) -> Result<crate::api::schema::AgentInfo, AgentRenameError> {
++        let not_found = || AgentRenameError::Target(TerminalTargetError::NotFound {
++            target: target.to_string(),
++        });
++        let terminal_id = self.state.terminal_id_for_pane(ws_idx, pane_id).ok_or_else(not_found)?;
+         let normalized_name = match name {
+             Some(name) if valid_agent_name(&name) => Some(name),
+             Some(_) => return Err(AgentRenameError::InvalidName),
+@@ -100,7 +122,7 @@
+         };
+ 
+         if let Some(name) = normalized_name.as_deref() {
+-            let conflicts = self.agent_name_conflicts(name, &resolved.terminal_id);
++            let conflicts = self.agent_name_conflicts(name, terminal_id.as_str());
+             if !conflicts.is_empty() {
+                 return Err(AgentRenameError::DuplicateName {
+                     name: name.to_string(),
+@@ -109,16 +131,7 @@
+             }
+         }
+ 
+-        let Some(terminal) = self
+-            .state
+-            .terminals
+-            .values_mut()
+-            .find(|terminal| terminal.id.to_string() == resolved.terminal_id)
+-        else {
+-            return Err(AgentRenameError::Target(TerminalTargetError::NotFound {
+-                target: target.to_string(),
+-            }));
+-        };
++        let terminal = self.state.terminals.get_mut(&terminal_id).ok_or_else(not_found)?;
+         if terminal.managed_agent_launch_pending() {
+             return Err(AgentRenameError::PendingLaunch);
+         }
+@@ -131,13 +144,8 @@
+         }
+         self.state.mark_session_dirty();
+         self.schedule_session_save();
+-        self.emit_pane_updated(resolved.ws_idx, resolved.pane_id);
+-        self.agent_info(resolved.ws_idx, resolved.pane_id)
+-            .ok_or_else(|| {
+-                AgentRenameError::Target(TerminalTargetError::NotFound {
+-                    target: target.to_string(),
+-                })
+-            })
++        self.emit_pane_updated(ws_idx, pane_id);
++        self.agent_info(ws_idx, pane_id).ok_or_else(not_found)
+     }
+ 
+     pub(super) fn start_agent(
+@@ -371,6 +379,7 @@
+         let pane = self.pane_info(ws_idx, pane_id)?;
+         Some(crate::api::schema::AgentInfo {
+             terminal_id: pane.terminal_id,
++            occupancy_id: pane.occupancy_id,
+             name: terminal.agent_name.clone(),
+             agent: pane.agent,
+             title: pane.title,
+--- a/src/app/api.rs
++++ b/src/app/api.rs
+@@ -1035,6 +1035,9 @@
+             Method::AgentGet(target) => return self.handle_agent_get(request.id, target),
+             Method::AgentFocus(target) => return self.handle_agent_focus(request.id, target),
+             Method::AgentRename(params) => return self.handle_agent_rename(request.id, params),
++            Method::AgentCompareAndMutate(params) => {
++                return self.handle_agent_compare_and_mutate(request.id, params)
++            }
+             Method::AgentViewSet(params) => return self.handle_agent_view_set(request.id, params),
+             Method::AgentViewClear(params) => {
+                 return self.handle_agent_view_clear(request.id, params)
+@@ -1123,6 +1126,7 @@
+                 return self.handle_pane_send_input(request.id, params)
+             }
+             Method::PaneClose(target) => return self.handle_pane_close(request.id, target),
++            Method::PaneCloseIfIdle(params) => return self.handle_pane_close_if_idle(request.id, params),
+             Method::PopupClose(_) => {
+                 return if self.close_popup_pane() {
+                     responses::encode_success(request.id, ResponseResult::Ok {})
+--- a/src/app/api/agents.rs
++++ b/src/app/api/agents.rs
+@@ -3,8 +3,8 @@
+ use bytes::Bytes;
+ 
+ use crate::api::schema::{
+-    AgentPromptParams, AgentRenameParams, AgentSendKeysParams, AgentStartParams, AgentTarget,
+-    PaneReadResult, ResponseResult,
++    AgentCompareAndMutateParams, AgentOccupancyTarget, AgentPromptParams, AgentRenameParams,
++    AgentSendKeysParams, AgentStartParams, AgentTarget, PaneReadResult, PaneTarget, ResponseResult,
+ };
+ use crate::app::App;
+ 
+@@ -48,6 +48,53 @@
+         };
+ 
+         encode_success(id, ResponseResult::AgentInfo { agent })
++    }
++
++    pub(super) fn handle_agent_compare_and_mutate(
++        &mut self,
++        id: String,
++        params: AgentCompareAndMutateParams,
++    ) -> String {
++        enum Action { Focus, Rename(String), Close }
++        let (target, action) = match params {
++            AgentCompareAndMutateParams::Focus(target) => (target, Action::Focus),
++            AgentCompareAndMutateParams::Close(target) => (target, Action::Close),
++            AgentCompareAndMutateParams::Rename { pane_id, expected_occupancy_id, expected_name, name } => (
++                AgentOccupancyTarget { pane_id, expected_occupancy_id, expected_name },
++                Action::Rename(name),
++            ),
++        };
++        let Some((ws, pane)) = self.parse_current_public_pane_id(&target.pane_id) else {
++            return occupancy_conflict(id);
++        };
++        let Some(agent) = self.agent_info(ws, pane) else {
++            return occupancy_conflict(id);
++        };
++        if agent.occupancy_id.as_deref() != Some(target.expected_occupancy_id.as_str())
++            || agent.selection_name() != target.expected_name
++        {
++            return occupancy_conflict(id);
++        }
++
++        let closing = matches!(action, Action::Close);
++        if closing && self.state.close_pane_would_close_workspace(ws, pane) {
++            return encode_error(id, "occupancy_conflict", "guarded close cannot remove the workspace's last pane");
++        }
++        // The app thread owns the layout, but the shell can independently launch a replacement.
++        let Some(_guard) = self.freeze_agent_occupancy(ws, pane, &target.expected_occupancy_id, closing) else {
++            return occupancy_conflict(id);
++        };
++        match action {
++            Action::Focus => match self.focus_agent_pane(ws, pane, &target.pane_id) {
++                Ok(agent) => encode_success(id, ResponseResult::AgentInfo { agent }),
++                Err(err) => encode_error_body(id, self.agent_target_error_body(err)),
++            },
++            Action::Rename(name) => match self.rename_agent_pane(ws, pane, &target.pane_id, Some(name)) {
++                Ok(agent) => encode_success(id, ResponseResult::AgentInfo { agent }),
++                Err(err) => encode_error_body(id, self.agent_rename_error_body(err)),
++            },
++            Action::Close => self.handle_pane_close(id, PaneTarget { pane_id: target.pane_id }),
++        }
+     }
+ 
+     pub(super) fn handle_agent_start(&mut self, id: String, params: AgentStartParams) -> String {
+@@ -268,6 +315,10 @@
+     }
+ }
+ 
++fn occupancy_conflict(id: String) -> String {
++    encode_error(id, "occupancy_conflict", "selected native agent occupancy or name is no longer verifiable")
++}
++
+ fn agent_not_ready(id: String, target: &str) -> String {
+     encode_error(
+         id,
+@@ -310,6 +361,51 @@
+         app.state.selected = 0;
+         app.state.mode = Mode::Terminal;
+         app
++    }
++
++    #[test]
++    fn guarded_agent_actions_never_adopt_an_unverified_pane_or_alias() {
++        let mut app = app_with_agent();
++        let pane = app.state.workspaces[0].tabs[0].root_pane;
++        let terminal_id = app.state.terminal_id_for_pane(0, pane).unwrap();
++        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
++        terminal.set_agent_name("selected".into());
++        terminal.set_detected_state(Some(Agent::Pi), AgentState::Idle);
++        let before = app.agent_info(0, pane).unwrap();
++        assert_eq!(before.selection_name(), "selected");
++        assert!(before.occupancy_id.is_none());
++        assert!(app.pane_info(0, pane).unwrap().occupancy_id.is_none());
++        for id in [before.pane_id.as_str(), before.terminal_id.as_str(), "selected"] {
++            for action in ["focus", "rename", "close"] {
++                let mut params = serde_json::json!({
++                    "pane_id": id, "expected_name": "selected",
++                    "expected_occupancy_id": "stale", "action": action,
++                });
++                if action == "rename" { params["name"] = "replacement".into(); }
++                let response = app.handle_agent_compare_and_mutate(
++                    "request".into(), serde_json::from_value(params).unwrap(),
++                );
++                let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
++                assert_eq!(error.error.code, "occupancy_conflict");
++                assert_eq!(app.agent_info(0, pane).unwrap(), before);
++            }
++        }
++    }
++
++    #[test]
++    fn guarded_idle_close_preserves_last_workspace_pane() {
++        let mut app = app_with_agent();
++        let pane = app.state.workspaces[0].tabs[0].root_pane;
++        let before = app.pane_info(0, pane).unwrap();
++        let response = app.handle_pane_close_if_idle("request".into(), crate::api::schema::PaneCloseIfIdleParams {
++            pane_id: before.pane_id.clone(),
++            expected_terminal_id: before.terminal_id.clone(),
++            expected_shell_pid: 1,
++            expected_shell_start_ticks: 1,
++        });
++        let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
++        assert_eq!(error.error.code, "occupancy_conflict");
++        assert_eq!(app.pane_info(0, pane).unwrap(), before);
+     }
+ 
+     #[tokio::test]
+--- a/src/app/api/panes.rs
++++ b/src/app/api/panes.rs
+@@ -1,7 +1,7 @@
+ use bytes::Bytes;
+ 
+ use crate::api::schema::{
+-    EventData, EventEnvelope, EventKind, PaneClearAgentAuthorityParams, PaneCurrentParams,
++    EventData, EventEnvelope, EventKind, PaneClearAgentAuthorityParams, PaneCloseIfIdleParams, PaneCurrentParams,
+     PaneDirection, PaneEdgesParams, PaneEdgesResult, PaneFocusDirectionParams,
+     PaneFocusDirectionReason, PaneFocusDirectionResult, PaneInfo, PaneLayoutPane, PaneLayoutParams,
+     PaneLayoutRect, PaneLayoutSnapshot, PaneLayoutSplit, PaneListParams, PaneMoveDestination,
+@@ -1538,6 +1538,22 @@
+         encode_success(id, ResponseResult::Ok {})
+     }
+ 
++    pub(super) fn handle_pane_close_if_idle(&mut self, id: String, params: PaneCloseIfIdleParams) -> String {
++        let conflict = |id| encode_error(id, "occupancy_conflict", "exact idle shell could not be verified or this is the workspace's last pane");
++        let Some((ws, pane)) = self.parse_current_public_pane_id(&params.pane_id) else {
++            return conflict(id);
++        };
++        if self.state.workspaces[ws].terminal_id(pane).map(|t| t.as_str()) != Some(params.expected_terminal_id.as_str())
++            || self.state.close_pane_would_close_workspace(ws, pane)
++        {
++            return conflict(id);
++        }
++        let Some(_guard) = self.freeze_idle_shell(ws, pane, params.expected_shell_pid, params.expected_shell_start_ticks) else {
++            return conflict(id);
++        };
++        self.handle_pane_close(id, PaneTarget { pane_id: params.pane_id })
++    }
++
+     pub(super) fn handle_pane_close(&mut self, id: String, target: PaneTarget) -> String {
+         match self.close_pane(id.clone(), &target) {
+             Ok(()) => encode_success(id, ResponseResult::Ok {}),
+--- a/src/app/creation.rs
++++ b/src/app/creation.rs
+@@ -453,6 +453,7 @@
+         Some(crate::api::schema::PaneInfo {
+             pane_id: self.public_pane_id(ws_idx, pane_id)?,
+             terminal_id: terminal.id.to_string(),
++            occupancy_id: self.agent_occupancy_id(ws_idx, pane_id),
+             workspace_id: self.public_workspace_id(ws_idx),
+             tab_id: self.public_tab_id(ws_idx, tab_idx)?,
+             focused,
+--- a/src/app/mod.rs
++++ b/src/app/mod.rs
+@@ -8,6 +8,7 @@
+ mod agent_resume;
+ pub(crate) mod agent_view;
+ mod agents;
++mod occupancy;
+ mod api;
+ mod api_helpers;
+ pub(crate) use api_helpers::limit_snapshot_lines;
+--- /dev/null
++++ b/src/app/occupancy.rs
+@@ -0,0 +1,358 @@
++//! A layout address is not an agent identity. Only advertise a handle for an
++//! identifiable foreground process rooted directly in this terminal's shell.
++use super::App;
++use crate::layout::PaneId;
++
++impl App {
++    pub(super) fn agent_occupancy_id(&self, ws: usize, pane: PaneId) -> Option<String> {
++        #[cfg(target_os = "linux")]
++        {
++            use sha2::{Digest, Sha256};
++            let terminal = self
++                .state
++                .terminals
++                .get(self.state.workspaces.get(ws)?.terminal_id(pane)?)?;
++            let expected = terminal.effective_known_agent()?;
++            let shell = self.lookup_runtime_sender(ws, pane)?.guarded_shell_pid()?;
++            let shell_stat = linux::stat(shell)?;
++            let leader = shell_stat.foreground;
++            let root_stat = linux::stat(leader)?;
++            if leader == shell
++                || root_stat.parent != shell
++                || root_stat.group != leader
++                || root_stat.foreground != leader
++            {
++                return None;
++            }
++            let job = crate::detect::foreground_group_leader_job(leader)?;
++            if crate::detect::identify_agent_in_job(&job)?.0 != expected {
++                return None;
++            }
++            let mut hash = Sha256::new();
++            // Terminal IDs are server-owned; adding both births also distinguishes
++            // immediate numerical PID reuse and ordinary shell relaunches.
++            static BOOT: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
++                std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()
++            });
++            hash.update(BOOT.as_ref()?.as_bytes());
++            hash.update(terminal.id.as_str().as_bytes());
++            for (pid, birth) in [(shell, shell_stat.birth), (leader, root_stat.birth)] {
++                hash.update(pid.to_le_bytes());
++                hash.update(birth.to_le_bytes());
++            }
++            let session = terminal
++                .hook_authority
++                .as_ref()
++                .and_then(|h| h.session_ref.as_ref())
++                .or_else(|| {
++                    terminal
++                        .persisted_agent_session
++                        .as_ref()
++                        .map(|s| &s.session_ref)
++                });
++            if let Some(s) = session {
++                hash.update([match s.kind {
++                    crate::agent_resume::AgentSessionRefKind::Id => 1,
++                    crate::agent_resume::AgentSessionRefKind::Path => 2,
++                }]);
++                hash.update(s.value.as_bytes());
++            }
++            let bytes: [u8; 16] = hash.finalize()[..16].try_into().ok()?;
++            Some(
++                uuid::Builder::from_custom_bytes(bytes)
++                    .into_uuid()
++                    .to_string(),
++            )
++        }
++        #[cfg(not(target_os = "linux"))]
++        {
++            let _ = (ws, pane);
++            None
++        }
++    }
++
++    /// A synchronous API transaction serializes Herdr changes, but not an
++    /// independent shell launching another foreground job. Hold that shell
++    /// from the final token check through focus, rename, or close.
++    pub(super) fn freeze_agent_occupancy(
++        &self,
++        ws: usize,
++        pane: PaneId,
++        expected: &str,
++        closing: bool,
++    ) -> Option<OccupancyGuard> {
++        #[cfg(target_os = "linux")]
++        {
++            let shell = self.lookup_runtime_sender(ws, pane)?.guarded_shell_pid()?;
++            let guard = linux::hold_shell(shell)?;
++            if !closing {
++                return (self.agent_occupancy_id(ws, pane).as_deref() == Some(expected)).then_some(guard);
++            }
++            // Closing a pane terminates its PTY session. Background processes
++            // unrelated to the selected foreground tree must survive.
++            let root = linux::stat(shell)?.foreground;
++            let members = crate::platform::session_processes(shell);
++            if !members.contains(&root) || !members.contains(&shell) {
++                return None;
++            }
++            for member in members {
++                if member == shell {
++                    continue;
++                }
++                let mut ancestor = member;
++                while ancestor != root {
++                    let parent = linux::stat(ancestor)?.parent;
++                    if parent <= 1 || parent == shell || parent == ancestor {
++                        return None;
++                    }
++                    ancestor = parent;
++                }
++            }
++            (self.agent_occupancy_id(ws, pane).as_deref() == Some(expected)).then_some(guard)
++        }
++        #[cfg(not(target_os = "linux"))]
++        {
++            let _ = (ws, pane, expected, closing);
++            None
++        }
++    }
++
++    pub(super) fn freeze_idle_shell(
++        &self,
++        ws: usize,
++        pane: PaneId,
++        pid: u32,
++        birth: u64,
++    ) -> Option<OccupancyGuard> {
++        #[cfg(target_os = "linux")]
++        {
++            let matches = || {
++                self.lookup_runtime_sender(ws, pane)?
++                    .guarded_shell_pid()
++                    .filter(|p| *p == pid)?;
++                let stat = linux::stat(pid)?;
++                (stat.birth == birth && stat.foreground == pid && stat.group == pid).then_some(())
++            };
++            matches()?;
++            let guard = linux::hold_shell(pid)?;
++            matches()?;
++            // The stopped, single-thread shell cannot admit another child.
++            (crate::platform::session_processes(pid).as_slice() == [pid]).then_some(guard)
++        }
++        #[cfg(not(target_os = "linux"))]
++        {
++            let _ = (ws, pane, pid, birth);
++            None
++        }
++    }
++}
++
++#[cfg(not(target_os = "linux"))]
++pub(super) struct OccupancyGuard;
++#[cfg(target_os = "linux")]
++pub(super) use linux::OccupancyGuard;
++
++#[cfg(target_os = "linux")]
++mod linux {
++    use std::{
++        fs,
++        os::fd::{AsRawFd, FromRawFd, OwnedFd},
++        sync::mpsc,
++        thread,
++        time::{Duration, Instant},
++    };
++
++    pub(super) struct ProcStat {
++        pub parent: u32,
++        pub group: u32,
++        pub foreground: u32,
++        pub birth: u64,
++    }
++    pub(super) fn stat(pid: u32) -> Option<ProcStat> {
++        let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
++        let mut fields = text.rsplit_once(')')?.1.split_whitespace();
++        fields.next()?; // state (field 3)
++        let parent = fields.next()?.parse().ok()?;
++        let group = fields.next()?.parse().ok()?;
++        let foreground = fields.nth(2)?.parse().ok()?; // tpgid (field 8)
++        let birth = fields.nth(13)?.parse().ok()?; // starttime (field 22)
++        Some(ProcStat {
++            parent,
++            group,
++            foreground,
++            birth,
++        })
++    }
++
++    // The *tracer thread* owns the stop. The kernel releases the tracee even
++    // if the server dies. SIGSTOP/SIGCONT would strand an unrelated shell on
++    // a crash, and unconditionally continuing a user's stopped job is wrong.
++    pub(in crate::app) struct OccupancyGuard {
++        release: Option<mpsc::Sender<()>>,
++        tracer: Option<thread::JoinHandle<()>>,
++    }
++    impl Drop for OccupancyGuard {
++        fn drop(&mut self) {
++            self.release.take();
++            if let Some(t) = self.tracer.take() {
++                let _ = t.join();
++            }
++        }
++    }
++    pub(super) fn hold_shell(pid: u32) -> Option<OccupancyGuard> {
++        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
++        if raw < 0 {
++            return None;
++        }
++        let fd = unsafe { OwnedFd::from_raw_fd(raw as i32) };
++        let (ok, ready) = mpsc::sync_channel(0);
++        let (release, hold) = mpsc::channel();
++        let tracer = thread::Builder::new()
++            .name("herdr-occupancy".into())
++            .spawn(move || {
++                let mut poll = libc::pollfd {
++                    fd: fd.as_raw_fd(),
++                    events: libc::POLLIN,
++                    revents: 0,
++                };
++                let pid = pid as libc::pid_t;
++                // Do not interfere with an existing debugger or job-control stop.
++                if !fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|s| {
++                    s.lines().any(|l| l == "Threads:\t1")
++                        && s.lines()
++                            .find(|l| l.starts_with("State:"))
++                            .is_some_and(|l| {
++                                l.starts_with("State:\tS") || l.starts_with("State:\tR")
++                            })
++                }) {
++                    return;
++                }
++                if unsafe { libc::ptrace(libc::PTRACE_SEIZE, pid, 0usize, 0usize) } != 0 {
++                    return;
++                }
++                if unsafe { libc::poll(&mut poll, 1, 0) } != 0
++                    || unsafe { libc::ptrace(libc::PTRACE_INTERRUPT, pid, 0usize, 0usize) } != 0
++                {
++                    return;
++                }
++                let deadline = Instant::now() + Duration::from_millis(100);
++                loop {
++                    let mut status = 0;
++                    let got = unsafe {
++                        libc::waitpid(
++                            pid,
++                            &mut status,
++                            libc::__WALL | libc::__WNOTHREAD | libc::WNOHANG,
++                        )
++                    };
++                    if got == pid {
++                        if libc::WIFSTOPPED(status)
++                            && status >> 16 == libc::PTRACE_EVENT_STOP
++                            && libc::WSTOPSIG(status) == libc::SIGTRAP
++                        {
++                            if fs::read_to_string(format!("/proc/{pid}/status"))
++                                .is_ok_and(|s| s.lines().any(|l| l == "Threads:\t1"))
++                                && ok.send(()).is_ok()
++                            {
++                                let _ = hold.recv();
++                            }
++                        } else if libc::WIFSTOPPED(status) {
++                            // Preserve a real signal-delivery stop, not our synthetic event.
++                            let signal = if status >> 16 == 0 {
++                                libc::WSTOPSIG(status)
++                            } else {
++                                0
++                            };
++                            unsafe {
++                                libc::ptrace(libc::PTRACE_DETACH, pid, 0usize, signal as usize);
++                            }
++                        }
++                        return;
++                    }
++                    if got < 0 || Instant::now() >= deadline {
++                        return;
++                    }
++                    thread::sleep(Duration::from_millis(1));
++                }
++            })
++            .ok()?;
++        let guard = OccupancyGuard {
++            release: Some(release),
++            tracer: Some(tracer),
++        };
++        ready.recv().ok().map(|()| guard)
++    }
++}
++
++#[cfg(all(test, target_os = "linux"))]
++mod tests {
++    use super::linux::hold_shell;
++    use std::{fs, process::Command};
++
++    #[test]
++    fn closing_guard_holds_only_the_selected_child_and_releases_on_drop() {
++        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
++        let pid = child.id();
++        let guard = hold_shell(pid);
++        let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
++        drop(guard);
++        let released = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
++        child.kill().unwrap();
++        child.wait().unwrap();
++        assert!(status.lines().any(|l| l.starts_with("State:\tt")));
++        assert!(released.lines().any(|l| l == "TracerPid:\t0"));
++    }
++
++    #[tokio::test]
++    async fn guarded_pty_stop_is_not_a_terminal_exit() {
++        use crate::{
++            config::ShellModeConfig,
++            events::AppEvent,
++            layout::PaneId,
++            pane::{PaneRuntime, PaneShellConfig},
++        };
++        use std::{sync::Arc, time::Duration};
++        let (events, mut rx) = tokio::sync::mpsc::channel(32);
++        let id = PaneId::from_raw(17);
++        let runtime = PaneRuntime::spawn(
++            id,
++            24,
++            80,
++            std::env::temp_dir(),
++            100,
++            Default::default(),
++            None,
++            PaneShellConfig::new("/bin/sh", ShellModeConfig::NonLogin),
++            &Default::default(),
++            events,
++            Arc::default(),
++            Arc::default(),
++        )
++        .unwrap();
++        let pid = runtime.guarded_shell_pid.unwrap();
++        // The real child watcher is running: this used to emit PaneDied/1
++        // after consuming the ptrace stop needed by a guarded close.
++        let guard = hold_shell(pid).expect("child watcher consumed a non-exit stop");
++        assert!(std::fs::read_to_string(format!("/proc/{pid}/status"))
++            .unwrap()
++            .lines()
++            .any(|s| s.starts_with("State:\tt")));
++        drop(guard);
++        while let Ok(event) = rx.try_recv() {
++            assert!(!matches!(event, AppEvent::PaneDied { .. }));
++        }
++        runtime
++            .try_send_bytes(bytes::Bytes::from_static(b"exit 0\r"))
++            .unwrap();
++        tokio::time::timeout(Duration::from_secs(5), async {
++            while let Some(event) = rx.recv().await {
++                if matches!(event, AppEvent::PaneDied { pane_id } if pane_id == id) {
++                    return;
++                }
++            }
++            panic!("closed before reporting the real shell exit");
++        })
++        .await
++        .unwrap();
++    }
++}
+--- a/src/pane.rs
++++ b/src/pane.rs
+@@ -988,6 +988,7 @@
+     child_pid: Arc<AtomicU32>,
+     reported_cwd: Arc<Mutex<Option<std::path::PathBuf>>>,
+     child_wait_completed: Option<Arc<AtomicBool>>,
++    pub(crate) guarded_shell_pid: Option<u32>,
+     kitty_keyboard_flags: Arc<AtomicU16>,
+     detection_content_seq: Arc<AtomicU64>,
+     full_lifecycle_authority_active: Arc<AtomicBool>,
+@@ -1241,6 +1242,10 @@
+     }
+     pids.sort_unstable();
+     pids.dedup();
++    #[cfg(target_os = "linux")]
++    let targets = crate::platform::pin_session_members(child_pid, &pids);
++    #[cfg(not(target_os = "linux"))]
++    let targets = &pids;
+ 
+     for (signal, grace) in [
+         (
+@@ -1256,7 +1261,7 @@
+             std::time::Duration::from_millis(250),
+         ),
+     ] {
+-        crate::platform::signal_processes(&pids, signal);
++        crate::platform::signal_processes(&targets, signal);
+         if wait_for_processes_to_exit(&pids, child_pid, child_wait_completed, grace) {
+             info!(
+                 pane = pane_id.raw(),
+@@ -1930,6 +1935,7 @@
+             child_pid,
+             reported_cwd,
+             child_wait_completed: None,
++            guarded_shell_pid: None,
+             kitty_keyboard_flags,
+             detection_content_seq,
+             full_lifecycle_authority_active,
+@@ -1988,6 +1994,15 @@
+         let child_wait_completed = Arc::new(AtomicBool::new(false));
+         let detection_content_seq = Arc::new(AtomicU64::new(0));
+         let full_lifecycle_authority_active = Arc::new(AtomicBool::new(false));
++        // Do not allow std::Child::wait (on another server thread) to reap
++        // a tracer's temporary stop as an exit. A pidfd becomes readable
++        // on actual termination, not a job-control or ptrace stop.
++        #[cfg(target_os = "linux")]
++        let exit_fd = spawned.child.process_id().and_then(crate::platform::open_pidfd);
++        #[cfg(target_os = "linux")]
++        let guarded_shell_pid = exit_fd.as_ref().and_then(|_| spawned.child.process_id());
++        #[cfg(not(target_os = "linux"))]
++        let guarded_shell_pid = None;
+         {
+             let child_pid = child_pid.clone();
+             let child_wait_completed = child_wait_completed.clone();
+@@ -1999,6 +2014,13 @@
+                 crate::logging::pane_spawned(pane_id.raw(), pid);
+             }
+             tokio::task::spawn_blocking(move || {
++                #[cfg(target_os = "linux")]
++                if let Some(fd) = exit_fd {
++                    if let Err(error) = crate::platform::wait_for_exit_fd(&fd) {
++                        crate::logging::pane_exit_failed(pane_id.raw(), &error.to_string());
++                        return;
++                    }
++                }
+                 match child.wait() {
+                     Ok(status) => {
+                         let status_text = format!("{status:?}");
+@@ -2447,6 +2469,7 @@
+             child_pid,
+             reported_cwd,
+             child_wait_completed: Some(child_wait_completed),
++            guarded_shell_pid,
+             kitty_keyboard_flags,
+             detection_content_seq,
+             full_lifecycle_authority_active,
+@@ -2941,6 +2964,7 @@
+                 child_pid: Arc::new(AtomicU32::new(0)),
+                 reported_cwd: Arc::new(Mutex::new(None)),
+                 child_wait_completed: None,
++                guarded_shell_pid: None,
+                 kitty_keyboard_flags: Arc::new(AtomicU16::new(0)),
+                 detection_content_seq: Arc::new(AtomicU64::new(0)),
+                 full_lifecycle_authority_active: Arc::new(AtomicBool::new(false)),
+@@ -3495,6 +3519,7 @@
+             child_pid: Arc::new(AtomicU32::new(0)),
+             reported_cwd: Arc::new(Mutex::new(None)),
+             child_wait_completed: None,
++            guarded_shell_pid: None,
+             kitty_keyboard_flags: Arc::new(AtomicU16::new(0)),
+             detection_content_seq: Arc::new(AtomicU64::new(0)),
+             full_lifecycle_authority_active: Arc::new(AtomicBool::new(false)),
+@@ -3526,6 +3551,7 @@
+             child_pid: Arc::new(AtomicU32::new(0)),
+             reported_cwd: Arc::new(Mutex::new(None)),
+             child_wait_completed: None,
++            guarded_shell_pid: None,
+             kitty_keyboard_flags: Arc::new(AtomicU16::new(0)),
+             detection_content_seq: Arc::new(AtomicU64::new(0)),
+             full_lifecycle_authority_active: Arc::new(AtomicBool::new(false)),
+--- a/src/platform/linux.rs
++++ b/src/platform/linux.rs
+@@ -408,20 +408,44 @@
+     pids
+ }
+ 
+-pub fn signal_processes(pids: &[u32], signal: Signal) {
++pub(crate) fn open_pidfd(pid: u32) -> Option<std::os::fd::OwnedFd> {
++    use std::os::fd::FromRawFd;
++    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
++    (raw >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(raw as i32) })
++}
++
++pub(crate) fn wait_for_exit_fd(fd: &std::os::fd::OwnedFd) -> std::io::Result<()> {
++    use std::os::fd::AsRawFd;
++    let mut poll = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
++    loop {
++        if unsafe { libc::poll(&mut poll, 1, -1) } > 0 {
++            return if poll.revents & (libc::POLLIN | libc::POLLHUP) != 0 { Ok(()) }
++                else { Err(std::io::Error::other("terminal child pidfd lost exit readiness")) };
++        }
++        let error = std::io::Error::last_os_error();
++        if error.kind() != std::io::ErrorKind::Interrupted { return Err(error); }
++    }
++}
++
++/// Pin members of this PTY session once. A numeric PID can be recycled
++/// between Hangup, Terminate and Kill; never signal its new occupant.
++pub(crate) fn pin_session_members(shell: u32, pids: &[u32]) -> Vec<std::os::fd::OwnedFd> {
++    pids.iter().filter_map(|&pid| {
++        let fd = open_pidfd(pid)?;
++        (process_session_id(pid) == Some(shell as i32)).then_some(fd)
++    }).collect()
++}
++
++pub(crate) fn signal_processes(handles: &[std::os::fd::OwnedFd], signal: Signal) {
++    use std::os::fd::AsRawFd;
+     let sig = match signal {
+         Signal::Hangup => libc::SIGHUP,
+         Signal::Terminate => libc::SIGTERM,
+         Signal::Kill => libc::SIGKILL,
+     };
+ 
+-    for &pid in pids {
+-        if pid == 0 {
+-            continue;
+-        }
+-        unsafe {
+-            libc::kill(pid as i32, sig);
+-        }
++    for handle in handles {
++        unsafe { libc::syscall(libc::SYS_pidfd_send_signal, handle.as_raw_fd(), sig, std::ptr::null::<libc::siginfo_t>(), 0); }
+     }
+ }
+ 
+--- a/src/terminal/runtime.rs
++++ b/src/terminal/runtime.rs
+@@ -515,6 +515,11 @@
+         self.0.child_pid()
+     }
+ 
++    #[cfg(target_os = "linux")]
++    pub(crate) fn guarded_shell_pid(&self) -> Option<u32> {
++        self.0.guarded_shell_pid
++    }
++
+     pub(crate) fn current_size(&self) -> (u16, u16) {
+         self.0.current_size()
+     }
