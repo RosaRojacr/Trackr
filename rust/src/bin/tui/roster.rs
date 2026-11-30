@@ -52,6 +52,7 @@ pub enum Change {
 struct Draft {
     id: Option<uuid::Uuid>,
     native: Option<NativeAgent>,
+    name_only: bool,
     name: Input,
     color: Input,
     model: Form,
@@ -373,6 +374,7 @@ pub struct State {
     hits: Vec<(Rect, Action)>,
     button_hits: Vec<Rect>,
     pointer: Option<(u16, u16)>,
+    pub(super) context_origin: Option<(u16, u16)>,
     pressed: Option<Action>,
     elapsed_ms: u128,
     project: Option<uuid::Uuid>,
@@ -576,8 +578,12 @@ impl State {
             })
     }
 
+    pub(super) fn renaming(&self) -> bool {
+        self.active && self.draft.as_ref().is_some_and(|draft| draft.name_only)
+    }
+
     pub fn header_close_visible(&self) -> bool {
-        self.draft.is_some()
+        self.draft.as_ref().is_some_and(|draft| !draft.name_only)
     }
 
     pub fn close_focused(&self) -> bool {
@@ -589,10 +595,13 @@ impl State {
         self.clear_hits();
         self.details_open = false;
         self.pointer = None;
+        self.context_origin = None;
     }
 
     pub fn receive(&mut self, result: &Result<Change, Failure>) {
         self.pending = false;
+        let close_rename = result.is_ok() && self.draft.as_ref().is_some_and(|draft| draft.name_only);
+        if close_rename { self.active = false; }
         match result {
             Ok(change) => {
                 // Keep a deleted identity selected but unavailable until the user picks
@@ -708,9 +717,36 @@ impl State {
     }
 
     pub(super) fn editing_or_saving(&self) -> bool {
+        // Mutation state is shared by roster and lane context actions.
         self.draft.is_some() || self.pending || self.limit_pending
     }
 
+
+    pub(super) fn context_action(
+        &mut self,
+        owner: &super::KanbanAgent,
+        rename: bool,
+        agents: &[ManagedAgent],
+        models: &[Model],
+        work: &Sender<Work>,
+    ) {
+        if self.editing_or_saving() || self.uncertain { return; }
+        self.selected_native = None;
+        self.selected = None;
+        self.reflect_owner(owner);
+        if self.selected(agents).is_none()
+            && (if rename { self.mutable_native() } else { self.deletable_native() }).is_none()
+        {
+            self.error = "This agent is protected or its current identity is unavailable.".into();
+            self.open();
+            return;
+        }
+        self.open();
+        self.action(if rename { Action::Edit } else { Action::Delete }, agents, models, work);
+        if rename && let Some(draft) = &mut self.draft {
+            draft.name_only = true;
+        }
+    }
     fn initialize_selection(&mut self, agents: &[ManagedAgent]) {
         if !self.suppress_default_row && self.selected.is_none() && self.selected_native.is_none() {
             if let Some(agent) = agents.first() {
@@ -799,6 +835,9 @@ impl State {
 
     pub fn receive_native(&mut self, result: &Result<HerdrHierarchy, Failure>) {
         self.pending = false;
+        if result.is_ok() && self.draft.as_ref().is_some_and(|draft| draft.name_only) {
+            self.active = false;
+        }
         match result {
             Ok(_) => {
                 self.pointer = None;
@@ -912,6 +951,7 @@ impl State {
                 self.draft = Some(Draft {
                     id: edit.map(|agent| agent.id),
                     native: native.clone(),
+                    name_only: false,
                     name: Input::new(
                         native
                             .as_ref()
@@ -1047,6 +1087,9 @@ impl State {
                 self.hits.clear();
             }
             Action::Cancel => {
+                if self.draft.as_ref().is_some_and(|draft| draft.name_only) {
+                    self.active = false;
+                }
                 self.draft = None;
                 self.uncertain = false;
                 self.error.clear();
@@ -1073,9 +1116,14 @@ impl State {
                 }
             }
             Action::Save => {
+                if self.uncertain { return; }
                 let Some(draft) = &self.draft else {
                     return;
                 };
+                if draft.name_only && draft.name.text.trim() != draft.name.text {
+                    self.error = "Names cannot have leading or trailing whitespace.".into();
+                    return;
+                }
                 if let Some(agent) = &draft.native {
                     if !self.native_current(agent) {
                         self.error = "This native identity changed or is no longer mutable. Cancel and inspect the refreshed hierarchy.".into();
@@ -1115,6 +1163,18 @@ impl State {
                 {
                     self.error =
                         "Enter a name of 1–100 characters without control characters.".into();
+                    return;
+                }
+                if draft.name_only {
+                    let Some(agent) = draft.id.and_then(|id| agents.iter().find(|agent|
+                        agent.id == id && Some(agent.project_id) == self.project))
+                    else {
+                        self.error = "This agent is no longer available in this workspace.".into();
+                        return;
+                    };
+                    self.send(Request::Edit(agent.id, json!({
+                        "name": name, "model": agent.model, "color": agent.color
+                    })), work);
                     return;
                 }
                 if self::color(color).is_none() {
@@ -1157,6 +1217,18 @@ impl State {
             FOCUS_NONE => true,
             _ => false,
         })
+    }
+
+    fn focus_is_reachable(&self, focus: usize, agents: &[ManagedAgent]) -> bool {
+        let action = match focus {
+            1 => Action::New,
+            2 => Action::Details,
+            8 => Action::Edit,
+            3 => Action::Delete,
+            7 => Action::Close,
+            _ => return self.focus_is_visible(focus),
+        };
+        self.button_enabled(action, agents)
     }
 
     fn fallback_focus(&self) -> usize {
@@ -1250,7 +1322,7 @@ impl State {
                         KeyCode::Up => {
                             draft.focus = if draft.focus == 0 {
                                 5
-                            } else if draft.native.is_some() && matches!(draft.focus, 3 | 4) {
+                            } else if (draft.name_only || draft.native.is_some()) && matches!(draft.focus, 3 | 4) {
                                 0
                             } else if draft.focus == 5 {
                                 5
@@ -1266,7 +1338,7 @@ impl State {
                         KeyCode::Down => {
                             draft.focus = if draft.focus == 5 {
                                 0
-                            } else if draft.native.is_some() && draft.focus == 0 {
+                            } else if (draft.name_only || draft.native.is_some()) && draft.focus == 0 {
                                 3
                             } else {
                                 (draft.focus + 1).min(4)
@@ -1301,7 +1373,7 @@ impl State {
             if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
                 let forward =
                     key.code == KeyCode::Tab && !key.modifiers.contains(KeyModifiers::SHIFT);
-                draft.focus = if draft.native.is_some() {
+                draft.focus = if draft.name_only || draft.native.is_some() {
                     let order = [0, 3, 4];
                     let index = order
                         .iter()
@@ -1320,6 +1392,7 @@ impl State {
             }
             if key.code == KeyCode::Enter {
                 let action = match draft.focus {
+                    0 if draft.name_only => Some(Action::Save),
                     1 => Some(Action::Model(self.component >= 0)),
                     2 if self.component != HEX_COMPONENT => {
                         Some(Action::Color(self.component >= 0))
@@ -1403,7 +1476,7 @@ impl State {
         let action = match key.code {
             KeyCode::Char('i' | 'I') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.details_open = !self.details_open;
-                if !self.details_open && matches!(self.focus, 4 | 8) {
+                if !self.details_open && self.focus == 4 {
                     self.focus = 2;
                 }
                 None
@@ -1449,60 +1522,24 @@ impl State {
                         self.focus = 6;
                         self.component = 1;
                     }
-                } else if self.focus == 8 {
-                    self.focus = if forward {
-                        3
-                    } else if self
-                        .hits
-                        .iter()
-                        .any(|(_, action)| matches!(action, Action::Playback(_, _)))
-                    {
-                        4
-                    } else {
-                        2
-                    };
-                } else if self.focus == 4 {
-                    self.focus = if forward {
-                        3
-                    } else if self
-                        .hits
-                        .iter()
-                        .any(|(_, action)| matches!(action, Action::Edit))
-                    {
-                        8
-                    } else {
-                        2
-                    };
                 } else if self.focus != 0 {
-                    self.focus = if forward {
-                        match self.focus {
-                            1..=3 => self.focus + 1,
-                            _ => 7,
-                        }
+                    let order = [1, 2, 8, 3, 7, 4];
+                    let index = order.iter().position(|focus| *focus == self.focus).unwrap_or(0);
+                    let next = if forward {
+                        order[index + 1..]
+                            .iter()
+                            .find(|focus| self.focus_is_reachable(**focus, agents))
                     } else {
-                        match self.focus {
-                            2..=4 => self.focus - 1,
-                            7 => 4,
-                            _ => 1,
-                        }
+                        order[..index]
+                            .iter()
+                            .rev()
+                            .find(|focus| self.focus_is_reachable(**focus, agents))
                     };
-                    if self.selected_native.is_some() && self.focus == 4 {
-                        self.focus = if forward {
-                            7
-                        } else if self.deletable_native().is_some() {
-                            3
-                        } else {
-                            2
-                        };
-                    } else if self.selected_native.is_some()
-                        && self.focus == 3
-                        && self.deletable_native().is_none()
-                    {
-                        self.focus = if forward { 7 } else { 2 };
+                    if let Some(focus) = next {
+                        self.focus = *focus;
                     }
                 }
-                let focus_visible = self.focus_is_visible(self.focus);
-                if !focus_visible {
+                if !self.focus_is_reachable(self.focus, agents) {
                     self.focus = self.fallback_focus();
                 }
                 None
@@ -1557,8 +1594,8 @@ impl State {
             KeyCode::Tab | KeyCode::BackTab => {
                 let mut order = [0; 10];
                 let mut order_len = 0;
-                for focus in [5, 6, 9, 0, 1, 2, 8, 4, 3, 7] {
-                    if self.focus_is_visible(focus) {
+                for focus in [5, 6, 9, 0, 1, 2, 8, 3, 7, 4] {
+                    if self.focus_is_reachable(focus, agents) {
                         order[order_len] = focus;
                         order_len += 1;
                     }
@@ -1600,8 +1637,7 @@ impl State {
                 6 if self.component != 0 => Some(Action::CapacityStep(self.component > 0)),
                 5 | 6 => None,
                 7 => Some(Action::Close),
-                8 if self.details_open
-                    && self
+                8 if self
                         .hits
                         .iter()
                         .any(|(_, action)| matches!(action, Action::Edit)) =>
@@ -1660,7 +1696,7 @@ impl State {
             )
         {
             let forward = mouse.kind == MouseEventKind::ScrollDown;
-            draft.focus = if draft.native.is_some() {
+            draft.focus = if draft.name_only || draft.native.is_some() {
                 match (forward, draft.focus) {
                     (true, 0 | 5) => 3,
                     (true, _) => 4,
@@ -1727,7 +1763,7 @@ impl State {
                     } else {
                         &mut draft.color
                     };
-                    let padding = u16::from(rect.height >= view::MENU_CONTROL_HEIGHT);
+                    let padding = u16::from(draft.name_only || rect.height >= view::MENU_CONTROL_HEIGHT);
                     let lines = input.lines(usize::from(rect.width.saturating_sub(padding * 2)));
                     let (row, _) = input.cursor_position(&lines);
                     input.place_cursor_selecting(
@@ -1739,6 +1775,51 @@ impl State {
                 }
             }
         }
+    }
+
+    fn draw_rename(
+        &mut self,
+        frame: &mut Frame,
+        scene: &mut super::graphics::Scene,
+        agents: &[ManagedAgent],
+    ) {
+        let area = frame.area();
+        let width = 38.min(area.width);
+        let status = if !self.error.is_empty() { self.error.as_str() }
+            else if self.pending { "Saving…" } else { "" };
+        let status_rows = if status.is_empty() { 0 } else {
+            Paragraph::new(status).wrap(Wrap { trim: false })
+                .line_count(width.saturating_sub(2).max(1)).min(u16::MAX as usize) as u16
+        };
+        let height = (10u16.saturating_add(status_rows)).min(area.height);
+        let panel = self.context_origin.map_or_else(
+            || Rect::new(area.x + area.width.saturating_sub(width) / 2,
+                area.y + area.height.saturating_sub(height) / 2, width, height),
+            |(x, y)| view::project_popup_rect(Rect::new(x, y, 0, 0), width, height, area));
+        let inner = view::compact_dialog_header(frame, scene, panel, "Rename Agent",
+            super::graphics::IconKind::Edit, 6u16.saturating_add(status_rows));
+        if inner.is_empty() { return; }
+        let draft = self.draft.as_ref().expect("rename draft");
+        let focus = draft.focus;
+        let [field_row, feedback, save, cancel] = view::rename_controls(inner, status_rows);
+        let editable = !self.pending && !self.uncertain;
+        let (control, field) = view::rename_field(frame, field_row, editable && focus == 0);
+        let lines = draft.name.lines(usize::from(field.width.max(1)));
+        let (row, column) = draft.name.cursor_position(&lines);
+        if let Some(line) = lines.get(row) {
+            frame.render_widget(Paragraph::new(view::input_line(
+                &draft.name.text, line, draft.name.selection(), self.elapsed_ms)), field);
+        }
+        if editable && !field.is_empty() {
+            self.hits.push((control, Action::Field(0)));
+            if focus == 0 {
+                frame.set_cursor_position((field.x + (column as u16).min(field.width - 1), field.y));
+            }
+        }
+        frame.render_widget(Paragraph::new(status).wrap(Wrap { trim: false })
+            .style(view::normal().fg(view::MUTED)), feedback);
+        self.button(scene, frame, save, "Save", Action::Save, focus == 3, agents);
+        self.button(scene, frame, cancel, "Cancel", Action::Cancel, matches!(focus, 4 | 5), agents);
     }
 
     pub fn draw(
@@ -1754,6 +1835,10 @@ impl State {
     ) {
         self.clear_hits();
         self.elapsed_ms = scene.elapsed_ms;
+        if self.draft.as_ref().is_some_and(|draft| draft.name_only) {
+            self.draw_rename(frame, scene, agents);
+            return;
+        }
         let editing = self.header_close_visible();
         // Creation and editing mirror their action artwork; only Agents keeps the bot.
         let (title, icon) = if let Some(draft) = &self.draft {
@@ -2071,8 +2156,8 @@ impl State {
             return;
         }
         let managed_label = match self.capacity {
-            Some(capacity) => format!("Managed agents: ({} / {}),", agents.len(), capacity),
-            None => format!("Managed agents: ({}/unavailable),", agents.len()),
+            Some(capacity) => format!("Managed agents: ({}/{})", agents.len(), capacity),
+            None => format!("Managed agents: ({}/unavailable)", agents.len()),
         };
         let playback_line = project_playback_action(project_playing, false, self.elapsed_ms);
         let playback_width = playback_line.width().saturating_add(2) as u16;
@@ -2548,22 +2633,23 @@ impl State {
             self.draw_details(scene, frame, details_rect, agents, tasks, compact);
         }
         let controls = [
-            ("New (N)", Some(Action::New), 1),
-            ("Details (I)", Some(Action::Details), 2),
-            ("Delete (D)", Some(Action::Delete), 3),
+            ("New", Some(Action::New), 1),
+            ("Details", Some(Action::Details), 2),
+            ("Edit", Some(Action::Edit), 8),
+            ("Delete", Some(Action::Delete), 3),
             ("Close", Some(Action::Close), 7),
         ];
         let widths = if inner.width >= 96 {
-            [18u16, 18, 18, 18]
+            [18u16; 5]
         } else if compact_footer {
-            [
-                "New (N)".width() as u16 + 1,
-                "Details (I)".width() as u16 + 1,
-                "Delete (D)".width() as u16 + 1,
-                "Close".width() as u16,
-            ]
+            controls.map(|(label, action, _)| {
+                label.width() as u16
+                    + action.and_then(Self::button_shortcut)
+                        .map_or(0, |shortcut| 1 + super::keycaps::hint_width(shortcut) as u16)
+                    + u16::from(action != Some(Action::Close))
+            })
         } else {
-            [13u16, 13, 14, 10]
+            [13u16, 13, 12, 14, 10]
         };
         let total: u16 = widths.iter().sum();
         let available = inner.width.saturating_sub(padding * 2);
@@ -2577,7 +2663,7 @@ impl State {
         };
         let mut x = inner.x + padding;
         for (index, (label, action, focus)) in controls.into_iter().enumerate().skip(start) {
-            if index == 3 && available >= total {
+            if index == 4 && available >= total {
                 x = inner.right().saturating_sub(padding + widths[index]);
             }
             let width = widths[index].min(inner.right().saturating_sub(padding + x));
@@ -2588,7 +2674,7 @@ impl State {
                     Rect::new(
                         x,
                         actions_y,
-                        if compact_footer && index == 3 {
+                        if compact_footer && index == 4 {
                             width
                         } else {
                             width.saturating_sub(1)
@@ -2659,8 +2745,6 @@ impl State {
             view::MENU_CONTROL_HEIGHT
         };
         if rect.height >= control_height + 1 {
-            let edit_label = "Edit (E)";
-            let edit_width = edit_label.width() as u16 + 2;
             if let Some(agent) = self.selected(agents) {
                 let playback_label = if agent.paused {
                     "Play agent"
@@ -2668,23 +2752,11 @@ impl State {
                     "Pause agent"
                 };
                 let playback_width = playback_label.width() as u16 + 2;
-                let total_width = edit_width + 1 + playback_width;
-                if total_width <= rect.width {
-                    let edit_x = rect.right() - total_width;
+                if playback_width <= rect.width {
                     self.button(
                         scene,
                         frame,
-                        Rect::new(edit_x, rect.y, edit_width, control_height),
-                        edit_label,
-                        Action::Edit,
-                        self.focus == 8,
-                        agents,
-                    );
-                    let playback_x = edit_x + edit_width + 1;
-                    self.button(
-                        scene,
-                        frame,
-                        Rect::new(playback_x, rect.y, playback_width, control_height),
+                        Rect::new(rect.right() - playback_width, rect.y, playback_width, control_height),
                         playback_label,
                         Action::Playback(agent.id, agent.paused),
                         self.focus == 4,
@@ -2693,19 +2765,6 @@ impl State {
                     content_rect.y += control_height;
                     content_rect.height -= control_height;
                 }
-            } else if self.selected_native.is_some() && edit_width <= rect.width {
-                let edit_x = rect.right() - edit_width;
-                self.button(
-                    scene,
-                    frame,
-                    Rect::new(edit_x, rect.y, edit_width, control_height),
-                    edit_label,
-                    Action::Edit,
-                    self.focus == 8,
-                    agents,
-                );
-                content_rect.y += control_height;
-                content_rect.height -= control_height;
             }
         }
         if let Some(key) = &self.selected_native {
@@ -2813,6 +2872,36 @@ impl State {
         }
     }
 
+    fn button_shortcut(action: Action) -> Option<&'static str> {
+        match action {
+            Action::New => Some("N"),
+            Action::Details => Some("I"),
+            Action::Edit => Some("E"),
+            Action::Delete => Some("D"),
+            _ => None,
+        }
+    }
+
+    fn button_enabled(&self, action: Action, agents: &[ManagedAgent]) -> bool {
+        !self.pending
+            && (!matches!(action, Action::Playback(_, _) | Action::Save | Action::Delete)
+                || !self.uncertain)
+            && (!matches!(action, Action::Edit | Action::Delete)
+                || self.selected(agents).is_some()
+                || if matches!(action, Action::Delete) {
+                    self.deletable_native().is_some()
+                } else {
+                    self.mutable_native().is_some()
+                })
+            && (!matches!(action, Action::New) || !self.at_capacity(agents.len()))
+            && (!matches!(action, Action::Save)
+                || self.draft.as_ref().is_none_or(|draft| {
+                    draft.id.is_some()
+                        || draft.native.is_some()
+                        || !self.at_capacity(agents.len())
+                }))
+    }
+
     fn button(
         &mut self,
         scene: &mut super::graphics::Scene,
@@ -2828,28 +2917,13 @@ impl State {
         } else {
             0
         };
-        if rect.width < label.width() as u16 + horizontal_padding || rect.is_empty() {
+        let shortcut = Self::button_shortcut(action);
+        let content_width = label.width() as u16
+            + shortcut.map_or(0, |shortcut| 1 + super::keycaps::hint_width(shortcut) as u16);
+        if rect.width < content_width + horizontal_padding || rect.is_empty() {
             return;
         }
-        let enabled = !self.pending
-            && (!matches!(
-                action,
-                Action::Playback(_, _) | Action::Save | Action::Delete
-            ) || !self.uncertain)
-            && (!matches!(action, Action::Edit | Action::Delete)
-                || self.selected(agents).is_some()
-                || if matches!(action, Action::Delete) {
-                    self.deletable_native().is_some()
-                } else {
-                    self.mutable_native().is_some()
-                })
-            && (!matches!(action, Action::New) || !self.at_capacity(agents.len()))
-            && (!matches!(action, Action::Save)
-                || self.draft.as_ref().is_none_or(|draft| {
-                    draft.id.is_some()
-                        || draft.native.is_some()
-                        || !self.at_capacity(agents.len())
-                }));
+        let enabled = self.button_enabled(action, agents);
         let target = match action {
             Action::New => view::Target::New,
             Action::Edit => view::Target::Edit,
@@ -2876,7 +2950,13 @@ impl State {
         let latched = action == Action::Details && self.details_open
             || matches!(action, Action::Playback(_, false));
         let state = super::menu::ButtonState::new(focused, latched || self.pressed == Some(action));
-        super::menu::scene_button(frame, scene, content, rect, state, enabled, false);
+        if let Some(shortcut) = shortcut {
+            super::menu::scene_shortcut_button(
+                frame, scene, content, shortcut, rect, state, enabled, false,
+            );
+        } else {
+            super::menu::scene_button(frame, scene, content, rect, state, enabled, false);
+        }
         if enabled {
             self.button_hits.push(rect);
             self.hits.push((rect, action));
@@ -2922,6 +3002,161 @@ mod tests {
             work,
             &mut Clipboard::Memory(String::new()),
         );
+    }
+
+    #[test]
+    fn context_rename_preserves_current_exact_metadata_and_compact_focus() {
+        let (work, requests) = mpsc::channel();
+        let mut agents = [agent(1), agent(2)];
+        let mut state = State { project: Some(agents[0].project_id), ..Default::default() };
+        state.context_action(&super::super::KanbanAgent::Managed(agents[1].id),
+            true, &agents, &models(), &work);
+        assert!(requests.try_recv().is_err());
+        assert!(state.draft.as_ref().unwrap().name_only);
+        for size in [(120, 40), (38, 12), (20, 8)] {
+            render_roster(&mut state, &agents, &[], size);
+            assert!(state.hits.iter().all(|(rect, _)| rect.right() <= size.0 && rect.bottom() <= size.1));
+            assert!(state.hits.iter().any(|(_, action)| *action == Action::Save));
+            assert!(!state.hits.iter().any(|(_, action)| matches!(action, Action::Model(_) | Action::Color(_))));
+        }
+        key(&mut state, KeyCode::Tab, &agents, &work);
+        assert_eq!(state.draft.as_ref().unwrap().focus, 3);
+        key(&mut state, KeyCode::BackTab, &agents, &work);
+        assert_eq!(state.draft.as_ref().unwrap().focus, 0);
+        agents[1].model = "unavailable-provider/exact-legacy-model".into();
+        agents[1].color = "#f5c2e7".into();
+        agents[1].paused = true;
+        for name in [" padded", "padded "] {
+            state.draft.as_mut().unwrap().name = Input::new(name);
+            key(&mut state, KeyCode::Enter, &agents, &work);
+            assert!(requests.try_recv().is_err(), "rename must not silently trim a name");
+            assert!(!state.error.is_empty());
+        }
+        state.draft.as_mut().unwrap().name = Input::new("Renamed owner");
+        key(&mut state, KeyCode::Enter, &agents, &work);
+        let Work::ManagedAgent(Request::Edit(id, body)) = requests.try_recv().unwrap() else {
+            panic!("name-only context must update the selected managed owner")
+        };
+        assert_eq!(id, agents[1].id);
+        assert_eq!(body, json!({"name": "Renamed owner",
+            "model": agents[1].model, "color": agents[1].color}));
+        assert!(body.get("paused").is_none());
+        state.receive(&Err(Failure { message: "Lost response".into(), uncertain: true }));
+        key(&mut state, KeyCode::Enter, &agents, &work);
+        assert!(requests.try_recv().is_err());
+        key(&mut state, KeyCode::Esc, &agents, &work);
+        assert!(!state.active);
+    }
+
+    #[test]
+    fn rename_borders_share_input_cursor_and_full_button_hits() {
+        for size in [(120, 40), (38, 12), (20, 8)] {
+            for pixel_graphics in [false, true] {
+                for action in [Action::Save, Action::Cancel] {
+                    let (work, requests) = mpsc::channel();
+                    let agents = [agent(1)];
+                    let mut state = State { project: Some(agents[0].project_id), ..Default::default() };
+                    state.context_action(&super::super::KanbanAgent::Managed(agents[0].id),
+                        true, &agents, &models(), &work);
+                    state.draft.as_mut().unwrap().name =
+                        Input::new("abcdefghijklmnopqrstuvwxyz-TAIL");
+                    let mut terminal = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
+                    let mut scene = super::super::graphics::Scene::default();
+                    scene.reset(pixel_graphics);
+                    terminal.draw(|frame| state.draw(frame, &mut scene, &agents, &[], &models(),
+                        false, false, 1)).unwrap();
+                    let control = state.hits.iter().find(|(_, action)| *action == Action::Field(0)).unwrap().0;
+                    let field = control.inner(ratatui::layout::Margin::new(1, u16::from(control.height >= 3)));
+                    assert_eq!(field.height, 1, "the editable name stays on one visible line");
+                    let cursor = terminal.get_cursor_position().unwrap();
+                    assert!(field.contains(cursor));
+                    assert_eq!(terminal.backend().buffer()[(control.x, field.y)].symbol(), "│");
+                    assert_eq!(terminal.backend().buffer()[(control.x - 6, field.y)].symbol(), "N");
+                    let lines = state.draft.as_ref().unwrap().name.lines(usize::from(field.width));
+                    let row = state.draft.as_ref().unwrap().name.cursor_position(&lines).0;
+                    state.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left),
+                        column: field.x + 1, row: field.y, modifiers: KeyModifiers::NONE },
+                        &agents, &models(), &work);
+                    assert_eq!(state.draft.as_ref().unwrap().name.cursor_position(&lines), (row, 1));
+                    let button = state.hits.iter().find(|(_, target)| *target == action).unwrap().0;
+                    assert_eq!(button.height, 3);
+                    assert_eq!(button.intersection(scene.clip), button);
+                    if pixel_graphics {
+                        assert!(scene.buttons.iter().any(|paint| paint.rect == button));
+                    } else {
+                        assert_eq!(terminal.backend().buffer()[(button.x, button.y)].symbol(), "╭");
+                    }
+                    state.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left),
+                        column: button.right() - 1, row: button.bottom() - 1,
+                        modifiers: KeyModifiers::NONE }, &agents, &models(), &work);
+                    if action == Action::Save {
+                        assert!(matches!(requests.try_recv(), Ok(Work::ManagedAgent(Request::Edit(id, _)))
+                            if id == agents[0].id));
+                    } else {
+                        assert!(!state.active);
+                        assert!(requests.try_recv().is_err());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_rename_retains_feedback_input_and_bordered_actions() {
+        let (work, _) = mpsc::channel();
+        let agents = [agent(1)];
+        let mut state = State { project: Some(agents[0].project_id), ..Default::default() };
+        state.context_action(&super::super::KanbanAgent::Managed(agents[0].id),
+            true, &agents, &models(), &work);
+        state.error = "Invalid name".into();
+        let text = render_roster(&mut state, &agents, &[], (20, 8));
+        assert!(text.contains(state.error.as_str()));
+        assert!(state.hits.iter().any(|(rect, action)| *action == Action::Field(0) && !rect.is_empty()));
+        for action in [Action::Save, Action::Cancel] {
+            assert!(state.hits.iter().any(|(rect, target)| *target == action && rect.height == 3));
+        }
+    }
+
+    #[test]
+    fn context_native_rename_and_delete_retain_occupancy_and_reject_replacement() {
+        let (project, mut hierarchy) = native_fixture();
+        let (work, requests) = mpsc::channel();
+        let owner = super::super::KanbanAgent::Native("native-b".into());
+        let mut state = State::default();
+        state.sync_project(Some(&project));
+        state.sync_native(Some(&project), &hierarchy, &[], &[]);
+        state.context_action(&owner, true, &[], &models(), &work);
+        state.draft.as_mut().unwrap().name = Input::new("New native name");
+        key(&mut state, KeyCode::Enter, &[], &work);
+        let Work::NativeAgent(id, NativeRequest::Edit(pane, body)) = requests.try_recv().unwrap() else {
+            panic!("native context rename must use the existing guarded endpoint")
+        };
+        assert_eq!(id, project.id);
+        assert_eq!(pane, "native-b");
+        assert_eq!(body.tab_id, "tab-b");
+        assert_eq!(body.expected_name, "Live Bex");
+        assert_eq!(body.expected_occupancy_id, hierarchy.agents[1].occupancy_id.unwrap());
+        state.receive_native(&Ok(hierarchy.clone()));
+        state.context_action(&owner, true, &[], &models(), &work);
+        hierarchy.agents[1].occupancy_id = Some(uuid::Uuid::from_u128(999));
+        state.invalidate_native();
+        state.sync_native(Some(&project), &hierarchy, &[], &[]);
+        key(&mut state, KeyCode::Enter, &[], &work);
+        assert!(requests.try_recv().is_err());
+        key(&mut state, KeyCode::Esc, &[], &work);
+        hierarchy.agents[1].native_mutable = false;
+        state.invalidate_native();
+        state.sync_native(Some(&project), &hierarchy, &[], &[]);
+        state.context_action(&owner, true, &[], &models(), &work);
+        assert!(state.draft.is_none());
+        assert!(requests.try_recv().is_err());
+        // Roster permits deleting an observed occupancy even if renaming is protected.
+        state.context_action(&owner, false, &[], &models(), &work);
+        let Work::NativeAgent(_, NativeRequest::Delete(pane, target, occupancy)) =
+            requests.try_recv().unwrap() else { panic!("native delete expected") };
+        assert_eq!(pane, "native-b");
+        assert_eq!(target.tab_id, "tab-b");
+        assert_eq!(occupancy, uuid::Uuid::from_u128(999));
     }
 
     #[test]
@@ -3206,16 +3441,9 @@ mod tests {
                 .iter()
                 .any(|(_, action)| matches!(action, Action::Playback(_, _)))
         );
-        assert_eq!(
-            state.focus, 2,
-            "hidden playback focus moves to visible Details"
-        );
-        assert!(
-            state
-                .hits
-                .iter()
-                .any(|(_, action)| matches!(action, Action::Details))
-        );
+        assert_ne!(state.focus, 4, "hidden playback must lose keyboard focus");
+        assert!(state.focus_is_visible(state.focus),
+            "focus must move to an action still visible in the narrow footer");
         key(&mut state, KeyCode::Char(' '), &[], &work);
         assert!(requests.try_recv().is_err());
     }
@@ -3293,6 +3521,74 @@ mod tests {
     }
 
     #[test]
+    fn overview_actions_traverse_in_order_and_edit_exact_selected_owner() {
+        let agents = [agent(1), agent(2)];
+        for size in [(120, 40), (80, 24), (40, 16), (20, 12)] {
+            for navigation in [KeyCode::Tab, KeyCode::Right] {
+                let (work, requests) = mpsc::channel();
+                let mut state = State {
+                    project: Some(agents[1].project_id),
+                    selected: Some(agents[1].id),
+                    focus: 1,
+                    ..Default::default()
+                };
+                render_roster(&mut state, &agents, &[], size);
+                for (focus, action) in [
+                    (2, Action::Details), (8, Action::Edit),
+                    (3, Action::Delete), (7, Action::Close),
+                ] {
+                    key(&mut state, navigation, &agents, &work);
+                    render_roster(&mut state, &agents, &[], size);
+                    assert_eq!(state.focus, focus);
+                    let rect = state.hits.iter().find_map(|(rect, hit)| {
+                        (*hit == action).then_some(*rect)
+                    }).expect("focused overview action is reachable");
+                    assert!(rect.right() <= size.0 && rect.bottom() <= size.1);
+                }
+                let reverse = if navigation == KeyCode::Tab { KeyCode::BackTab } else { KeyCode::Left };
+                key(&mut state, reverse, &agents, &work);
+                render_roster(&mut state, &agents, &[], size);
+                assert_eq!(state.focus, 3);
+                key(&mut state, reverse, &agents, &work);
+                render_roster(&mut state, &agents, &[], size);
+                assert_eq!(state.focus, 8);
+                assert_eq!(state.hits.iter().filter(|(_, action)| *action == Action::Edit).count(), 1);
+                key(&mut state, KeyCode::Enter, &agents, &work);
+                assert_eq!(state.draft.as_ref().unwrap().id, Some(agents[1].id));
+                assert!(requests.try_recv().is_err());
+            }
+        }
+        for mouse in [false, true] {
+            let (work, requests) = mpsc::channel();
+            let mut state = State {
+                selected: Some(agents[1].id),
+                focus: 8,
+                ..Default::default()
+            };
+            render_roster(&mut state, &agents, &[], (120, 40));
+            let actions: Vec<_> = state.hits.iter().filter_map(|(rect, action)| {
+                matches!(action, Action::New | Action::Details | Action::Edit | Action::Delete | Action::Close)
+                    .then_some((*rect, *action))
+            }).collect();
+            assert_eq!(actions.iter().map(|(_, action)| *action).collect::<Vec<_>>(),
+                [Action::New, Action::Details, Action::Edit, Action::Delete, Action::Close]);
+            assert!(actions.windows(2).all(|pair| pair[0].0.right() <= pair[1].0.x));
+            if mouse {
+                let rect = actions[2].0;
+                state.mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: rect.x, row: rect.y,
+                    modifiers: KeyModifiers::NONE,
+                }, &agents, &models(), &work);
+            } else {
+                key(&mut state, KeyCode::Enter, &agents, &work);
+            }
+            assert_eq!(state.draft.as_ref().unwrap().id, Some(agents[1].id));
+            assert!(requests.try_recv().is_err());
+        }
+    }
+
+    #[test]
     fn compact_overview_keeps_scrollable_owner_row_and_all_footer_actions() {
         let mut owner = agent(2);
         owner.model = "openai-codex/gpt-6-astra".into();
@@ -3323,7 +3619,12 @@ mod tests {
             .expect("compact overview keeps the selected owner row visible");
         assert!(selected_row.right() <= 40 && selected_row.bottom() <= 16);
         assert!(rendered.contains(owner.name.as_str()));
-        for action in [Action::New, Action::Details, Action::Delete, Action::Close] {
+        for (focus, action) in [
+            (1, Action::New), (2, Action::Details), (8, Action::Edit),
+            (3, Action::Delete), (7, Action::Close),
+        ] {
+            state.focus = focus;
+            render_roster(&mut state, &agents, &[], (40, 16));
             assert!(
                 state.hits.iter().any(|(_, hit)| *hit == action),
                 "compact footer action {action:?} remains available"
@@ -3343,6 +3644,7 @@ mod tests {
         };
         let rendered = render_roster(&mut state, &agents, &[], (120, 40));
         assert!(rendered.contains("Managed agents: (1/unavailable)"));
+        assert!(!rendered.contains("(1/unavailable),"));
         assert!(rendered.contains("Unavailable"));
         assert!(
             state
@@ -3378,6 +3680,8 @@ mod tests {
             (1, Action::New),
             (2, Action::Details),
             (8, Action::Edit),
+            (3, Action::Delete),
+            (7, Action::Close),
             (4, Action::Playback(agents[2].id, false)),
         ] {
             key(&mut state, KeyCode::Tab, &agents, &work);
@@ -4034,7 +4338,9 @@ mod tests {
             };
             let policy_label = row("Project concurrency:");
             assert_eq!(policy_label, row("Project agent limit:"));
-            assert_eq!(policy_label, row("Managed agents: (3 / 7),"));
+            assert_eq!(policy_label, row("Managed agents:"));
+            assert!(rendered[policy_label].contains("(3/7)"));
+            assert!(!rendered[policy_label].contains("(3/7),"));
             let selector = state
                 .hits
                 .iter()
@@ -4480,6 +4786,11 @@ mod tests {
         render_roster(&mut state, &managed, &[], (160, 60));
         key(&mut state, KeyCode::Down, &managed, &work);
         let identity = state.selected_native.clone().unwrap();
+        for focus in [2, 8] {
+            key(&mut state, KeyCode::Tab, &managed, &work);
+            render_roster(&mut state, &managed, &[], (160, 60));
+            assert_eq!(state.focus, focus);
+        }
         key(&mut state, KeyCode::Enter, &managed, &work);
         state.draft.as_mut().unwrap().name = Input::new("  Native renamed  ");
         key(&mut state, KeyCode::Tab, &managed, &work);
@@ -4583,14 +4894,11 @@ mod tests {
             &work,
         );
         render_roster(&mut state, &managed, &[], (160, 60));
-        state.mouse(
-            click(hit(&state, Action::Details)),
-            &managed,
-            &models(),
-            &work,
-        );
-        render_roster(&mut state, &managed, &[], (160, 60));
         state.mouse(click(hit(&state, Action::Edit)), &managed, &models(), &work);
+        assert_eq!(
+            state.draft.as_ref().unwrap().native.as_ref().unwrap().key,
+            state.selected_native.clone().unwrap()
+        );
         render_roster(&mut state, &managed, &[], (160, 60));
         assert!(state.hits.iter().all(|(_, action)| !matches!(
             action,

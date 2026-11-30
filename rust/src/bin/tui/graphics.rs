@@ -496,6 +496,14 @@ pub(super) struct Scene {
     pub native_text: Rect,
 }
 impl Scene {
+    /// Empty scenes have no bounds; Rect::union would include the origin.
+    pub fn extend_clip(&mut self, rect: Rect) -> Rect {
+        if !rect.is_empty() {
+            self.clip = if self.clip.is_empty() { rect } else { self.clip.union(rect) };
+        }
+        self.clip
+    }
+
     pub fn reset(&mut self, enabled: bool) {
         self.enabled = enabled;
         self.clip = Rect::default();
@@ -1968,6 +1976,18 @@ impl SixelBands {
 mod tests {
     use super::*;
 
+    #[test]
+    fn scene_bounds_start_at_first_nonempty_primitive() {
+        let mut scene = Scene::default();
+        let panel = Rect::new(27, 12, 38, 10);
+        assert_eq!(scene.extend_clip(panel), panel);
+        assert_eq!(scene.extend_clip(Rect::default()), panel);
+        assert_eq!(scene.extend_clip(Rect::new(30, 14, 8, 3)), panel);
+        scene.reset(true);
+        let next = Rect::new(40, 20, 6, 3);
+        assert_eq!(scene.extend_clip(next), next);
+    }
+
     // Decode the encoder's color-index stream and apply Foot's transparent-image
     // tail rules (sixel_unhook, Foot 1.27). Image height controls terminal scrolling.
     pub(super) fn decode_sixel(output: &[u8], width: usize, height: usize) -> (Vec<u16>, usize) {
@@ -2596,6 +2616,66 @@ mod tests {
             decode_sixel(raster, 36, 40).0
         };
         assert_eq!(pixels(&actual), pixels(&expected));
+    }
+
+    #[test]
+    fn native_popup_preserves_raster_pixels_outside_exact_bounds() {
+        let area = Rect::new(0, 0, 24, 16);
+        let panel = Rect::new(9, 6, 10, 6);
+        let mut board = Scene::default();
+        board.reset(true);
+        board.extend_clip(area);
+        board.set_transform(GraphTransform {
+            viewport: area, scale: 1.0, offset_x: 0.0, offset_y: 0.0,
+        });
+        for y in 0..area.height {
+            for x in 0..area.width {
+                board.cell(i32::from(x), i32::from(y), "─", Color::Cyan, false, Departure::None);
+            }
+        }
+        let mut popup = Scene::default();
+        popup.reset(true);
+        popup.overlay = true;
+        popup.native_overlay = true;
+        popup.extend_clip(panel);
+        popup.buttons.push(HeaderButton {
+            rect: panel,
+            label: super::super::view::rounded().inner(panel),
+            pixel_offset_y: 0,
+            center_contents: false,
+            background: Color::Reset,
+            border: Color::Magenta,
+            rounded_left: true,
+            rounded_right: true,
+        });
+        let mut renderer = render_scene(&Scene::default());
+        let metrics = renderer.metrics.unwrap();
+        let palette = renderer.palette.unwrap();
+        let width = usize::from(area.width) * metrics.width as usize;
+        let height = usize::from(area.height) * metrics.height as usize;
+        let mut image = |scenes: &[&Scene]| {
+            let mut output = Vec::new();
+            assert!(renderer.graph.paint(&mut output, scenes, metrics, &palette).unwrap());
+            let payload = output.iter().position(|byte| *byte == b'#').unwrap();
+            decode_sixel(&output[payload..output.len() - 2], width, height).0
+        };
+        let before = image(&[&board]);
+        board.tab_exclusion = panel;
+        let after = image(&[&board, &popup]);
+        assert!(before.iter().any(|pixel| *pixel != 0));
+        for y in 0..height {
+            for x in 0..width {
+                let cell = ((x / metrics.width as usize) as u16, (y / metrics.height as usize) as u16);
+                if !panel.contains(cell.into()) {
+                    assert_eq!(before[y * width + x] != 0, after[y * width + x] != 0,
+                        "popup changed exposed graph pixel {x},{y}");
+                }
+            }
+        }
+        let x = usize::from(panel.x + 2) * metrics.width as usize;
+        assert!((usize::from(panel.y + 2) * metrics.height as usize
+            ..usize::from(panel.bottom() - 2) * metrics.height as usize)
+            .all(|y| after[y * width + x] == 0));
     }
 
     #[test]

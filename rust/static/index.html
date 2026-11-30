@@ -176,14 +176,33 @@
       </div>
       <div id="screenshots-controls" class="workspace-options" role="group" aria-label="Screenshots">
         <strong>Screenshots</strong>
-        <button id="screenshot-take" type="button" aria-keyshortcuts="Alt+Shift+Z">Take Screenshot · Alt+Shift+Z</button>
-        <button id="screenshot-prompt" type="button" aria-keyshortcuts="Alt+Shift+X" disabled>Prompt Agent with Screenshots · Alt+Shift+X</button>
-        <button id="screenshot-clear" type="button" aria-keyshortcuts="Alt+Shift+C">Clear Screenshots · Alt+Shift+C</button>
+        <button id="screenshot-take" type="button" aria-keyshortcuts="Alt+Shift+Z" aria-label="Take Screenshot"><kbd class="menu-keycap">Alt+Shift+Z</kbd> Take Screenshot</button>
+        <button id="screenshot-prompt" type="button" aria-keyshortcuts="Alt+Shift+X" aria-label="Prompt Agent with Screenshots" disabled><kbd class="menu-keycap">Alt+Shift+X</kbd> Prompt Agent with Screenshots</button>
+        <button id="screenshot-clear" type="button" aria-keyshortcuts="Alt+Shift+C" aria-label="Clear Screenshots"><kbd class="menu-keycap">Alt+Shift+C</kbd> Clear Screenshots</button>
       </div>
       <span id="screenshots-status" class="muted" role="status" aria-live="polite">Armed screenshots are sent to the header-selected agent; sending or clearing moves them to Archived.</span>
       <details id="main-footer-help"><summary>Keyboard help</summary><p id="main-keyboard-help"></p></details>
     </footer>
   </main>
+  <dialog id="owner-context-menu" aria-label="Workspace or agent actions" tabindex="-1">
+    <button id="owner-context-rename" type="button">Rename</button>
+    <button id="owner-context-delete" class="danger" type="button">Delete</button>
+  </dialog>
+  <dialog id="workspace-rename-dialog" class="editor-dialog compact-rename" aria-labelledby="workspace-rename-heading">
+    <form id="workspace-rename-form">
+      <div class="section-heading"><h2 id="workspace-rename-heading">Rename Workspace</h2></div>
+      <div class="editor-body"><label>Name: <input id="workspace-rename-name" required maxlength="200" data-menu-label-limit="100" autocomplete="off"></label>
+      <p id="workspace-rename-message" role="status" aria-live="polite"></p></div>
+      <div class="dialog-actions"><button type="submit">Save</button><button type="button" data-close="workspace-rename-dialog">Cancel</button></div>
+    </form>
+  </dialog>
+  <dialog id="owner-delete-dialog" class="editor-dialog compact-rename" aria-labelledby="owner-delete-heading" aria-describedby="owner-delete-copy">
+    <form id="owner-delete-form">
+      <div class="section-heading"><h2 id="owner-delete-heading">Delete</h2></div>
+      <div class="editor-body"><p id="owner-delete-copy"></p><p id="owner-delete-message" role="status" aria-live="polite"></p></div>
+      <div class="dialog-actions"><button id="owner-delete-confirm" class="danger" type="submit">Delete</button><button id="owner-delete-cancel" type="button" data-close="owner-delete-dialog">Cancel</button></div>
+    </form>
+  </dialog>
   <dialog id="intervention-dialog" aria-labelledby="intervention-heading" aria-describedby="intervention-navigation-help intervention-help">
     <div class="intervention-header"><h2 id="intervention-heading" tabindex="-1">Shared Questions &amp; Decisions</h2><button class="intervention-close" type="button" data-close="intervention-dialog" aria-label="Close shared questions and decisions"><svg class="outline-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
     
@@ -238,13 +257,12 @@
           <p id="agent-limit-keys" class="muted roster-keyboard-help"></p>
       </div>
       <details id="roster-details" class="roster-details">
-        <summary>Selected agent details (I)</summary>
+        <summary aria-keyshortcuts="I">Selected agent details <kbd class="menu-keycap">I</kbd></summary>
         <div role="status" aria-live="polite">
           <p id="roster-details-owner" class="muted"></p>
           <ul id="roster-details-tasks" aria-label="Selected agent evidence and retained owned attempts"></ul>
         </div>
         <div id="roster-detail-actions" class="roster-detail-actions" role="group" aria-label="Selected owner actions">
-          <button id="roster-edit-selected" class="standard-toolbar-button" type="button">Edit (E)</button>
           <button id="roster-pause-selected" class="standard-toolbar-button" type="button">Pause agent</button>
         </div>
       </details>
@@ -266,7 +284,7 @@
     <form id="roster-form" hidden>
       <div class="editor-body">
         <label hidden>Roster agent <select id="roster-selection" aria-describedby="roster-help"><option value="">Create a named agent</option></select></label>
-        <label>Name (Required): <input id="roster-name" required maxlength="100" autocomplete="off" aria-describedby="roster-playback-status"></label>
+        <label id="roster-name-label">Name (Required): <input id="roster-name" required maxlength="100" autocomplete="off" aria-describedby="roster-playback-status"></label>
         <label>Model Selection: <select id="roster-model" required></select></label>
         <label id="roster-color-label" for="roster-color" class="menu-label-row">Color · HEX (Required):</label><div id="roster-color-row" class="roster-color-row"><input id="roster-color-picker" type="color" value="#89b4fa" aria-label="Choose agent lane color"><button id="roster-color-prev" type="button" aria-label="Previous pastel color">‹</button><input id="roster-color" value="#89b4fa" required pattern="#[0-9a-f]{6}" maxlength="7" spellcheck="false" aria-label="Color hex" aria-describedby="roster-editor-keys"><button id="roster-color-next" type="button" aria-label="Next pastel color">›</button></div>
         <p id="roster-playback-status" role="status" aria-live="polite"></p>
@@ -276,9 +294,10 @@
       <p id="roster-editor-keys" class="editor-keyboard-help muted"></p>
     </form>
     <div id="roster-actions" class="dialog-actions">
-      <button id="roster-new" class="standard-toolbar-button" type="button">New (N)</button>
-      <button id="roster-details-toggle" class="standard-toolbar-button" type="button" aria-controls="roster-details" aria-expanded="false">Details (I)</button>
-      <button id="roster-delete-selected" class="standard-toolbar-button" type="button" aria-describedby="roster-delete-help">Delete (D)</button>
+      <button id="roster-new" class="standard-toolbar-button" type="button" aria-keyshortcuts="N" aria-label="New">New <kbd class="menu-keycap">N</kbd></button>
+      <button id="roster-details-toggle" class="standard-toolbar-button" type="button" aria-controls="roster-details" aria-expanded="false" aria-keyshortcuts="I" aria-label="Details">Details <kbd class="menu-keycap">I</kbd></button>
+      <button id="roster-edit-selected" class="standard-toolbar-button" type="button" aria-keyshortcuts="E" aria-label="Edit">Edit <kbd class="menu-keycap">E</kbd></button>
+      <button id="roster-delete-selected" class="standard-toolbar-button" type="button" aria-describedby="roster-delete-help" aria-keyshortcuts="D Delete" aria-label="Delete">Delete <kbd class="menu-keycap">D</kbd></button>
       <button id="roster-close-footer" class="standard-toolbar-button" type="button" data-close="roster-dialog">Close</button>
     </div>
     <p id="roster-keyboard-help" class="editor-keyboard-help muted"></p>

@@ -586,8 +586,6 @@ pub(super) enum MenuHover {
     ProjectDelete,
     ProjectConfirmDelete,
     ProjectCancel,
-    ProjectHistory,
-    ProjectReconnect,
     ProjectSave,
     ProjectLoad,
     Window(herdr_trackr::window_control::WindowAction),
@@ -828,6 +826,7 @@ pub struct App {
     project_workflows: HashMap<uuid::Uuid, workflow::State>,
     project_connections: HashMap<uuid::Uuid, connection::State>,
     project_action: Option<ProjectAction>,
+    project_context_origin: Option<(u16, u16)>,
     project_files: project_files::State,
     project_draft: ProjectDraft,
     project_drafts: HashMap<uuid::Uuid, ProjectDraft>,
@@ -1003,6 +1002,7 @@ impl App {
             project_workflows: HashMap::new(),
             project_connections: HashMap::new(),
             project_action: None,
+            project_context_origin: None,
             project_files: project_files::State::default(),
             project_draft: ProjectDraft::default(),
             project_drafts: HashMap::new(),
@@ -2254,67 +2254,6 @@ impl App {
         }
     }
 
-    fn reconnect_project(&mut self, id: uuid::Uuid) {
-        if self.busy || self.provisional_project(id) {
-            return;
-        }
-        let Some(project) = self.projects.iter().find(|project| project.id == id) else {
-            return;
-        };
-        self.message = format!("Reconnecting {} to its configured directory…", project.name);
-        self.busy = true;
-        self.project_action = None;
-        self.set_menu_hover(None);
-        self.send(Work::ReconnectProject(id));
-    }
-
-    fn receive_project_reconnect(
-        &mut self,
-        id: uuid::Uuid,
-        result: Result<Project, network::Failure>,
-    ) {
-        self.busy = false;
-        self.message = match result {
-            Ok(project) if project.id == id => {
-                let message = format!(
-                    "Reconnect: {}. No work was started.",
-                    Self::project_summary(&project)
-                );
-                if self.projects.iter().find(|current| current.id == id)
-                    .is_some_and(|current| !focus::same_source(current, &project))
-                {
-                    self.invalidate_focus_source();
-                }
-                if let Some(existing) = self.projects.iter_mut().find(|existing| existing.id == id)
-                {
-                    *existing = project;
-                }
-                self.inherit_project_context();
-                message
-            }
-            Ok(_) => format!(
-                "Reconnect for {id}: backend returned a different project. Outcome unknown; refresh and inspect its status before trying again."
-            ),
-            Err(failure) => {
-                if failure.uncertain {
-                    format!(
-                        "Reconnect for {id}: {} Outcome unknown; refresh and inspect its status before trying again. No automatic retry.",
-                        failure.message
-                    )
-                } else {
-                    format!("Reconnect for {id} failed: {}", failure.message)
-                }
-            }
-        };
-        self.project_files.feedback = Some((self.message.clone(), Instant::now()));
-        self.refresh_project_membership();
-        if self.project_id == Some(id) {
-            // A read queued before reconnect cannot observe its result.
-            self.refresh_pending = false;
-            self.refresh(false);
-        }
-    }
-
     fn inherit_project_context(&mut self) {
         let project = self
             .projects
@@ -2347,7 +2286,7 @@ impl App {
         }
     }
 
-    fn open_project_menu(&mut self, index: usize) {
+    fn open_project_menu(&mut self, index: usize, origin: Option<(u16, u16)>) {
         if self.busy || self.form.is_some() || self.deleting.is_some() {
             return;
         }
@@ -2356,15 +2295,20 @@ impl App {
             .get(index)
             .filter(|project| !self.provisional_project(project.id))
         {
+            self.project_context_origin = origin;
             self.project_action = Some(ProjectAction::Menu {
                 id: project.id,
                 selected: 0,
             });
+            self.graph_lanes.clear();
             self.set_menu_hover(None);
         }
     }
 
     fn begin_project_rename(&mut self, id: uuid::Uuid) {
+        if !matches!(self.project_action, Some(ProjectAction::Menu { .. })) {
+            self.project_context_origin = None;
+        }
         if self.provisional_project(id) {
             return;
         }
@@ -2393,10 +2337,14 @@ impl App {
         }
         self.project_action = Some(ProjectAction::Rename { id });
         self.menu_focus = 0;
+        self.message.clear();
         self.set_menu_hover(None);
     }
 
     fn begin_project_delete(&mut self, id: uuid::Uuid) {
+        if !matches!(self.project_action, Some(ProjectAction::Menu { .. })) {
+            self.project_context_origin = None;
+        }
         if self.project_creation.is_some() {
             self.message =
                 "Wait for workspace creation to be resolved before deleting a workspace.".into();
@@ -2490,19 +2438,14 @@ impl App {
                         id,
                         selected: match key.code {
                             KeyCode::Home => 0,
-                            KeyCode::End => 3,
-                            KeyCode::Up => (selected + 3) % 4,
-                            _ => (selected + 1) % 4,
+                            KeyCode::End => 1,
+                            _ => (selected + 1) % 2,
                         },
                     });
                 }
                 KeyCode::Char('r' | 'R') => self.begin_project_rename(id),
                 KeyCode::Delete | KeyCode::Char('d' | 'D') => self.begin_project_delete(id),
-                KeyCode::Char('h' | 'H') => self.open_project_history(id),
-                KeyCode::Char('c' | 'C') => self.reconnect_project(id),
                 KeyCode::Enter if selected == 1 => self.begin_project_delete(id),
-                KeyCode::Enter if selected == 2 => self.open_project_history(id),
-                KeyCode::Enter if selected == 3 => self.reconnect_project(id),
                 KeyCode::Enter => self.begin_project_rename(id),
                 _ => {}
             },
@@ -2833,9 +2776,6 @@ impl App {
                 }
                 Update::ProjectRenamed(id, operation_id, result) => {
                     self.receive_project_rename(id, operation_id, result);
-                }
-                Update::ProjectReconnected(id, result) => {
-                    self.receive_project_reconnect(id, result);
                 }
                 Update::ProjectDeleted(id, result) => {
                     self.busy = false;
@@ -4465,6 +4405,9 @@ impl App {
             }
             return false;
         }
+        if self.graph_lane_menu_key(key) {
+            return false;
+        }
         if self.busy
             && self.project_action.is_none()
             && self.project_files.dialog.is_none()
@@ -5493,7 +5436,7 @@ impl App {
         let hit = self.geometry.target(mouse.column, mouse.row);
         if mouse.kind == MouseEventKind::Down(MouseButton::Right) {
             if let Some((Target::Project(index), _)) = hit {
-                self.open_project_menu(index);
+                self.open_project_menu(index, Some((mouse.column, mouse.row)));
                 return true;
             }
             if self.project_action.is_some() {
@@ -5510,8 +5453,6 @@ impl App {
             let hovered = hit.and_then(|(target, _)| match target {
                 Target::ProjectRename | Target::ProjectRenameSave => Some(MenuHover::ProjectRename),
                 Target::ProjectDelete => Some(MenuHover::ProjectDelete),
-                Target::ProjectHistory => Some(MenuHover::ProjectHistory),
-                Target::ProjectReconnect => Some(MenuHover::ProjectReconnect),
                 Target::ProjectConfirmDelete => Some(MenuHover::ProjectConfirmDelete),
                 Target::ProjectCancel => Some(MenuHover::ProjectCancel),
                 _ => None,
@@ -5533,29 +5474,25 @@ impl App {
             Some((Target::ProjectRename, _)) => {
                 if let Some(ProjectAction::Menu { id, .. }) = self.project_action {
                     self.begin_project_rename(id);
+                    if self.project_action == Some(ProjectAction::Rename { id }) {
+                        self.project_context_origin = Some((mouse.column, mouse.row));
+                    }
                 }
             }
             Some((Target::ProjectDelete, _)) => {
                 if let Some(ProjectAction::Menu { id, .. }) = self.project_action {
                     self.begin_project_delete(id);
+                    if self.project_action == Some(ProjectAction::Delete { id }) {
+                        self.project_context_origin = Some((mouse.column, mouse.row));
+                    }
                 }
             }
-            Some((Target::ProjectHistory, _)) => {
-                if let Some(ProjectAction::Menu { id, .. }) = self.project_action {
-                    self.open_project_history(id);
-                }
-            }
-            Some((Target::ProjectReconnect, _)) => {
-                if let Some(ProjectAction::Menu { id, .. }) = self.project_action {
-                    self.reconnect_project(id);
-                }
-            }
-            Some((Target::ProjectNameInput { lines, row }, rect)) => {
+            Some((Target::ProjectNameInput { lines, row, content }, _)) => {
                 self.menu_focus = 0;
                 self.project_draft.name.place_cursor(
                     &lines,
                     row,
-                    usize::from(mouse.column.saturating_sub(rect.x)),
+                    usize::from(mouse.column.saturating_sub(content.x)),
                 );
             }
             Some((Target::ProjectRenameSave, _)) => {
@@ -6245,8 +6182,6 @@ impl App {
                     Target::ProjectPopup
                     | Target::ProjectRename
                     | Target::ProjectDelete
-                    | Target::ProjectHistory
-                    | Target::ProjectReconnect
                     | Target::ProjectFile(_)
                     | Target::ProjectFileOpen
                     | Target::ProjectFileCancel
@@ -7221,6 +7156,7 @@ mod tests {
                 project_workflows: HashMap::new(),
                 project_connections: HashMap::new(),
                 project_action: None,
+                project_context_origin: None,
                 project_files: project_files::State::default(),
                 project_draft: ProjectDraft::default(),
                 project_drafts: HashMap::new(),
@@ -11450,8 +11386,11 @@ mod tests {
                 if dashboard == DashboardView::Dag {
                     let rotate = app.geometry.hits.iter().find(|h| matches!(h.target, Target::DagDirection)).unwrap().rect;
                     let zoom = app.geometry.hits.iter().find(|h| matches!(h.target, Target::DagZoom)).unwrap().rect;
-                    assert_eq!((rect.x, rect.width, rect.height), (rotate.x, rotate.width, rotate.height));
-                    assert_eq!(rect.y - rotate.bottom(), rotate.y - zoom.bottom());
+                    for control in [zoom, rotate, rect] {
+                        assert_eq!(control.intersection(app.geometry.dag), control);
+                    }
+                    assert!(!zoom.intersects(rotate) && !zoom.intersects(rect) && !rotate.intersects(rect),
+                        "responsive graph controls must remain separate click targets");
                 } else {
                     let column = app.geometry.columns[2];
                     let play = app.geometry.hits.iter().find(|h| matches!(h.target, Target::Play)).unwrap().rect;
@@ -11468,7 +11407,6 @@ mod tests {
                     }
                     assert!(view::kanban_task_area(column, true).y >= rect.bottom());
                 }
-                assert!(app.header_scene.icons.iter().any(|icon| icon.kind == graphics::IconKind::Broom && rect.contains((icon.rect.x, icon.rect.y).into())));
                 // Even pinned lane chrome and route hits must not steal any part of this control.
                 app.geometry.dag_headings.push((rect, KanbanAgent::Unassigned));
                 app.connections.arrow_hits.push((rect, "covered-edge".into()));
@@ -13349,6 +13287,223 @@ mod tests {
     }
 
     #[test]
+    fn workspace_context_has_two_actions_and_compact_retry_geometry() {
+        let (mut app, requests, first, _) = project_tabs_app();
+        app.open_project_menu(0, None);
+        for code in [KeyCode::Char('h'), KeyCode::Char('c')] {
+            key(&mut app, code);
+            assert_eq!(app.project_action, Some(ProjectAction::Menu { id: first, selected: 0 }));
+            assert!(requests.try_recv().is_err());
+        }
+        key(&mut app, KeyCode::End);
+        assert_eq!(app.project_action, Some(ProjectAction::Menu { id: first, selected: 1 }));
+        key(&mut app, KeyCode::Down);
+        assert_eq!(app.project_action, Some(ProjectAction::Menu { id: first, selected: 0 }));
+        render(&mut app, 120, 40);
+        let popup = app.geometry.hits.iter().find(|hit| matches!(hit.target, Target::ProjectPopup)).unwrap().rect;
+        assert_eq!(popup.height, 4);
+        assert_eq!(app.geometry.hits.iter().filter(|hit|
+            matches!(hit.target, Target::ProjectRename | Target::ProjectDelete)).count(), 2);
+        key(&mut app, KeyCode::Enter);
+        for size in [(120, 40), (38, 16), (20, 8)] {
+            render(&mut app, size.0, size.1);
+            let panel = app.geometry.hits.iter().find(|hit| matches!(hit.target, Target::ProjectPopup)).unwrap().rect;
+            assert!(panel.width <= 38 && panel.height <= 10);
+            assert!(panel.right() <= size.0 && panel.bottom() <= size.1);
+            assert!(app.geometry.hits.iter().any(|hit| matches!(hit.target, Target::ProjectNameInput { .. })));
+        }
+        app.project_draft.uncertain = true;
+        render(&mut app, 120, 40);
+        let panel = app.geometry.hits.iter().find(|hit| matches!(hit.target, Target::ProjectPopup)).unwrap().rect;
+        assert_eq!(panel.width, 38);
+        assert!(panel.height > 10);
+        assert!(app.geometry.hits.iter().filter(|hit|
+            matches!(hit.target, Target::ProjectRenameSave | Target::ProjectCancel))
+            .all(|hit| hit.rect.intersection(panel) == hit.rect));
+    }
+
+    #[test]
+    fn context_dialogs_use_activation_points_and_restore_after_resize() {
+        use ratatui::layout::Rect;
+        for mouse_activation in [false, true] {
+            for deleting in [false, true] {
+                let (mut app, requests, _, owner) = project_tabs_app();
+                render(&mut app, 146, 21);
+                let tab = app.geometry.hits.iter()
+                    .find(|hit| matches!(hit.target, Target::Project(1))).unwrap().content;
+                let origin = (tab.x, tab.y);
+                app.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Right),
+                    column: origin.0, row: origin.1, modifiers: KeyModifiers::NONE });
+                render(&mut app, 146, 21);
+                let panel = app.geometry.hits.iter()
+                    .find(|hit| matches!(hit.target, Target::ProjectPopup)).unwrap().rect;
+                assert_eq!((panel.x, panel.y), origin);
+                let point = if mouse_activation {
+                    let action = app.geometry.hits.iter().find(|hit| if deleting {
+                        matches!(hit.target, Target::ProjectDelete)
+                    } else { matches!(hit.target, Target::ProjectRename) }).unwrap().rect;
+                    click(&mut app, action.x, action.y);
+                    (action.x, action.y)
+                } else {
+                    key(&mut app, KeyCode::Char(if deleting { 'd' } else { 'r' }));
+                    origin
+                };
+                assert_eq!(app.project_action, Some(if deleting {
+                    ProjectAction::Delete { id: owner }
+                } else { ProjectAction::Rename { id: owner } }));
+                render(&mut app, 146, 21);
+                let panel = app.geometry.hits.iter()
+                    .find(|hit| matches!(hit.target, Target::ProjectPopup)).unwrap().rect;
+                assert_eq!(panel, view::project_popup_rect(
+                    Rect::new(point.0, point.1, 0, 0), panel.width, panel.height,
+                    Rect::new(0, 0, 146, 21)));
+                render(&mut app, 20, 8);
+                render(&mut app, 146, 21);
+                assert_eq!(app.geometry.hits.iter()
+                    .find(|hit| matches!(hit.target, Target::ProjectPopup)).unwrap().rect, panel);
+                key(&mut app, KeyCode::Esc);
+                assert!(requests.try_recv().is_err(), "opening and cancelling never mutates");
+            }
+        }
+        for mouse_activation in [false, true] {
+            let (mut app, requests, project, _) = project_tabs_app();
+            app.dashboard_view = DashboardView::Dag;
+            app.tasks.clear();
+            app.hierarchy.agents.clear();
+            app.managed_agents = vec![roster_agent(project, 901)];
+            render(&mut app, 146, 21);
+            let band = app.geometry.dag_context_headers[0].0;
+            let origin = (band.x, band.y);
+            app.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Right),
+                column: origin.0, row: origin.1, modifiers: KeyModifiers::NONE });
+            render(&mut app, 146, 21);
+            let menu = app.geometry.hits.iter()
+                .find(|hit| matches!(hit.target, Target::ProjectPopup)).unwrap().rect;
+            let point = if mouse_activation {
+                let point = (menu.x + 2, menu.y + 1);
+                click(&mut app, point.0, point.1);
+                point
+            } else {
+                key(&mut app, KeyCode::Enter);
+                origin
+            };
+            assert_eq!(app.roster.context_origin, Some(point));
+            render(&mut app, 146, 21);
+            let panel = app.popup_scene.clip;
+            assert_eq!(panel, view::project_popup_rect(Rect::new(point.0, point.1, 0, 0),
+                38, 10, Rect::new(0, 0, 146, 21)));
+            render(&mut app, 20, 8);
+            render(&mut app, 146, 21);
+            assert_eq!(app.popup_scene.clip, panel);
+            key(&mut app, KeyCode::Esc);
+            assert!(requests.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn graph_title_context_targets_exact_idle_owner_and_rejects_stale_geometry() {
+        for rename in [true, false] {
+            let (mut app, requests, project, _) = project_tabs_app();
+            app.dashboard_view = DashboardView::Dag;
+            app.tasks.clear();
+            app.hierarchy.agents.clear();
+            app.managed_agents = vec![roster_agent(project, 901), roster_agent(project, 902)];
+            render(&mut app, 120, 40);
+            let title = app.geometry.dag_context_headers.last().expect("idle owner title").0;
+            app.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Right),
+                column: title.x, row: title.y, modifiers: KeyModifiers::NONE });
+            assert!(requests.try_recv().is_err());
+            render(&mut app, 120, 40);
+            let panel = app.geometry.hits.iter().find(|hit| matches!(hit.target, Target::ProjectPopup)).unwrap().rect;
+            assert_eq!((panel.width, panel.height), (28, 4));
+            click(&mut app, panel.x + 2, panel.y + if rename { 1 } else { 2 });
+            if rename {
+                app.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+                key(&mut app, KeyCode::Char('X'));
+                key(&mut app, KeyCode::Enter);
+                let Work::ManagedAgent(roster::Request::Edit(id, body)) = requests.try_recv().unwrap() else {
+                    panic!("context rename must update its exact owner")
+                };
+                assert_eq!(id, uuid::Uuid::from_u128(902));
+                assert_eq!(body["name"], "X");
+            } else {
+                assert!(matches!(requests.try_recv(),
+                    Ok(Work::ManagedAgent(roster::Request::Delete(id))) if id == uuid::Uuid::from_u128(902)));
+            }
+        }
+        let (mut app, requests, project, _) = project_tabs_app();
+        app.dashboard_view = DashboardView::Dag;
+        app.tasks.clear();
+        app.hierarchy.agents.clear();
+        app.managed_agents = vec![roster_agent(project, 901)];
+        render(&mut app, 120, 40);
+        let band = app.geometry.dag_context_headers[0].0;
+        let title = band;
+        app.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Right),
+            column: band.x, row: band.y, modifiers: KeyModifiers::NONE });
+        assert!(app.graph_lane_menu_key(KeyEvent::from(KeyCode::Null)));
+        key(&mut app, KeyCode::Esc);
+        let right_click = MouseEvent { kind: MouseEventKind::Down(MouseButton::Right),
+            column: title.x, row: title.y, modifiers: KeyModifiers::NONE };
+        app.mouse(right_click);
+        app.managed_agents.clear();
+        key(&mut app, KeyCode::Char('d'));
+        assert!(requests.try_recv().is_err());
+        app.mouse(right_click);
+        assert!(!app.graph_lane_menu_key(KeyEvent::from(KeyCode::Null)));
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn graph_native_context_rejects_reused_occupancy_before_and_after_open() {
+        use herdr_trackr::types::{AvailableAgent, AvailableSpace, WorkspaceBinding, WorkspaceBindingStatus};
+        let (mut app, requests, project, _) = project_tabs_app();
+        app.dashboard_view = DashboardView::Dag;
+        app.tasks.clear();
+        app.managed_agents.clear();
+        app.projects[0].workspace_binding = WorkspaceBinding {
+            status: WorkspaceBindingStatus::Ready,
+            endpoint: Some("http://isolated-native".into()),
+            workspace_id: Some("isolated-workspace".into()),
+            server_incarnation: Some("isolated-incarnation".into()),
+            durable_id: Some(uuid::Uuid::from_u128(990)),
+            ..Default::default()
+        };
+        app.hierarchy.workspaces = vec![AvailableSpace {
+            id: "isolated-workspace".into(), name: "Isolated workspace".into(),
+            endpoint: "http://isolated-native".into(), server_incarnation: "isolated-incarnation".into(),
+        }];
+        app.hierarchy.agents = vec![AvailableAgent {
+            id: "native-context".into(), pane_id: "focus-pane-differs".into(),
+            workspace_id: "isolated-workspace".into(), tab_id: "native-context-tab".into(),
+            name: "Context fixture".into(), managed_agent_id: None, native_mutable: true,
+            occupancy_id: Some(uuid::Uuid::from_u128(991)), native_session_file: None,
+        }];
+        render(&mut app, 120, 40);
+        let title = app.geometry.dag_context_headers[0].0;
+        let right_click = MouseEvent { kind: MouseEventKind::Down(MouseButton::Right),
+            column: title.x, row: title.y, modifiers: KeyModifiers::NONE };
+        app.mouse(right_click);
+        app.hierarchy.agents[0].occupancy_id = Some(uuid::Uuid::from_u128(992));
+        key(&mut app, KeyCode::Char('d'));
+        assert!(requests.try_recv().is_err());
+        app.mouse(right_click);
+        assert!(!app.graph_lane_menu_key(KeyEvent::from(KeyCode::Null)));
+        render(&mut app, 120, 40);
+        let title = app.geometry.dag_context_headers[0].0;
+        app.mouse(MouseEvent { column: title.x, row: title.y, ..right_click });
+        key(&mut app, KeyCode::End);
+        key(&mut app, KeyCode::Enter);
+        let Work::NativeAgent(id, roster::NativeRequest::Delete(pane, target, occupancy)) =
+            requests.try_recv().unwrap() else { panic!("current native context must delete exact occupancy") };
+        assert_eq!(id, project);
+        assert_eq!(pane, "native-context");
+        assert_eq!(target.tab_id, "native-context-tab");
+        assert_eq!(target.expected_name, "Context fixture");
+        assert_eq!(occupancy, uuid::Uuid::from_u128(992));
+    }
+
+    #[test]
     fn project_context_actions_rename_and_confirm_delete_before_mutating() {
         let (mut app, requests, _, second) = project_tabs_app();
         render(&mut app, 80, 24);
@@ -13415,124 +13570,6 @@ mod tests {
             panic!("explicit confirmation must send delete")
         };
         assert_eq!(id, first);
-    }
-
-    #[test]
-    fn disconnected_project_reconnect_menu_supports_keyboard_and_mouse_without_retry() {
-        use herdr_trackr::types::WorkspaceBindingStatus;
-
-        for mouse in [false, true] {
-            let (mut app, requests, first, _) = project_tabs_app();
-            app.projects[0].workspace_binding.status = WorkspaceBindingStatus::Disconnected;
-            app.open_project_menu(0);
-            if mouse {
-                render(&mut app, 80, 24);
-                let reconnect = app
-                    .geometry
-                    .hits
-                    .iter()
-                    .find(|hit| matches!(hit.target, Target::ProjectReconnect))
-                    .unwrap()
-                    .rect;
-                click(&mut app, reconnect.x, reconnect.y);
-            } else {
-                key(&mut app, KeyCode::End);
-                key(&mut app, KeyCode::Enter);
-            }
-            assert!(matches!(requests.try_recv(), Ok(Work::ReconnectProject(id)) if id == first));
-            app.update_sender
-                .send(Update::ProjectReconnected(
-                    first,
-                    Err(network::Failure {
-                        message: "Connection lost".into(),
-                        uncertain: true,
-                    }),
-                ))
-                .unwrap();
-            app.receive();
-            assert!(app.message.contains("Outcome unknown"));
-            assert_eq!(
-                app.projects[0].workspace_binding.status,
-                WorkspaceBindingStatus::Disconnected
-            );
-            let follow_up: Vec<_> = requests.try_iter().collect();
-            assert!(
-                follow_up
-                    .iter()
-                    .any(|work| matches!(work, Work::RefreshProjects))
-            );
-            assert!(
-                follow_up
-                    .iter()
-                    .all(|work| !matches!(work, Work::ReconnectProject(_) | Work::Playback(_)))
-            );
-        }
-    }
-
-    #[test]
-    fn reconnect_results_update_only_the_requested_project_without_selecting_it() {
-        use herdr_trackr::types::WorkspaceBindingStatus;
-
-        let (mut app, requests, first, second) = project_tabs_app();
-        app.projects[0].workspace_binding.status = WorkspaceBindingStatus::Disconnected;
-        app.projects[1].workspace_binding.status = WorkspaceBindingStatus::Missing;
-        app.reconnect_project(first);
-        requests.try_iter().for_each(drop);
-        app.select_project(1);
-        requests.try_iter().for_each(drop);
-        let mut restored = app.projects[0].clone();
-        restored.workspace_binding.status = WorkspaceBindingStatus::Ready;
-        app.update_sender
-            .send(Update::ProjectReconnected(first, Ok(restored)))
-            .unwrap();
-        app.receive();
-        assert_eq!(app.project_id, Some(second));
-        assert_eq!(
-            app.projects[0].workspace_binding.status,
-            WorkspaceBindingStatus::Ready
-        );
-        assert!(app.message.contains("ready"));
-
-        app.reconnect_project(first);
-        requests.try_iter().for_each(drop);
-        let mut disconnected = app.projects[0].clone();
-        disconnected.workspace_binding.status = WorkspaceBindingStatus::Disconnected;
-        disconnected.workspace_binding.error = Some("Configured directory is missing".into());
-        app.update_sender
-            .send(Update::ProjectReconnected(first, Ok(disconnected)))
-            .unwrap();
-        app.receive();
-        assert_eq!(app.project_id, Some(second));
-        assert_eq!(
-            app.projects[0].workspace_binding.status,
-            WorkspaceBindingStatus::Disconnected
-        );
-        assert!(app.message.contains("disconnected"));
-        assert!(app.message.contains("Configured directory is missing"));
-
-        app.reconnect_project(first);
-        requests.try_iter().for_each(drop);
-        let mut wrong_project = app.projects[1].clone();
-        wrong_project.workspace_binding.status = WorkspaceBindingStatus::Ready;
-        app.update_sender
-            .send(Update::ProjectReconnected(first, Ok(wrong_project)))
-            .unwrap();
-        app.receive();
-        assert_eq!(app.project_id, Some(second));
-        assert_eq!(
-            app.projects[0].workspace_binding.status,
-            WorkspaceBindingStatus::Disconnected
-        );
-        assert_eq!(
-            app.projects[1].workspace_binding.status,
-            WorkspaceBindingStatus::Missing
-        );
-        assert!(app.message.contains("Outcome unknown"));
-        assert!(
-            requests
-                .try_iter()
-                .all(|work| !matches!(work, Work::ReconnectProject(_) | Work::Playback(_)))
-        );
     }
 
     #[test]

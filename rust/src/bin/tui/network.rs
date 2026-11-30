@@ -41,7 +41,6 @@ pub enum Work {
     RenameProject(uuid::Uuid, uuid::Uuid, Value),
     ProjectParallelism(uuid::Uuid, u16),
     ProjectAgentLimit(uuid::Uuid, u16),
-    ReconnectProject(uuid::Uuid),
     DeleteProject(uuid::Uuid),
     ProjectActivity(u64, Vec<Project>),
     SaveProject(uuid::Uuid),
@@ -83,7 +82,6 @@ pub enum Update {
     ProjectRenamed(uuid::Uuid, uuid::Uuid, Result<Project, Failure>),
     ProjectParallelism(uuid::Uuid, Result<Project, Failure>),
     ProjectAgentLimit(uuid::Uuid, Result<Project, Failure>),
-    ProjectReconnected(uuid::Uuid, Result<Project, Failure>),
     ProjectDeleted(uuid::Uuid, Result<ProjectList, String>),
     ProjectActivity(u64, super::interventions::Activity),
     ProjectSaved(Result<SavedProject, String>),
@@ -376,7 +374,6 @@ pub fn worker(base: String) -> anyhow::Result<(Sender<Work>, Sender<Update>, Rec
                     | Work::RenameProject(_, _, _)
                     | Work::ProjectParallelism(_, _)
                     | Work::ProjectAgentLimit(_, _)
-                    | Work::ReconnectProject(_)
                     | Work::DeleteProject(_)
                     | Work::ProjectActivity(_, _)
                     | Work::CleanCompleted(..)
@@ -478,15 +475,6 @@ pub fn worker(base: String) -> anyhow::Result<(Sender<Work>, Sender<Update>, Rec
                     id,
                     operation_id,
                     api.request(Method::PATCH, &format!("/api/projects/{id}"), Some(body), true),
-                ),
-                Work::ReconnectProject(id) => Update::ProjectReconnected(
-                    id,
-                    api.request(
-                        Method::POST,
-                        &format!("/api/projects/{id}/reconcile"),
-                        Some(json!({})),
-                        false,
-                    ),
                 ),
                 Work::DeleteProject(id) => {
                     let result: Result<ProjectList, String> = api

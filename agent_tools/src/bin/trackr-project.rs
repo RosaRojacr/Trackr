@@ -29,6 +29,7 @@ enum Command {
         operation_id: Option<String>,
     },
     /// Rename the bound project/workspace using the last observed binding revision.
+    /// Workspace-tab Rename opens a cursor-anchored compact overlay with Name, Save and Cancel.
     Rename {
         #[arg(value_parser = parse_id)]
         id: String,
@@ -56,6 +57,7 @@ enum Command {
         limit: u16,
     },
     /// Delete this project and its native workspace after owned-work cleanup; the last project is allowed.
+    /// Workspace-tab right-click menus follow the cursor and contain only Rename/Delete; recovery/history remain separate.
     Delete {
         #[arg(value_parser = parse_id)]
         id: String,

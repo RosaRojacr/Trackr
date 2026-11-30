@@ -40,6 +40,9 @@ enum Command {
     },
     /// Replace name, color and exact model, preserving identity and native conversation/context.
     /// Active switches apply to subsequent model boundaries and retain current-call provenance.
+    /// Agents places Edit (E keycap) between Details and Delete; mouse or keyboard opens the full editor.
+    /// Right-click anywhere in an agent header for this operation with current color/model unchanged.
+    /// Context menus and compact rename dialogs follow the cursor, clamped to the viewport.
     Update {
         #[arg(value_parser = parse_id)]
         id: String,
@@ -64,7 +67,7 @@ enum Command {
         id: String,
     },
     /// Force-delete this owner and exact owned runtimes; cancel work, retain task/workflow/session history.
-    /// Delete on a selected named Graph lane performs the same operation.
+    /// Whole-header right-click Delete and Delete on a selected named lane perform this same operation.
     Delete {
         #[arg(value_parser = parse_id)]
         id: String,

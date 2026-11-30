@@ -43,7 +43,8 @@
     const count = counter === undefined && limit !== null ? [length, Number(limit)] : counter;
     label.classList.add("menu-field-label");
     if (prefix.nodeType === Node.ELEMENT_NODE) prefix.classList.add("menu-label-row");
-    const text = menuLabel(title, requirement, count);
+    const compact = Boolean(input.closest(".compact-rename, .rename-only"));
+    const text = menuLabel(title, compact ? null : requirement, compact ? null : count);
     input.dataset.menuLabelTitle = title; input.dataset.menuLabelRequirement = requirement || "";
     if (prefix.textContent !== text) prefix.textContent = text;
   };
@@ -436,6 +437,7 @@
     headerInkFrame = 0;
     for (const button of headerInkButtons) {
       if (!button.isConnected) { headerInkResizeObserver.unobserve(button); headerInkButtons.delete(button); continue; }
+      if (button.closest("#graph-navigation")) continue;
       const box = button.getBoundingClientRect();
       if (!box.width || !box.height) continue;
       let left = Infinity, right = -Infinity;
@@ -1069,6 +1071,7 @@
         item = el("div", undefined, "project-list-item"); item.setAttribute("role", "listitem"); item.dataset.projectId = project.id;
         const entry = el("button", undefined, "project-entry"); entry.type = "button"; entry.dataset.projectId = project.id;
         entry.addEventListener("click", attempt(() => selectProject(project.id), "project-message")); item.append(entry);
+        entry.addEventListener("contextmenu", (event) => openWorkspaceMenu(event, project.id));
       }
       const entry = item.querySelector(".project-entry");
       entry.className = `project-entry ${activity}`; entry.disabled = S.busy || Boolean(S.pick) || Boolean(S.drag);
@@ -1081,6 +1084,7 @@
       if (!tab) {
         tab = el("button", undefined, "project-entry project-strip-tab"); tab.type = "button"; tab.dataset.projectId = project.id;
         tab.addEventListener("click", attempt(() => selectProject(project.id), "project-message")); strip.append(tab);
+        tab.addEventListener("contextmenu", (event) => openWorkspaceMenu(event, project.id));
       }
       tab.className = `project-entry project-strip-tab ${activity}`; tab.disabled = entry.disabled;
       tab.setAttribute("aria-current", String(active)); tab.setAttribute("aria-label", entry.getAttribute("aria-label")); setTooltip(tab, `${bindingSummary(project)} · ${activityLabel}`);
@@ -1307,6 +1311,7 @@
     }
     $("project-create-replay").hidden = !creation.pending; $("project-create-replay").disabled = locked || projectCreationRunning;
     $("project-status-refresh").disabled = S.busy || Boolean(S.pick) || Boolean(S.drag);
+    for (const control of $("workspace-rename-form").querySelectorAll("input, button")) control.disabled = S.busy;
     message(projectStorageError || creation.message, Boolean(projectStorageError || creation.error), "project-create-message");
   };
   const workspaceCreationError = (detail, uncertain) => `${uncertain ? "Workspace creation was not confirmed." : "Workspace could not be created."} ${detail} ${uncertain ? "The workspace may already exist. " : ""}Check that Herdr is running and connected to Trackr, then press ${uncertain ? "+ or Retry to retry the same request" : "+ to try again"}.`;
@@ -1396,10 +1401,12 @@
     if (draft.pending) throw new Error("Retry the retained operation before submitting another rename.");
     return performProjectOperation(draft, { path: `/api/projects/${project.id}`, method: "PATCH", body: { name: draft.name, expected_binding_revision: project.workspace_binding.revision, operation_id: crypto.randomUUID() } });
   };
-  const deleteProject = async () => {
+  const projectDeletePrompt = (project) => `Delete "${project.name}"? This will permanently remove the workspace from both Herdr and Trackr.`;
+  const deleteProject = async (_event, confirmedTarget = null) => {
     const project = selectedProject(), draft = projectDraft(project);
     if (!project || !draft || S.busy || S.uncertain || S.pick || S.drag || projectStorageError || draft.pending || projectDrafts.create.pending) return;
-    if (!confirm(`Delete "${project.name}"? This will permanently remove the workspace from both Herdr and Trackr.`)) return;
+    if (confirmedTarget) requireContextTarget(confirmedTarget, "delete");
+    else if (!confirm(projectDeletePrompt(project))) return;
     const finishMembershipChange = beginProjectMembershipChange();
     S.busy = true; controls(); renderProjects();
     try {
@@ -2610,6 +2617,7 @@
     [document.querySelector(".project-switcher > .section-heading > h2"), null],
     [$("intervention-heading"), "decisions"],
     [$("project-load-heading"), "load"],
+    [$("workspace-rename-heading"), "edit"],
     [$("roster-heading"), "agents"],
     [$("task-heading"), "new"],
     [$("connection-heading"), "connect"],
@@ -2770,6 +2778,7 @@
         if (!event.detail && !modifiedGesture(event)) selectLaneHeader(lane);
       });
       heading.addEventListener("dblclick", (event) => event.stopPropagation());
+      heading.addEventListener("contextmenu", (event) => openLaneMenu(event, lane));
       panel.dataset.agentId = lane.id ?? ""; panel.dataset.agentKey = lane.key;
       panel.setAttribute("aria-label", `${agentDisplayLabel(lane.name, lane.model)} · ${lane.model} · ${lane.id || "unassigned"}${lane.permission ? ` · ${lane.permission}` : ""}`);
       heading.setAttribute("aria-label", panel.getAttribute("aria-label"));
@@ -5200,7 +5209,7 @@
     state.dataset.projectId = S.selectedProjectId; state.dataset.projectEpoch = String(S.projectEpoch);
     state.disabled = Boolean(projectPlaybackUnavailable());
     setTooltip(state, projectPlaybackUnavailable() || `${S.queue.playing ? "Pause" : "Play"} this project's ordinary task queue. Workflow playback and unsaved drafts are unchanged.`);
-    $("roster-agent-count").textContent = `Managed agents: (${count} / ${limit ?? "unavailable"}),`;
+    $("roster-agent-count").textContent = `Managed agents: (${count}/${limit ?? "unavailable"})`;
     $("roster-new").disabled = locked || !bindingReady() || count >= limit;
     setTooltip($("roster-new"), limit === null ? "Refresh project capacity before creating agents." : count >= limit ? "Agent capacity reached. Increase capacity or remove an unused agent." : "Create an idle Herdr agent in this workspace without starting tasks or playback.");
     const restriction = S.uncertain ? "Project Agent Limit outcome unknown. Refresh persisted state before another mutation." : S.busy ? "A change is pending. Wait for confirmation." : S.pick || S.drag ? "Finish or cancel the current selection or drag." : !S.projectLoaded || !draft || limit === null ? "Select and refresh a persisted project before changing Project Agent Limit." : !valid ? `Enter a whole decimal integer from ${Math.max(1, count)} to 65535. Arrows do not replace an invalid draft.` : "";
@@ -5423,6 +5432,10 @@
     retainEditor("roster");
     setMenuTitle("roster-heading", "agents", "AGENTS"); $("roster-overview").hidden = false; $("roster-actions").hidden = false; $("roster-form").hidden = true;
     $("roster-dialog").classList.toggle("agent-editor", false); $("roster-close").hidden = true;
+    const renamed = $("roster-dialog").classList.contains("rename-only");
+    $("roster-dialog").classList.remove("rename-only");
+    clearPointerPopup($("roster-dialog"));
+    if (renamed) $("roster-dialog").close();
     rosterOptions(); rosterControls(); parallelismControls(); agentLimitControls();
     void refreshRosterHierarchy().catch(() => {});
   };
@@ -5435,9 +5448,13 @@
       selectNativeRoster(id);
       if (S.rosterDraft.nativeReadback || S.uncertain) throw new Error("Refresh the exact hierarchy before reopening this editor; the prior outcome is unknown.");
     } else editRoster(id);
+    delete S.rosterDraft.renameTarget;
     setMenuTitle("roster-heading", native || id ? "edit" : "new", native ? "Edit Native Agent" : id ? "Edit Agent" : "New Agent");
     $("roster-overview").hidden = true; $("roster-actions").hidden = true; $("roster-form").hidden = false; $("roster-dialog").classList.toggle("agent-editor", true); $("roster-close").hidden = false;
     $("roster-name").focus();
+    $("roster-dialog").classList.remove("rename-only");
+    clearPointerPopup($("roster-dialog"));
+    rosterControls();
   };
   const cycleRosterColor = (direction) => {
     if (S.busy || S.uncertain || S.rosterNativeId) return;
@@ -5445,17 +5462,21 @@
     $("roster-color").value = colors[index < 0 ? direction < 0 ? colors.length - 1 : 0 : (index + direction + colors.length) % colors.length]; $("roster-color-picker").value = $("roster-color").value;
   };
   const rosterControls = () => {
-    const native = Boolean(S.rosterNativeId), id = native ? S.rosterNativeId : S.rosterDraft?.id, locked = S.busy || S.uncertain, agent = native ? projectNativeAgents().find((entry) => entry.id === id) : projectManagedAgents().find((entry) => entry.id === id), missing = Boolean(id && !agent);
+    const native = Boolean(S.rosterNativeId), renameOnly = $("roster-dialog").classList.contains("rename-only"), id = native ? S.rosterNativeId : S.rosterDraft?.id, locked = S.busy || S.uncertain, agent = native ? projectNativeAgents().find((entry) => entry.id === id) : projectManagedAgents().find((entry) => entry.id === id), missing = Boolean(id && !agent);
     const nativeReason = native ? nativeRosterEditReason(agent, S.rosterDraft) : "";
-    for (const field of document.querySelectorAll("#roster-form input, #roster-form select")) field.disabled = S.busy || native;
+    for (const field of document.querySelectorAll("#roster-form input, #roster-form select")) field.disabled = S.busy || native || renameOnly;
     for (const button of document.querySelectorAll("#roster-form button")) button.disabled = S.busy;
     $("roster-name").disabled = S.busy || Boolean(native && nativeReason);
     // HTML maxlength counts UTF-16 units; native validation counts Unicode characters.
-    $("roster-name").maxLength = native ? 1024 : 100;
+    $("roster-name").maxLength = native ? 1024 : 200;
     $("roster-name").dataset.menuLabelLimit = native ? "512" : "100";
     menuFieldLabel($("roster-name"), "Name", "Required");
     $("roster-model").closest("label").hidden = native;
     $("roster-color-label").hidden = $("roster-color-row").hidden = native;
+    if (renameOnly) {
+      $("roster-model").closest("label").hidden = true;
+      $("roster-color-label").hidden = $("roster-color-row").hidden = true;
+    }
     for (const button of $("roster-color-row").querySelectorAll("button")) button.disabled = S.busy || native;
     $("roster-save").disabled = !S.rosterDraft || locked || !bindingReady() || missing || Boolean(nativeReason) || (!native && !id && (projectAgentLimit() === null || projectManagedAgents().length >= projectAgentLimit()));
     $("roster-delete").disabled = locked || !id || missing || Boolean(native && nativeRosterDeleteReason(agent, S.rosterDraft));
@@ -5464,6 +5485,9 @@
     $("roster-playback").hidden = native || !id;
     $("roster-playback").disabled = native || locked || Boolean(S.pick || S.drag) || !agent;
     $("roster-playback").textContent = agent?.paused ? "Play agent" : "Pause agent";
+    if (renameOnly) $("roster-delete").hidden = $("roster-playback").hidden = true;
+    const firstAction = $(renameOnly ? "roster-save" : "roster-cancel");
+    if (firstAction.parentElement.firstChild !== firstAction) firstAction.parentElement.prepend(firstAction);
     $("roster-edit-selected").disabled = locked || !agent || Boolean(nativeReason);
     $("roster-delete-selected").disabled = $("roster-delete").disabled;
     $("roster-pause-selected").disabled = $("roster-playback").disabled;
@@ -5545,7 +5569,10 @@
     const reason = method === "DELETE" ? nativeRosterDeleteReason(agent, draft) : nativeRosterEditReason(agent, draft);
     if (reason) throw new Error(reason);
     const name = $("roster-name").value;
-    if (method === "PUT" && (!name || name.trim() !== name || [...name].length > 512 || /[\u0000-\u001f\u007f-\u009f]/.test(name))) throw new Error("Native agent name must contain 1–512 characters with no leading/trailing whitespace or control characters. The name is saved exactly as entered.");
+    if (method === "PUT") {
+      if (S.rosterDraft?.renameTarget) exactRenameName(name, 512);
+      else if (!name || name.trim() !== name || [...name].length > 512 || /[\u0000-\u001f\u007f-\u009f]/.test(name)) throw new Error("Native agent name must contain 1–512 characters with no leading/trailing whitespace or control characters. The name is saved exactly as entered.");
+    }
     const projectId = S.selectedProjectId, projectEpoch = S.projectEpoch, target = { ...draft.target };
     const query = method === "DELETE" ? `?${new URLSearchParams(target)}` : "";
     retainEditor("roster");
@@ -5579,14 +5606,17 @@
     message(`${method === "PUT" ? "Native agent renamed in place. Its session was not restarted and no managed owner was created." : "Exact native pane absence confirmed and roster projection removed. Task results and saved session history are preserved."}${refreshed ? "" : " Mutation confirmed; snapshot refresh failed. Refresh before another change; do not repeat the operation."}`, !refreshed, statusId);
   };
   const saveRoster = async () => {
+    const renameTarget = S.rosterDraft?.renameTarget;
+    if (renameTarget) requireContextTarget(renameTarget, "rename");
     if (S.rosterNativeId) return mutateNativeRoster("PUT");
     const draft = S.rosterDraft; if (!draft) return;
     if (!draft.id && (projectAgentLimit() === null || projectManagedAgents().length >= projectAgentLimit())) throw new Error("Agent capacity reached or unavailable. Review capacity before adding an agent.");
-    const name = $("roster-name").value.trim(), color = $("roster-color").value;
+    const agent = projectManagedAgents().find((entry) => entry.id === draft.id);
+    const name = renameTarget ? exactRenameName($("roster-name").value, 100) : $("roster-name").value.trim(), color = renameTarget ? agent.color : $("roster-color").value;
     if (!name || [...name].length > 100 || /[\u0000-\u001f\u007f-\u009f]/.test(name)) throw new Error("Agent name must contain 1–100 characters with no control characters.");
     if (!/^#[0-9a-f]{6}$/.test(color)) throw new Error("Color must be lowercase #rrggbb, such as #89b4fa.");
-    if (draft.id && !projectManagedAgents().some((agent) => agent.id === draft.id)) throw new Error("This named agent is no longer available. Refresh before saving; your draft is retained.");
-    const body = { name, color, model: requireModel($("roster-model").value) };
+    if (draft.id && !agent) throw new Error("This named agent is no longer available. Refresh before saving; your draft is retained.");
+    const body = { name, color, model: renameTarget ? agent.model : requireModel($("roster-model").value) };
     const projectId = S.selectedProjectId, projectEpoch = S.projectEpoch;
     const savedAgent = await mutate(draft.id ? `/api/managed-agents/${encodeURIComponent(draft.id)}` : "/api/managed-agents", draft.id ? "PUT" : "POST", body, (agent) => {
       if (!agent?.id || (draft.id && agent.id !== draft.id) || agent.project_id !== projectId || agent.name !== name || agent.color !== color || agent.model !== body.model) throw new Error("The response did not confirm the requested agent and model. Draft retained; refresh persisted state.");
@@ -6497,8 +6527,182 @@
       else message(`Generation ${d.generation?.status || "failed"}: ${d.generation?.error || "No source saved."} Nothing was activated.`, true, "connection-message");
     } catch (error) { d.saveIntent = ""; d.pollingError = true; connectionControls(); throw error; }
   };
+  // One two-action surface for workspace tabs and exact live graph owners.
+  let contextTarget = null, workspaceRenameTarget = null, contextDeleteTarget = null, contextReturnFocus = null, contextOrigin = null;
+  const pointerPopups = new Map();
+  const popupOrigin = (event, fallback = contextOrigin) => {
+    if (event && (event.type === "contextmenu" || event.detail > 0) && Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) return { x: event.clientX, y: event.clientY };
+    return fallback;
+  };
+  const positionPointerPopup = (dialog) => {
+    const origin = pointerPopups.get(dialog);
+    if (!origin || !dialog.open) return;
+    dialog.style.left = `${Math.max(0, Math.min(origin.x, innerWidth - dialog.offsetWidth))}px`;
+    dialog.style.top = `${Math.max(0, Math.min(origin.y, innerHeight - dialog.offsetHeight))}px`;
+  };
+  const clearPointerPopup = (dialog) => {
+    if (!pointerPopups.has(dialog)) return;
+    pointerPopups.delete(dialog);
+    dialog.classList.remove("pointer-popup");
+    dialog.style.removeProperty("left"); dialog.style.removeProperty("top");
+  };
+  const showPointerPopup = (dialog, origin) => {
+    if (origin) { pointerPopups.set(dialog, origin); dialog.classList.add("pointer-popup"); }
+    else clearPointerPopup(dialog);
+    dialog.showModal();
+    positionPointerPopup(dialog);
+  };
+  const resizePointerPopups = () => { for (const dialog of pointerPopups.keys()) positionPointerPopup(dialog); };
+  window.addEventListener("resize", resizePointerPopups);
+  window.visualViewport?.addEventListener("resize", resizePointerPopups);
+  const exactRenameName = (name, limit) => {
+    if (!name || [...name].length > limit || /^\p{White_Space}|\p{White_Space}$/u.test(name) || /[\p{Cc}\p{Cs}]/u.test(name)) {
+      throw new Error(`Name must contain 1–${limit} Unicode characters, with no leading/trailing whitespace or control characters. Nothing is trimmed or truncated.`);
+    }
+    return name;
+  };
+  const requireContextTarget = (target, action) => {
+    if (!target || target.scope !== focusScope()) throw new Error("Workspace identity changed. Reopen the menu on the exact target.");
+    if (S.busy || S.uncertain || S.pick || S.drag) throw new Error("Finish the current operation, or explicitly Refresh an unknown outcome first.");
+    if (target.kind === "workspace") {
+      const project = selectedProject(), draft = projectDraft(project);
+      if (!project || project.id !== target.id || project.name !== target.name || !draft || draft.pending || projectStorageError || projectDrafts.create.pending) throw new Error("Workspace changed or has an unresolved operation. Review its status before trying again.");
+      return project;
+    }
+    if (!S.projectLoaded) throw new Error("Wait for the exact workspace snapshot.");
+    if (target.kind === "native") {
+      const agent = projectNativeAgents().find((entry) => entry.id === target.id);
+      const reason = action === "delete" ? nativeRosterDeleteReason(agent, target) : nativeRosterEditReason(agent, target);
+      if (reason) throw new Error(reason);
+      return agent;
+    }
+    const agent = projectManagedAgents().find((entry) => entry.id === target.id);
+    if (!agent || agent.name !== target.name) throw new Error("This agent changed or disappeared. Reopen its lane menu; no neighboring agent will be used.");
+    if (action === "rename" && !bindingReady()) throw new Error("Refresh the workspace binding before renaming.");
+    return agent;
+  };
+  const showContextMenu = (event, target) => {
+    event.preventDefault(); event.stopPropagation();
+    if (document.querySelector("dialog[open]")) return;
+    contextTarget = target;
+    contextOrigin = popupOrigin(event, null);
+    contextReturnFocus = event.currentTarget;
+    const menu = $("owner-context-menu");
+    for (const action of ["rename", "delete"]) {
+      const button = $(`owner-context-${action}`);
+      try { requireContextTarget(target, action); button.disabled = false; button.title = ""; }
+      catch (error) { button.disabled = true; button.title = error.message; }
+    }
+    showPointerPopup(menu, contextOrigin);
+    (menu.querySelector("button:not(:disabled)") || menu).focus();
+  };
+  const openWorkspaceMenu = (event, id) => {
+    event.preventDefault();
+    if (S.busy || S.pick || S.drag || isProvisionalProject(id) || document.querySelector("dialog[open]")) return;
+    void selectProject(id);
+    const project = selectedProject();
+    if (project?.id === id) showContextMenu(event, { kind: "workspace", id, name: project.name, scope: focusScope() });
+  };
+  const openLaneMenu = (event, lane) => {
+    const control = event.target?.closest("button, input, select, textarea, a");
+    if (control && control !== event.currentTarget) return;
+    event.preventDefault(); event.stopPropagation();
+    if (lane.projectId !== S.selectedProjectId || lane.epoch !== S.projectEpoch || !lane.id) return;
+    const live = projectBoardAgents().find((entry) => entry.key === lane.key);
+    if (!live || live.nativeIdentity !== lane.nativeIdentity) return;
+    const native = lane.key.startsWith("native:");
+    const agent = native ? projectNativeAgents().find((entry) => entry.id === lane.id) : null;
+    if (native && !agent) return;
+    const binding = projectBinding();
+    showContextMenu(event, { kind: native ? "native" : "managed", id: lane.id, name: live.name, scope: focusScope(),
+      ...(native ? { target: nativeRosterTarget(agent), endpoint: binding.endpoint, incarnation: binding.server_incarnation } : {}) });
+  };
+  const renameContextOwner = (event) => {
+    const target = contextTarget, owner = requireContextTarget(target, "rename"), origin = popupOrigin(event);
+    $("owner-context-menu").close();
+    if (target.kind === "workspace") {
+      workspaceRenameTarget = target;
+      $("workspace-rename-name").value = owner.name;
+      message("", false, "workspace-rename-message");
+      showPointerPopup($("workspace-rename-dialog"), origin); $("workspace-rename-name").focus(); $("workspace-rename-name").select();
+    } else {
+      openAgentEditor(target.id, target.kind === "native");
+      S.rosterDraft.renameTarget = target;
+      $("roster-name").value = owner.name;
+      $("roster-dialog").classList.add("rename-only");
+      setMenuTitle("roster-heading", "edit", "Rename Agent");
+      rosterControls();
+      showPointerPopup($("roster-dialog"), origin); $("roster-name").focus(); $("roster-name").select();
+    }
+  };
+  const deleteContextOwner = async (event) => {
+    const target = contextTarget, owner = requireContextTarget(target, "delete"), origin = popupOrigin(event);
+    $("owner-context-menu").close();
+    contextDeleteTarget = target;
+    $("owner-delete-copy").textContent = target.kind === "workspace" ? projectDeletePrompt(owner) : `Delete "${owner.name}"? This stops its active work and removes this exact agent. Task results, workflows and saved session history are preserved.`;
+    message("", false, "owner-delete-message");
+    showPointerPopup($("owner-delete-dialog"), origin);
+    $("owner-delete-cancel").focus();
+  };
+  const confirmContextDelete = async () => {
+    const target = contextDeleteTarget;
+    requireContextTarget(target, "delete");
+    $("owner-delete-confirm").disabled = true;
+    try {
+      if (target.kind === "workspace") await deleteProject(undefined, target);
+      else {
+        if (target.kind === "native") selectNativeRoster(target.id);
+        else editRoster(target.id);
+        await deleteRoster();
+      }
+      if (!S.uncertain) closeDialog("owner-delete-dialog");
+      else message("Deletion outcome unknown. Refresh status before any further mutation.", true, "owner-delete-message");
+    } finally { $("owner-delete-confirm").disabled = false; }
+  };
+  const saveWorkspaceRename = async () => {
+    const target = workspaceRenameTarget, project = requireContextTarget(target, "rename");
+    const name = exactRenameName($("workspace-rename-name").value, 100), draft = projectDraft(project);
+    draft.name = name; persistProjectDrafts();
+    await renameProject();
+    if (workspaceRenameTarget !== target || target.id !== S.selectedProjectId) return;
+    if (!draft.pending && !draft.error) $("workspace-rename-dialog").close();
+    else message(draft.message, true, "workspace-rename-message");
+  };
+  $("owner-context-rename").addEventListener("click", attempt(renameContextOwner));
+  $("owner-context-delete").addEventListener("click", attempt(deleteContextOwner));
+  $("workspace-rename-form").addEventListener("submit", attempt(saveWorkspaceRename, "workspace-rename-message"));
+  $("owner-delete-form").addEventListener("submit", attempt(confirmContextDelete, "owner-delete-message"));
+  $("owner-context-menu").addEventListener("keydown", (event) => {
+    if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const buttons = [...$("owner-context-menu").querySelectorAll("button")].filter((button) => !button.disabled);
+    const index = buttons.indexOf(document.activeElement);
+    const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : (index + (event.key === "ArrowUp" ? -1 : 1) + buttons.length) % buttons.length;
+    buttons[next]?.focus();
+  });
+  for (const id of ["owner-context-menu", "workspace-rename-dialog", "owner-delete-dialog", "roster-dialog"]) {
+    $(id).addEventListener("click", (event) => {
+      if (id === "roster-dialog" && !$(id).classList.contains("rename-only")) return;
+      const rect = $(id).getBoundingClientRect();
+      if (event.target === $(id) && (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom)) closeDialog(id);
+    });
+    $(id).addEventListener("close", () => {
+      if (!$(id).open) clearPointerPopup($(id));
+      if (id === "owner-delete-dialog" && !$(id).open) contextDeleteTarget = null;
+      if (!contextReturnFocus) return;
+      requestAnimationFrame(() => {
+        if (document.querySelector("dialog[open]")) return;
+        (contextReturnFocus?.isConnected ? contextReturnFocus : $("board")).focus({ preventScroll: true });
+        contextReturnFocus = null;
+      });
+    });
+  }
   const closeDialog = (id) => {
     if (S.busy) return;
+    if (id === "owner-delete-dialog") contextDeleteTarget = null;
+    clearPointerPopup($(id));
+    const renameOnly = id === "roster-dialog" && $("roster-dialog").classList.contains("rename-only");
+    if (renameOnly) delete S.rosterDraft?.renameTarget;
     if (id === "connection-dialog" && S.connectionDraft?.generation?.status === "running") { message("Cancel the owned generation explicitly, or wait for its result before closing.", true, "connection-message"); return; }
     if (id === "intervention-dialog") {
       saveInterventionDraft(); ++interventions.epoch;
@@ -6507,6 +6711,7 @@
     }
     if (["task-dialog", "connection-dialog", "definition-dialog", "roster-dialog"].includes(id)) retainEditor(id.split("-")[0]);
     $(id).close(); if (id === "connection-dialog") { clearTimeout(S.generationTimer); S.connectionDraft = null; }
+    if (renameOnly) { $("roster-dialog").classList.remove("rename-only"); rosterControls(); }
     if (id === "intervention-dialog") renderInterventions();
   };
   const runControl = async (action) => {
@@ -6768,7 +6973,10 @@
   $("agent-limit-less").addEventListener("click", attempt(() => stepLimit("capacity", -1), "agent-limit-message"));
   $("agent-limit-more").addEventListener("click", attempt(() => stepLimit("capacity", 1), "agent-limit-message"));
   $("roster-new").addEventListener("click", attempt(() => openAgentEditor(), "roster-message"));
-  $("roster-cancel").addEventListener("click", showRosterOverview);
+  $("roster-cancel").addEventListener("click", () => {
+    if ($("roster-dialog").classList.contains("rename-only")) closeDialog("roster-dialog");
+    else showRosterOverview();
+  });
   $("roster-edit-selected").addEventListener("click", attempt(() => { if (S.rosterNativeId) openAgentEditor(S.rosterNativeId, true); else if (S.rosterDraft?.id) openAgentEditor(S.rosterDraft.id); }, "roster-message"));
   $("roster-delete-selected").addEventListener("click", attempt(deleteRoster, "roster-message"));
   $("roster-pause-selected").addEventListener("click", attempt(controlRosterPlayback, "roster-message"));
@@ -6780,7 +6988,7 @@
     if (editing && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
       event.preventDefault(); $("roster-form").requestSubmit(); return;
     }
-    if (editing && event.altKey && ["ArrowLeft", "ArrowRight"].includes(event.key)) {
+    if (editing && !$("roster-dialog").classList.contains("rename-only") && event.altKey && ["ArrowLeft", "ArrowRight"].includes(event.key)) {
       event.preventDefault(); cycleRosterColor(event.key === "ArrowLeft" ? -1 : 1); return;
     }
     if (event.ctrlKey || event.metaKey || event.altKey || event.target.closest("input, textarea, select")) return;

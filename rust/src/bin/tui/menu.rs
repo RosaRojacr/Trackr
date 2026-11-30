@@ -175,6 +175,37 @@ pub(super) fn scene_button(
     );
 }
 
+/// Ordinary action geometry with a literal footer-style shortcut at its right.
+pub(super) fn scene_shortcut_button(
+    frame: &mut Frame,
+    scene: &mut Scene,
+    content: Line<'_>,
+    shortcut: &str,
+    rect: Rect,
+    state: impl Into<ButtonState>,
+    enabled: bool,
+    compact: bool,
+) {
+    let state = state.into();
+    let label_width = content.width();
+    let key_width = super::keycaps::hint_width(shortcut);
+    let inner = if !compact && rect.width >= 3 && rect.height >= 3 {
+        rounded().inner(rect)
+    } else {
+        rect
+    };
+    let group = view::centered_content_area(inner, label_width + 1 + key_width);
+    let background = state.style(enabled).bg.unwrap_or(Color::Reset);
+    scene_button(frame, scene, Line::default(), rect, state, enabled, compact);
+    let label_width = (label_width.min(usize::from(group.width))) as u16;
+    frame.render_widget(button_paragraph(content, background),
+        Rect::new(group.x, group.y, label_width, group.height));
+    let key_x = group.x.saturating_add(label_width).saturating_add(1);
+    super::keycaps::draw_scene_key(frame, scene,
+        Rect::new(key_x, group.y, group.right().saturating_sub(key_x), group.height),
+        shortcut, normal().bg(background).fg(if enabled { view::MUTED } else { view::PLACEHOLDER }));
+}
+
 /// The same AGENTS control renderer for offscreen, scroll-mounted menu bodies.
 /// Keep the complete source rectangle; the Scene transform clips pixels after
 /// projection rather than moving rounded corners to a viewport cut.
@@ -201,7 +232,7 @@ pub(super) fn buffer_scene_button(
             paragraph
         };
         let inner = button_block(background, selection).inner(rect);
-        scene.clip = scene.clip.union(rect);
+        scene.extend_clip(rect);
         scene.buttons.push(graphics::HeaderButton {
             rect,
             label: inner,
@@ -279,9 +310,9 @@ fn render_buffer_button(
         } else {
             unselected_border
         };
-        paragraph
-            .block(button_block(background, border))
-            .render(rect, buffer);
+        let inner = rounded().inner(rect);
+        button_block(Color::Reset, border).render(rect, buffer);
+        paragraph.render(inner, buffer);
     } else {
         paragraph.render(rect, buffer);
     }
@@ -305,7 +336,7 @@ pub(super) fn header_at(
     icon: Option<super::graphics::IconKind>,
     close: Option<bool>,
 ) -> Rect {
-    scene.clip = scene.clip.union(area);
+    scene.extend_clip(area);
     menu_layout::after_divider(view::menu_header_at(
         frame, scene, area, title, icon, close, 6,
     ))
@@ -366,7 +397,7 @@ pub(super) fn table_row(
             rounded_left: true,
             rounded_right: true,
         });
-        scene.clip = scene.clip.union(rect);
+        scene.extend_clip(rect);
         frame.render_widget(Block::default().style(style), content);
     } else {
         frame.render_widget(block, rect);

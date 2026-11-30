@@ -45,6 +45,7 @@ enum Command {
     },
     /// Rename an exact live native pane in place; no model/color/playback or session change.
     /// Requires Herdr to verify the same live occupancy at mutation; otherwise rejects.
+    /// Graph-header right-click Rename uses these same guards in the compact Rename Agent dialog.
     RenameAgent {
         #[command(flatten)]
         target: NativeTarget,
@@ -56,7 +57,7 @@ enum Command {
     },
     /// Force-delete an exact native/owned managed/shared pane; cancel/drain owned work and preserve history.
     /// Herdr must verify the same occupant or returned idle shell before closing.
-    /// Delete on a selected live native Graph lane uses the same exact-target guards.
+    /// Graph-header right-click Delete and Delete on a selected live native lane use these same guards.
     /// A final-pane deletion first keeps one empty no-focus Terminal tab, preserving its workspace/project.
     /// Retained shared-worker tasks cannot recreate it on Play, restart or import.
     /// Explicit task Todo/Doing requeue, assignment or model change authorizes replacement.

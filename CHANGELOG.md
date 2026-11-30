@@ -2,6 +2,9 @@
 
 ## Unreleased (`0.1.0` development)
 
+- Right-click a workspace tab or the header of a named Graph lane to rename or delete that specific workspace or agent. Rename changes only the name; the existing deletion guards still apply.
+- The Agents dialog now has a keyboard-selectable **Edit** action between Details and Delete. Compact rename dialogs, cursor-anchored menus and short-window graph controls keep their labels and outlines visible near viewport edges.
+
 - Human-readable application branding is now `Trackr`, including browser/native headers, prompts, help, notifications and new installation titles. Machine identifiers such as `herdr-trackr`, `herdr_trackr` and `herdr-trackr-fastapi`, executable names, imports, paths and serialized formats remain unchanged. The exact systemd ownership marker `Herdr Trackr launcher {identity} {fingerprint}` and existing configured window titles are preserved; renaming ownership markers would break launcher reuse and updater verification. This source change does not claim Mainline deployment.
 - Kanban, Graph and ordinary task references now number tasks from 1 within each agent's FIFO order instead of across the project. Task UUIDs, persisted ordering and execution behavior are unchanged.
 - Kanban's Done column shares the same border alignment and height as To do and Doing; its Clean-up control no longer offsets the column.

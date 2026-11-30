@@ -6,6 +6,10 @@ const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const { runInNewContext } = require("node:vm");
 const source = readFileSync(join(__dirname, "../static/app.js"), "utf8");
+const markup = readFileSync(join(__dirname, "../static/index.html"), "utf8");
+const rosterActionMarkup = markup.match(/<div id="roster-actions"[\s\S]*?<\/div>/)[0];
+const rosterActionTags = [...rosterActionMarkup.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g)];
+const rosterActionIds = rosterActionTags.map(([, attributes]) => attributes.match(/\bid="([^"]+)"/)[1]);
 
 const visibleText = node => node.hidden ? "" : (node.text || "") + node.children.map(visibleText).join("");
 const measuredSteeringOrdinals = [];
@@ -14,7 +18,7 @@ class Element {
   constructor(tag) {
     this.tagName = tag.toUpperCase(); this.children = []; this.dataset = {}; this.attributes = {};
     this.nodeType = 1; this.value = "";
-    this.style = { setProperty(name, value) { this[name] = value; } };
+    this.style = { setProperty(name, value) { this[name] = value; }, removeProperty(name) { delete this[name]; } };
     this.className = ""; this.listeners = new Map(); this.scrollLeft = this.scrollTop = 0;
     this.classList = {
       contains: name => this.className.split(/\s+/).includes(name),
@@ -77,6 +81,7 @@ class Element {
   }
   dispatchEvent(event) {
     event.target ||= this;
+    event.currentTarget = this;
     event.stopPropagation = () => { event.cancelBubble = true; };
     event.preventDefault = () => { event.defaultPrevented = true; };
     this.listeners.get(event.type)?.(event);
@@ -177,6 +182,8 @@ function declaration(name) {
     : source.indexOf(";\n", lineEnd) + 1;
   return source.slice(start, end);
 }
+context.pointerPopups = new Map();
+context.clearPointerPopup = runInNewContext(`${declaration("clearPointerPopup")}\nclearPointerPopup`, context);
 const declarations = ["el", "svgEl", "isNativeTask", "isSteeringTask", "steeringCardTitle", "cardTitle", "failedNativeObservation", "nativeActivityLabel", "nativeReadOnlyMessage", "requireManagedTask", "loopCardProgress", "loopElapsed", "elapsedTimePie", "loopCardMetadata", "validManagedTaskOrder", "taskInsertionOrder", "finishTaskDrag", "graphHorizontal", "syncGraphZoom", "toggleGraphDirection", "graphLayoutKey", "graphTaskRight", "graphCompletion", "graphKindIcon", "graphCardHeading", "measureSteeringCard", "layoutGraphTask", "graphLoopLabel", "graphLoopGeometry", "zoomBoardGeometry", "renderBoard", "renderInspector"];
 declarations.push("modelDisplayName", "agentDisplayLabel");
 declarations.push("setMenuHint", "menuMoveHint", "MENU_ROOT_SELECTOR", "isMenuField", "menuLabel", "preparedMenuFields", "menuFieldLabel", "prepareMenuFieldLabel", "refreshMenuCounters");
@@ -876,12 +883,25 @@ assert.equal(writes.length, 0);
 // The roster action executes production event binding, scoped HTTP serialization,
 // mutation guards and rendering. Only transport and snapshot refresh are fixtures.
 const rosterForm = $("roster-form");
-for (const id of ["roster-playback", "roster-save", "roster-delete"]) { $(id).tagName = "BUTTON"; rosterForm.append($(id)); }
+for (const id of ["roster-playback", "roster-save", "roster-delete", "roster-cancel"]) { $(id).tagName = "BUTTON"; rosterForm.append($(id)); }
 for (const id of ["roster-selection", "roster-model", "task-managed-agent"]) $(id).tagName = "SELECT";
 for (const id of ["roster-name", "roster-color"]) { $(id).tagName = "INPUT"; rosterForm.append($(id)); }
+const rosterNameLabel = new Element("label"), rosterDialogActions = new Element("div");
+rosterNameLabel.textContent = "Name (Required): "; rosterNameLabel.append($("roster-name"));
+rosterDialogActions.append($("roster-cancel"), $("roster-save")); rosterForm.append(rosterNameLabel, rosterDialogActions);
 const rosterModelLabel = new Element("label"); rosterModelLabel.append($("roster-model"));
 rosterForm.append($("roster-selection"), rosterModelLabel);
 $("roster-dialog").tagName = "DIALOG"; $("roster-dialog").append(rosterForm);
+for (const [, attributes, contents] of rosterActionTags) {
+  const id = attributes.match(/\bid="([^"]+)"/)[1], button = $(id);
+  button.tagName = "BUTTON";
+  for (const [, name, value] of attributes.matchAll(/([\w-]+)="([^"]*)"/g)) button.setAttribute(name, value);
+  const shortcut = contents.match(/<kbd class="menu-keycap">([^<]+)<\/kbd>/);
+  if (shortcut) api.setMenuHint(button, [["text", `${button.getAttribute("aria-label")} `], ["key", shortcut[1]]]);
+  else button.textContent = contents;
+  $("roster-actions").append(button);
+}
+$("roster-dialog").append($("roster-actions"));
 document.querySelectorAll = selector => selector.split(", ").flatMap(part => part.startsWith("#roster-form ") ? rosterForm.querySelectorAll(part.slice("#roster-form ".length)) : []);
 Element.prototype.add = function (option) { this.append(option); };
 const playbackRequests = [];
@@ -909,9 +929,11 @@ const playbackDeclarations = ["el", "svgEl", "agentBotIcon", "options", "message
 playbackDeclarations.push("projectNativeAgents", "projectLiveAgents", "projectDisplayOwner", "taskAgentLane", "projectBinding", "nativeRosterStatus", "nativeRosterModel", "failedNativeObservation", "nativeActivityLabel", "nativeRosterHelp", "nativeRosterTarget", "nativeRosterEditReason", "nativeRosterDeleteReason");
 playbackDeclarations.push("deleteRoster", "mutateNativeRoster", "editRoster", "selectNativeRoster", "openAgentEditor");
 playbackDeclarations.push("agentFocus", "focusScope", "controlAgentPlayback");
-const rosterBindings = source.split("\n").filter(line => ['$("roster-playback")', '$("roster-delete-selected")', '$("roster-delete")'].some(button => line.includes(`${button}.addEventListener("click"`))).join("\n");
+playbackDeclarations.push("exactRenameName", "requireContextTarget", "saveRoster", "openLaneMenu", "projectBoardAgents", "agentLaneColor");
+playbackDeclarations.push("menuActionIcon", "setMenuTitle");
+const rosterBindings = source.split("\n").filter(line => ['$("roster-playback")', '$("roster-edit-selected")', '$("roster-delete-selected")', '$("roster-delete")'].some(button => line.includes(`${button}.addEventListener("click"`))).join("\n");
 const rosterShortcuts = source.match(/  \$\("roster-dialog"\)\.addEventListener\("keydown"[\s\S]*?\n  \}\);/)[0];
-const playbackApi = runInNewContext(`${playbackDeclarations.map(declaration).join("\n")}\n${rosterBindings}\n${rosterShortcuts}\n({ rosterOptions, rosterControls, taskManagedAgentOptions, acceptTaskList, editRoster, selectNativeRoster, openAgentEditor, deleteRoster });`, playbackContext);
+const playbackApi = runInNewContext(`${playbackDeclarations.map(declaration).join("\n")}\n${rosterBindings}\n${rosterShortcuts}\n({ rosterOptions, rosterControls, taskManagedAgentOptions, acceptTaskList, editRoster, selectNativeRoster, openAgentEditor, deleteRoster, exactRenameName, requireContextTarget, saveRoster, openLaneMenu, focusScope });`, playbackContext);
 // Display-only family captions refresh everywhere without becoming authoring data.
 {
   const before = { ...S };
@@ -971,6 +993,43 @@ const playbackApi = runInNewContext(`${playbackDeclarations.map(declaration).joi
   }
   for (const key of Object.keys(S)) if (!Object.hasOwn(before, key)) delete S[key];
   Object.assign(S, before);
+}
+// Overview Edit uses the same guarded handler for a click and the E shortcut.
+{
+  const before = { ...S }, hidden = rosterForm.hidden, start = playbackRequests.length;
+  Object.assign(S, { selectedProjectId: "fixture", projectLoaded: true, busy: false, uncertain: false, pick: null, drag: null,
+    managedAgents: roster.map(agent => ({ ...agent, name: "Same name" })), rosterNativeId: "", rosterDraft: { id: roster[1].id }, models: [], tasks: [] });
+  rosterForm.reset = noop; rosterForm.hidden = true; $("roster-details").open = false;
+  playbackApi.rosterControls();
+  assert.equal($("roster-edit-selected").parentElement, $("roster-actions"), "Edit is reachable while Details is collapsed");
+  await $("roster-edit-selected").click();
+  assert.equal(S.rosterDraft.id, roster[1].id, "click addresses the selected exact same-name owner");
+  assert.equal(rosterForm.hidden, false); assert.equal(document.activeElement, $("roster-name"));
+  rosterForm.hidden = true; S.rosterDraft = { id: roster[0].id }; playbackApi.rosterControls();
+  $("roster-dialog").dispatchEvent({ type: "keydown", key: "e", target: $("roster-edit-selected") });
+  assert.equal(S.rosterDraft.id, roster[0].id, "keyboard Edit uses the current owner, not the prior editor");
+  assert.equal(rosterForm.hidden, false); assert.equal(document.activeElement, $("roster-name"));
+  for (const guard of ["busy", "uncertain"]) {
+    rosterForm.hidden = true; S[guard] = true; playbackApi.rosterControls();
+    await $("roster-edit-selected").click();
+    $("roster-dialog").dispatchEvent({ type: "keydown", key: "e", target: $("roster-edit-selected") });
+    assert.equal(rosterForm.hidden, true, `${guard} blocks click and shortcut`);
+    S[guard] = false;
+  }
+  S.rosterDraft = { id: "vanished-owner" }; playbackApi.rosterControls();
+  await $("roster-edit-selected").click();
+  assert.equal(rosterForm.hidden, true, "a vanished owner never falls back to a same-name neighbor");
+  S.rosterDraft = { id: roster[1].id };
+  for (const paused of [false, true, false]) {
+    S.managedAgents[1].paused = paused; playbackApi.rosterControls();
+    assert.equal($("roster-edit-selected").querySelector("kbd").textContent, "E", "control refresh preserves static action shortcuts");
+  }
+  const project = S.projects.find(project => project.id === "fixture"), limit = project.max_agents;
+  project.max_agents = 7; S.managedAgents = [S.managedAgents[0]]; playbackApi.rosterControls();
+  assert.equal($("roster-agent-count").textContent, "Managed agents: (1/7)");
+  project.max_agents = limit;
+  assert.equal(playbackRequests.length, start, "opening an editor or refreshing labels never mutates the backend");
+  Object.assign(S, before); rosterForm.hidden = hidden; $("roster-actions").hidden = false;
 }
 S.selectedProjectId = "fixture"; S.projectEpoch = 10; S.scope = ""; S.agentFilter = ""; S.view = "dag";
 S.busy = false; S.uncertain = false; S.pick = null; S.drag = null; S.taskDraft = null;
@@ -1087,10 +1146,20 @@ assert.equal(playbackRefreshes, refreshesBeforeSwitch);
   S.hierarchy = { workspaces: [{ id: binding.workspace_id, endpoint: binding.endpoint, server_incarnation: binding.server_incarnation }], tabs: [], agents: [{ ...native, id: other, pane_id: other, occupancy_id: "native-2" }, native] };
   playbackApi.selectNativeRoster(pane);
   assert.equal($("roster-edit-selected").disabled, true, "protected native owner cannot be renamed");
+  await $("roster-edit-selected").click(); shortcut("e");
+  assert.equal(rosterForm.hidden, true, "protected native Edit stays unavailable through click and keyboard");
   const originalOccupancy = S.rosterDraft.target.expected_occupancy_id;
   native.native_mutable = true;
+  playbackApi.rosterControls(); await $("roster-edit-selected").click();
+  assert.equal(rosterForm.hidden, false, "a live editable native owner uses the same overview action");
+  assert.equal(S.rosterNativeId, pane);
+  assert.equal(S.rosterDraft.target.expected_occupancy_id, originalOccupancy, "native Edit retains the selected exact occupancy");
+  assert.equal($("roster-name").value, native.name);
+  rosterForm.hidden = true;
   native.occupancy_id = "replacement-1"; playbackApi.rosterControls();
   assert.equal($("roster-edit-selected").disabled, true, "Edit selected cannot refresh a stale occupancy");
+  await $("roster-edit-selected").click(); shortcut("e");
+  assert.equal(rosterForm.hidden, true, "stale occupancy cannot reopen Edit or acquire replacement authority");
   assert.throws(() => playbackApi.openAgentEditor(pane, true), /identity changed/i);
   assert.equal(S.rosterDraft.target.expected_occupancy_id, originalOccupancy);
   await $("roster-delete").click();
@@ -1155,6 +1224,249 @@ assert.equal(playbackRefreshes, refreshesBeforeSwitch);
   assert.equal(JSON.stringify([S.tasks, S.connections, S.queue]), history, "real managed/native deletion preserves canonical task history, queue and connections");
   $("roster-dialog").open = true;
   Object.assign(S, beforeDelete); rosterForm.hidden = beforeHidden;
+}
+// Context rename submits only the selected identity's live non-name properties.
+// All identities below are synthetic; no user hierarchy or runtime is contacted.
+{
+  const before = { ...S }, beforeName = $("roster-name").value;
+  S.selectedProjectId = "fixture"; S.projectEpoch++; S.projectLoaded = true;
+  S.busy = S.uncertain = false; S.pick = S.drag = null; S.rosterNativeId = "";
+  S.managedAgents = roster.map(agent => ({ ...agent, name: "Quality", paused: true }));
+  S.hierarchy = { workspaces: [], tabs: [], agents: [] }; S.hierarchyAvailable = true;
+  S.tasks = []; S.scope = ""; S.view = "dag"; playbackBindingReady = true;
+  let menuTarget;
+  playbackContext.showContextMenu = (_event, target) => { menuTarget = target; };
+  context.openLaneMenu = playbackApi.openLaneMenu;
+  api.renderBoard();
+  const lane = S.geometry.agentLanes.find(entry => entry.key === "managed:named-b");
+  lane.heading.dispatchEvent({ type: "contextmenu" });
+  assert.equal(menuTarget.id, "named-b", "the rendered lane's exact UUID, not its same-name neighbor, owns the menu");
+  assert.equal(menuTarget.kind, "managed");
+  S.tasks = [managed("context-unassigned")];
+  for (const direction of ["top_to_bottom", "left_to_right"]) {
+    S.graphDirection = direction; S.boardKey = ""; api.renderBoard();
+    $("board").scrollLeft = 60; $("board").scrollTop = 45; positionLaneHeaders();
+    const header = S.geometry.agentLanes.find(entry => entry.key === "managed:named-b").heading;
+    for (const hit of [header, header.querySelector(".agent-lane-label")]) {
+      menuTarget = null;
+      hit.dispatchEvent({ type: "contextmenu", bubbles: true, clientX: 0, clientY: 34 });
+      assert.equal(menuTarget.id, "named-b", "header background and caption retain exact ownership after rotation and scroll");
+    }
+    const control = new Element("button"); header.append(control); menuTarget = null;
+    control.dispatchEvent({ type: "contextmenu", bubbles: true });
+    assert.equal(menuTarget, null, "embedded controls cannot open the lane menu");
+    control.remove();
+    header.dispatchEvent({ type: "contextmenu" });
+    menuTarget = null;
+    S.geometry.agentLanes.find(entry => entry.key === "unassigned").heading.dispatchEvent({ type: "contextmenu" });
+    assert.equal(menuTarget, null, "Unassigned has no editable owner");
+    header.dispatchEvent({ type: "contextmenu" });
+  }
+  S.tasks = []; S.boardKey = ""; api.renderBoard();
+  const graphChildren = [...$("board").children], requestsBeforeCancel = playbackRequests.length;
+  const dialog = $("roster-dialog");
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; };
+  $("owner-context-menu").close = noop; $("roster-name").select = noop;
+  const popupIds = ["owner-context-menu", "workspace-rename-dialog", "owner-delete-dialog"];
+  for (const id of popupIds) {
+    const popup = $(id); popup.tagName = "DIALOG"; popup.style.height = id === "owner-context-menu" ? "80px" : "180px";
+    popup.offsetWidth = id === "owner-context-menu" ? 150 : 420;
+    popup.showModal = () => { popup.open = true; }; popup.close = () => { popup.open = false; };
+  }
+  dialog.style.height = "180px"; dialog.offsetWidth = 420;
+  $("workspace-rename-name").select = noop;
+  const renameContext = { ...playbackContext, contextTarget: menuTarget, contextOrigin: { x: 30, y: 40 }, contextDeleteTarget: null,
+    innerWidth: 1313, innerHeight: 408, requireContextTarget: playbackApi.requireContextTarget, focusScope: playbackApi.focusScope,
+    openAgentEditor: playbackApi.openAgentEditor, rosterControls: playbackApi.rosterControls,
+    editRoster: playbackApi.editRoster, selectNativeRoster: playbackApi.selectNativeRoster, deleteRoster: playbackApi.deleteRoster };
+  const popupDeclarations = ["el", "svgEl", "menuActionIcon", "setMenuTitle", "popupOrigin", "positionPointerPopup", "clearPointerPopup", "showPointerPopup", "resizePointerPopups", "showContextMenu", "openWorkspaceMenu", "renameContextOwner", "projectDeletePrompt", "deleteProject", "selectedProject", "scopedPath", "request", "send", "deleteContextOwner", "confirmContextDelete", "closeDialog"];
+  const renameDialogApi = runInNewContext(`${popupDeclarations.map(declaration).join("\n")}\n({ showContextMenu, openWorkspaceMenu, renameContextOwner, deleteContextOwner, confirmContextDelete, closeDialog, resizePointerPopups });`, renameContext);
+  const pointerEvent = (x, y, detail = 1) => ({ type: "click", clientX: x, clientY: y, detail, preventDefault: noop, stopPropagation: noop, currentTarget: lane.heading });
+  const menuEvent = (x, y) => ({ ...pointerEvent(x, y), type: "contextmenu" });
+  renameDialogApi.showContextMenu(menuEvent(0, 0), menuTarget);
+  assert.deepEqual([$("owner-context-menu").style.left, $("owner-context-menu").style.top], ["0px", "0px"], "zero is a cursor coordinate, not a missing origin");
+  renameDialogApi.renameContextOwner(pointerEvent(1200, 380));
+  assert.deepEqual([dialog.style.left, dialog.style.top], ["893px", "228px"], "follow-on mouse rename clamps only against viewport edges");
+  renameContext.innerWidth = 500; renameContext.innerHeight = 240; renameDialogApi.resizePointerPopups();
+  assert.deepEqual([dialog.style.left, dialog.style.top], ["80px", "60px"]);
+  renameContext.innerWidth = 1600; renameContext.innerHeight = 900; renameDialogApi.resizePointerPopups();
+  assert.deepEqual([dialog.style.left, dialog.style.top], ["1180px", "380px"], "resize recomputes from original click, never from clamped position");
+  renameDialogApi.closeDialog("roster-dialog");
+  renameContext.innerWidth = 1313; renameContext.innerHeight = 408;
+  renameDialogApi.showContextMenu(menuEvent(30, 40), menuTarget);
+  api.prepareMenuFieldLabel($("roster-name"));
+  renameDialogApi.renameContextOwner(pointerEvent(0, 0, 0));
+  assert.deepEqual([dialog.style.left, dialog.style.top], ["30px", "40px"], "keyboard context action retains its menu's pointer origin");
+  assert.equal(dialog.open, true);
+  assert.equal(dialog.classList.contains("rename-only"), true);
+  assert.equal($("roster-heading").textContent, "Rename Agent");
+  assert.equal(document.activeElement, $("roster-name"), "compact rename focuses its name field");
+  assert.equal(rosterNameLabel.firstChild.textContent, "Name:");
+  assert.equal($("roster-save").textContent, "Save");
+  assert.deepEqual(rosterDialogActions.children.map(button => button.id), ["roster-save", "roster-cancel"]);
+  assert.equal(rosterModelLabel.hidden, true);
+  assert.equal($("roster-model").disabled, true);
+  assert.equal($("roster-color-row").hidden, true);
+  assert.equal($("roster-delete").hidden, true);
+  assert.equal($("roster-playback").hidden, true);
+  $("roster-name").value = "Canceled name"; $("roster-name").dispatchEvent({ type: "input" });
+  assert.equal(rosterNameLabel.firstChild.textContent, "Name:", "typing cannot restore Required or the counter in compact mode");
+  assert.deepEqual($("board").children, graphChildren, "opening and editing a compact rename leaves the backing graph mounted");
+  renameDialogApi.closeDialog("roster-dialog");
+  assert.equal(dialog.open, false);
+  assert.equal(dialog.classList.contains("rename-only"), false);
+  assert.equal(S.rosterDraft.renameTarget, undefined);
+  assert.equal(playbackRequests.length, requestsBeforeCancel, "canceling rename never writes");
+  playbackApi.openAgentEditor(menuTarget.id);
+  assert.equal($("roster-heading").textContent, "Edit Agent");
+  assert.equal(dialog.classList.contains("pointer-popup"), false, "ordinary full editor does not inherit context placement");
+  assert.equal(dialog.style.left, undefined); assert.equal(dialog.style.top, undefined);
+  assert.equal(rosterModelLabel.hidden, false);
+  assert.equal($("roster-model").disabled, false);
+  assert.equal($("roster-color-row").hidden, false);
+  assert.equal($("roster-delete").hidden, false);
+  assert.equal($("roster-playback").hidden, false);
+  assert.equal(rosterNameLabel.firstChild.textContent, "Name (Required): 7/100", "the full editor restores its required label and counter");
+  assert.deepEqual(rosterDialogActions.children.map(button => button.id), ["roster-cancel", "roster-save"], "full editor button order is unchanged");
+  playbackApi.openAgentEditor();
+  assert.equal($("roster-heading").textContent, "New Agent");
+  assert.equal($("roster-save").textContent, "Add");
+  assert.equal(rosterModelLabel.hidden, false);
+  assert.equal($("roster-model").disabled, false);
+  assert.equal(rosterNameLabel.firstChild.textContent, "Name (Required): 0/100");
+  const workspaceDialog = new Element("dialog"), workspaceLabel = new Element("label"), workspaceName = new Element("input");
+  workspaceDialog.classList.add("compact-rename"); workspaceDialog.append(workspaceLabel);
+  workspaceLabel.textContent = "Name: "; workspaceLabel.append(workspaceName);
+  workspaceName.required = true; workspaceName.setAttribute("maxlength", "200"); workspaceName.dataset.menuLabelLimit = "100";
+  api.prepareMenuFieldLabel(workspaceName);
+  workspaceName.value = "Workspace draft"; workspaceName.dispatchEvent({ type: "input" });
+  assert.equal(workspaceLabel.firstChild.textContent, "Name:", "workspace rename shares the plain inline label while typing");
+  assert.equal(workspaceName.required, true, "compact labels do not remove required-field validation");
+  S.rosterDraft = { id: menuTarget.id, renameTarget: menuTarget };
+  $("roster-name").value = "\u{10348}".repeat(100);
+  $("roster-model").value = "stale-model"; $("roster-color").value = "#000000";
+  S.managedAgents[1].model = "provider/current-exact-selector";
+  S.managedAgents[1].color = "#abcdef";
+  const start = playbackRequests.length, renamed = playbackApi.saveRoster();
+  assert.deepEqual(playbackRequests.slice(start), [{
+    url: "/api/managed-agents/named-b?project_id=fixture", method: "PUT",
+    body: { name: "\u{10348}".repeat(100), color: "#abcdef", model: "provider/current-exact-selector" },
+  }]);
+  playbackResolve({ ...S.managedAgents[1], name: $("roster-name").value }); await renamed;
+  assert.equal(S.managedAgents[0].name, "Quality");
+  assert.equal(S.managedAgents[1].paused, true, "rename never changes playback permission");
+  assert.equal(playbackApi.exactRenameName("\u{10348}".repeat(512), 512), "\u{10348}".repeat(512));
+  for (const name of ["\u{10348}".repeat(101), " padded", "padded ", "\u0085name", "bad\nname", "\ud800"]) {
+    assert.throws(() => playbackApi.exactRenameName(name, 100), /Name must contain/);
+  }
+  S.rosterDraft = { id: menuTarget.id, renameTarget: menuTarget };
+  S.projectEpoch++;
+  await assert.rejects(playbackApi.saveRoster(), /Workspace identity changed/);
+  assert.equal(playbackRequests.length, start + 1, "old project epochs cannot retarget a rename");
+  const binding = S.projects.find(project => project.id === "fixture").workspace_binding;
+  const native = { id: "context-native", pane_id: "context-native", workspace_id: binding.workspace_id, tab_id: "context-tab", name: "Quality", native_mutable: true, occupancy_id: "original" };
+  S.hierarchy = { workspaces: [{ id: binding.workspace_id, endpoint: binding.endpoint, server_incarnation: binding.server_incarnation }], tabs: [], agents: [native] };
+  api.renderBoard();
+  const nativeLane = S.geometry.agentLanes.find(entry => entry.key === "native:context-native");
+  nativeLane.heading.dispatchEvent({ type: "contextmenu" });
+  assert.equal(menuTarget.target.expected_occupancy_id, "original");
+  native.occupancy_id = "replacement";
+  assert.throws(() => playbackApi.requireContextTarget(menuTarget, "rename"), /identity changed/i);
+  assert.throws(() => playbackApi.requireContextTarget(menuTarget, "delete"), /identity changed/i);
+  renameContext.contextTarget = menuTarget;
+  const requestsBeforeDelete = playbackRequests.length;
+  await assert.rejects(renameDialogApi.deleteContextOwner(), /identity changed/i);
+  native.occupancy_id = "original";
+  await renameDialogApi.deleteContextOwner(pointerEvent(0, 50));
+  const confirmation = $("owner-delete-dialog");
+  assert.equal(confirmation.open, true);
+  assert.deepEqual([confirmation.style.left, confirmation.style.top], ["0px", "50px"]);
+  assert.equal(document.activeElement, $("owner-delete-cancel"), "destructive confirmation initially focuses Cancel");
+  assert.ok($("owner-delete-copy").textContent.includes('Delete "Quality"?'));
+  renameDialogApi.closeDialog("owner-delete-dialog");
+  assert.equal(confirmation.open, false);
+  await assert.rejects(renameDialogApi.confirmContextDelete(), /Workspace identity changed/i);
+  assert.equal(playbackRequests.length, requestsBeforeDelete, "cancel clears deletion ownership and sends nothing");
+  await renameDialogApi.deleteContextOwner(pointerEvent(0, 0, 0));
+  assert.deepEqual([confirmation.style.left, confirmation.style.top], ["30px", "40px"], "keyboard delete retains the context origin");
+  native.occupancy_id = "replacement";
+  await assert.rejects(renameDialogApi.confirmContextDelete(), /identity changed/i);
+  native.occupancy_id = "original";
+  S.busy = true;
+  await assert.rejects(renameDialogApi.confirmContextDelete(), /Finish the current operation/);
+  S.busy = false; S.uncertain = true;
+  await assert.rejects(renameDialogApi.confirmContextDelete(), /Finish the current operation/);
+  S.uncertain = false;
+  assert.equal(playbackRequests.length, requestsBeforeDelete, "stale occupancy, busy and uncertain guards send nothing");
+  renameDialogApi.closeDialog("owner-delete-dialog");
+  playbackApi.selectNativeRoster(native.id);
+  S.rosterDraft.renameTarget = menuTarget;
+  $("roster-name").value = "\u{10348}".repeat(512);
+  const nativeRename = playbackApi.saveRoster();
+  assert.deepEqual(playbackRequests.slice(start + 1), [{
+    url: "/api/hierarchy/agents/context-native?project_id=fixture", method: "PUT",
+    body: { workspace_id: native.workspace_id, tab_id: native.tab_id, expected_name: "Quality", expected_occupancy_id: "original", name: "\u{10348}".repeat(512) },
+  }]);
+  playbackResolve({ ...S.hierarchy, agents: [{ ...native, name: $("roster-name").value }] }); await nativeRename;
+  assert.equal(S.hierarchy.agents[0].id, native.id);
+  assert.equal(S.managedAgents.length, 2, "native rename never creates a managed owner");
+  api.renderBoard();
+  S.geometry.agentLanes.find(entry => entry.key === "native:context-native").heading.dispatchEvent({ type: "contextmenu" });
+  renameContext.contextTarget = menuTarget;
+  await renameDialogApi.deleteContextOwner(pointerEvent(1250, 390));
+  const exactDeleteStart = playbackRequests.length, nativeDelete = renameDialogApi.confirmContextDelete();
+  const nativeQuery = new URLSearchParams({ workspace_id: native.workspace_id, tab_id: native.tab_id, expected_name: S.hierarchy.agents[0].name, expected_occupancy_id: "original", project_id: "fixture" });
+  assert.deepEqual(playbackRequests.slice(exactDeleteStart), [{ url: `/api/hierarchy/agents/context-native?${nativeQuery}`, method: "DELETE", body: undefined }]);
+  playbackResolve({ ...S.hierarchy, agents: [] }); await nativeDelete;
+  assert.equal(confirmation.open, false);
+  api.renderBoard();
+  S.geometry.agentLanes.find(entry => entry.key === "managed:named-a").heading.dispatchEvent({ type: "contextmenu" });
+  renameContext.contextTarget = menuTarget;
+  await renameDialogApi.deleteContextOwner(pointerEvent(60, 70));
+  const managedDeleteStart = playbackRequests.length, managedDelete = renameDialogApi.confirmContextDelete();
+  assert.deepEqual(playbackRequests.slice(managedDeleteStart), [{ url: "/api/managed-agents/named-a?project_id=fixture", method: "DELETE", body: undefined }]);
+  playbackResolve(null); await managedDelete;
+  assert.equal(S.managedAgents.some(agent => agent.id === "named-b"), true, "same-name neighbor survives exact context deletion");
+  const workspace = S.projects.find(project => project.id === "fixture"), pending = { pending: null };
+  playbackContext.projectDraft = () => pending;
+  playbackContext.projectStorageError = "";
+  playbackContext.projectDrafts.create = {};
+  const workspaceTarget = { kind: "workspace", id: workspace.id, name: workspace.name, scope: playbackApi.focusScope() };
+  assert.equal(playbackApi.requireContextTarget(workspaceTarget, "rename"), workspace);
+  pending.pending = { body: { operation_id: "retained-fixture-request" } };
+  assert.throws(() => playbackApi.requireContextTarget(workspaceTarget, "rename"), /unresolved operation/);
+  pending.pending = null;
+  renameContext.projectDraft = () => pending; renameContext.projectStorageError = "";
+  renameContext.selectProject = id => { assert.equal(id, workspace.id); };
+  renameContext.confirm = () => { throw new Error("Context deletion must not invoke an unpositionable OS confirmation"); };
+  renameDialogApi.openWorkspaceMenu(menuEvent(0, 100), workspace.id);
+  renameDialogApi.renameContextOwner(pointerEvent(80, 90));
+  assert.deepEqual([$("workspace-rename-dialog").style.left, $("workspace-rename-dialog").style.top], ["80px", "90px"]);
+  renameDialogApi.closeDialog("workspace-rename-dialog");
+  renameDialogApi.openWorkspaceMenu(menuEvent(100, 120), workspace.id);
+  await renameDialogApi.deleteContextOwner(pointerEvent(0, 0));
+  assert.deepEqual([confirmation.style.left, confirmation.style.top], ["0px", "0px"]);
+  assert.equal($("owner-delete-copy").textContent, `Delete "${workspace.name}"? This will permanently remove the workspace from both Herdr and Trackr.`);
+  const workspaceDeleteStart = playbackRequests.length;
+  renameDialogApi.closeDialog("owner-delete-dialog");
+  assert.equal(playbackRequests.length, workspaceDeleteStart);
+  await renameDialogApi.deleteContextOwner(pointerEvent(0, 0, 0));
+  pending.pending = { body: { operation_id: "retained-fixture-request" } };
+  await assert.rejects(renameDialogApi.confirmContextDelete(), /unresolved operation/);
+  assert.equal(playbackRequests.length, workspaceDeleteStart);
+  pending.pending = null;
+  renameContext.beginProjectMembershipChange = () => noop;
+  renameContext.persistProjectDrafts = noop;
+  renameContext.acceptProjectListing = listing => { S.projects = listing.projects; S.selectedProjectId = ""; };
+  const workspaceDelete = renameDialogApi.confirmContextDelete();
+  assert.deepEqual(playbackRequests.slice(workspaceDeleteStart), [{ url: "/api/projects/fixture", method: "DELETE", body: undefined }]);
+  playbackResolve({ projects: [] }); await workspaceDelete;
+  assert.equal(confirmation.open, false);
+  S.projects = before.projects; S.selectedProjectId = "fixture";
+  S.projectEpoch++;
+  assert.throws(() => playbackApi.requireContextTarget(workspaceTarget, "delete"), /Workspace identity changed/);
+  Object.assign(S, before); $("roster-name").value = beforeName;
 }
 // Prerequisites use the production editor, change handlers, snapshot acceptance,
 // task payload and save operation. Only unrelated controls and transport are fixtures.
@@ -2016,7 +2328,9 @@ const menuSelectorPrevious = addMenuControl("button", 0, 120, 30), menuSelector 
 const menuText = addMenuControl("textarea", 0, 160, 300, 90); menuText.value = "first\nsecond";
 const menuAgentA = addMenuControl("button", 0, 900, 200), menuPermissionA = addMenuControl("button", 220, 900);
 const menuAgentB = addMenuControl("button", 0, 970, 200), menuPermissionB = addMenuControl("button", 220, 970);
-const menuFooter = [addMenuControl("button", 0, 350, 150), addMenuControl("button", 160, 350, 150), addMenuControl("button", 320, 350, 150)];
+const menuFooter = rosterActionIds.map((id, index) => {
+  const button = addMenuControl("button", index * 160, 350, 150); button.id = id; return button;
+});
 const menuHidden = addMenuControl("button", 0, 400); menuHidden.hidden = true;
 const menuDisabled = addMenuControl("button", 100, 400); menuDisabled.disabled = true;
 const menuKey = (key, flags = {}) => {
@@ -2034,6 +2348,11 @@ menuAgentA.focus(); menuKey("ArrowDown", { repeat: true }); assert.equal(menuDoc
 menuKey("ArrowDown", { repeat: true }); assert.equal(menuDocument.activeElement, menuFooter[0], "Down leaves the last agent and reaches the footer");
 menuKey("ArrowRight"); menuKey("ArrowRight"); assert.equal(menuDocument.activeElement, menuFooter[2]);
 assert.equal(menuFooter[2].revealed, true, "focused targets reveal themselves without activating");
+assert.equal(menuDocument.activeElement.id, "roster-edit-selected", "directional navigation reaches Edit between Details and Delete");
+assert.equal(menuKey("Enter").defaultPrevented, undefined, "Edit keeps native keyboard activation");
+menuKey("ArrowRight"); assert.equal(menuDocument.activeElement.id, "roster-delete-selected");
+menuKey("ArrowRight"); assert.equal(menuDocument.activeElement.id, "roster-close-footer");
+menuKey("ArrowLeft"); menuKey("ArrowLeft");
 menuKey("ArrowDown"); assert.equal(menuDocument.activeElement, menuFooter[2], "disabled and hidden controls are skipped");
 menuKey("ArrowUp"); assert.equal(menuDocument.activeElement, menuPermissionB, "vertical movement follows the adjacent row and nearest column");
 assert.equal(menuButtons.reduce((sum, button) => sum + button.activations, 0), 0, "movement never activates menu buttons or selects roster agents");

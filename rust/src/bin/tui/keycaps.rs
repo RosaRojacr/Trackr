@@ -255,6 +255,48 @@ pub(super) fn draw_hint(frame: &mut Frame, rect: Rect, text: &str) {
     });
 }
 
+/// Draw one literal shortcut using the same keycap as the footer.
+pub(super) fn draw_scene_key(
+    frame: &mut Frame,
+    scene: &mut graphics::Scene,
+    rect: Rect,
+    name: &str,
+    style: Style,
+) {
+    let width = u16::try_from(keycap_width(name)).unwrap_or(u16::MAX);
+    if rect.height == 0 || rect.width < width {
+        return;
+    }
+    if !scene.enabled {
+        draw_buffer_piece(frame, rect, rect.x, rect.y, Piece::Key(name), style);
+        return;
+    }
+    let rect = Rect::new(rect.x, rect.y, width, 1);
+    let label = rect.inner(ratatui::layout::Margin::new(1, 0));
+    let color = style.fg.unwrap_or(view::MUTED);
+    let background = style.bg.unwrap_or(ratatui::style::Color::Reset);
+    scene.extend_clip(rect);
+    scene.buttons.push(graphics::HeaderButton {
+        rect,
+        label,
+        pixel_offset_y: 0,
+        center_contents: true,
+        background,
+        border: color,
+        rounded_left: true,
+        rounded_right: true,
+    });
+    scene.menu_labels.push(graphics::MenuLabel {
+        rect: label,
+        pixel_offset_y: 0,
+        text: Arc::from(name),
+        color,
+        column_colors: None,
+        background,
+        scale_percent: 100,
+    });
+}
+
 /// Draws cell-aligned keycaps in a graphical scene, or the ANSI buffer when disabled.
 pub(super) fn draw_scene_hint(
     frame: &mut Frame,
@@ -299,30 +341,9 @@ pub(super) fn draw_scene_hint(
                 }
             }
             Piece::Key(name) => {
-                let cap_width = u16::try_from(keycap_width(name)).unwrap_or(u16::MAX);
-                if x.saturating_add(cap_width) > rect.right() {
-                    return;
-                }
-                let label = Rect::new(x.saturating_add(1), y, cap_width.saturating_sub(2), 1);
-                scene.buttons.push(graphics::HeaderButton {
-                    rect: Rect::new(x, y, cap_width, 1),
-                    label,
-                    pixel_offset_y: 0,
-                    center_contents: true,
-                    background: ratatui::style::Color::Reset,
-                    border: color,
-                    rounded_left: true,
-                    rounded_right: true,
-                });
-                scene.menu_labels.push(graphics::MenuLabel {
-                    rect: label,
-                    pixel_offset_y: 0,
-                    text: Arc::from(name),
-                    color,
-                    column_colors: None,
-                    background: ratatui::style::Color::Reset,
-                    scale_percent: 100,
-                });
+                draw_scene_key(frame, scene,
+                    Rect::new(x, y, rect.right().saturating_sub(x), 1),
+                    name, view::normal().fg(color));
             }
         }
     });

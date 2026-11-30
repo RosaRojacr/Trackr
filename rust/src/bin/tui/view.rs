@@ -90,7 +90,7 @@ pub(super) fn toolbar_button(
     let block = rounded().style(style).border_style(paint);
     let boxed = rect.height >= 3;
     let inner = if boxed { block.inner(rect) } else { rect };
-    let graphics = graphics.filter(|(scene, _)| scene.enabled);
+    let mut graphics = graphics.filter(|(scene, _)| scene.enabled);
     let icon = graphics
         .as_ref()
         .and_then(|(_, icon)| *icon)
@@ -102,7 +102,27 @@ pub(super) fn toolbar_button(
             content.width()
         };
     if boxed {
-        frame.render_widget(block, rect);
+        if let Some((scene, _)) = graphics.as_mut() {
+            // The rounded raster owns its fill. Native border-cell backgrounds
+            // would leak a rectangular focus/pressed highlight beyond it.
+            frame.render_widget(Block::default().style(normal()), rect);
+            frame.render_widget(Block::default().style(style), inner);
+            scene.extend_clip(rect);
+            scene.buttons.push(super::graphics::HeaderButton {
+                rect,
+                label: inner,
+                pixel_offset_y: 0,
+                center_contents: false,
+                background,
+                border: paint.fg.unwrap_or(MENU_BORDER),
+                rounded_left: true,
+                rounded_right: true,
+            });
+        } else {
+            frame.render_widget(block.style(style.bg(Color::Reset))
+                .border_style(paint.bg(Color::Reset)), rect);
+            frame.render_widget(Block::default().style(style), inner);
+        }
     } else {
         frame.render_widget(Block::default().style(style), rect);
     }
@@ -1019,8 +1039,6 @@ pub(super) fn continuous_animation_active(app: &App) -> bool {
                     | MenuHover::ProjectDelete
                     | MenuHover::ProjectConfirmDelete
                     | MenuHover::ProjectCancel
-                    | MenuHover::ProjectHistory
-                    | MenuHover::ProjectReconnect
                     | MenuHover::ProjectSave
                     | MenuHover::ProjectLoad
             )
@@ -1072,8 +1090,6 @@ pub enum Target {
     ProjectPopup,
     ProjectRename,
     ProjectDelete,
-    ProjectHistory,
-    ProjectReconnect,
     ProjectSave,
     ProjectLoad,
     ProjectFile(usize),
@@ -1084,6 +1100,7 @@ pub enum Target {
     ProjectNameInput {
         lines: Vec<VisualLine>,
         row: usize,
+        content: Rect,
     },
     ProjectRenameSave,
     ProjectConfirmDelete,
@@ -1172,6 +1189,7 @@ pub struct Geometry {
     pub columns: [Rect; 3],
     pub dag: Rect,
     pub dag_headings: Vec<(Rect, super::KanbanAgent)>,
+    pub(super) dag_context_headers: Vec<(Rect, super::graph_lanes::Owner)>,
     pub dag_columns: usize,
     pub dag_visible_start: usize,
     pub dag_visible_end: usize,
@@ -1252,7 +1270,7 @@ fn menu_icon(
     }
     // Leave the identity projection implicit: later labels and controls extend
     // this Scene's clip, and must not be clipped to the icon's initial bounds.
-    scene.clip = scene.clip.union(rect);
+    scene.extend_clip(rect);
     scene.icons.push(super::graphics::Icon {
         heading,
         rect,
@@ -1299,12 +1317,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     app.form_scene.reset(pixel_graphics);
     app.popup_scene.reset(pixel_graphics);
     app.popup_scene.overlay = true;
-    app.popup_scene.native_overlay = true;
+    app.popup_scene.native_overlay = false;
     app.inspector.scene.reset(pixel_graphics);
     app.usage_display.scene.reset(pixel_graphics);
     app.interventions.scene.reset(pixel_graphics);
     if app.form.is_some()
-        || app.roster.active
+        || (app.roster.active && !app.roster.renaming())
         || app.deleting.is_some()
         || app.connections.modal()
         || app.workflow.modal()
@@ -1322,8 +1340,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     app.task_drag_scene.elapsed_ms = elapsed_ms;
     app.header_scene.elapsed_ms = elapsed_ms;
     app.form_scene.elapsed_ms = elapsed_ms;
+    app.popup_scene.elapsed_ms = elapsed_ms;
     if app.roster.active {
-        app.geometry = Geometry::default();
+        // Name-only edits are overlays; full roster editors still own the frame.
         let project = app.projects.iter().find(|project| {
             Some(project.id) == app.project_id && !app.provisional_project(project.id)
         });
@@ -1331,6 +1350,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         app.roster
             .sync_native(project, &app.hierarchy, &app.tasks, &app.managed_agents);
         app.roster.project_playback_available = app.project_playback_restriction().is_none();
+    }
+    if app.roster.active && !app.roster.renaming() {
+        app.geometry = Geometry::default();
         app.roster.draw(
             frame,
             &mut app.header_scene,
@@ -1509,15 +1531,31 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             }
         }
         render_project_action(frame, app, &mut geometry, elapsed_ms);
+        app.graph_lanes.draw_menu(frame, &mut geometry, &mut app.popup_scene);
         super::inspector::draw_overlay(frame, app, &mut geometry);
     }
     super::project_files::draw(frame, app, &mut geometry);
     super::interventions::draw(frame, app, &mut geometry);
+    if app.roster.renaming() {
+        app.roster.draw(
+            frame,
+            &mut app.popup_scene,
+            &app.managed_agents,
+            &app.tasks,
+            &app.models,
+            app.models_loading,
+            app.queue.playing,
+            app.projects.iter().find(|project| Some(project.id) == app.project_id)
+                .map_or(1, |project| project.max_parallel_tasks),
+        );
+        geometry.hits.push(Hit::plain(app.popup_scene.clip, Target::ProjectPopup));
+    }
     let popup = geometry
         .hits
         .iter()
         .find(|hit| matches!(hit.target, Target::ProjectPopup))
         .map_or(Rect::default(), |hit| hit.rect);
+    let popup = if pixel_graphics { rounded().inner(popup) } else { popup };
     // Only native text needs protection from connector glyph clearance.
     // Never cut a rectangular hole under the rounded raster perimeter.
     let native_cover = if pixel_graphics {
@@ -2208,6 +2246,7 @@ fn paint_dag_lane_header(buffer: &mut Buffer, header: &super::graphics::GraphLan
         offset += if header.horizontal { 1 } else { width };
     }
 }
+
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct DagLayout {
@@ -3556,9 +3595,11 @@ pub(super) fn segmented_button(
     let boxed = rect.width >= 3 && rect.height >= 3;
     let board_control = matches!(&target, Target::DagZoom | Target::DagDirection | Target::CleanCompleted);
     let animated_icon = matches!(&target, Target::DagDirection | Target::CleanCompleted);
-    let inner = if boxed { block.inner(rect) } else { rect };
+    let inner = if boxed { block.inner(rect) } else if board_control && scene.enabled {
+        rect.inner(ratatui::layout::Margin::new(u16::from(rect.width >= 3), 0))
+    } else { rect };
     if scene.enabled && (boxed || board_control) {
-        frame.render_widget(Block::default().style(normal()), rect);
+        if !board_control { frame.render_widget(Block::default().style(normal()), rect); }
         scene.buttons.push(super::graphics::HeaderButton {
             rect,
             pixel_offset_y: 0,
@@ -3569,14 +3610,15 @@ pub(super) fn segmented_button(
             rounded_right,
             center_contents: board_control,
         });
-        frame.render_widget(Block::default().style(style), inner);
+        if !board_control { frame.render_widget(Block::default().style(style), inner); }
     } else if boxed {
-        frame.render_widget(block.style(style), rect);
+        frame.render_widget(block.style(style.bg(Color::Reset)), rect);
+        frame.render_widget(Block::default().style(style), inner);
     } else {
         frame.render_widget(Block::default().style(style), rect);
     }
     let icon = icon.filter(|_| {
-        scene.enabled && (boxed || board_control) && inner.width >= label.width() as u16 + 3
+        scene.enabled && boxed && inner.width >= label.width() as u16 + 3
             && (board_control || rect.width >= 11)
     });
     let with_icon = icon.is_some();
@@ -3650,7 +3692,7 @@ pub(super) fn segmented_button(
             color: style.fg.unwrap_or(MUTED),
             column_colors,
             background,
-            scale_percent: 100,
+            scale_percent: if boxed { 100 } else { 80 },
         });
     } else {
         frame.render_widget(Paragraph::new(line).style(style), content);
@@ -3839,8 +3881,7 @@ pub(super) fn window_control_icon(
         frame.render_widget(Block::default().style(normal().bg(background)), fill);
     }
     if scene.enabled {
-        let clip = scene.clip.union(rect);
-        scene.clip = clip;
+        let clip = scene.extend_clip(rect);
         scene.set_transform(super::graphics::GraphTransform {
             viewport: clip,
             scale: 1.0,
@@ -4154,15 +4195,130 @@ fn render_project_tabs(frame: &mut Frame, app: &mut App, geometry: &mut Geometry
     }
 }
 
-fn project_popup_rect(anchor: Rect, width: u16, height: u16, area: Rect) -> Rect {
+pub(super) fn project_popup_rect(anchor: Rect, width: u16, height: u16, area: Rect) -> Rect {
     let width = width.min(area.width);
     let height = height.min(area.height);
     let x = anchor.x.min(area.right().saturating_sub(width)).max(area.x);
-    let preferred_y = anchor.bottom();
+    let preferred_y = anchor.y;
     let y = preferred_y
         .min(area.bottom().saturating_sub(height))
         .max(area.y);
     Rect::new(x, y, width, height)
+}
+
+/// Like hover_box, retain boundary cells: the raster owns only the rounded
+/// perimeter and its inner half; terminal text owns the cleared interior.
+pub(super) fn popup_panel(
+    frame: &mut Frame,
+    scene: &mut super::graphics::Scene,
+    panel: Rect,
+) -> Rect {
+    scene.extend_clip(panel);
+    let block = rounded().style(normal()).border_style(normal().fg(MENU_BORDER));
+    let inner = block.inner(panel);
+    if scene.enabled {
+        scene.buttons.push(super::graphics::HeaderButton {
+            rect: panel, label: inner, pixel_offset_y: 0, center_contents: false,
+            background: Color::Reset, border: MENU_BORDER,
+            rounded_left: true, rounded_right: true,
+        });
+        frame.render_widget(Clear, inner);
+    } else {
+        frame.render_widget(Clear, panel);
+        frame.render_widget(block, panel);
+    }
+    inner
+}
+
+pub(super) fn compact_dialog_header(
+    frame: &mut Frame,
+    scene: &mut super::graphics::Scene,
+    panel: Rect,
+    title: &'static str,
+    icon: super::graphics::IconKind,
+    minimum_body_rows: u16,
+) -> Rect {
+    let inner = popup_panel(frame, scene, panel);
+    let header_rows = if inner.height >= minimum_body_rows.saturating_add(2) { 2 }
+        else { inner.height.min(1) };
+    if inner.is_empty() { return inner; }
+    // Even in a short window, native glyphs stay inside the raster perimeter.
+    let y = inner.y;
+    let icon_width = 2.min(inner.width);
+    menu_icon(frame, scene, Rect::new(inner.x, y, icon_width, 1), icon, false,
+        menu_icon_fallback(icon, false));
+    frame.render_widget(Paragraph::new(title).style(normal()),
+        Rect::new(inner.x + icon_width, y, inner.width.saturating_sub(icon_width), 1));
+    if header_rows == 2 {
+        frame.render_widget(Block::default().borders(Borders::TOP)
+            .border_style(normal().fg(MENU_DIVIDER)),
+            Rect::new(inner.x, inner.y + 1, inner.width, 1));
+    }
+    Rect::new(inner.x, inner.y + header_rows, inner.width,
+        inner.height.saturating_sub(header_rows))
+}
+
+/// Name fields share the border/content inset used by native editor inputs.
+pub(super) fn rename_field(frame: &mut Frame, row: Rect, focused: bool) -> (Rect, Rect) {
+    let label_width = 6.min(row.width.saturating_sub(3));
+    frame.render_widget(Paragraph::new("Name:").style(normal()),
+        Rect::new(row.x, row.y + row.height.saturating_sub(1) / 2, label_width, 1)
+            .intersection(row));
+    let control = Rect::new(row.x + label_width, row.y,
+        row.width.saturating_sub(label_width), row.height);
+    let block = rounded().borders(if control.height >= 3 {
+        Borders::ALL
+    } else {
+        Borders::LEFT | Borders::RIGHT
+    }).border_style(normal().fg(button_border(focused)));
+    let content = block.inner(control);
+    frame.render_widget(block, control);
+    (control, content)
+}
+
+pub(super) fn rename_controls(inner: Rect, status_rows: u16) -> [Rect; 4] {
+    let action_height = if inner.height >= 4 { 3 } else { 1.min(inner.height) };
+    let field_height = if inner.height >= action_height + 3 + u16::from(status_rows > 0) {
+        3
+    } else {
+        1.min(inner.height.saturating_sub(action_height))
+    };
+    let field = Rect::new(inner.x, inner.y, inner.width, field_height);
+    let y = inner.bottom().saturating_sub(action_height);
+    let feedback = Rect::new(inner.x, field.bottom(), inner.width, y.saturating_sub(field.bottom()));
+    let save_width = 8.min(inner.width.saturating_sub(8));
+    let gap = u16::from(inner.width >= save_width + 11);
+    let save = Rect::new(inner.x, y, save_width, action_height);
+    let cancel = Rect::new(save.right() + gap, y,
+        10.min(inner.width.saturating_sub(save_width + gap)), action_height);
+    [field, feedback, save, cancel]
+}
+
+pub(super) fn context_menu(
+    frame: &mut Frame,
+    geometry: &mut Geometry,
+    scene: &mut super::graphics::Scene,
+    anchor: Rect,
+    selected: usize,
+    hovered: Option<usize>,
+    elapsed_ms: u128,
+) -> (Rect, [Rect; 2]) {
+    let panel = project_popup_rect(anchor, 28, 4, frame.area());
+    geometry.hits.push(Hit::plain(panel, Target::ProjectPopup));
+    let inner = popup_panel(frame, scene, panel);
+    let mut rows = [Rect::default(); 2];
+    for (index, label) in ["Rename", "Delete"].into_iter().enumerate() {
+        if index >= usize::from(inner.height) { break; }
+        let rect = Rect::new(inner.x + 1, inner.y + index as u16, inner.width.saturating_sub(2), 1);
+        rows[index] = rect;
+        let text = format!("{} {label}", if selected == index { "›" } else { " " });
+        let color = if selected != index { MUTED } else if index == 0 { FOCUS } else { RED };
+        let line = if hovered == Some(index) { standard_hover_line(&text, elapsed_ms) }
+            else { Line::styled(text, normal().fg(color)) };
+        super::menu::buffer_button(frame.buffer_mut(), line, rect, selected == index,
+            true, true, normal().fg(MENU_BORDER));
+    }
+    (panel, rows)
 }
 
 fn render_project_action(
@@ -4182,175 +4338,48 @@ fn render_project_action(
     let Some(index) = app.projects.iter().position(|project| project.id == id) else {
         return;
     };
-    let Some(anchor) = geometry.hits.iter().find_map(|hit| {
-        matches!(hit.target, Target::Project(hit_index) if hit_index == index).then_some(hit.rect)
-    }) else {
-        return;
-    };
     let area = frame.area();
+    // Resizing or tab scrolling must not hide an already-open dialog.
+    let anchor = app.project_context_origin.map_or_else(|| {
+        let tab = geometry.hits.iter().find_map(|hit| {
+            matches!(hit.target, Target::Project(hit_index) if hit_index == index).then_some(hit.rect)
+        }).unwrap_or(Rect::new(area.x, area.y, 0, 0));
+        Rect::new(tab.x, tab.bottom(), 0, 0)
+    }, |(x, y)| Rect::new(x, y, 0, 0));
     match action {
         ProjectAction::Menu { selected, .. } => {
-            let menu_anchor = Rect::new(
-                anchor.x + 3,
-                anchor.y,
-                anchor.width.saturating_sub(3),
-                anchor.height.saturating_sub(1),
-            );
-            let panel = project_popup_rect(menu_anchor, 28, 6, area);
-            if panel.width == 0 || panel.height == 0 {
-                return;
-            }
-            frame.render_widget(Clear, panel);
-            geometry.hits.push(Hit::plain(panel, Target::ProjectPopup));
-            let menu_style = normal();
-            let block = rounded()
-                .style(menu_style)
-                .border_style(menu_style.fg(MENU_BORDER));
-            let inner = block.inner(panel);
-            frame.render_widget(block, panel);
-            if inner.height < 2 {
-                return;
-            }
-            let rename = Rect::new(inner.x + 1, inner.y, inner.width.saturating_sub(2), 1);
-            let delete = Rect::new(inner.x + 1, inner.y + 1, inner.width.saturating_sub(2), 1);
-            let rename_hovered = matches!(app.menu_hovered, Some(MenuHover::ProjectRename));
-            let delete_hovered = matches!(app.menu_hovered, Some(MenuHover::ProjectDelete));
-            let rename_text = format!("{} Rename", if selected == 0 { "›" } else { " " });
-            let rename_color = if selected == 0 { FOCUS } else { MUTED };
-            let rename_line = if rename_hovered {
-                standard_hover_line(&rename_text, elapsed_ms)
-            } else {
-                Line::from(Span::styled(rename_text, menu_style.fg(rename_color)))
+            let hovered = match app.menu_hovered {
+                Some(MenuHover::ProjectRename) => Some(0),
+                Some(MenuHover::ProjectDelete) => Some(1),
+                _ => None,
             };
-            super::menu::buffer_button(
-                frame.buffer_mut(),
-                rename_line,
-                rename,
-                selected == 0,
-                true,
-                true,
-                menu_style.fg(MENU_BORDER),
-            );
-
-            let delete_text = format!("{} Delete", if selected == 1 { "›" } else { " " });
-            let delete_color = if selected == 1 { RED } else { MUTED };
-            let delete_line = if delete_hovered {
-                standard_hover_line(&delete_text, elapsed_ms)
-            } else {
-                Line::from(Span::styled(delete_text, menu_style.fg(delete_color)))
-            };
-            super::menu::buffer_button(
-                frame.buffer_mut(),
-                delete_line,
-                delete,
-                selected == 1,
-                true,
-                true,
-                menu_style.fg(MENU_BORDER),
-            );
-            geometry
-                .hits
-                .push(Hit::plain(rename, Target::ProjectRename));
-            geometry
-                .hits
-                .push(Hit::plain(delete, Target::ProjectDelete));
-            if inner.height >= 3 {
-                let history = Rect::new(inner.x + 1, inner.y + 2, inner.width.saturating_sub(2), 1);
-                let label = format!("{} History (Alt+H)", if selected == 2 { "›" } else { " " });
-                let content = if app.menu_hovered == Some(MenuHover::ProjectHistory) {
-                    standard_hover_line(&label, elapsed_ms)
-                } else {
-                    Line::from(Span::styled(
-                        label.as_str(),
-                        menu_style.fg(if selected == 2 { FOCUS } else { MUTED }),
-                    ))
-                };
-                super::menu::buffer_button(
-                    frame.buffer_mut(),
-                    content,
-                    history,
-                    selected == 2,
-                    true,
-                    true,
-                    menu_style.fg(MENU_BORDER),
-                );
-                geometry
-                    .hits
-                    .push(Hit::plain(history, Target::ProjectHistory));
-            }
-            if inner.height >= 4 {
-                let reconnect =
-                    Rect::new(inner.x + 1, inner.y + 3, inner.width.saturating_sub(2), 1);
-                let label = format!("{} Reconnect (C)", if selected == 3 { "›" } else { " " });
-                let content = if app.menu_hovered == Some(MenuHover::ProjectReconnect) {
-                    standard_hover_line(&label, elapsed_ms)
-                } else {
-                    Line::from(Span::styled(
-                        label.as_str(),
-                        menu_style.fg(if selected == 3 { FOCUS } else { MUTED }),
-                    ))
-                };
-                super::menu::buffer_button(
-                    frame.buffer_mut(),
-                    content,
-                    reconnect,
-                    selected == 3,
-                    true,
-                    true,
-                    menu_style.fg(MENU_BORDER),
-                );
-                geometry
-                    .hits
-                    .push(Hit::plain(reconnect, Target::ProjectReconnect));
-            }
+            let (_, [rename, delete]) = context_menu(frame, geometry, &mut app.popup_scene,
+                anchor, selected, hovered, elapsed_ms);
+            geometry.hits.push(Hit::plain(rename, Target::ProjectRename));
+            geometry.hits.push(Hit::plain(delete, Target::ProjectDelete));
         }
         ProjectAction::Rename { .. } => {
-            let panel = project_popup_rect(anchor, 54, 16, area);
+            let status = if app.project_draft.uncertain {
+                "Outcome unknown. Name locked; Save retries the same request."
+            } else { app.message.as_str() };
+            let status_rows = if status.is_empty() { 0 } else {
+                Paragraph::new(status).wrap(Wrap { trim: false })
+                    .line_count(36.min(area.width.saturating_sub(2)).max(1))
+                    .min(u16::MAX as usize) as u16
+            };
+            let panel = project_popup_rect(anchor, 38, 10u16.saturating_add(status_rows), area);
             if panel.width == 0 || panel.height == 0 {
                 return;
             }
-            frame.render_widget(Clear, panel);
             geometry.hits.push(Hit::plain(panel, Target::ProjectPopup));
-            let inner = super::menu::header_at(
-                frame,
-                &mut app.popup_scene,
-                panel,
-                Line::raw("Rename Project"),
-                Some(super::graphics::IconKind::Edit),
-                None,
-            );
+            let inner = compact_dialog_header(frame, &mut app.popup_scene, panel,
+                "Rename Workspace", super::graphics::IconKind::Edit, 6u16.saturating_add(status_rows));
             if inner.height == 0 || inner.width == 0 {
                 return;
             }
-            frame.render_widget(
-                Paragraph::new(menu_label(
-                    "Name",
-                    Some("Required"),
-                    Some((app.project_draft.name.text.chars().count(), 100, "")),
-                    inner.width,
-                )),
-                Rect::new(inner.x, inner.y, inner.width, 1),
-            );
-            let control = Rect::new(
-                inner.x,
-                inner.y + 1,
-                inner.width,
-                if inner.height >= 7 {
-                    MENU_CONTROL_HEIGHT
-                } else {
-                    1
-                },
-            )
-            .intersection(inner);
-            let input_block =
-                rounded().border_style(normal().fg(button_border(app.menu_focus == 0)));
-            let field = if control.height >= MENU_CONTROL_HEIGHT {
-                let field = input_block.inner(control);
-                frame.render_widget(input_block, control);
-                field
-            } else {
-                control
-            };
+            let [field_row, feedback, save, cancel] = rename_controls(inner, status_rows);
+            let (control, field) = rename_field(frame, field_row,
+                !app.busy && app.menu_focus == 0 && app.project_draft.submitted.is_none());
             let lines = app
                 .project_draft
                 .name
@@ -4367,13 +4396,11 @@ fn render_project_action(
                     field,
                 );
             }
-            geometry.hits.push(Hit::plain(
-                field,
-                Target::ProjectNameInput {
-                    lines: lines.clone(),
-                    row,
-                },
-            ));
+            geometry.hits.push(Hit {
+                rect: control,
+                content: field,
+                target: Target::ProjectNameInput { lines, row, content: field },
+            });
             if !app.busy
                 && app.menu_focus == 0
                 && app.project_draft.submitted.is_none()
@@ -4384,16 +4411,7 @@ fn render_project_action(
                     field.y,
                 ));
             }
-            if inner.height >= control.height + 4 {
-                let y = control.bottom() + inner.height.saturating_sub(control.height + 4).min(2);
-                let save = Rect::new(inner.x, y, 8.min(inner.width), 3);
-                let cancel_x = save.right();
-                let cancel = Rect::new(
-                    cancel_x,
-                    y,
-                    10.min(inner.right().saturating_sub(cancel_x)),
-                    3,
-                );
+            if !save.is_empty() && !cancel.is_empty() {
                 let save_hovered = matches!(app.menu_hovered, Some(MenuHover::ProjectRename));
                 let cancel_hovered = matches!(app.menu_hovered, Some(MenuHover::ProjectCancel));
                 let save_content = if save_hovered {
@@ -4431,24 +4449,8 @@ fn render_project_action(
                     .hits
                     .push(Hit::boxed(cancel, Target::ProjectCancel));
             }
-            if inner.height > control.height + 4 {
-                let context = if app.project_draft.uncertain {
-                    "Outcome unknown. Name locked; Save retries the same request."
-                } else {
-                    "Rename this project and its workspace."
-                };
-                frame.render_widget(
-                    Paragraph::new(context)
-                        .wrap(Wrap { trim: false })
-                        .style(normal().fg(MUTED)),
-                    Rect::new(
-                        inner.x,
-                        control.bottom(),
-                        inner.width,
-                        inner.height.saturating_sub(control.height + 4).min(2),
-                    ),
-                );
-            }
+            frame.render_widget(Paragraph::new(status).wrap(Wrap { trim: false })
+                .style(normal().fg(MUTED)), feedback);
         }
         ProjectAction::Delete { .. } => {
             let panel_width = 54.min(area.width);
@@ -4460,45 +4462,39 @@ fn render_project_action(
             let question_height = Paragraph::new(question.as_str())
                 .wrap(Wrap { trim: false })
                 .line_count(question_width)
-                .clamp(1, 4) as u16;
-            let mut panel = project_popup_rect(
+                .max(1).min(u16::MAX as usize) as u16;
+            let panel = project_popup_rect(
                 anchor,
                 panel_width,
-                question_height.saturating_add(11),
+                question_height.saturating_add(7),
                 area,
             );
-            panel.y = panel.y.saturating_sub(1).max(area.y);
             if panel.width == 0 || panel.height == 0 {
                 return;
             }
-            frame.render_widget(Clear, panel);
             geometry.hits.push(Hit::plain(panel, Target::ProjectPopup));
             let panel_style = normal();
-            let inner = super::menu::header_at(
-                frame,
-                &mut app.popup_scene,
-                panel,
-                Line::raw("Delete Workspace?"),
-                Some(super::graphics::IconKind::Delete),
-                None,
-            );
-            if inner.height < question_height.saturating_add(3) {
-                return;
-            }
+            let inner = compact_dialog_header(frame, &mut app.popup_scene, panel,
+                "Delete Workspace?", super::graphics::IconKind::Delete,
+                question_height.saturating_add(3));
+            let action_height = if inner.height >= 4 { 3 } else { 1.min(inner.height) };
+            let question_height = question_height.min(inner.height.saturating_sub(action_height));
             frame.render_widget(
                 Paragraph::new(question)
                     .style(panel_style.fg(MUTED))
                     .wrap(Wrap { trim: false }),
                 Rect::new(inner.x, inner.y, inner.width, question_height),
             );
-            let y = inner.y + question_height;
-            let confirm = Rect::new(inner.x, y, 10.min(inner.width), 3);
-            let cancel_x = confirm.right().saturating_add(1);
+            let y = inner.bottom().saturating_sub(action_height);
+            let gap = u16::from(inner.width >= 21);
+            let width = 10.min(inner.width.saturating_sub(gap) / 2);
+            let confirm = Rect::new(inner.x, y, width, action_height);
+            let cancel_x = confirm.right() + gap;
             let cancel = Rect::new(
                 cancel_x,
                 y,
                 10.min(inner.right().saturating_sub(cancel_x)),
-                3,
+                action_height,
             );
             let confirm_hovered = matches!(app.menu_hovered, Some(MenuHover::ProjectConfirmDelete));
             let cancel_hovered = matches!(app.menu_hovered, Some(MenuHover::ProjectCancel));
@@ -5531,7 +5527,14 @@ const BOARD_CONTROL_WIDTH: u16 = 13; // Borders + two-cell broom + gap + "Clean-
 
 fn graph_control_rects(viewport: Rect) -> [Rect; 3] {
     let width = viewport.width.min(BOARD_CONTROL_WIDTH);
-    let height = (viewport.height / 3).clamp(1, 3);
+    // Keep full-height controls side by side when the graph is too short for
+    // a vertical stack. Labels must never share a border's centerline.
+    if viewport.height < 9 && viewport.width >= width * 3 {
+        return std::array::from_fn(|index| Rect::new(
+            viewport.right() - width * (3 - index as u16), viewport.y,
+            width, if viewport.height >= 3 { 3 } else { viewport.height.min(1) }));
+    }
+    let height = if viewport.height >= 9 { 3 } else { 1 };
     std::array::from_fn(|index| {
         let y = viewport.y.saturating_add(index as u16 * height);
         Rect::new(
@@ -5554,8 +5557,7 @@ fn kanban_cleanup_rect(column: Rect, play: Rect) -> Rect {
 }
 
 fn extend_header_clip(scene: &mut super::graphics::Scene, rect: Rect) {
-    let clip = scene.clip.union(rect);
-    scene.clip = clip;
+    let clip = scene.extend_clip(rect);
     scene.set_transform(super::graphics::GraphTransform {
         viewport: clip, scale: 1.0, offset_x: -f64::from(clip.x), offset_y: -f64::from(clip.y),
     });
@@ -5565,7 +5567,7 @@ fn draw_cleanup(frame: &mut Frame, app: &mut App, geometry: &mut Geometry, rect:
     if rect.is_empty() {
         return;
     }
-    frame.render_widget(Clear, rect);
+    if !app.header_scene.enabled { frame.render_widget(Clear, rect); }
     let inner_width = rect.width.saturating_sub(2 * u16::from(rect.width >= 3 && rect.height >= 3));
     let label = match (app.header_scene.enabled, inner_width) {
         (true, 11..) => "Clean-up",
@@ -6293,13 +6295,6 @@ fn render_dag(
     app.dag_labels_scene.graph_frame = pixel_graph.then_some(area);
     app.dag_labels_scene.overlay = true;
     let mut dragged = None;
-    let mut paint_header = |header| {
-        if pixel_graph {
-            app.dag_labels_scene.graph_lane_headers.push(header);
-        } else {
-            paint_dag_lane_header(target, &header);
-        }
-    };
     for (index, lane) in layout.agent_lanes.iter().enumerate() {
         let mut header = lane.header(
             transform,
@@ -6307,11 +6302,26 @@ fn render_dag(
             index == 0,
             index + 1 == layout.agent_lanes.len(),
         );
-        let hit = header.hit_rect();
+        let mut hit = header.hit_rect();
         if hit.is_empty() {
             continue;
         }
+        if pixel_graph {
+            // Raster headers also paint the inner halves of the frame's border
+            // cells. Those visible strips belong to the same click target.
+            let (left, top, right, bottom) = header.bounds();
+            let viewport = header.viewport;
+            let x = if left == f64::from(viewport.x) { area.x } else { hit.x };
+            let y = if top == f64::from(viewport.y) { area.y } else { hit.y };
+            let right = if right == f64::from(viewport.right()) { area.right() } else { hit.right() };
+            let bottom = if bottom == f64::from(viewport.bottom()) { area.bottom() } else { hit.bottom() };
+            hit = Rect::new(x, y, right - x, bottom - y);
+        }
         geometry.dag_headings.push((hit, lane.agent.clone()));
+        if lane.agent != super::KanbanAgent::Unassigned
+            && let Some(owner) = app.lane_owner(&lane.agent) {
+            geometry.dag_context_headers.push((hit, owner));
+        }
         if app.graph_lanes.selected(&lane.agent) {
             let displacement = app.graph_lanes.displacement();
             header.selected_offset = Some(displacement.unwrap_or_default());
@@ -6320,10 +6330,18 @@ fn render_dag(
                 continue;
             }
         }
-        paint_header(header);
+        if pixel_graph {
+            app.dag_labels_scene.graph_lane_headers.push(header);
+        } else {
+            paint_dag_lane_header(target, &header);
+        }
     }
     if let Some(header) = dragged {
-        paint_header(header);
+        if pixel_graph {
+            app.dag_labels_scene.graph_lane_headers.push(header);
+        } else {
+            paint_dag_lane_header(target, &header);
+        }
     }
     if pixel_graph {
         app.connections.scene.clear_glyphs(target);
@@ -6332,8 +6350,10 @@ fn render_dag(
         app.connections.scene.graph_frame = Some(area);
     }
     extend_header_clip(&mut app.header_scene, zoom_rect.union(direction_rect).union(cleanup_rect));
-    frame.render_widget(Clear, zoom_rect);
-    frame.render_widget(Clear, direction_rect);
+    if !app.header_scene.enabled {
+        frame.render_widget(Clear, zoom_rect);
+        frame.render_widget(Clear, direction_rect);
+    }
     let zoom_label = if app.header_scene.enabled {
         format!("{percentage}%")
     } else {
@@ -7888,7 +7908,7 @@ pub(super) fn menu_divider_at(
     }
     let line = Rect::new(available.x, y, available.width, 1);
     if scene.enabled {
-        scene.clip = scene.clip.union(line);
+        scene.extend_clip(line);
         let symbol = if position_half_rows % 2 == 0 {
             "▔"
         } else {
@@ -8213,7 +8233,7 @@ pub(super) fn menu_header_at(
                 inner.x + label_offset
             };
             let rect = Rect::new(x, inner.y + icon_rows + row as u16 * 3, width, 3);
-            scene.clip = scene.clip.union(rect);
+            scene.extend_clip(rect);
             scene.menu_labels.push(super::graphics::MenuLabel {
                 rect,
                 pixel_offset_y: 0,
@@ -9848,6 +9868,7 @@ pub(super) fn ellipsis(text: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
     use herdr_trackr::types::ExecutionState;
 
     #[test]
@@ -10031,6 +10052,7 @@ mod tests {
             project_workflows: std::collections::HashMap::new(),
             project_connections: std::collections::HashMap::new(),
             project_action: None,
+            project_context_origin: None,
             project_draft: Default::default(),
             project_drafts: std::collections::HashMap::new(),
             project_creation: None,
@@ -10939,6 +10961,29 @@ mod tests {
         app.tasks.push(task);
         app.column = 2;
         app
+    }
+
+    #[test]
+    fn toolbar_selection_fill_stays_inside_button_borders() {
+        for graphics in [false, true] {
+            for (focus, pressed) in [(true, false), (false, true)] {
+                let mut app = actionable_toolbar_app();
+                app.header_scene.enabled = graphics;
+                app.toolbar_selected = focus.then_some(ToolbarHover::Duplicate);
+                app.pressed_button = pressed.then_some(MenuHover::Toolbar(ToolbarHover::Duplicate));
+                let buffer = render_app(&mut app, 146, 21);
+                let hit = matching_hit(&app, |target| matches!(target, Target::Duplicate));
+                let inner = rounded().inner(hit.rect);
+                let fill = ButtonState::new(focus, pressed).style(true).bg.unwrap();
+                for y in hit.rect.y..hit.rect.bottom() {
+                    for x in hit.rect.x..hit.rect.right() {
+                        assert_eq!(buffer[(x, y)].bg,
+                            if contains(inner, x, y) { fill } else { Color::Reset },
+                            "selection must not paint the outer half of a border cell");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -13735,21 +13780,114 @@ mod tests {
                         app.dag_pan_y = pan;
                     }
                     render_app(&mut app, 320, 60);
-                    let viewport = dag_viewport(app.geometry.dag);
+                    let frame = app.geometry.dag;
                     let rect = app.geometry.dag_headings[0].0;
                     assert_eq!(*first.get_or_insert(rect), rect);
-                    assert_eq!(rect.intersection(viewport), rect);
+                    assert_eq!(rect.intersection(frame), rect);
                     let scene = &app.dag_labels_scene;
                     let header = &scene.graph_lane_headers[0];
                     if header.horizontal {
-                        assert_eq!(rect.x, viewport.x);
+                        assert_eq!(rect.x, frame.x);
                     } else {
-                        assert_eq!(rect.y, viewport.y);
+                        assert_eq!(rect.y, frame.y);
                     }
                 }
             }
             app.toggle_dag_direction();
             render_app(&mut app, 320, 60);
+        }
+    }
+
+    #[test]
+    fn popup_points_clamp_without_losing_zero_or_original_origin() {
+        for area in [Rect::new(0, 0, 146, 21), Rect::new(4, 3, 120, 40)] {
+            for point in [(0, 0), (17, 5), (145, 20), (u16::MAX, u16::MAX)] {
+                let anchor = Rect::new(point.0, point.1, 0, 0);
+                let panel = project_popup_rect(anchor, 38, 10, area);
+                assert_eq!(panel.intersection(area), panel);
+                assert_eq!(panel.x, point.0.clamp(area.x, area.right() - 38));
+                assert_eq!(panel.y, point.1.clamp(area.y, area.bottom() - 10));
+                let small = Rect::new(area.x, area.y, 20, 8);
+                assert_eq!(project_popup_rect(anchor, 38, 10, small), small);
+                assert_eq!(project_popup_rect(anchor, 38, 10, area), panel);
+            }
+        }
+    }
+
+    #[test]
+    fn short_graph_controls_keep_labels_inside_bordered_hit_boxes() {
+        let mut app = animation_app();
+        app.dashboard_view = DashboardView::Dag;
+        app.connections.scene.enabled = true;
+        let id = uuid::Uuid::from_u128(903);
+        app.managed_agents.push(herdr_trackr::types::ManagedAgent {
+            id, project_id: app.project_id.unwrap(), name: "Owner".into(),
+            model: "provider/model".into(), color: "#89b4fa".into(), paused: true,
+        });
+        for size in [(146, 21), (120, 40)] {
+            render_app(&mut app, size.0, size.1);
+            app.roster.context_action(&super::super::KanbanAgent::Managed(id),
+                true, &app.managed_agents, &app.models, &app.work);
+            app.roster.context_origin = Some((80, 10));
+            render_app(&mut app, size.0, size.1);
+            for target in [Target::DagZoom, Target::DagDirection, Target::CleanCompleted] {
+                let hit = app.geometry.hits.iter().find(|hit|
+                    std::mem::discriminant(&hit.target) == std::mem::discriminant(&target)).unwrap();
+                assert_eq!(hit.rect.height, 3);
+                let button = app.header_scene.buttons.iter().find(|b| b.rect == hit.rect).unwrap();
+                assert_eq!(button.label, rounded().inner(hit.rect));
+                assert!(app.header_scene.menu_labels.iter().any(|label|
+                    !label.text.is_empty() && label.rect.intersection(button.label) == label.rect));
+            }
+        }
+        for height in 1..12 {
+            let viewport = Rect::new(1, 2, 144, height);
+            let controls = graph_control_rects(viewport);
+            for (i, rect) in controls.iter().enumerate() {
+                assert_eq!(rect.intersection(viewport), *rect);
+                assert_ne!(rect.height, 2);
+                assert!(controls[..i].iter().all(|other| !other.intersects(*rect)));
+            }
+        }
+    }
+
+    #[test]
+    fn lane_context_captures_the_full_band_in_both_orientations() {
+        let mut app = animation_app();
+        app.dashboard_view = DashboardView::Dag;
+        app.connections.scene.enabled = true;
+        let id = uuid::Uuid::from_u128(902);
+        app.managed_agents.push(herdr_trackr::types::ManagedAgent {
+            id, project_id: app.project_id.unwrap(), name: "Owner".into(),
+            model: "provider/model".into(), color: "#89b4fa".into(), paused: true,
+        });
+        for horizontal in [false, true] {
+            app.dag_horizontal = horizontal;
+            for size in [(120, 40), (146, 21)] {
+                app.dag_pan_x = 7;
+                app.dag_pan_y = 5;
+                render_app(&mut app, size.0, size.1);
+                let frame = app.geometry.dag;
+                let edge = if horizontal { (frame.x, frame.bottom() - 1) }
+                    else { (frame.right() - 1, frame.y) };
+                assert!(app.geometry.dag_heading_at(edge.0, edge.1),
+                    "visible half-cell frame strips must accept header clicks");
+                app.mouse(crossterm::event::MouseEvent {
+                    kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Right),
+                    column: edge.0, row: edge.1, modifiers: crossterm::event::KeyModifiers::NONE,
+                });
+                assert!(app.graph_lane_menu_key(crossterm::event::KeyCode::Null.into()));
+                app.graph_lane_menu_key(crossterm::event::KeyCode::Esc.into());
+                for (band, _) in &app.geometry.dag_context_headers {
+                    assert!(app.geometry.dag_headings.iter().any(|(rect, _)| rect == band));
+                    for (x, y) in [(band.x, band.y), (band.right() - 1, band.bottom() - 1)] {
+                        let covered = app.geometry.hits.iter().any(|hit|
+                            matches!(hit.target, Target::DagZoom | Target::DagDirection | Target::CleanCompleted)
+                                && contains(hit.rect, x, y));
+                        assert_eq!(app.geometry.dag_heading_at(x, y), !covered);
+                    }
+                }
+            }
         }
     }
 
@@ -16668,5 +16806,110 @@ mod tests {
 
         let surface = render_app(&mut app, 60, 18);
         label_cells_in_area(&surface, surface.area, "TAIL");
+    }
+
+    #[test]
+    fn agent_rename_retains_board_and_clips_only_its_popup() {
+        for pixel_graphics in [false, true] {
+            let mut app = animation_app();
+            app.dashboard_view = super::super::DashboardView::Dag;
+            app.connections.scene.enabled = pixel_graphics;
+            let id = uuid::Uuid::from_u128(901);
+            app.managed_agents.push(herdr_trackr::types::ManagedAgent {
+                id,
+                project_id: app.project_id.unwrap(),
+                name: "Retained owner".into(),
+                model: "provider/model".into(),
+                color: "#89b4fa".into(),
+                paused: true,
+            });
+            let before = render_app(&mut app, 120, 40);
+            let dag = app.geometry.dag;
+            let headers = app.dag_labels_scene.graph_lane_headers.len();
+            let graph_frame = app.connections.scene.graph_frame;
+            if pixel_graphics {
+                assert!(graph_frame.is_some());
+                assert!(headers > 0);
+            }
+            assert!(!dag.is_empty());
+            app.roster.context_action(&super::super::KanbanAgent::Managed(id),
+                true, &app.managed_agents, &app.models, &app.work);
+            let after = render_app(&mut app, 120, 40);
+            let panel = app.geometry.hits.iter()
+                .find(|hit| matches!(hit.target, Target::ProjectPopup)).unwrap().rect;
+            assert!(panel.x > 0 && panel.y > 0);
+            assert_eq!(app.popup_scene.clip, panel);
+            assert_eq!(app.geometry.dag, dag);
+            assert_eq!(app.dag_labels_scene.graph_lane_headers.len(), headers);
+            assert_eq!(app.connections.scene.graph_frame, graph_frame);
+            assert_eq!(app.connections.scene.tab_exclusion,
+                if pixel_graphics { rounded().inner(panel) } else { panel });
+            assert!(!app.popup_scene.native_overlay && app.popup_scene.overlay);
+            assert!(app.popup_scene.menu_labels.is_empty());
+            assert!(app.popup_scene.icons.iter().all(|icon| icon.rect.height == 1));
+            for y in 0..40 {
+                for x in 0..120 {
+                    if !panel.contains((x, y).into()) {
+                        assert_eq!(before[(x, y)].symbol(), after[(x, y)].symbol());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_dialogs_share_compact_headers_and_bordered_hit_geometry() {
+        use ratatui::{Terminal, backend::TestBackend};
+        for size in [(120, 40), (146, 21), (38, 16), (20, 8)] {
+            for pixel_graphics in [false, true] {
+                for deleting in [false, true] {
+                    let mut app = animation_app();
+                    let id = app.project_id.unwrap();
+                    app.connections.scene.enabled = pixel_graphics;
+                    app.project_action = Some(if deleting {
+                        ProjectAction::Delete { id }
+                    } else {
+                        ProjectAction::Rename { id }
+                    });
+                    app.project_draft.name = super::super::input::Input::new(
+                        "abcdefghijklmnopqrstuvwxyz-TAIL");
+                    let mut terminal = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
+                    terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+                    let panel = app.geometry.hits.iter()
+                        .find(|hit| matches!(hit.target, Target::ProjectPopup)).unwrap().rect;
+                    assert_eq!(app.popup_scene.clip, panel);
+                    assert!(app.popup_scene.menu_labels.is_empty());
+                    assert!(app.popup_scene.icons.iter().all(|icon| icon.rect.height == 1));
+                    let buttons = app.geometry.hits.iter().filter(|hit|
+                        matches!(hit.target, Target::ProjectRenameSave |
+                            Target::ProjectConfirmDelete | Target::ProjectCancel)).collect::<Vec<_>>();
+                    assert_eq!(buttons.len(), 2);
+                    for hit in buttons {
+                        assert_eq!(hit.rect.height, 3);
+                        assert_eq!(hit.rect.intersection(panel), hit.rect);
+                        assert!(matches!(app.geometry.target(hit.rect.right() - 1, hit.rect.bottom() - 1),
+                            Some((Target::ProjectRenameSave | Target::ProjectConfirmDelete | Target::ProjectCancel, _))));
+                        if pixel_graphics {
+                            assert!(app.popup_scene.buttons.iter().any(|button| button.rect == hit.rect));
+                        } else {
+                            assert_eq!(terminal.backend().buffer()[(hit.rect.x, hit.rect.y)].symbol(), "╭");
+                        }
+                    }
+                    if !deleting {
+                        let hit = app.geometry.hits.iter()
+                            .find(|hit| matches!(hit.target, Target::ProjectNameInput { .. })).unwrap();
+                        assert_eq!(hit.rect.height, if size.1 <= 8 { 1 } else { 3 });
+                        let field = hit.content;
+                        assert!(field.contains(terminal.get_cursor_position().unwrap()));
+                        assert_eq!(terminal.backend().buffer()[(hit.rect.x, field.y)].symbol(), "│");
+                        assert_eq!(terminal.backend().buffer()[(hit.rect.x - 6, field.y)].symbol(), "N");
+                        let Target::ProjectNameInput { lines, row, .. } = hit.target.clone() else { unreachable!() };
+                        app.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left),
+                            column: field.x + 1, row: field.y, modifiers: KeyModifiers::NONE });
+                        assert_eq!(app.project_draft.name.cursor_position(&lines), (row, 1));
+                    }
+                }
+            }
+        }
     }
 }

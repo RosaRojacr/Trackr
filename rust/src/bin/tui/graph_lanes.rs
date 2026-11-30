@@ -5,9 +5,10 @@ use crossterm::event::{
 use herdr_trackr::types::NativeAgentTarget;
 use std::collections::HashMap;
 use uuid::Uuid;
+use ratatui::{Frame, layout::Rect};
 
 #[derive(Clone, PartialEq)]
-struct Owner {
+pub(super) struct Owner {
     project: Uuid,
     key: KanbanAgent,
     // A pane ID alone can be reused after a server restart.
@@ -23,11 +24,19 @@ struct NativeIdentity {
     occupancy_id: Option<Uuid>,
 }
 
+struct Menu {
+    owner: Owner,
+    anchor: Rect,
+    selected: usize,
+    panel: Rect,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub orders: HashMap<Uuid, Vec<KanbanAgent>>,
     selected: Option<Owner>,
     drag: Option<((u16, u16), (u16, u16))>,
+    menu: Option<Menu>,
 }
 
 impl State {
@@ -41,6 +50,7 @@ impl State {
     pub fn clear(&mut self) {
         self.selected = None;
         self.drag = None;
+        self.menu = None;
     }
     pub fn selected(&self, key: &KanbanAgent) -> bool {
         self.selected.as_ref().is_some_and(|o| &o.key == key)
@@ -54,14 +64,21 @@ impl State {
             )
         })
     }
+
+    pub(super) fn draw_menu(&mut self, frame: &mut Frame, geometry: &mut view::Geometry,
+        scene: &mut super::graphics::Scene) {
+        let Some(menu) = &mut self.menu else { return };
+        let (panel, _) = view::context_menu(frame, geometry, scene, menu.anchor, menu.selected, None, 0);
+        menu.panel = panel;
+    }
 }
 
 impl App {
-    fn lane_owner(&self, key: &KanbanAgent) -> Option<Owner> {
+    pub(super) fn lane_owner(&self, key: &KanbanAgent) -> Option<Owner> {
         let project = self
             .projects
             .iter()
-            .find(|p| Some(p.id) == self.project_id)?;
+            .find(|p| Some(p.id) == self.project_id && !self.provisional_project(p.id))?;
         let native = match key {
             KanbanAgent::Managed(id)
                 if !self
@@ -71,12 +88,24 @@ impl App {
             {
                 return None;
             }
-            KanbanAgent::Native(_) => {
+            KanbanAgent::Native(id) => {
                 if !self.roster.hierarchy_available() || self.project_watch_error.is_some() {
                     return None;
                 }
-                let live = self.live_focus_target(project, key)?;
                 let binding = &project.workspace_binding;
+                let workspace = self.hierarchy.workspaces.iter().find(|workspace| {
+                    binding.status == herdr_trackr::types::WorkspaceBindingStatus::Ready
+                        && binding.workspace_id.as_deref() == Some(workspace.id.as_str())
+                        && binding.endpoint.as_deref() == Some(workspace.endpoint.as_str())
+                        && binding.server_incarnation.as_deref() == Some(workspace.server_incarnation.as_str())
+                })?;
+                // Mutation inventory follows the roster, not focus's stricter pane-ID rule.
+                let live = self.hierarchy.agents.iter().find(|live| {
+                    &live.id == id && live.workspace_id == workspace.id
+                        && live.managed_agent_id.is_none()
+                        && roster::live_display_agent(project, &self.hierarchy, &self.tasks,
+                            &self.managed_agents, live).is_none()
+                })?;
                 Some(NativeIdentity {
                     endpoint: binding.endpoint.clone()?,
                     incarnation: binding.server_incarnation.clone()?,
@@ -98,6 +127,41 @@ impl App {
         })
     }
 
+    fn graph_lane_menu_action(&mut self, rename: bool) {
+        let Some(menu) = self.graph_lanes.menu.take() else { return };
+        if self.busy || self.project_loading || self.roster.editing_or_saving() {
+            return;
+        }
+        if self.lane_owner(&menu.owner.key).as_ref() != Some(&menu.owner) {
+            self.message = "Agent identity changed. Right-click its header again.".into();
+            return;
+        }
+        let project = self.projects.iter().find(|p| Some(p.id) == self.project_id);
+        self.roster.sync_project(project);
+        self.roster.sync_native(project, &self.hierarchy, &self.tasks, &self.managed_agents);
+        self.roster.context_action(&menu.owner.key, rename, &self.managed_agents, &self.models, &self.work);
+        self.roster.context_origin = Some((menu.anchor.x, menu.anchor.y));
+        self.graph_lanes.clear();
+    }
+
+    pub(super) fn graph_lane_menu_key(&mut self, key: KeyEvent) -> bool {
+        let Some(menu) = &mut self.graph_lanes.menu else { return false };
+        if key.kind != KeyEventKind::Press { return true; }
+        match key.code {
+            KeyCode::Esc => self.graph_lanes.clear(),
+            KeyCode::Home => menu.selected = 0,
+            KeyCode::End => menu.selected = 1,
+            KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab => menu.selected ^= 1,
+            KeyCode::Enter => {
+                let rename = menu.selected == 0;
+                self.graph_lane_menu_action(rename);
+            }
+            KeyCode::Char('r' | 'R') => self.graph_lane_menu_action(true),
+            KeyCode::Delete | KeyCode::Char('d' | 'D') => self.graph_lane_menu_action(false),
+            _ => {}
+        }
+        true
+    }
     pub(super) fn graph_lane_key(&mut self, key: KeyEvent) -> bool {
         let Some(owner) = self.graph_lanes.selected.as_ref() else {
             return false;
@@ -202,6 +266,46 @@ impl App {
             return false;
         }
         let p = (e.column, e.row);
+        if let Some(menu) = &mut self.graph_lanes.menu {
+            let inner = view::rounded().inner(menu.panel);
+            let row = view::contains(inner, p.0, p.1)
+                .then(|| usize::from(p.1.saturating_sub(inner.y)))
+                .filter(|row| *row < 2);
+            match e.kind {
+                MouseEventKind::Moved => {
+                    if let Some(row) = row { menu.selected = row; }
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(row) = row {
+                        menu.anchor = Rect::new(p.0, p.1, 0, 0);
+                        self.graph_lane_menu_action(row == 0);
+                    } else {
+                        self.graph_lanes.clear();
+                    }
+                }
+                MouseEventKind::Down(MouseButton::Right) => self.graph_lanes.clear(),
+                _ => {}
+            }
+            return true;
+        }
+        if e.kind == MouseEventKind::Down(MouseButton::Right) {
+            self.graph_lanes.clear();
+            if self.busy || self.project_loading || self.roster.editing_or_saving() {
+                return true;
+            }
+            if !self.geometry.dag_heading_at(p.0, p.1) { return false; }
+            let Some((_, owner)) = self.geometry.dag_context_headers.iter()
+                .find(|(rect, owner)| view::contains(*rect, p.0, p.1)
+                    && owner.key != KanbanAgent::Unassigned) else { return false };
+            if self.lane_owner(&owner.key).as_ref() != Some(owner) { return true; }
+            self.graph_lanes.menu = Some(Menu {
+                owner: owner.clone(),
+                anchor: Rect::new(p.0, p.1, 0, 0),
+                selected: 0,
+                panel: Rect::default(),
+            });
+            return true;
+        }
         if let Some((start, cursor)) = &mut self.graph_lanes.drag {
             match e.kind {
                 MouseEventKind::Drag(MouseButton::Left) => {

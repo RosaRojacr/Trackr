@@ -1862,7 +1862,7 @@ impl GraphRaster {
             // label slots in an overlapping graph, then reuse the shared control
             // renderer above; no separate zoom widget or graph-space text.
             for scene in &group {
-                for button in &scene.buttons {
+                for button in scene.buttons.iter().filter(|button| !button.center_contents) {
                     let label = scene
                         .graph_transform()
                         .map_or(button.label, |transform| transform.rect(button.label))
@@ -1962,8 +1962,10 @@ impl GraphRaster {
             let exclusion = scene.tab_exclusion.intersection(clip);
             if exclusion.is_empty()
                 || active.iter().any(|overlay| {
-                    overlay.native_overlay
-                        && overlay.physical_clip().intersection(exclusion) == exclusion
+                    (overlay.native_overlay
+                        && overlay.physical_clip().intersection(exclusion) == exclusion)
+                        || (overlay.overlay && overlay.buttons.iter().any(|button|
+                            !button.center_contents && button.label.intersection(exclusion) == exclusion))
                 })
             {
                 continue;
@@ -2097,6 +2099,9 @@ fn center_button_contents(
     let stride = (canvas.width * density) as usize;
     for button in scene.buttons.iter().filter(|button| button.center_contents) {
         let region = button.label;
+        // Compact controls have subcell borders. Never include their stroke
+        // in the ink bounds or move it while centering the raster label.
+        let inset_y = if button.rect.height < 3 { 2 * density } else { 0 };
         let left = ((i32::from(region.x) - canvas.origin.0) * canvas.metrics.width)
             .max(canvas.clip.0.max(0))
             * density;
@@ -2105,10 +2110,10 @@ fn center_button_contents(
             * density;
         let top = ((i32::from(region.y) - canvas.origin.1) * canvas.metrics.height)
             .max(canvas.clip.1.max(0))
-            * density;
+            * density + inset_y;
         let bottom = ((i32::from(region.bottom()) - canvas.origin.1) * canvas.metrics.height)
             .min(canvas.clip.3.min(canvas.height))
-            * density;
+            * density - inset_y;
         if left >= right || top >= bottom {
             continue;
         }
@@ -5052,6 +5057,81 @@ mod tests {
     }
 
     #[test]
+    fn compact_popups_preserve_every_pixel_outside_the_visible_perimeter() {
+        use ratatui::{Terminal, backend::TestBackend};
+        use crate::tui::view;
+        let area = Rect::new(0, 0, 146, 21);
+        for kind in 0..3 {
+            let mut world = Scene::default();
+            world.reset(true);
+            world.clip = area;
+            world.graph_grid = true;
+            world.graph_lanes.push(super::super::GraphLane {
+                start: None, end: None, horizontal: false, color: Color::Cyan,
+            });
+            world.set_graph(Buffer::empty(area), transform_group(&world).0);
+            let mut popup = Scene::default();
+            popup.reset(true);
+            popup.overlay = true;
+            let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+            let mut panel = Rect::default();
+            terminal.draw(|frame| {
+                for cell in &mut frame.buffer_mut().content {
+                    cell.set_symbol("X").set_bg(Color::Blue);
+                }
+                if kind == 0 {
+                    panel = view::context_menu(frame, &mut view::Geometry::default(),
+                        &mut popup, Rect::new(17, 5, 0, 0), 0, None, 0).0;
+                } else {
+                    panel = Rect::new(17, 5, if kind == 1 { 38 } else { 54 }, 10);
+                    view::compact_dialog_header(frame, &mut popup, panel,
+                        if kind == 1 { "Rename Agent" } else { "Delete Workspace?" },
+                        super::super::IconKind::Edit, 6);
+                }
+            }).unwrap();
+            let inner = view::rounded().inner(panel);
+            let mut base = GraphRaster::new();
+            let mut covered = GraphRaster::new();
+            let mut isolated = GraphRaster::new();
+            base.render(&[&world], METRICS, &TERMINAL).unwrap();
+            world.tab_exclusion = inner;
+            covered.render(&[&world, &popup], METRICS, &TERMINAL).unwrap();
+            isolated.render(&[&popup], METRICS, &TERMINAL).unwrap();
+            let sample = |r: &GraphRaster, x: i32, y: i32| {
+                let px = x - i32::from(r.clip.x) * METRICS.width;
+                let py = y - i32::from(r.clip.y) * METRICS.height;
+                decoded_ink(r, (py * i32::from(r.clip.width) * METRICS.width + px) as usize)
+            };
+            let mut exterior = 0;
+            let mut opaque_border = 0;
+            for y in panel.y..panel.bottom() {
+                for x in panel.x..panel.right() {
+                    if inner.contains((x, y).into()) { continue; }
+                    let cell = &terminal.backend().buffer()[(x, y)];
+                    assert_eq!(cell.symbol(), "X");
+                    assert_eq!(cell.bg, Color::Blue);
+                    for dy in 0..METRICS.height {
+                        for dx in 0..METRICS.width {
+                            let px = i32::from(x) * METRICS.width + dx;
+                            let py = i32::from(y) * METRICS.height + dy;
+                            if sample(&isolated, px, py).is_none() {
+                                exterior += 1;
+                                assert_eq!(sample(&covered, px, py), sample(&base, px, py),
+                                    "popup {kind} masks exterior pixel {px},{py}");
+                            } else {
+                                opaque_border += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(exterior > 0 && opaque_border > 0);
+            assert_eq!(sample(&covered, i32::from(inner.x) * METRICS.width,
+                i32::from(inner.bottom() - 1) * METRICS.height), None);
+        }
+    }
+
+    #[test]
     fn hover_box_keeps_graph_and_native_pixels_outside_all_four_arcs() {
         use crate::tui::usage_display;
         use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
@@ -5212,6 +5292,55 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn graph_control_label_centering_never_moves_or_masks_the_border() {
+        use ratatui::{Terminal, backend::TestBackend};
+        use crate::tui::{menu::ButtonState, view::{self, Target}};
+        for height in [1, 3] {
+            let mut scene = Scene::default();
+            scene.reset(true);
+            scene.overlay = true;
+            scene.clip = Rect::new(0, 0, 146, 21);
+            let mut terminal = Terminal::new(TestBackend::new(146, 21)).unwrap();
+            terminal.draw(|frame| {
+                for cell in &mut frame.buffer_mut().content { cell.set_symbol("X"); }
+                for (index, (label, target)) in [
+                    ("100%", Target::DagZoom), ("Rotate", Target::DagDirection),
+                    ("Clean-up", Target::CleanCompleted),
+                ].into_iter().enumerate() {
+                    view::segmented_button(frame, &mut scene, 0, &mut view::Geometry::default(),
+                        view::Segment {
+                            rect: Rect::new(100 + index as u16 * 13, 5, 13, height),
+                            label, target, icon: None, hovered: false, state: ButtonState::Idle,
+                            available: true, rounded_left: true, rounded_right: true,
+                        });
+                }
+            }).unwrap();
+            let mut labeled = GraphRaster::new();
+            labeled.render(&[&scene], METRICS, &TERMINAL).unwrap();
+            scene.menu_labels.clear();
+            let mut outline = GraphRaster::new();
+            outline.render(&[&scene], METRICS, &TERMINAL).unwrap();
+            for button in &scene.buttons {
+                for y in 0..i32::from(button.rect.height) * METRICS.height {
+                    for x in 0..i32::from(button.rect.width) * METRICS.width {
+                        let in_label = x >= METRICS.width
+                            && x < i32::from(button.rect.width - 1) * METRICS.width
+                            && if height == 1 { y >= 2 && y < METRICS.height - 2 }
+                                else { y >= METRICS.height && y < 2 * METRICS.height };
+                        if in_label { continue; }
+                        let px = i32::from(button.rect.x) * METRICS.width + x;
+                        let py = i32::from(button.rect.y) * METRICS.height + y;
+                        let index = (py * 146 * METRICS.width + px) as usize;
+                        assert_eq!(decoded_ink(&labeled, index), decoded_ink(&outline, index),
+                            "label changed the perimeter at {px},{py}");
+                    }
+                }
+                assert_eq!(terminal.backend().buffer()[(button.rect.x, button.rect.y)].symbol(), "X");
             }
         }
     }
