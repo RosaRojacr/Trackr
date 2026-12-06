@@ -31,6 +31,9 @@ Answer kinds (match the source shown by show):
   OMP selections/free text:
     {"kind":"submit","results":[{"id":"original-question-id","selected_options":[],"custom_input":"free text","timed_out":false}]}
     Each result requires id and selected_options. custom_input is accepted only when the original question's required allow_custom_input capability is true. Single-select uses either one exact original label or custom_input with []; multi-select may combine original labels with custom_input. custom_input, note and timed_out may be omitted or null. Send only the active editor's text: a note for regular choices or custom_input for Other, never a hidden draft. Include every original question ID. A timeout is explicit, never inferred.
+  Recovery decision (exact offered label, not a playback control):
+    {"kind":"submit","results":[{"id":"decision","selected_options":["Leave held"]}]}
+    When offered, submit a new, separate goal as custom_input "Follow up: <goal>" with selected_options:[], no note or timeout. Read the original goal-attempts timeline to verify its effect.
   OMP chat handoff:
     {"kind":"chat"}
   Prompt user to complete task:
@@ -39,11 +42,8 @@ Answer kinds (match the source shown by show):
   Routing:
     {"kind":"routing","choice":"normal"}
     choice is literal normal or an exact stable UUID from Question.choices[].id, never a display label.
-  Manual workflow wait:
-    {"kind":"manual","output":{"approved":true},"error":null}
-    output is required and may be any JSON value, including null. error may be omitted or null.
 
-Multiline strings and typed manual JSON are preserved. Responses print the complete canonical Question, including its winning answer. A conflicting stale answer exits unsuccessfully with the backend HTTP status and detail."#
+Multiline strings are preserved. Responses print the complete canonical Question, including its winning answer. A conflicting stale answer exits unsuccessfully with the backend HTTP status and detail."#
     )]
     /// Submit a typed QuestionAnswer from a JSON file or stdin (-), without project scope.
     Answer {

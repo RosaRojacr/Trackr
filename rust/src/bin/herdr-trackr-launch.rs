@@ -15,11 +15,18 @@ use herdr_trackr::{
 )]
 struct Arguments {
     /// Launch configuration (default: $XDG_CONFIG_HOME/herdr-trackr/launch.json).
+    /// Optional native_editor in that JSON pins {herdr,omp,herdr_socket,owner_socket}
+    /// (absolute paths). Alternatively source_coexistence pins {legacy:{herdr,herdr_socket,sha256},
+    /// private_session,private_herdr_sha256,native_editor:{herdr,omp,herdr_socket,owner_socket}}.
+    /// Omit both for ordinary launch. Neither mode migrates existing sessions.
     #[arg(long, global = true)]
     config: Option<PathBuf>,
-    /// Start or reuse only the backend, without desktop operations; the selected Herdr session must already be running.
+    /// Skip desktop operations. Existing Herdr is required; coexistence may start only its private named server.
     #[arg(long, global = true)]
     backend_only: bool,
+    /// Require already-running coexistence peers with these exact boot:pid:start identities. Never start a receiver.
+    #[arg(long, num_args = 2, value_names = ["LEGACY", "PRIVATE_EDITOR"])]
+    require_source_incarnations: Option<Vec<String>>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -28,6 +35,8 @@ struct Arguments {
 enum Command {
     /// Install built sibling binaries and the user-local OMP /trackr command.
     Install(InstallOptions),
+    /// Validate the launch configuration and executable pins without contacting or starting any service.
+    CheckConfig,
     /// Select ordinary extension behavior for the next OMP launch.
     #[command(
         after_help = "Uses --config PATH plus .extension.json, without loading the backend. Missing state means legacy enabled. Restart OMP after enable/disable. Existing managed task bridges remain independent; no submitted prompt is replayed."
@@ -43,8 +52,8 @@ async fn main() -> Result<()> {
     herdr_trackr::set_process_name()?;
     let arguments = Arguments::parse();
     anyhow::ensure!(
-        !arguments.backend_only || arguments.command.is_none(),
-        "--backend-only cannot be combined with install or extension subcommands"
+        (!arguments.backend_only && arguments.require_source_incarnations.is_none()) || arguments.command.is_none(),
+        "Launch flags cannot be combined with a subcommand"
     );
     match arguments.command {
         Some(Command::Install(mut options)) => {
@@ -54,7 +63,7 @@ async fn main() -> Result<()> {
         Some(Command::Extension { command }) => {
             install::run_extension(arguments.config.as_deref(), command)
         }
-        None => {
+        action @ (Some(Command::CheckConfig) | None) => {
             let path = match arguments.config {
                 Some(path) => path,
                 None => install::default_config_path()?,
@@ -62,16 +71,18 @@ async fn main() -> Result<()> {
             let path = fs::canonicalize(&path).with_context(|| format!(
                 "Cannot open Trackr configuration {}; run herdr-trackr-launch install first or select an existing --config", path.display()
             ))?;
-            let config: LaunchConfig = serde_json::from_slice(
-                &fs::read(&path).with_context(|| format!("Read {}", path.display()))?,
-            )
-            .with_context(|| format!("Invalid Trackr configuration {}", path.display()))?;
+            let config = LaunchConfig::load(&path)
+                .with_context(|| format!("Invalid Trackr configuration {}", path.display()))?;
             let mode = if arguments.backend_only {
                 LaunchMode::BackendOnly
             } else {
                 LaunchMode::Desktop
             };
-            launcher::launch(&path, &config, mode).await
+            if action.is_some() {
+                return launcher::validate_config(&path, &config, mode).await;
+            }
+            let required = arguments.require_source_incarnations.as_ref().map(|ids| [ids[0].as_str(), ids[1].as_str()]);
+            launcher::launch(&path, &config, mode, required).await
         }
     }
 }

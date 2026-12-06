@@ -42,7 +42,7 @@ enum Command {
     },
     /// List full current and historical projections; preserves phases, items and blockers.
     /// Persisted creation order is oldest first. Ordinary task graphs use the last exact task_id
-    /// match with workflow:null, even if absent or historical; never match by title/shared agent.
+    /// match, even if absent or historical; never match by title/shared agent.
     /// Native evidence overrides authored preview without rewriting task_kind or adding tasks.
     /// Grouped children show containment/order, not parallel work. Preserve present, current,
     /// synchronization and identity_ambiguous; closed includes abandoned, not execution success.

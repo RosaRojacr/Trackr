@@ -6,12 +6,12 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
 use crate::{
+    execution_support::ExecutionError,
     todos::{self, *},
     types::{MAX_TODO_ITEM_BYTES, MAX_TODO_ITEMS, MAX_TODO_PHASE_BYTES, MAX_TODO_PHASES},
-    workflow::WorkflowError,
 };
 
-type Result<T, E = WorkflowError> = std::result::Result<T, E>;
+type Result<T, E = ExecutionError> = std::result::Result<T, E>;
 const MAX_ROWS: usize = 200_000;
 const ARCHIVED_REASON: &str =
     "Archived transition: not deliverable; imported evidence has no native source authority";
@@ -91,8 +91,8 @@ impl TodoArchive {
     }
 }
 
-fn invalid(message: &str) -> WorkflowError {
-    WorkflowError::Validation(format!("Invalid todo archive: {message}"))
+fn invalid(message: &str) -> ExecutionError {
+    ExecutionError::Validation(format!("Invalid todo archive: {message}"))
 }
 
 fn rows<T: DeserializeOwned>(db: &Connection, sql: &str, project: Uuid) -> Result<Vec<T>> {
@@ -202,17 +202,6 @@ fn validate_list(
     if let Some(task) = list.task_id {
         domains.register(task, "task", project)?;
     }
-    if list.task_id.is_some() && list.workflow.is_some() {
-        return Err(invalid("list has both task and workflow ownership"));
-    }
-    if let Some(owner) = &list.workflow {
-        domains.register(owner.run_id, "run", project)?;
-        domains.register(owner.attempt_id, "attempt", owner.run_id)?;
-        if owner.node_id.trim().is_empty() {
-            return Err(invalid("invalid scoped workflow node identity"));
-        }
-        text(&owner.node_id, 128)?;
-    }
     if list.phases.len() > MAX_TODO_PHASES {
         return Err(invalid("too many phases"));
     }
@@ -254,10 +243,8 @@ fn validate_list(
             }
             text(&item.content, MAX_TODO_ITEM_BYTES)?;
             if let Some(execution) = &item.execution {
-                if list.task_id.is_none() && list.workflow.is_none() {
-                    return Err(invalid(
-                        "execution assignment has no task or workflow owner",
-                    ));
+                if list.task_id.is_none() {
+                    return Err(invalid("execution assignment has no task owner"));
                 }
                 domains.register(execution.definition_item_id, "authored_item", project)?;
                 if !definitions.insert(execution.definition_item_id) {
@@ -295,7 +282,6 @@ fn same_list_identity(left: &TodoList, right: &TodoList) -> bool {
         && left.branch_id == right.branch_id
         && left.generation_id == right.generation_id
         && left.task_id == right.task_id
-        && left.workflow == right.workflow
 }
 
 fn validate_transition(
@@ -438,8 +424,6 @@ impl TodoIds {
         list: &mut TodoList,
         project: Uuid,
         tasks: &BTreeMap<Uuid, Uuid>,
-        runs: &BTreeMap<Uuid, Uuid>,
-        attempts: &BTreeMap<Uuid, Uuid>,
         definitions: &BTreeMap<Uuid, Uuid>,
     ) -> Result<()> {
         list.project_id = project;
@@ -455,17 +439,6 @@ impl TodoIds {
                     .ok_or_else(|| invalid("dangling execution task association"))
             })
             .transpose()?;
-        if let Some(owner) = &mut list.workflow {
-            owner.run_id = runs
-                .get(&owner.run_id)
-                .copied()
-                .ok_or_else(|| invalid("dangling workflow run association"))?;
-            owner.attempt_id = attempts
-                .get(&owner.attempt_id)
-                .copied()
-                .ok_or_else(|| invalid("dangling workflow attempt association"))?;
-            // node_id is scoped authored text, not a globally remappable UUID.
-        }
         list.current = false;
         list.synchronization = TodoSynchronization::Offline;
         for phase in &mut list.phases {
@@ -506,8 +479,6 @@ impl TodoIds {
         archive: &mut TodoArchive,
         project: Uuid,
         tasks: &BTreeMap<Uuid, Uuid>,
-        runs: &BTreeMap<Uuid, Uuid>,
-        attempts: &BTreeMap<Uuid, Uuid>,
         definitions: &BTreeMap<Uuid, Uuid>,
     ) -> Result<()> {
         let original_project = archive
@@ -538,21 +509,14 @@ impl TodoIds {
             binding.capability = TodoCapability::Observe;
         }
         for list in &mut archive.lists {
-            self.list(list, project, tasks, runs, attempts, definitions)?;
+            self.list(list, project, tasks, definitions)?;
         }
         for transition in &mut archive.transitions {
             self.transition(transition, project);
         }
         for event in &mut archive.history {
             event.list_id = mapped(&mut self.lists, event.list_id);
-            self.list(
-                &mut event.projection,
-                project,
-                tasks,
-                runs,
-                attempts,
-                definitions,
-            )?;
+            self.list(&mut event.projection, project, tasks, definitions)?;
             if let Some(transition) = &mut event.transition {
                 self.transition(transition, project);
             }
@@ -706,7 +670,6 @@ mod tests {
             source_id: binding.source_id,
             binding_id: binding.id,
             task_id: Some(task),
-            workflow: None,
             session_id: native.session_id.clone(),
             source_instance_id: native.source_instance_id,
             branch_id: native.branch_id.clone(),
@@ -820,8 +783,6 @@ mod tests {
                 project,
                 &BTreeMap::from([(old_task, task)]),
                 &BTreeMap::new(),
-                &BTreeMap::new(),
-                &BTreeMap::new(),
             )
             .unwrap();
         let db = Connection::open_in_memory().unwrap();
@@ -905,8 +866,6 @@ mod tests {
                     &mut bad,
                     Uuid::new_v4(),
                     &BTreeMap::from([(task, Uuid::new_v4())]),
-                    &BTreeMap::new(),
-                    &BTreeMap::new(),
                     &BTreeMap::new()
                 )
                 .is_err()
@@ -925,21 +884,14 @@ mod tests {
     }
 
     #[test]
-    fn workflow_assignments_remap_separately_from_native_evidence_and_reject_domain_aliases() {
-        let (project, _, mut archive) = fixture();
-        let owner = TodoWorkflowOwner {
-            run_id: Uuid::new_v4(),
-            node_id: "authored-node/文字".into(),
-            attempt_id: Uuid::new_v4(),
-        };
+    fn task_assignments_remap_separately_from_native_evidence_and_reject_domain_aliases() {
+        let (project, task, mut archive) = fixture();
         let definition = Uuid::new_v4();
         let assignment = crate::types::TodoItemExecution {
             instructions: "Full exact\ninstructions".into(),
             agent: crate::types::SpecialistAgent::Reviewer,
             model: "provider/exact".into(),
         };
-        archive.lists[0].task_id = None;
-        archive.lists[0].workflow = Some(owner.clone());
         archive.lists[0].phases[1].items[0].execution = Some(TodoExecutionLink {
             definition_item_id: definition,
             assignment: assignment.clone(),
@@ -947,7 +899,7 @@ mod tests {
         archive.history[0].projection = archive.lists[0].clone();
         validate(&archive, project).unwrap();
         let mut bad = archive.clone();
-        bad.lists[0].task_id = Some(Uuid::new_v4());
+        bad.lists[0].task_id = None;
         assert!(validate(&bad, project).is_err());
         bad = archive.clone();
         bad.lists[0].phases[1].items[0]
@@ -965,32 +917,21 @@ mod tests {
             .model = "not-a-selector".into();
         assert!(validate(&bad, project).is_err());
         bad = archive.clone();
-        bad.history[0].projection.workflow = None;
         bad.history[0].projection.task_id = Some(Uuid::new_v4());
         assert!(validate(&bad, project).is_err());
         let native = archive.history[0].snapshot.clone();
-        let new_run = Uuid::new_v4();
-        let new_attempt = Uuid::new_v4();
+        let new_task = Uuid::new_v4();
         let new_definition = Uuid::new_v4();
         TodoIds::default()
             .remap(
                 &mut archive,
                 Uuid::new_v4(),
-                &BTreeMap::new(),
-                &BTreeMap::from([(owner.run_id, new_run)]),
-                &BTreeMap::from([(owner.attempt_id, new_attempt)]),
+                &BTreeMap::from([(task, new_task)]),
                 &BTreeMap::from([(definition, new_definition)]),
             )
             .unwrap();
         let list = &archive.lists[0];
-        assert_eq!(
-            list.workflow,
-            Some(TodoWorkflowOwner {
-                run_id: new_run,
-                attempt_id: new_attempt,
-                node_id: owner.node_id
-            })
-        );
+        assert_eq!(list.task_id, Some(new_task));
         let item = &list.phases[1].items[0];
         assert_ne!(item.id, new_definition);
         assert_eq!(

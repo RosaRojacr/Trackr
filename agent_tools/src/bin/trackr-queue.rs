@@ -18,16 +18,20 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Show the current queue state.
-    /// An outstanding completion takes precedence over a recovered write error; recovery never presses Play.
+    /// A managed completion or cleanup hold can block admission without clearing Play intent.
+    /// With Play armed and no eligible work, idle_wait identifies the observed task,
+    /// owner, stage, first-observed time and next readback; it does not grant admission.
     Show,
     /// Arm playback, resuming automatically after any quota hold clears.
     /// A maintenance hold also blocks new admission: Play arms intent without
     /// bypassing the hold. Existing active turns are not paused by maintenance.
+    /// Play does not release waiting or escalated goals or grant another automatic retry.
+    /// Startup restores recorded intent; explicit Pause stays paused.
     ///
     /// On Linux the backend best-effort inhibits idle lock and sleep while any
-    /// ordinary QueueState.playing is true, any nonterminal workflow is resumed
-    /// or stepping (including quota waits), or any orchestration/routing work is
-    /// active and unpaused, across all projects/workspaces regardless of Active/AFK
+    /// ordinary QueueState.playing is true (including quota waits), or any
+    /// orchestration/routing work is active and unpaused, across all workspaces
+    /// regardless of Active/AFK
     /// or dashboard visibility. D-Bus failures log backend diagnostics without
     /// changing playback. No system timeout changes or forced unlock; explicit
     /// user lock remains allowed.
@@ -43,9 +47,8 @@ enum Command {
     /// handoff rather than Pause.
     ///
     /// On Linux this releases best-effort idle-lock/sleep inhibition only when no
-    /// project/scope in this backend still requests playback: ordinary playing,
-    /// nonterminal workflow resumed/stepping (including quota waits), or active
-    /// unpaused orchestration/routing work. Cancel, terminal completion, failure
+    /// project/scope in this backend still requests playback: ordinary playing
+    /// or active unpaused orchestration/routing work. Cancel, terminal completion, failure
     /// and project closure have the same aggregate release boundary; backend
     /// shutdown releases all handles. Active/AFK and dashboard visibility do not
     /// affect inhibition. D-Bus failures log backend diagnostics without changing

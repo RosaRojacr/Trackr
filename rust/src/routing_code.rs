@@ -14,19 +14,19 @@ use tokio::sync::Semaphore;
 use crate::{
     queue::{Cancellation, ExecutionResult},
     routing::{self, Configuration, Kind},
-    workflow::{self, WorkflowError},
+    execution_support::{ExecutionError, MAX_JSON_BYTES, execute_command},
 };
 
-type Result<T, E = WorkflowError> = std::result::Result<T, E>;
-const MAX_SOURCE: usize = workflow::MAX_JSON_BYTES;
+type Result<T, E = ExecutionError> = std::result::Result<T, E>;
+const MAX_SOURCE: usize = MAX_JSON_BYTES;
 const MAX_ENTRIES: usize = 512;
 const MAX_VISITED: usize = 10_000;
 static FILE_OPERATIONS: Semaphore = Semaphore::const_new(4);
 
-fn invalid(message: impl Into<String>) -> WorkflowError {
-    WorkflowError::Validation(message.into())
+fn invalid(message: impl Into<String>) -> ExecutionError {
+    ExecutionError::Validation(message.into())
 }
-fn repair(message: impl Into<String>) -> WorkflowError {
+fn repair(message: impl Into<String>) -> ExecutionError {
     invalid(format!(
         "{}; correct the source file or destination return mappings and save again",
         message.into()
@@ -980,7 +980,7 @@ pub async fn execute(
     }
     // The shell launcher and compiler are descendants of the same owned group;
     // no subprocess runs before this bounded, cancellable approved operation.
-    workflow::execute_command(
+    execute_command(
         program,
         args,
         Some(cwd),

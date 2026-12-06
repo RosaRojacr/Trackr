@@ -8,6 +8,7 @@ from urllib.parse import unquote, urlsplit
 
 import httpx
 from fastapi import FastAPI, Request
+from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse, StreamingResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -18,6 +19,7 @@ _HOST = re.compile(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?\Z")
 _REQUEST_HEADERS = {
     b"accept", b"content-type", b"content-encoding", b"range", b"if-range",
     b"if-none-match", b"if-modified-since", b"if-match", b"if-unmodified-since",
+    b"sec-fetch-site",
 }
 _RESPONSE_HEADERS = {
     b"content-type", b"content-length", b"content-encoding", b"content-range",
@@ -198,17 +200,26 @@ def create_app(backend_url: str, *, transport: httpx.AsyncBaseTransport | None =
         headers.append((b"accept-encoding", b"identity"))
         if request.method in _MUTATIONS and "origin" in request.headers:
             headers.append((b"origin", str(backend).rstrip("/").encode("ascii")))
-        body = request.stream()
-        first = await anext(body, b"")
+        while True:
+            first = await request.receive()
+            if first["type"] == "http.disconnect":
+                raise ClientDisconnect()
+            chunk = first.get("body", b"")
+            if chunk or not first.get("more_body", False):
+                break
+        if first.get("more_body", False):
+            async def remaining_body():
+                if chunk:
+                    yield chunk
+                async for part in request.stream():
+                    yield part
 
-        async def remaining_body():
-            yield first
-            async for chunk in body:
-                yield chunk
-
-        # An empty async iterator makes HTTPX emit chunked framing even for a
-        # bodyless GET. Preserve absence of a body without buffering uploads.
-        content = remaining_body() if first else None
+            content = remaining_body()
+        else:
+            # ASGI delivered the complete body. Use its actual length, not a
+            # client header or new chunked framing requiring a trailing write
+            # after Rust can already have rejected the request.
+            content = chunk or None
         # Construct Request directly: AsyncClient.build_request would merge its
         # cookie jar, inadvertently replaying cookies received from the backend.
         upstream_request = httpx.Request(request.method, url, headers=headers, content=content)
@@ -219,6 +230,12 @@ def create_app(backend_url: str, *, transport: httpx.AsyncBaseTransport | None =
             return _error(504, _TRANSPORT_ERRORS[504])
         except httpx.TransportError:
             return _error(502, _TRANSPORT_ERRORS[502])
+
+        # Never instruct a downstream client to replay a private credential
+        # at a redirect target, even if the upstream is misconfigured.
+        if request.scope["route"].path in {"/api/tasks/{id}/context", "/api/tasks/{id}/context-draft"} and upstream.is_redirect:
+            await upstream.aclose()
+            return _error(502, "Context read refused an upstream redirect.")
 
         return _UpstreamResponse(upstream)
 

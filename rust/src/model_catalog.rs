@@ -95,14 +95,18 @@ pub struct CatalogModel {
 /// copy, or replace OMP's authentication store or substitute an unfiltered cache.
 /// TRACKR_OMP_BIN, when set, must name an absolute executable path.
 pub async fn discover(cwd: Option<&Path>) -> Result<Value, String> {
-    discover_with_cancellation(cwd, None).await
+    parse(&omp_command(&["models", "--json"], cwd, None).await?)
 }
 
-pub(crate) async fn discover_with_cancellation(
+pub(crate) async fn discover_for(
+    source: &crate::herdr::Herdr,
     cwd: Option<&Path>,
     cancellation: Option<watch::Receiver<bool>>,
 ) -> Result<Value, String> {
-    let bytes = omp_command(&["models", "--json"], cwd, cancellation).await?;
+    if source.is_coexistence() {
+        source.binding_connection().await.map_err(|e| e.to_string())?;
+    }
+    let bytes = omp_command_for(&["models", "--json"], cwd, cancellation, Some(source)).await?;
     parse(&bytes)
 }
 
@@ -113,6 +117,47 @@ pub(crate) async fn omp_command(
     args: &[&str],
     cwd: Option<&Path>,
     cancellation: Option<watch::Receiver<bool>>,
+) -> Result<Vec<u8>, String> {
+    omp_command_for(args, cwd, cancellation, None).await
+}
+
+fn selected_omp(source: Option<&crate::herdr::Herdr>) -> Result<Option<std::ffi::OsString>, String> {
+    let key = if source.is_some_and(|s| s.is_private_editor()) { "TRACKR_PRIVATE_OMP_BIN" } else { "TRACKR_OMP_BIN" };
+    let value = env::var_os(key);
+    if source.is_some_and(|s| s.is_coexistence())
+        && !value.as_ref().is_some_and(|p| Path::new(p).is_absolute() && is_executable(Path::new(p)))
+    {
+        return Err(format!("Selected source requires an executable absolute {key}."));
+    }
+    Ok(value)
+}
+
+/// Ordinary subprocesses get their project's socket/programs, never the backend's
+/// source registry or operator socket. This is routing, not a shell sandbox.
+pub(crate) fn scope_native_child(command: &mut Command, source: &crate::herdr::Herdr) -> Result<(), String> {
+    if !source.is_coexistence() { return Ok(()); }
+    let endpoint = source.configured_endpoint().ok_or("Missing native source endpoint.")?;
+    let herdr = source.configured_program().ok_or("Missing native source program.")?;
+    let omp = PathBuf::from(selected_omp(Some(source))?.ok_or("Missing native source OMP.")?);
+    let path = command.as_std().get_envs().find(|(k, _)| *k == OsStr::new("PATH"))
+        .and_then(|(_, v)| v.map(OsStr::to_owned)).or_else(|| env::var_os("PATH")).unwrap_or_default();
+    let dirs = [omp.parent().ok_or("Invalid OMP path.")?, herdr.parent().ok_or("Invalid Herdr path.")?];
+    let path = env::join_paths(dirs.iter().map(|p| p.to_path_buf()).chain(env::split_paths(&path)
+        .filter(|p| !dirs.contains(&p.as_path())))).map_err(|_| "Invalid native source PATH.")?;
+    command.env("PATH", path).env("HERDR_ENV", "1").env("HERDR_SOCKET_PATH", endpoint)
+        .env("HERDR_BIN", herdr).env("TRACKR_OMP_BIN", omp)
+        .env_remove("HERDR_SESSION").env_remove("HERDR_SESSION_NAME")
+        .env_remove(crate::native_sources::ENV).env_remove("TRACKR_PRIVATE_OMP_BIN")
+        .env_remove("TRACKR_CONTEXT_OPERATOR_UID").env_remove("TRACKR_CONTEXT_OPERATOR_SOCKET")
+        .env_remove(crate::context_client::TRUSTED_LOCAL_SOCKET);
+    Ok(())
+}
+
+async fn omp_command_for(
+    args: &[&str],
+    cwd: Option<&Path>,
+    cancellation: Option<watch::Receiver<bool>>,
+    source: Option<&crate::herdr::Herdr>,
 ) -> Result<Vec<u8>, String> {
     let cwd = cwd
         .map(Path::to_path_buf)
@@ -127,11 +172,12 @@ pub(crate) async fn omp_command(
     }
     let home = env::home_dir();
     let inherited_path = env::var_os("PATH").unwrap_or_default();
+    let explicit = selected_omp(source)?;
     let program = resolve_executable(
         &cwd,
         &inherited_path,
         home.as_deref(),
-        env::var_os("TRACKR_OMP_BIN").as_deref(),
+        explicit.as_deref(),
     )?;
     let mut paths = env::split_paths(&inherited_path).collect::<Vec<_>>();
     // GUI/systemd launchers commonly omit user-local bins. Keep existing PATH
@@ -162,6 +208,9 @@ pub(crate) async fn omp_command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(source) = source {
+        scope_native_child(&mut command, source)?;
+    }
     if env::var_os("HOME").is_none() {
         if let Some(home) = home {
             command.env("HOME", home);

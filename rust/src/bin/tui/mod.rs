@@ -18,11 +18,9 @@ mod resize;
 pub mod review;
 mod focus;
 mod roster;
-mod structured;
 mod todos;
 mod usage_display;
 mod view;
-mod workflow;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -44,7 +42,8 @@ use crossterm::{
 };
 use herdr_trackr::types::{
     AgenticLoopPattern, CreateProject, ExecutionState, HerdrHierarchy, Project, ProjectChanges,
-    ProjectList, QueueState, ReorderTasks, Status, Task, TaskKind, TaskTypePreferences,
+    NativeSourceChoice, ProjectEditorCapability, ProjectList, ProjectNativeSource, ProjectSourceKind,
+    QueueState, ReorderTasks, Status, Task, TaskKind, TaskTypePreferences,
     UsagePolicy, UserMode,
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
@@ -67,10 +66,8 @@ const INPUT_BATCH_LIMIT: usize = 64;
 
 const NATIVE_READ_ONLY: &str = "Herdr observed · non-executable. Duplicate creates a managed To-do copy of the saved prompt; Connect creates explicit replay copies. Editing, status and reordering cannot control the native agent. Delete removes only the Trackr observation.";
 
-fn failed_native_observation(task: &Task) -> bool {
-    task.native_source.is_some()
-        && task.status == Status::Done
-        && task.execution_state == ExecutionState::Failed
+fn failed_terminal_task(task: &Task) -> bool {
+    task.status == Status::Done && task.execution_state == ExecutionState::Failed
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -176,6 +173,7 @@ pub(super) enum ProjectActivity {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ProjectAction {
+    New,
     Menu { id: uuid::Uuid, selected: usize },
     Rename { id: uuid::Uuid },
     Delete { id: uuid::Uuid },
@@ -203,6 +201,7 @@ impl Default for ProjectDraft {
 
 struct ProjectCreation {
     request: CreateProject,
+    source: Option<NativeSourceChoice>,
     previous_project: Option<uuid::Uuid>,
     pending: bool,
     uncertain: bool,
@@ -257,6 +256,10 @@ struct TaskDrag {
     target: Option<uuid::Uuid>,
     before_target: bool,
     source_status: Status,
+    source_lane: Option<KanbanAgent>,
+    expected_agent_id: Option<uuid::Uuid>,
+    clicked_todo: Option<(usize, Option<usize>)>,
+    layout_stamp: Option<std::sync::Arc<()>>,
     destination_status: Option<Status>,
     task_ids: Vec<uuid::Uuid>,
     expected_version: u64,
@@ -301,6 +304,24 @@ fn insertion_order(
     )
 }
 
+/// Move only ordinary IDs past the pointer-selected neighbor. Observation
+/// slots stay fixed, including when a native row interleaves the two lanes.
+fn place_in_lane(ids: &mut [uuid::Uuid], tasks: &[Task], from: usize, slot: Option<(usize, bool)>) {
+    let Some((to, before)) = slot else { return }; // Empty lane: keep global position.
+    let mut current = from;
+    let shift = |index: usize| {
+        if tasks[index].native_source.is_none() {
+            ids.swap(current, index);
+            current = index;
+        }
+    };
+    if from < to {
+        (from + 1..to + usize::from(!before)).for_each(shift);
+    } else if from > to {
+        (to + usize::from(!before)..from).rev().for_each(shift);
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct DagZoomWheel {
     direction: i8,
@@ -311,7 +332,6 @@ struct DagZoomWheel {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum InputBatch {
     DagWheel(MouseEvent),
-    DagZoomKey(bool),
     TabWheel(MouseEvent),
     DagPan(KeyModifiers),
     LaneDrag,
@@ -336,9 +356,7 @@ impl InputBatch {
             && app.dag_drag.is_some()
             && app.task_drag.is_none()
             && app.dragging_input.is_none()
-            && !app.workflow.active
             && app.dashboard_view == DashboardView::Dag
-            && !app.workflow.modal()
             && app.form.is_none()
             && app.deleting.is_none()
             && app.project_action.is_none()
@@ -356,7 +374,6 @@ impl InputBatch {
             || app.project_action.is_some()
             || app.project_files.dialog.is_some()
             || app.connections.modal()
-            || app.workflow.modal()
             || app.dag_drag.is_some()
             || app.task_drag.is_some()
             || app.dragging_input.is_some()
@@ -366,7 +383,7 @@ impl InputBatch {
         }
         // A captured lane follows absolute coordinates: intermediate positions
         // have no effect on selection, the destination, or the drop transaction.
-        if app.graph_lanes.captured() && !app.workflow.active && !app.interventions.modal()
+        if app.graph_lanes.captured() && !app.interventions.modal()
             && matches!(event, Event::Mouse(mouse) if mouse.kind == MouseEventKind::Drag(MouseButton::Left) && mouse.modifiers.is_empty())
         {
             return Some(Self::LaneDrag);
@@ -386,8 +403,7 @@ impl InputBatch {
                 Some(Self::TabWheel(*mouse))
             }
             Event::Mouse(mouse)
-                if !app.workflow.active
-                    && app.dashboard_view == DashboardView::Dag
+                if app.dashboard_view == DashboardView::Dag
                     && app.connections.scene.enabled
                     && matches!(
                         mouse.kind,
@@ -399,21 +415,6 @@ impl InputBatch {
                     && !app.interventions.modal() =>
             {
                 Some(Self::DagWheel(*mouse))
-            }
-            Event::Key(key)
-                if app.dashboard_view == DashboardView::Dag
-                    && app.workflow.active
-                    && app.workflow.scene.enabled
-                    && key.kind != KeyEventKind::Release
-                    && !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                match key.code {
-                    KeyCode::Char('+' | '=') => Some(Self::DagZoomKey(true)),
-                    KeyCode::Char('-') => Some(Self::DagZoomKey(false)),
-                    _ => None,
-                }
             }
             _ => None,
         }
@@ -464,9 +465,6 @@ fn process_event_batch(
             }
             _ => {}
         }
-        if matches!(batch, Some(InputBatch::DagZoomKey(_))) {
-            app.workflow.settle_zoom_camera();
-        }
         if batch.is_none() || processed + 1 >= limit {
             break;
         }
@@ -487,6 +485,9 @@ pub(super) enum HeaderControl {
     Load,
     Presence(UserMode),
     View(DashboardView),
+    Project(uuid::Uuid),
+    CreateProject,
+    Window(herdr_trackr::window_control::WindowAction),
 }
 
 impl HeaderControl {
@@ -501,14 +502,6 @@ impl HeaderControl {
         })
     }
 
-    fn navigate(self, forward: bool) -> Self {
-        let controls = [
-            Self::Save, Self::Load, Self::Presence(UserMode::Afk),
-            Self::Presence(UserMode::Active), Self::View(DashboardView::Kanban), Self::View(DashboardView::Dag),
-        ];
-        let index = controls.iter().position(|&control| control == self).unwrap();
-        controls[if forward { (index + 1) % controls.len() } else { (index + controls.len() - 1) % controls.len() }]
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -527,51 +520,18 @@ pub(super) enum ToolbarHover {
     Header(HeaderControl),
     Rotate,
     Cleanup,
+    Checklist(uuid::Uuid),
+    Condition(uuid::Uuid),
+    Todo(uuid::Uuid, usize, Option<usize>),
 }
 
-impl ToolbarHover {
-    fn navigate(self, forward: bool) -> Self {
-        match (self, forward) {
-            (Self::Header(control), forward) => Self::Header(control.navigate(forward)),
-            (Self::Rotate, true) => Self::Cleanup,
-            (Self::Rotate, false) | (Self::Cleanup, false) => Self::Play,
-            (Self::Cleanup, true) => Self::New,
-            (Self::New, true) => Self::Connect,
-            (Self::Connect, true) => Self::Edit,
-            (Self::Edit, true) => Self::Duplicate,
-            (Self::Duplicate, true) => Self::Delete,
-            (Self::Delete, true) => Self::Agents,
-            (Self::Agents, true) => Self::ListMaker,
-            (Self::ListMaker, true) => Self::Decisions,
-            (Self::Decisions, true) => Self::Refresh,
-            (Self::Refresh, true) => Self::Play,
-            (Self::Play, true) => Self::Owner(-1),
-            (Self::Owner(component), true) => {
-                if component < 1 {
-                    Self::Owner(component + 1)
-                } else {
-                    Self::New
-                }
-            }
-            (Self::Owner(component), false) => {
-                if component > -1 {
-                    Self::Owner(component - 1)
-                } else {
-                    Self::Play
-                }
-            }
-            (Self::New, false) => Self::Owner(1),
-            (Self::Connect, false) => Self::New,
-            (Self::Edit, false) => Self::Connect,
-            (Self::Duplicate, false) => Self::Edit,
-            (Self::Delete, false) => Self::Duplicate,
-            (Self::ListMaker, false) => Self::Agents,
-            (Self::Refresh, false) => Self::Decisions,
-            (Self::Decisions, false) => Self::ListMaker,
-            (Self::Agents, false) => Self::Delete,
-            (Self::Play, false) => Self::Refresh,
-        }
-    }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DashboardStop {
+    Toolbar(ToolbarHover),
+    Card(usize, usize),
+    GraphCard(usize),
+    Dock(usize),
+    Lane(usize),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -582,6 +542,7 @@ pub(super) enum MenuHover {
     UserPresence(UserMode),
     Project(usize),
     ProjectCreate,
+    ProjectSource(NativeSourceChoice),
     ProjectRename,
     ProjectDelete,
     ProjectConfirmDelete,
@@ -768,7 +729,7 @@ pub struct App {
     seen_afk_deletions: HashMap<uuid::Uuid, Instant>,
     ordering_version: u64,
     duplicate_selection: Option<uuid::Uuid>,
-    status_selection: Option<uuid::Uuid>,
+    drop_selection: Option<uuid::Uuid>,
     drag_snapshot_stale: bool,
     task_drag: Option<TaskDrag>,
     task_drag_scene: graphics::Scene,
@@ -789,7 +750,6 @@ pub struct App {
     model_error: String,
     dashboard_view: DashboardView,
     kanban_agent: Option<KanbanAgent>,
-    workflow: workflow::State,
     todos: todos::State,
     native_todos: todos::Projection,
     task_graph: view::TaskGraphCache,
@@ -823,7 +783,6 @@ pub struct App {
     project_loading: bool,
     project_activity: HashMap<uuid::Uuid, ProjectActivity>,
     project_navigation: HashMap<uuid::Uuid, ProjectNavigation>,
-    project_workflows: HashMap<uuid::Uuid, workflow::State>,
     project_connections: HashMap<uuid::Uuid, connection::State>,
     project_action: Option<ProjectAction>,
     project_context_origin: Option<(u16, u16)>,
@@ -831,6 +790,8 @@ pub struct App {
     project_draft: ProjectDraft,
     project_drafts: HashMap<uuid::Uuid, ProjectDraft>,
     project_creation: Option<ProjectCreation>,
+    project_source: Option<Result<ProjectNativeSource, String>>,
+    catalog_request: u64,
     project_forms: HashMap<uuid::Uuid, Form>,
     project_activity_pending: bool,
     project_membership_pending: bool,
@@ -931,20 +892,19 @@ impl App {
     }
 
     fn new(api: String) -> anyhow::Result<Self> {
+        let roster = roster::State::for_context_reader(&api);
         let (work, update_sender, updates) = network::worker(api)?;
-        work.send(Work::Hierarchy(0))?;
         work.send(Work::WindowCapability)?;
-        models::discover(update_sender.clone());
         Ok(Self {
             tasks: vec![],
             task_numbers: OnceCell::new(),
             managed_agents: Vec::new(),
-            roster: roster::State::default(),
+            roster,
             afk_deletions: Vec::new(),
             seen_afk_deletions: HashMap::new(),
             ordering_version: 0,
             duplicate_selection: None,
-            status_selection: None,
+            drop_selection: None,
             drag_snapshot_stale: false,
             task_drag: None,
             task_drag_scene: graphics::Scene::default(),
@@ -961,11 +921,10 @@ impl App {
             orchestrate_usage_policy: UsagePolicy::default(),
             orchestrate_preferences: TaskTypePreferences::default(),
             models: vec![],
-            models_loading: true,
+            models_loading: false,
             model_error: String::new(),
             dashboard_view: DashboardView::default(),
             kanban_agent: None,
-            workflow: workflow::State::default(),
             todos: todos::State::default(),
             native_todos: todos::Projection::default(),
             task_graph: view::TaskGraphCache::default(),
@@ -999,7 +958,6 @@ impl App {
             project_loading: false,
             project_activity: HashMap::new(),
             project_navigation: HashMap::new(),
-            project_workflows: HashMap::new(),
             project_connections: HashMap::new(),
             project_action: None,
             project_context_origin: None,
@@ -1007,6 +965,8 @@ impl App {
             project_draft: ProjectDraft::default(),
             project_drafts: HashMap::new(),
             project_creation: None,
+            project_source: None,
+            catalog_request: 0,
             project_forms: HashMap::new(),
             project_activity_pending: false,
             project_membership_pending: false,
@@ -1018,7 +978,7 @@ impl App {
             forward_screenshot: herdr_trackr::window_control::forward_trace_helper_screenshot_hotkey,
             playback_ready: false,
             refresh_pending: false,
-            hierarchy_pending: true,
+            hierarchy_pending: false,
             message: "Loading projects…".into(),
             geometry: Geometry::default(),
             started: Instant::now(),
@@ -1184,7 +1144,7 @@ impl App {
     }
 
     fn cycle_agent(&mut self, backward: bool) {
-        if self.workflow.active || !self.confirmed_project_selected() {
+        if !self.confirmed_project_selected() {
             return;
         }
         let choices = view::kanban_agent_choices(self);
@@ -1217,7 +1177,7 @@ impl App {
     }
 
     fn selected_task(&self) -> Option<&Task> {
-        if self.workflow.active || self.selection_hidden || self.connections.selected.is_some() {
+        if self.selection_hidden || self.connections.selected.is_some() {
             return None;
         }
         if self.dashboard_view == DashboardView::Dag {
@@ -1234,16 +1194,13 @@ impl App {
         self.graph_lanes.clear();
         self.connections.clear_selection();
         self.selection_hidden = false;
-        self.workflow.selection_hidden = false;
         self.sync_selected_owner();
     }
 
     fn hide_board_selection(&mut self) {
         self.graph_lanes.clear();
         self.selection_hidden = true;
-        self.workflow.selection_hidden = true;
         self.hovered_task_id = None;
-        self.workflow.hovered_node = None;
         self.toolbar_selected = None;
     }
 
@@ -1258,8 +1215,7 @@ impl App {
     }
 
     fn reject_native_selection(&mut self) -> bool {
-        if !self.workflow.active
-            && self.connections.selected.is_none()
+        if self.connections.selected.is_none()
             && self
                 .selected_task()
                 .is_some_and(|task| task.native_source.is_some())
@@ -1306,14 +1262,21 @@ impl App {
             return self.cleanup_available();
         }
         if control == ToolbarHover::Rotate {
-            return self.dashboard_view == DashboardView::Dag && !self.workflow.active && !self.connections.picking;
+            return self.dashboard_view == DashboardView::Dag && !self.connections.picking;
         }
         if let ToolbarHover::Header(header) = control {
-            return !self.connections.picking && match header {
+            return match header {
+                HeaderControl::Project(id) => self.projects.iter().any(|p| p.id == id),
+                HeaderControl::CreateProject => !self.busy && !self.project_creation.as_ref().is_some_and(|c| c.pending),
+                HeaderControl::Window(_) => self.project_files.window_available,
+                _ if self.connections.picking => false,
                 HeaderControl::View(_) => true,
                 HeaderControl::Save => !self.busy && self.confirmed_project_selected(),
                 HeaderControl::Load | HeaderControl::Presence(_) => !self.busy,
             };
+        }
+        if let ToolbarHover::Checklist(id) | ToolbarHover::Condition(id) | ToolbarHover::Todo(id, ..) = control {
+            return !self.connections.picking && self.tasks.iter().any(|task| task.id == id);
         }
         if control == ToolbarHover::Decisions {
             return self.interventions.has_pending();
@@ -1336,8 +1299,7 @@ impl App {
     // Request ownership gates dispatch, not the colors of otherwise usable controls.
     fn toolbar_presented(&self, control: ToolbarHover) -> bool {
         if matches!(control, ToolbarHover::Owner(_)) {
-            return !self.workflow.active
-                && self.confirmed_project_selected()
+            return self.confirmed_project_selected()
                 && !view::kanban_agent_choices(self).is_empty();
         }
         if control == ToolbarHover::Decisions {
@@ -1358,11 +1320,7 @@ impl App {
         if self.connections.picking
             || control == ToolbarHover::Play
                 && self
-                    .playback_blocked_reason(if self.workflow.active {
-                        !self.workflow.paused()
-                    } else {
-                        self.queue.playing
-                    })
+                    .playback_blocked_reason(self.queue.playing)
                     .is_some()
         {
             return false;
@@ -1371,18 +1329,6 @@ impl App {
             && self.connections.selected_record().is_some()
         {
             return true;
-        }
-        if self.workflow.active {
-            return match control {
-                ToolbarHover::Edit => {
-                    self.connections.selected.is_none() && self.workflow.can_edit()
-                }
-                ToolbarHover::Duplicate => false,
-                ToolbarHover::Delete => {
-                    self.connections.selected.is_none() && self.workflow.selected_ref().is_some()
-                }
-                _ => true,
-            };
         }
         match control {
             ToolbarHover::Edit => self.selected_task().is_some_and(|task| {
@@ -1523,7 +1469,6 @@ impl App {
         self.sync_task_owner(id);
         self.connections.clear_selection();
         self.selection_hidden = false;
-        self.workflow.selection_hidden = false;
         match view {
             DashboardView::Kanban => {
                 let Some(task) = self.tasks.iter().find(|task| task.id == id) else {
@@ -1605,7 +1550,6 @@ impl App {
 
     fn cleanup_available(&self) -> bool {
         self.confirmed_project_selected()
-            && !self.workflow.active
             && !self.project_loading
             && !self.busy
             && self.cleanup_pending.is_none()
@@ -1628,7 +1572,6 @@ impl App {
 
     fn toggle_dag_direction(&mut self) {
         if self.dashboard_view != DashboardView::Dag
-            || self.workflow.active
             || self.connections.picking
         {
             return;
@@ -1670,8 +1613,6 @@ impl App {
                     detail_scroll: self.detail_scroll,
                 },
             );
-            self.project_workflows
-                .insert(id, std::mem::take(&mut self.workflow));
             self.connections.release_expanded_routes();
             self.project_connections
                 .insert(id, std::mem::take(&mut self.connections));
@@ -1698,18 +1639,27 @@ impl App {
                 self.hide_board_selection();
             }
         }
-        self.workflow = self.project_workflows.remove(&id).unwrap_or_default();
-        self.workflow.catalog(&self.models, &self.hierarchy);
+        // A focus transition within the same live Herdr inventory can retain
+        // that inventory; never display another source's hierarchy on arrival.
+        if !self.projects.iter().find(|p| p.id == id)
+            .is_some_and(|p| focus::workspace(p, &self.hierarchy).is_some())
+        {
+            self.hierarchy = HerdrHierarchy::default();
+            self.roster.hierarchy_received(false);
+        }
         self.connections = self.project_connections.remove(&id).unwrap_or_default();
         self.connections.catalog(&self.models, &self.hierarchy);
-        self.connections.capacity_edges = self.workflow.capacity_edges();
         self.form = self.project_forms.remove(&id);
+        if let Some(form) = &mut self.form {
+            form.merge_hierarchy(self.hierarchy.clone());
+        }
         self.inherit_project_context();
         self.invalidate_project_reads();
         if !self.confirmed_project_selected() {
             return;
         }
         self.project_loading = true;
+        self.refresh_catalog();
         self.refresh_pending = true;
         self.send(Work::LoadBoard);
         self.connections.advance_save(&self.work);
@@ -1719,33 +1669,39 @@ impl App {
         self.project_request = self.project_request.wrapping_add(1);
         self.refresh_pending = false;
         let scope = self.project_id.filter(|id| !self.provisional_project(*id));
+        if scope.is_none() {
+            self.hierarchy = HerdrHierarchy::default();
+            self.roster.hierarchy_received(false);
+        }
         self.send(Work::ProjectScope(scope, self.project_request));
     }
 
     fn reset_project_board(&mut self) {
         self.graph_lanes.clear();
-        if self.project_id.is_some() {
-            self.supersede_focus();
-        }
+        self.supersede_focus();
+        self.project_source = None;
+        self.models.clear();
+        self.model_error.clear();
+        self.models_loading = false;
+        self.hierarchy_pending = false;
         let usage = self.queue.usage.clone();
         let maintenance = self.queue.maintenance.clone();
         self.tasks.clear();
         self.task_numbers.take();
         self.managed_agents.clear();
-        self.roster = roster::State::default();
+        self.roster.reset_selection();
         self.kanban_agent = None;
         self.ordering_version = 0;
-        if self.duplicate_selection.is_some() || self.status_selection.is_some() {
+        if self.duplicate_selection.is_some() || self.drop_selection.is_some() {
             // The write has already completed; only the previous board's
             // reconciliation read was holding its controls.
             self.busy = false;
         }
         self.duplicate_selection = None;
-        self.status_selection = None;
+        self.drop_selection = None;
         self.drag_snapshot_stale = false;
         self.cancel_task_drag();
         self.default_model = None;
-        self.workflow = workflow::State::default();
         self.todos.active = false;
         self.native_todos = todos::Projection::default();
         self.task_graph = view::TaskGraphCache::default();
@@ -1780,18 +1736,9 @@ impl App {
 
     fn derived_project_activity(
         queue: &QueueState,
-        runs: &serde_json::Value,
         generations: &serde_json::Value,
         decisions: &serde_json::Value,
     ) -> ProjectActivity {
-        let terminal = |status: &str| matches!(status, "succeeded" | "failed" | "cancelled");
-        let workflow_running = runs["runs"].as_array().is_some_and(|items| {
-            items.iter().any(|run| {
-                run["status"].as_str().is_some_and(|status| {
-                    !terminal(status) && run["paused"].as_bool() != Some(true)
-                })
-            })
-        });
         let generation_running = generations["generations"].as_array().is_some_and(|items| {
             items
                 .iter()
@@ -1802,7 +1749,7 @@ impl App {
                 .iter()
                 .any(|item| item["status"].as_str() == Some("evaluating"))
         });
-        if queue.playing || workflow_running || generation_running || decision_running {
+        if queue.playing || generation_running || decision_running {
             if queue.usage.paused {
                 ProjectActivity::UsageHeld
             } else {
@@ -1861,6 +1808,10 @@ impl App {
             .filter(|id| listing.projects.iter().any(|project| project.id == *id))
             .or(listing.selected_project_id);
         let changed_space = self.project_id != selected;
+        let rebound = !changed_space && selected.is_some_and(|id| {
+            self.projects.iter().find(|p| p.id == id).zip(listing.projects.iter().find(|p| p.id == id))
+                .is_some_and(|(old, new)| !focus::same_source(old, new))
+        });
         if changed_space {
             self.capture_project_navigation();
             self.reset_project_board();
@@ -1878,7 +1829,16 @@ impl App {
             } else {
                 self.invalidate_project_reads();
             }
-            self.refresh(false);
+            self.refresh();
+        } else if rebound && self.confirmed_project_selected() {
+            self.project_source = None;
+            self.models.clear();
+            self.hierarchy = HerdrHierarchy::default();
+            self.hierarchy_unavailable();
+            self.connections.catalog(&self.models, &self.hierarchy);
+            self.hierarchy_pending = false;
+            self.refresh_catalog();
+            self.refresh();
         }
         self.inherit_project_context();
         self.refresh_project_activity();
@@ -1963,7 +1923,7 @@ impl App {
         } else {
             self.message = format!("Loading {name}…");
             self.send(Work::SelectProject(id));
-            self.refresh(false);
+            self.refresh();
         }
     }
 
@@ -1983,7 +1943,62 @@ impl App {
         self.select_project(next);
     }
 
+    fn refresh_catalog(&mut self) {
+        self.catalog_request = self.catalog_request.wrapping_add(1);
+        self.models_loading = true;
+        self.send(Work::ProjectCatalog(self.catalog_request));
+    }
+
+    fn native_source_summary(&self) -> String {
+        let info = match &self.project_source {
+            Some(Ok(info)) => info,
+            Some(Err(error)) => return format!("Native source unavailable: {error}"),
+            None => return if self.confirmed_project_selected() {
+                "Native source: awaiting server information."
+            } else {
+                "No confirmed workspace selected."
+            }.into(),
+        };
+        let source = match info.source {
+            ProjectSourceKind::Single => "Single",
+            ProjectSourceKind::Legacy => "Legacy",
+            ProjectSourceKind::PrivateEditor => "Private editor",
+        };
+        let editor = match (&info.source, &info.editor) {
+            (ProjectSourceKind::Legacy, _) | (_, ProjectEditorCapability::NotInstrumented) =>
+                "not instrumented",
+            (_, ProjectEditorCapability::RequiresLiveAttestation) =>
+                "requires live attestation of the exact owner",
+        };
+        format!("Native source: {source} · Context editor: {editor}")
+    }
+
+    fn offers_private_create(&self) -> bool {
+        !matches!(&self.project_source, Some(Ok(info)) if !info.private_creation_enabled)
+    }
+
+    fn single_source(&self) -> bool {
+        matches!(&self.project_source, Some(Ok(info)) if info.source == ProjectSourceKind::Single
+            && !info.private_creation_enabled)
+    }
+
     fn create_next_project(&mut self) {
+        if self.busy || self.project_creation.as_ref().is_some_and(|creation| creation.pending) {
+            return;
+        }
+        // A single-source server keeps the historical one-step create. Without
+        // a selected workspace (or a descriptor), both explicit routes remain
+        // reachable; the server decides whether private creation is configured.
+        if self.project_creation.is_none() && !self.single_source() {
+            self.project_action = Some(ProjectAction::New);
+            self.menu_focus = 0;
+            self.set_menu_hover(None);
+            return;
+        }
+        self.submit_project_create(None);
+    }
+
+    fn submit_project_create(&mut self, source: Option<NativeSourceChoice>) {
         if self.busy
             || self
                 .project_creation
@@ -1993,12 +2008,17 @@ impl App {
             return;
         }
         if self.project_creation.is_none() {
+            if source == Some(NativeSourceChoice::PrivateEditor) && !self.offers_private_create() {
+                self.menu_focus = 0;
+                return;
+            }
             let operation_id = uuid::Uuid::new_v4();
             self.project_creation = Some(ProjectCreation {
                 request: CreateProject {
                     name: None,
                     operation_id,
                 },
+                source,
                 previous_project: self.project_id,
                 pending: false,
                 uncertain: false,
@@ -2018,6 +2038,8 @@ impl App {
         let creation = self.project_creation.as_mut().unwrap();
         creation.pending = true;
         let request = creation.request.clone();
+        let operation_id = request.operation_id;
+        let source = creation.source;
         self.message = if creation.uncertain {
             "Retrying the same workspace creation…".into()
         } else {
@@ -2027,11 +2049,11 @@ impl App {
         self.set_menu_hover(None);
         if self
             .work
-            .send(Work::CreateProject(request.clone()))
+            .send(Work::CreateProject(request, source))
             .is_err()
         {
             self.receive_project_creation(
-                request.operation_id,
+                operation_id,
                 Err(network::Failure {
                     message: "The API worker stopped. Restart the dashboard.".into(),
                     uncertain: false,
@@ -2054,6 +2076,7 @@ impl App {
         };
         creation.pending = false;
         let previous = creation.previous_project;
+        let source = creation.source.map_or("primary (default)", |choice| choice.as_str());
         let selected_provisional = self.project_id == Some(operation_id);
         let failure = match result {
             Ok(project) => {
@@ -2110,7 +2133,7 @@ impl App {
                 project.name = "Workspace creation unresolved".into();
                 project.workspace_binding.error = Some(failure.message.clone());
             }
-            "The workspace may already exist. Check that Herdr is running and connected to Trackr, then press + to retry the same request."
+            "The workspace may already exist. Select + or use Alt+N to retry the exact same request."
         } else {
             self.projects.retain(|project| project.id != operation_id);
             if selected_provisional {
@@ -2127,10 +2150,10 @@ impl App {
                 }
             }
             self.project_creation = None;
-            "Check that Herdr is running and connected to Trackr, then press + to try again."
+            "Select + or use Alt+N to start a new request."
         };
         self.message = format!(
-            "{} {} {outcome}",
+            "{} Source: {source}. {} {outcome}",
             if failure.uncertain {
                 "Workspace creation was not confirmed."
             } else {
@@ -2140,7 +2163,7 @@ impl App {
         );
         self.project_files.feedback = Some((self.message.clone(), Instant::now()));
         self.inspector.open_raised(
-            "Workspace creation",
+            "Workspace Creation",
             Some(graphics::IconKind::New),
             self.message.clone(),
         );
@@ -2336,7 +2359,7 @@ impl App {
             }
         }
         self.project_action = Some(ProjectAction::Rename { id });
-        self.menu_focus = 0;
+        self.menu_focus = usize::from(self.project_draft.submitted.is_some());
         self.message.clear();
         self.set_menu_hover(None);
     }
@@ -2431,64 +2454,65 @@ impl App {
         if self.busy {
             return;
         }
-        match action {
-            ProjectAction::Menu { id, selected } => match key.code {
-                KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End => {
-                    self.project_action = Some(ProjectAction::Menu {
-                        id,
-                        selected: match key.code {
-                            KeyCode::Home => 0,
-                            KeyCode::End => 1,
-                            _ => (selected + 1) % 2,
-                        },
-                    });
+        if let ProjectAction::Rename { id } = action {
+            let editable = self.project_draft.submitted.is_none();
+            match view::name_key(key, &self.geometry.hits, &mut self.menu_focus, &mut self.project_draft.name, editable) {
+                view::NameAction::Save => self.submit_project_rename(id),
+                view::NameAction::Cancel => self.project_action = None,
+                view::NameAction::None => {}
+            }
+            return;
+        }
+        let focus = match action {
+            ProjectAction::Menu { selected, .. } => selected,
+            _ => self.menu_focus,
+        };
+        let stops = self.geometry.hits.iter().filter_map(|hit| {
+            let index = match (action, &hit.target) {
+                (ProjectAction::New, Target::ProjectSource(NativeSourceChoice::Legacy)) => 0,
+                (ProjectAction::New, Target::ProjectSource(NativeSourceChoice::PrivateEditor)) => 1,
+                (ProjectAction::Menu { .. }, Target::ProjectRename) => 0,
+                (ProjectAction::Menu { .. }, Target::ProjectDelete) if self.project_creation.is_none() => 1,
+                (ProjectAction::Delete { .. }, Target::ProjectConfirmDelete) if self.project_creation.is_none() => 0,
+                (ProjectAction::Delete { .. }, Target::ProjectCancel) => 1,
+                _ => return None,
+            };
+            Some((index, hit.rect))
+        });
+        if key.modifiers.is_empty()
+            && (matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right)
+                || matches!(action, ProjectAction::Menu { .. }) && matches!(key.code, KeyCode::Home | KeyCode::End))
+        {
+            if let Some(next) = view::dialog_destination(stops, focus, key.code) {
+                if let ProjectAction::Menu { id, .. } = action {
+                    self.project_action = Some(ProjectAction::Menu { id, selected: next });
+                } else {
+                    self.menu_focus = next;
                 }
+            }
+            return;
+        }
+        if key.code == KeyCode::Enter && view::dialog_destination(stops, focus, key.code).is_none() {
+            return;
+        }
+        match action {
+            ProjectAction::New if key.code == KeyCode::Enter => {
+                self.submit_project_create(Some(if focus == 0 {
+                    NativeSourceChoice::Legacy
+                } else {
+                    NativeSourceChoice::PrivateEditor
+                }));
+            }
+            ProjectAction::New => {}
+            ProjectAction::Menu { id, selected } => match key.code {
                 KeyCode::Char('r' | 'R') => self.begin_project_rename(id),
                 KeyCode::Delete | KeyCode::Char('d' | 'D') => self.begin_project_delete(id),
                 KeyCode::Enter if selected == 1 => self.begin_project_delete(id),
                 KeyCode::Enter => self.begin_project_rename(id),
                 _ => {}
             },
-            ProjectAction::Rename { id } => {
-                if key.modifiers.is_empty()
-                    && matches!(
-                        key.code,
-                        KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right
-                    )
-                    && (self.menu_focus != 0
-                        || !self.project_draft.name.keeps_arrow(key, 100, false))
-                {
-                    self.menu_focus = match key.code {
-                        KeyCode::Up => 0,
-                        KeyCode::Down => (self.menu_focus + 1).min(2),
-                        KeyCode::Left => {
-                            if self.menu_focus == 0 {
-                                0
-                            } else {
-                                1
-                            }
-                        }
-                        _ => {
-                            if self.menu_focus == 0 {
-                                1
-                            } else {
-                                2
-                            }
-                        }
-                    };
-                } else if key.code == KeyCode::Enter {
-                    if self.menu_focus == 2 {
-                        self.project_action = None;
-                    } else {
-                        self.submit_project_rename(id);
-                    }
-                } else if self.menu_focus == 0 && self.project_draft.submitted.is_none() {
-                    self.project_draft.name.key(key, 100, false);
-                }
-            }
+            ProjectAction::Rename { .. } => unreachable!(),
             ProjectAction::Delete { id } => match key.code {
-                KeyCode::Left | KeyCode::Up => self.menu_focus = 0,
-                KeyCode::Right | KeyCode::Down => self.menu_focus = 1,
                 KeyCode::Enter if self.menu_focus == 0 => self.confirm_project_delete(id),
                 KeyCode::Char('y' | 'Y') => self.confirm_project_delete(id),
                 KeyCode::Enter | KeyCode::Char('n' | 'N') => {
@@ -2508,7 +2532,7 @@ impl App {
         {
             self.busy = false;
             self.drag_snapshot_stale = false;
-            self.message = "connection_only requires a resolved, selected Connection for each attempt; FIFO and manual Doing/start cannot admit it.".into();
+            self.message = "Connection-only entry requires a resolved, selected Connection. Its single safe goal retry requires the original selection; FIFO and manual Doing cannot start it.".into();
             return;
         }
         // Recheck identities at dispatch, including stale drafts and drag snapshots.
@@ -2521,7 +2545,8 @@ impl App {
                 .is_some_and(|id| self.native_task(id)),
             Work::Reorder(order) => {
                 let ids: HashSet<_> = order.task_ids.iter().copied().collect();
-                order.task_ids.len() != self.tasks.len()
+                order.lane_move.as_ref().is_some_and(|movement| self.native_task(movement.task_id))
+                    || order.task_ids.len() != self.tasks.len()
                     || ids.len() != order.task_ids.len()
                     || self.tasks.iter().enumerate().any(|(index, task)| {
                         if task.native_source.is_some() {
@@ -2550,20 +2575,19 @@ impl App {
         }
     }
 
-    fn refresh(&mut self, hierarchy: bool) {
+    fn refresh(&mut self) {
         if self.confirmed_project_selected() {
             self.todos.refresh(&self.work);
-            self.workflow.refresh(&self.work);
             self.connections.refresh(&self.work);
             self.refresh_project_activity();
             if !self.refresh_pending {
                 self.refresh_pending = true;
                 self.send(Work::Refresh);
             }
-        }
-        if (hierarchy || self.confirmed_project_selected()) && !self.hierarchy_pending {
-            self.hierarchy_pending = true;
-            self.send(Work::Hierarchy(self.focus_sync.epoch));
+            if !self.hierarchy_pending {
+                self.hierarchy_pending = true;
+                self.send(Work::Hierarchy { epoch: self.focus_sync.epoch, single_source: self.single_source() });
+            }
         }
         self.last_poll = Instant::now();
     }
@@ -2590,12 +2614,10 @@ impl App {
     // Editors, write settlement and scope/availability transitions still draw.
     fn settled_graph(&self) -> bool {
         self.dashboard_view == DashboardView::Dag
-            && !self.workflow.active
-            && !self.workflow.modal()
             && !self.project_loading
             && !self.busy
             && self.duplicate_selection.is_none()
-            && self.status_selection.is_none()
+            && self.drop_selection.is_none()
             && !self.drag_snapshot_stale
             && !self.focus_sync.awaiting_board
             && self.form.is_none()
@@ -2614,6 +2636,8 @@ impl App {
         let mut changed = false;
         while let Ok(update) = self.updates.try_recv() {
             let update = match update {
+                Update::ProjectNativeSource(id, serial, _) | Update::Models(id, serial, _)
+                    if self.project_id != Some(id) || self.catalog_request != serial => continue,
                 Update::Cleaned(id, epoch, _) if self.cleanup_pending != Some((id, epoch)) => {
                     continue;
                 }
@@ -2623,7 +2647,7 @@ impl App {
                     if self.project_id == Some(id) {
                         // A return visit owns a different board. Re-read, never replay.
                         self.invalidate_project_reads();
-                        self.refresh(false);
+                        self.refresh();
                     }
                     changed = true;
                     continue;
@@ -2674,11 +2698,6 @@ impl App {
                                 self.project_forms.insert(id, *form);
                             }
                         },
-                        Update::Workflow(response) => {
-                            if let Some(workflow) = self.project_workflows.get_mut(&id) {
-                                workflow.receive(response);
-                            }
-                        }
                         Update::Connection(response) => {
                             if let Some(connections) = self.project_connections.get_mut(&id) {
                                 connections.receive(response);
@@ -2689,6 +2708,15 @@ impl App {
                     continue;
                 }
                 update => update,
+            };
+            let full_inventory = matches!(&update, Update::SingleSourceHierarchy(..));
+            let update = match update {
+                Update::SingleSourceHierarchy(epoch, result) if self.single_source() => Update::Hierarchy(epoch, result),
+                Update::SingleSourceHierarchy(..) => {
+                    self.hierarchy_pending = false;
+                    continue;
+                }
+                other => other,
             };
             let board_changed = update.changes_board()
                 || matches!(&update, Update::Postponed(response) if self.project_id == Some(response.project_id));
@@ -2713,7 +2741,6 @@ impl App {
                     *epoch == self.focus_sync.epoch
                         && (!self.roster.hierarchy_available() || hierarchy != &self.hierarchy)
                 }
-                Update::Workflow(response) if settled => !self.workflow.unchanged_listing(response),
                 Update::Connection(response) if settled => !self.connections.unchanged_listing(response),
                 Update::NativeTodos(_) | Update::ProjectActivity(..) if settled => false,
                 Update::Screenshot { release, message } => *release || message.is_some(),
@@ -2798,7 +2825,6 @@ impl App {
                             }
                             self.project_navigation.remove(&id);
                             self.graph_lanes.orders.remove(&id);
-                            self.project_workflows.remove(&id);
                             self.project_connections.remove(&id);
                             self.project_forms.remove(&id);
                             self.project_drafts.remove(&id);
@@ -2815,7 +2841,7 @@ impl App {
                                 } else {
                                     self.invalidate_project_reads();
                                 }
-                                self.refresh(false);
+                                self.refresh();
                             }
                             self.message = self
                                 .projects
@@ -2845,19 +2871,11 @@ impl App {
                     match activity.questions {
                         Ok(questions) => {
                             changed |= !questions.is_empty() || self.interventions.has_pending();
-                            let workflow_modal_was_open = self.workflow.modal();
-                            self.workflow.questions(serial, &questions);
-                            for workflow in self.project_workflows.values_mut() {
-                                workflow.questions(serial, &questions);
-                            }
                             self.interventions.refresh(
                                 serial,
                                 &questions,
                                 activity.snapshots.as_deref().unwrap_or(&[]),
                             );
-                            if workflow_modal_was_open && !self.workflow.modal() {
-                                self.interventions.dismiss();
-                            }
                         }
                         Err(error) => {
                             changed = true;
@@ -2875,7 +2893,6 @@ impl App {
                                 let interventions::ActivitySnapshot {
                                     project,
                                     queue,
-                                    runs,
                                     generations,
                                     decisions,
                                     ..
@@ -2883,7 +2900,7 @@ impl App {
                                 let next = if self.interventions.project_pending(Some(project.id)) {
                                     ProjectActivity::Paused
                                 } else {
-                                    Self::derived_project_activity(&queue, &runs, &generations, &decisions)
+                                    Self::derived_project_activity(&queue, &generations, &decisions)
                                 };
                                 changed |= self.project_activity.insert(project.id, next) != Some(next);
                             }
@@ -2893,6 +2910,9 @@ impl App {
                             self.message = format!("Project status refresh failed: {error}")
                         }
                     }
+                }
+                Update::GoalAttempts(request, result) => {
+                    changed |= self.inspector.receive_goal_attempts(request, result);
                 }
                 Update::Todo(response) => self.todos.receive(response, &self.work),
                 Update::NativeTodos(result) => {
@@ -2909,6 +2929,9 @@ impl App {
                     self.native_todos.receive(result);
                     self.native_todos.reconcile(&self.tasks);
                     if self.native_todos.revision != previous_revision {
+                        if self.dashboard_view == DashboardView::Dag {
+                            self.cancel_task_drag();
+                        }
                         changed = true;
                         self.hovered_task_id = None;
                     }
@@ -2926,23 +2949,7 @@ impl App {
                         self.hide_board_selection();
                     }
                     if saved {
-                        self.refresh(false);
-                    }
-                }
-                Update::Workflow(response) => {
-                    if !visual_change {
-                        self.workflow.settle_listing();
-                        continue;
-                    }
-                    let selects_workflow = response.result.is_ok()
-                        && matches!(
-                            response.purpose,
-                            workflow::Purpose::Save | workflow::Purpose::Start
-                        );
-                    self.workflow.receive(response);
-                    self.connections.capacity_edges = self.workflow.capacity_edges();
-                    if selects_workflow {
-                        self.activate_board_selection();
+                        self.refresh();
                     }
                 }
                 Update::ProjectParallelism(id, result) | Update::ProjectAgentLimit(id, result) => {
@@ -2958,7 +2965,7 @@ impl App {
                     self.roster.receive_project(id, &result);
                     if self.project_id == Some(id) {
                         self.invalidate_project_reads();
-                        self.refresh(false);
+                        self.refresh();
                     }
                 }
                 Update::ManagedAgent(result) => {
@@ -2993,7 +3000,7 @@ impl App {
                             form.merge_managed_agents(&self.managed_agents);
                         }
                     }
-                    self.refresh(false);
+                    self.refresh();
                 }
                 Update::NativeAgent(result, readback) => {
                     if let Err(error) = &result { self.message.clone_from(&error.message); }
@@ -3002,13 +3009,12 @@ impl App {
                         Ok(hierarchy) => Some(hierarchy),
                         Err(_) => readback,
                     };
-                    let hierarchy_available = hierarchy.is_some();
                     if let Some(hierarchy) = hierarchy {
                         self.accept_hierarchy(hierarchy, false);
                     } else {
                         self.hierarchy_unavailable();
                     }
-                    self.refresh(!hierarchy_available);
+                    self.refresh();
                 }
                 Update::Snapshot(tasks, queue) => {
                     if !visual_change {
@@ -3019,7 +3025,7 @@ impl App {
                     let snapshot_complete = tasks.is_ok() && queue.is_ok();
                     self.project_loading = !snapshot_complete;
                     let dashboard_selected = self
-                        .status_selection
+                        .drop_selection
                         .or(self.duplicate_selection)
                         .or_else(|| self.selected_task().map(|task| task.id))
                         .or_else(|| {
@@ -3038,6 +3044,8 @@ impl App {
                             self.accept_afk_deletions(list.afk_deletions);
                             if self.task_drag.as_ref().is_some_and(|drag| {
                                 drag.expected_version != list.ordering_version
+                                    || (self.dashboard_view == DashboardView::Dag
+                                        && self.managed_agents != list.managed_agents)
                                     || !drag
                                         .task_ids
                                         .iter()
@@ -3045,6 +3053,11 @@ impl App {
                                         .eq(list.tasks.iter().map(|task| task.id))
                                     || self.tasks.iter().zip(&list.tasks).any(|(old, new)| {
                                         old.status != new.status
+                                            || old.agent_id != new.agent_id
+                                            || (self.dashboard_view == DashboardView::Dag && (
+                                                old.task_kind != new.task_kind || old.task_config != new.task_config
+                                                || old.title != new.title || old.native_source != new.native_source
+                                            ))
                                             || view::task_lane(old) != view::task_lane(new)
                                     })
                             }) {
@@ -3174,10 +3187,10 @@ impl App {
                         Ok(queue) => self.set_queue(queue),
                         Err(error) => self.message = format!("Queue refresh failed: {error}"),
                     }
-                    if self.status_selection.is_some() {
+                    if self.drop_selection.is_some() {
                         self.busy = false;
                         if snapshot_complete {
-                            self.status_selection = None;
+                            self.drop_selection = None;
                             self.drag_snapshot_stale = false;
                         }
                     }
@@ -3185,6 +3198,7 @@ impl App {
                         self.follow_herdr_focus();
                     }
                 }
+                Update::SingleSourceHierarchy(..) => unreachable!("single-source reads checked before dispatch"),
                 Update::AgentFocused(epoch, result) => self.receive_focus_reply(epoch, result),
                 Update::Hierarchy(epoch, result) => {
                     self.hierarchy_pending = false;
@@ -3195,11 +3209,15 @@ impl App {
                         continue;
                     }
                     self.focus_sync.latest_response = epoch;
+                    // An initial scoped poll can omit the pane focused in a
+                    // different workspace. Only a full inventory can tell us
+                    // that the old external focus has actually disappeared.
+                    let observe = full_inventory || result.as_ref().is_ok_and(|h| h.focused_agent_id.is_some());
                     match result {
-                        Ok(hierarchy) if visual_change => self.accept_hierarchy(hierarchy, true),
+                        Ok(hierarchy) if visual_change => self.accept_hierarchy(hierarchy, observe),
                         Ok(_) => {
                             // Focus can settle against an identical inventory without reselecting the task.
-                            changed |= self.follow_herdr_focus();
+                            if observe { changed |= self.follow_herdr_focus(); }
                         }
                         Err(error) => {
                             self.hierarchy_unavailable();
@@ -3261,7 +3279,7 @@ impl App {
                         }
                         Err(error) => self.message = format!("User mode change failed: {error}"),
                     }
-                    self.refresh(false);
+                    self.refresh();
                     self.refresh_project_activity();
                 }
                 Update::Saved(mut form, result) => {
@@ -3315,7 +3333,7 @@ impl App {
                             if form.task_id.is_some() {
                                 self.project_loading = true;
                             }
-                            self.refresh(false);
+                            self.refresh();
                         }
                         Err(error) => {
                             form.error = error;
@@ -3366,7 +3384,7 @@ impl App {
                             if let Some(first) = first {
                                 self.reveal_task(first);
                             }
-                            self.refresh(false);
+                            self.refresh();
                         }
                         Err(error) => {
                             form.error = error;
@@ -3394,35 +3412,51 @@ impl App {
                             self.message = error;
                         }
                     }
-                    self.refresh(false);
+                    self.refresh();
                 }
-                Update::Reordered(result) => {
+                Update::Reordered(moved, result) => {
                     self.busy = false;
                     match result {
                         Ok(list) => {
-                            let selected = self.selected_task().map(|task| task.id);
+                            let selected = moved.or_else(|| self.selected_task().map(|task| task.id));
                             self.ordering_version = list.ordering_version;
                             self.default_model = list.default_model;
+                            self.managed_agents = list.managed_agents;
+                            self.accept_afk_deletions(list.afk_deletions);
                             self.tasks = list.tasks;
                             self.native_todos.reconcile(&self.tasks);
                             if let Some(id) = selected {
                                 self.select_task_in_view(id, self.dashboard_view);
                             }
                             self.reconcile_task_interaction(None);
-                            self.message = "Task order saved.".into();
+                            self.geometry = Geometry::default();
+                            self.connections.arrow_hits.clear();
+                            self.message = if moved.is_some() {
+                                "Task owner and order saved."
+                            } else {
+                                "Task order saved."
+                            }.into();
                         }
                         Err(error) => {
-                            self.message = format!("Task order not saved: {error}");
-                            self.refresh(false);
+                            self.drop_selection = moved.or_else(|| self.selected_task().map(|task| task.id));
+                            self.drag_snapshot_stale = self.drop_selection.is_some();
+                            self.busy = self.drag_snapshot_stale;
+                            self.message = if error.uncertain {
+                                format!("Task move outcome unknown: {} Refreshing; no retry was made.", error.message)
+                            } else {
+                                format!("Task move rejected: {}", error.message)
+                            };
+                            self.refresh_pending = false;
+                            self.refresh();
                         }
                     }
                 }
                 Update::StatusChanged(id, result) => {
-                    self.status_selection = Some(id);
+                    self.drop_selection = Some(id);
                     self.drag_snapshot_stale = true;
                     self.message = match result {
                         Ok(herdr_trackr::types::TaskStatusResult::Deleted { deleted }) => {
-                            self.status_selection = None;
+                            self.drop_selection = None;
                             self.busy = false;
                             self.accept_afk_deletions(vec![deleted]);
                             "Task deleted due to User being AFK!".into()
@@ -3434,7 +3468,7 @@ impl App {
                     };
                     // A poll queued before the write cannot reconcile its effects.
                     self.refresh_pending = false;
-                    self.refresh(false);
+                    self.refresh();
                 }
                 Update::Intervention(response) => {
                     let feedback = response.result.as_ref().err().map(|failure| {
@@ -3453,7 +3487,7 @@ impl App {
                         });
                         self.project_activity_pending = false;
                         self.refresh_pending = false;
-                        self.refresh(false);
+                        self.refresh();
                     }
                 }
                 Update::Postponed(response) => {
@@ -3469,7 +3503,7 @@ impl App {
                         };
                         self.project_activity_pending = false;
                         self.refresh_pending = false;
-                        self.refresh(false);
+                        self.refresh();
                     }
                 }
                 Update::Cleaned(_, _, result) => {
@@ -3496,17 +3530,17 @@ impl App {
                             }
                             self.message = format!("Clean-up: removed {count} Done tasks. Herdr history is unchanged.");
                             self.project_loading = true;
-                            self.refresh(false);
+                            self.refresh();
                         }
                         Err(failure) => {
                             self.message = if failure.uncertain {
                                 self.project_loading = true;
-                                self.refresh(false);
+                                self.refresh();
                                 format!("Clean-up outcome unknown: {} Refresh and inspect the board. No retry was made.", failure.message)
                             } else {
                                 format!("Clean-up rejected: {}", failure.message)
                             };
-                            self.inspector.open_raised("Clean-up", Some(graphics::IconKind::Broom), self.message.clone());
+                            self.inspector.open_raised("Clean-Up", Some(graphics::IconKind::Broom), self.message.clone());
                         }
                     }
                 }
@@ -3538,12 +3572,13 @@ impl App {
                             self.detail_scroll = 0;
                             self.message = "Task deleted.".into();
                             self.project_loading = true;
-                            self.refresh(false);
+                            self.refresh();
                         }
                         Err(error) => self.message = error,
                     }
                 }
-                Update::Models(result) => {
+                Update::ProjectNativeSource(_, _, result) => self.project_source = Some(result),
+                Update::Models(_, _, result) => {
                     self.models_loading = false;
                     let previous_error = std::mem::take(&mut self.model_error);
                     match result {
@@ -3555,7 +3590,6 @@ impl App {
                                 String::new()
                             };
                             self.models = models;
-                            self.workflow.catalog(&self.models, &self.hierarchy);
                             self.connections.catalog(&self.models, &self.hierarchy);
                             if let Some(form) = self.form.as_mut() {
                                 if form.model.is_none() {
@@ -3588,7 +3622,7 @@ impl App {
                 self.task_numbers.take();
             }
             if board_changed {
-                self.refresh(false);
+                self.refresh();
             }
         }
         if let Some(id) = self.connections.intervention_requested.take() {
@@ -3631,7 +3665,6 @@ impl App {
             form.merge_hierarchy(hierarchy.clone());
         }
         self.hierarchy = hierarchy;
-        self.workflow.catalog(&self.models, &self.hierarchy);
         self.connections.catalog(&self.models, &self.hierarchy);
         self.inherit_project_context();
         self.reconcile_inventory_selection(selected);
@@ -3647,8 +3680,178 @@ impl App {
         }
     }
 
+    fn dashboard_stops(&self) -> impl Iterator<Item = (ratatui::layout::Rect, DashboardStop)> + Clone + '_ {
+        use DashboardStop::*;
+        self.geometry.hits.iter().enumerate().filter_map(move |(i, hit)| {
+            if self.connections.picking && !matches!(&hit.target, Target::Dock(_) | Target::Task(..) |
+                Target::DagTask(_) | Target::Connect | Target::Project(_) | Target::ProjectCreate | Target::KanbanAgentFocus) {
+                return None;
+            }
+            let mut rect = hit.rect;
+            let stop = match &hit.target {
+                Target::Dock(inspector::Action::Resize) => return None,
+                Target::Dock(inspector::Action::Edit) if !self.toolbar_available(ToolbarHover::Edit) => return None,
+                Target::Dock(_) => Dock(i),
+                Target::Task(c, r) => Card(*c, *r),
+                Target::DagTask(i) => GraphCard(*i),
+                Target::KanbanAgentFocus => {
+                    rect = self.geometry.owner_control;
+                    if self.busy { return None; }
+                    Toolbar(ToolbarHover::Owner(0))
+                }
+                Target::KanbanAgent | Target::KanbanAgentPrev => return None,
+                target => {
+                    let control = match target {
+                        Target::Project(i) => ToolbarHover::Header(HeaderControl::Project(self.projects.get(*i)?.id)),
+                        Target::ProjectCreate => ToolbarHover::Header(HeaderControl::CreateProject),
+                        Target::Window(action) => ToolbarHover::Header(HeaderControl::Window(*action)),
+                        Target::DagDirection => ToolbarHover::Rotate,
+                        Target::CleanCompleted => ToolbarHover::Cleanup,
+                        Target::ChecklistToggle(i) => ToolbarHover::Checklist(self.tasks.get(*i)?.id),
+                        Target::DagCondition(i) => ToolbarHover::Condition(self.tasks.get(*i)?.id),
+                        Target::TodoChild { task, phase, item } => ToolbarHover::Todo(self.tasks.get(*task)?.id, *phase, *item),
+                        _ => HeaderControl::for_target(target).map(ToolbarHover::Header)
+                            .or_else(|| view::toolbar_control(target))?,
+                    };
+                    // Indexed board rows/projects were just resolved against the active snapshot.
+                    if !matches!(control, ToolbarHover::Header(HeaderControl::Project(_)) |
+                        ToolbarHover::Checklist(_) | ToolbarHover::Condition(_) | ToolbarHover::Todo(..))
+                        && !self.toolbar_available(control) { return None; }
+                    Toolbar(control)
+                }
+            };
+            (!rect.is_empty()).then_some((rect, stop))
+        }).chain(self.geometry.dag_context_headers.iter().enumerate()
+            .filter(move |(_, (rect, _))| !rect.is_empty() && !self.connections.picking && !self.busy && !self.project_loading && !self.roster.editing_or_saving())
+            .map(|(i, (rect, _))| (*rect, Lane(i))))
+    }
+
+    fn dashboard_focused(&self, stop: DashboardStop) -> bool {
+        match stop {
+            DashboardStop::Dock(i) => self.inspector.focused && match &self.geometry.hits[i].target {
+                Target::Dock(action) => self.inspector.focused_control()
+                    .map_or(*action == inspector::Action::Tab(self.inspector.tab), |focused| focused == action),
+                _ => false,
+            },
+            DashboardStop::Lane(i) => self.graph_lanes.selected_owner(&self.geometry.dag_context_headers[i].1),
+            DashboardStop::Toolbar(control) => self.toolbar_selected == Some(control) && !self.inspector.focused,
+            DashboardStop::Card(c, r) => !self.inspector.focused && self.toolbar_selected.is_none()
+                && !self.selection_hidden && self.column == c && self.selected[c] == r,
+            DashboardStop::GraphCard(i) => !self.inspector.focused && self.toolbar_selected.is_none()
+                && !self.selection_hidden && self.dag_selected == i,
+        }
+    }
+
+    /// Preserve task canvas selection/scrolling until its edge; there the
+    /// adjacent controls are reachable without changing the view or pressing F4.
+    fn dashboard_navigation_owns(&self, key: KeyCode) -> bool {
+        if self.toolbar_selected.is_some() || self.inspector.focused || self.selection_hidden {
+            return true;
+        }
+        if self.dashboard_view == DashboardView::Dag {
+            return match key {
+                KeyCode::Left | KeyCode::Up => self.dag_selected == 0,
+                _ => self.dag_selected + 1 >= self.tasks.len(),
+            };
+        }
+        match key {
+            KeyCode::Left => self.column == 0,
+            KeyCode::Right => self.column == 2,
+            KeyCode::Up => self.selected[self.column] == 0,
+            KeyCode::Down => {
+                let status = [Status::Todo, Status::Doing, Status::Done][self.column];
+                self.tasks.iter().filter(|t| t.status == status && self.kanban_matches(t))
+                    .nth(self.selected[self.column] + 1).is_none()
+            }
+            _ => false,
+        }
+    }
+
+    fn dashboard_step(&mut self, key: KeyCode) {
+        let next = {
+            let stops = self.dashboard_stops();
+            if matches!(key, KeyCode::Tab | KeyCode::BackTab) {
+                let active = stops.clone().position(|(_, stop)| self.dashboard_focused(stop));
+                let count = stops.clone().count();
+                active.and_then(|i| stops.clone().nth(if key == KeyCode::Tab {
+                    (i + 1) % count
+                } else {
+                    (i + count - 1) % count
+                })).map(|(_, stop)| stop)
+            } else {
+                let current = stops.clone().find(|(_, stop)| self.dashboard_focused(*stop));
+                // A FIFO move can select a card outside the last painted viewport.
+                // Until it is revealed, the viewport itself is not that card's
+                // position. Using it as the origin can jump to an unrelated card.
+                let canvas = self.toolbar_selected.is_none() && !self.inspector.focused && !self.selection_hidden;
+                if current.is_none() && canvas && self.dashboard_view == DashboardView::Dag
+                    && self.dag_selected < self.tasks.len() {
+                    drop(stops);
+                    self.queue_dag_camera(DagCameraRequest::RevealSelected);
+                    return;
+                }
+                // Empty columns (and graph backgrounds without visible cards)
+                // are origins, not synthetic buttons.
+                let origin = current.map(|(rect, _)| rect).or_else(|| {
+                    (self.toolbar_selected.is_none() && !self.inspector.focused).then_some(
+                        if self.dashboard_view == DashboardView::Kanban { self.geometry.columns[self.column] }
+                        else { self.geometry.dag }
+                    ).filter(|r| !r.is_empty())
+                });
+                let others = stops.filter(|(_, stop)| current.is_none_or(|(_, active)| active != *stop)
+                    && !(canvas && matches!(stop, DashboardStop::Card(..) | DashboardStop::GraphCard(_))));
+                let rects = origin.into_iter().chain(others.clone().map(|(r, _)| r));
+                view::directional_index(rects, origin.map(|_| 0), key)
+                    .and_then(|i| i.checked_sub(usize::from(origin.is_some())))
+                    .and_then(|i| others.clone().nth(i)).map(|(_, stop)| stop)
+            }
+        };
+        if let Some(stop) = next {
+            self.land_dashboard_focus(stop);
+        }
+    }
+
+    fn land_dashboard_focus(&mut self, stop: DashboardStop) {
+        self.toolbar_selected = None;
+        self.inspector.focused = false;
+        self.connections.route_focus = false;
+        match stop {
+            DashboardStop::Toolbar(control) => self.focus_toolbar(control),
+            DashboardStop::Dock(i) => {
+                self.graph_lanes.clear();
+                if let Target::Dock(action) = &self.geometry.hits[i].target {
+                    self.inspector.focus_control(action.clone());
+                }
+            }
+            DashboardStop::Lane(i) => {
+                self.hide_board_selection();
+                self.graph_lanes.set_keyboard_lane(&self.geometry.dag_context_headers[i].1);
+            }
+            DashboardStop::Card(c, r) => {
+                let previous_hover = self.hovered_task_id.and_then(|id| self.task_hover_placement(id));
+                self.column = c;
+                self.selected[c] = r;
+                self.activate_board_selection();
+                self.detail_scroll = 0;
+                self.reconcile_task_interaction(previous_hover);
+            }
+            DashboardStop::GraphCard(i) => {
+                if let Some(task) = self.tasks.get(i) {
+                    self.select_task_in_view(task.id, DashboardView::Dag);
+                    self.detail_scroll = 0;
+                    self.queue_dag_camera(DagCameraRequest::RevealSelected);
+                }
+            }
+        }
+    }
+
     fn focus_toolbar(&mut self, control: ToolbarHover) {
-        self.toolbar_selected = Some(control);
+        self.graph_lanes.clear();
+        self.inspector.focused = false;
+        self.toolbar_selected = Some(match control {
+            ToolbarHover::Owner(_) => ToolbarHover::Owner(0),
+            control => control,
+        });
         self.connections.route_focus = false;
     }
 
@@ -3663,7 +3866,7 @@ impl App {
             self.cancel_task_drag();
             self.roster.open();
             self.reflect_header_in_roster();
-            self.refresh(true);
+            self.refresh();
             self.set_menu_hover(None);
             return;
         }
@@ -3690,25 +3893,6 @@ impl App {
             );
             return;
         }
-        if self.workflow.active {
-            let action = match selected {
-                ToolbarHover::New => Some('n'),
-                ToolbarHover::Edit => Some('e'),
-                ToolbarHover::Duplicate | ToolbarHover::Header(_) | ToolbarHover::Rotate | ToolbarHover::Cleanup => None,
-                ToolbarHover::Delete => Some('d'),
-                ToolbarHover::Refresh => Some('r'),
-                ToolbarHover::Play => Some(if self.workflow.paused() { ' ' } else { 'p' }),
-                ToolbarHover::Connect
-                | ToolbarHover::ListMaker
-                | ToolbarHover::Decisions
-                | ToolbarHover::Owner(_)
-                | ToolbarHover::Agents => None,
-            };
-            if let Some(action) = action {
-                self.workflow.action(action, &self.work);
-                return;
-            }
-        }
         match selected {
             ToolbarHover::New => self.open(false),
             ToolbarHover::Connect => self.connection_toggle(),
@@ -3720,10 +3904,32 @@ impl App {
             ToolbarHover::Agents => self.roster.open(),
             ToolbarHover::Refresh => self.manual_refresh(),
             ToolbarHover::Play => self.play(),
+            ToolbarHover::Owner(0) => {} // The center only takes focus; use a branch to change owners.
             ToolbarHover::Owner(component) => self.cycle_agent(component < 0),
             ToolbarHover::Rotate => self.toggle_dag_direction(),
             ToolbarHover::Cleanup => self.clean_completed(),
+            ToolbarHover::Checklist(id) => {
+                if let Some(index) = self.tasks.iter().position(|t| t.id == id) {
+                    self.toggle_checklist(index, false);
+                }
+            }
+            ToolbarHover::Condition(id) | ToolbarHover::Todo(id, ..) => {
+                self.select_task_in_view(id, self.dashboard_view);
+                self.native_todos.focus = match selected {
+                    ToolbarHover::Todo(_, phase, item) => Some((id, phase, item)),
+                    _ => None,
+                };
+                self.inspector.show_details();
+            }
             ToolbarHover::Header(header) => match header {
+                HeaderControl::Project(id) => {
+                    if let Some(index) = self.projects.iter().position(|project| project.id == id) {
+                        self.select_project(index);
+                        self.focus_toolbar(selected);
+                    }
+                }
+                HeaderControl::CreateProject => self.create_next_project(),
+                HeaderControl::Window(action) => self.send(Work::Window(action)),
                 HeaderControl::Save => self.save_project(),
                 HeaderControl::Load => self.open_project_files(),
                 HeaderControl::Presence(mode) if self.queue.user_presence.mode != mode => {
@@ -3800,7 +4006,7 @@ impl App {
         self.form = Some(form);
         self.hovered_task_id = None;
         self.set_menu_hover(None);
-        self.refresh(true);
+        self.refresh();
     }
 
     fn orchestrate(&mut self) {
@@ -3829,7 +4035,7 @@ impl App {
         self.form = Some(form);
         self.hovered_task_id = None;
         self.set_menu_hover(None);
-        self.refresh(true);
+        self.refresh();
     }
 
     fn save(&mut self) {
@@ -4030,7 +4236,6 @@ impl App {
             form.cancel_input_resize();
         }
         self.connections.cancel_input_resize();
-        self.workflow.cancel_input_resize();
         self.todos.cancel_input_resize();
         self.interventions.cancel_input_resize();
     }
@@ -4048,7 +4253,7 @@ impl App {
             || self.inspector.modal()
             || self.project_action.is_some()
             || self.deleting.is_some();
-        if blocked || self.busy || self.workflow.modal() {
+        if blocked || self.busy {
             if let Some(form) = &mut self.form {
                 form.cancel_input_resize();
             }
@@ -4056,9 +4261,6 @@ impl App {
         let connections = !blocked && self.form.is_none() && self.connections.modal();
         if !connections {
             self.connections.cancel_input_resize();
-        }
-        if blocked || connections || self.form.is_some() || !self.workflow.modal() {
-            self.workflow.cancel_input_resize();
         }
         if !todos {
             self.todos.cancel_input_resize();
@@ -4080,7 +4282,6 @@ impl App {
         self.project_files.pressed_scroll = None;
         self.connections.pressed = None;
         self.interventions.clear_button_press();
-        self.workflow.pressed_action = None;
     }
 
     fn resize(&mut self) {
@@ -4189,18 +4390,10 @@ impl App {
         if self.selection_hidden || self.connections.selected.is_some() {
             return None;
         }
-        if self.workflow.active {
-            self.workflow.selected_ref()
-        } else {
-            self.selected_task()
-                .map(|task| connection::task_ref(task.id))
-        }
+        self.selected_task().map(|task| connection::task_ref(task.id))
     }
 
     fn connection_candidates(&self) -> Vec<connection::Candidate> {
-        if self.workflow.active {
-            return self.workflow.candidates();
-        }
         self.tasks
             .iter()
             .map(|task| connection::Candidate {
@@ -4222,7 +4415,6 @@ impl App {
         }
         self.cancel_task_drag();
         let candidates = self.connection_candidates();
-        self.connections.capacity_edges = self.workflow.capacity_edges();
         self.connections.toggle(candidates);
         if self.connections.picking {
             self.activate_board_selection();
@@ -4237,12 +4429,32 @@ impl App {
             return;
         }
         let candidates = self.connection_candidates();
-        self.connections.capacity_edges = self.workflow.capacity_edges();
         self.connections
             .edit(candidates, &self.models, &self.hierarchy);
     }
 
     fn connection_pick_key(&mut self, key: KeyEvent) {
+        if key.modifiers.is_empty() && matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right)
+            && self.dashboard_navigation_owns(key.code) {
+            self.dashboard_step(key.code);
+            return;
+        }
+        if self.inspector.focused && key.code == KeyCode::Enter {
+            inspector::key(self, key);
+            return;
+        }
+        if let Some(control) = self.toolbar_selected {
+            if matches!(control, ToolbarHover::Owner(_)) && let Some(forward) = view::selector_adjustment(key) {
+                self.cycle_agent(!forward);
+                return;
+            }
+            if key.code == KeyCode::Enter {
+                if self.dashboard_stops().any(|(_, stop)| stop == DashboardStop::Toolbar(control)) {
+                    self.dispatch_toolbar(control);
+                }
+                return;
+            }
+        }
         match key.code {
             KeyCode::Char('b' | 'B')
                 if !key
@@ -4277,50 +4489,46 @@ impl App {
             | KeyCode::Char('+' | '=' | '-' | '0') => {}
             _ => return,
         }
-        if self.workflow.active {
-            self.workflow.key(key, &self.work, &mut self.clipboard);
-        } else {
-            match key.code {
-                KeyCode::Left | KeyCode::BackTab if self.dashboard_view == DashboardView::Dag => {
-                    self.move_dag_task(false)
-                }
-                KeyCode::Right | KeyCode::Tab if self.dashboard_view == DashboardView::Dag => {
-                    self.move_dag_task(true)
-                }
-                KeyCode::Up if self.dashboard_view == DashboardView::Dag => {
-                    self.move_dag_task_vertical(false)
-                }
-                KeyCode::Down if self.dashboard_view == DashboardView::Dag => {
-                    self.move_dag_task_vertical(true)
-                }
-                KeyCode::Up => self.move_task(false),
-                KeyCode::Down => self.move_task(true),
-                KeyCode::Left | KeyCode::BackTab => {
-                    self.activate_board_selection();
-                    self.column = (self.column + 2) % 3;
-                    self.sync_selected_owner();
-                }
-                KeyCode::Right | KeyCode::Tab => {
-                    self.activate_board_selection();
-                    self.column = (self.column + 1) % 3;
-                    self.sync_selected_owner();
-                }
-                KeyCode::Char('+' | '=') if self.connections.scene.enabled => {
-                    self.dag_zoom = (self.dag_zoom + 1).min(view::DAG_ZOOM_LEVELS - 1);
-                    self.queue_dag_camera(DagCameraRequest::RevealSelected);
-                }
-                KeyCode::Char('-') if self.connections.scene.enabled => {
-                    self.dag_zoom = self.dag_zoom.saturating_sub(1);
-                    self.queue_dag_camera(DagCameraRequest::RevealSelected);
-                }
-                KeyCode::PageDown => {
-                    self.dag_pan_y = (self.dag_pan_y + 3).min(self.geometry.dag_max_pan_y)
-                }
-                KeyCode::PageUp => {
-                    self.dag_pan_y = (self.dag_pan_y - 3).max(self.geometry.dag_min_pan_y)
-                }
-                _ => {}
+        match key.code {
+            KeyCode::Left | KeyCode::BackTab if self.dashboard_view == DashboardView::Dag => {
+                self.move_dag_task(false)
             }
+            KeyCode::Right | KeyCode::Tab if self.dashboard_view == DashboardView::Dag => {
+                self.move_dag_task(true)
+            }
+            KeyCode::Up if self.dashboard_view == DashboardView::Dag => {
+                self.move_dag_task_vertical(false)
+            }
+            KeyCode::Down if self.dashboard_view == DashboardView::Dag => {
+                self.move_dag_task_vertical(true)
+            }
+            KeyCode::Up => self.move_task(false),
+            KeyCode::Down => self.move_task(true),
+            KeyCode::Left | KeyCode::BackTab => {
+                self.activate_board_selection();
+                self.column = (self.column + 2) % 3;
+                self.sync_selected_owner();
+            }
+            KeyCode::Right | KeyCode::Tab => {
+                self.activate_board_selection();
+                self.column = (self.column + 1) % 3;
+                self.sync_selected_owner();
+            }
+            KeyCode::Char('+' | '=') if self.connections.scene.enabled => {
+                self.dag_zoom = (self.dag_zoom + 1).min(view::DAG_ZOOM_LEVELS - 1);
+                self.queue_dag_camera(DagCameraRequest::RevealSelected);
+            }
+            KeyCode::Char('-') if self.connections.scene.enabled => {
+                self.dag_zoom = self.dag_zoom.saturating_sub(1);
+                self.queue_dag_camera(DagCameraRequest::RevealSelected);
+            }
+            KeyCode::PageDown => {
+                self.dag_pan_y = (self.dag_pan_y + 3).min(self.geometry.dag_max_pan_y)
+            }
+            KeyCode::PageUp => {
+                self.dag_pan_y = (self.dag_pan_y - 3).max(self.geometry.dag_min_pan_y)
+            }
+            _ => {}
         }
         self.connections.hovered = self.board_reference();
     }
@@ -4409,6 +4617,7 @@ impl App {
             return false;
         }
         if self.busy
+            && !self.todos.active
             && self.project_action.is_none()
             && self.project_files.dialog.is_none()
             && key.modifiers == KeyModifiers::SHIFT
@@ -4416,7 +4625,6 @@ impl App {
                 && self.form.is_none()
                 && self.deleting.is_none()
                 && !self.connections.modal()
-                && !self.workflow.modal()
                 && !self.todos.active
                 && !self.inspector.modal())
             && matches!(key.code, KeyCode::Left | KeyCode::Right)
@@ -4472,20 +4680,24 @@ impl App {
             );
             return false;
         }
-        if self.workflow.modal() {
-            self.workflow.key(key, &self.work, &mut self.clipboard);
-            return false;
-        }
         if self.connections.picking {
             self.connection_pick_key(key);
             return false;
         }
         if self.deleting.is_some() {
             if !self.busy {
+                let stops = self.geometry.hits.iter().filter_map(|hit| match hit.target {
+                    Target::ConfirmDelete => Some((0, hit.rect)),
+                    Target::CancelDelete => Some((1, hit.rect)),
+                    _ => None,
+                });
+                let destination = view::dialog_destination(stops, self.menu_focus, key.code);
                 match key.code {
-                    KeyCode::Left | KeyCode::Up => self.menu_focus = 0,
-                    KeyCode::Right | KeyCode::Down => self.menu_focus = 1,
-                    KeyCode::Enter if self.menu_focus == 0 => self.delete(),
+                    KeyCode::Left | KeyCode::Up | KeyCode::Right | KeyCode::Down if key.modifiers.is_empty() => {
+                        if let Some(next) = destination { self.menu_focus = next; }
+                    }
+                    KeyCode::Enter if destination.is_none() => {}
+                    KeyCode::Enter if destination == Some(0) => self.delete(),
                     KeyCode::Char('y' | 'Y') => self.delete(),
                     KeyCode::Enter | KeyCode::Esc | KeyCode::Char('n' | 'N') => {
                         self.deleting = None;
@@ -4498,6 +4710,18 @@ impl App {
         }
         if self.form.is_some() {
             self.form_key(key);
+            return false;
+        }
+        if key.modifiers.is_empty() && matches!(key.code, KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down)
+            && (!self.connections.route_focus || self.inspector.focused)
+            && !(matches!(key.code, KeyCode::Up | KeyCode::Down)
+                && self.inspector.focused_control() == Some(&inspector::Action::Resize))
+            && self.dashboard_navigation_owns(key.code)
+        {
+            self.dashboard_step(key.code);
+            return false;
+        }
+        if self.inspector.focused && key.code == KeyCode::Enter && inspector::key(self, key) {
             return false;
         }
         if self.connections.route_focus {
@@ -4520,12 +4744,6 @@ impl App {
                 }
                 _ => {}
             }
-        }
-        if key.code == KeyCode::F(3) && self.confirmed_project_selected() {
-            self.activate_board_selection();
-            self.inspector.reset_content();
-            self.workflow.open_scope(&self.work);
-            return false;
         }
         if key.code == KeyCode::F(9)
             || (matches!(key.code, KeyCode::Char('t' | 'T'))
@@ -4550,9 +4768,9 @@ impl App {
                 return false;
             }
             KeyCode::F(7) => {
-                self.connections.inspect_node = !self.connections.inspect_node;
+                self.connections.inspect_task = !self.connections.inspect_task;
                 self.detail_scroll = 0;
-                self.inspector.tab = if self.connections.inspect_node {
+                self.inspector.tab = if self.connections.inspect_task {
                     inspector::Tab::Details
                 } else {
                     inspector::Tab::Connections
@@ -4584,7 +4802,7 @@ impl App {
         if let Some(ToolbarHover::Owner(_)) = self.toolbar_selected
             && let Some(forward) = view::selector_adjustment(key)
         {
-            self.cycle_agent(!forward);
+            if !self.busy { self.cycle_agent(!forward); }
             return false;
         }
         if key.modifiers == KeyModifiers::SHIFT {
@@ -4669,103 +4887,19 @@ impl App {
         }
         if let Some(selected) = self.toolbar_selected {
             match key.code {
-                KeyCode::Left | KeyCode::BackTab => {
-                    let next = selected.navigate(false);
-                    self.toolbar_selected = Some(
-                        if matches!(next, ToolbarHover::Owner(_)) && !self.toolbar_presented(next) {
-                            ToolbarHover::Play
-                        } else {
-                            next
-                        },
-                    );
+                KeyCode::Tab | KeyCode::BackTab => {
+                    self.dashboard_step(key.code);
                     return false;
                 }
-                KeyCode::Right | KeyCode::Tab => {
-                    let next = selected.navigate(true);
-                    self.toolbar_selected = Some(
-                        if matches!(next, ToolbarHover::Owner(_)) && !self.toolbar_presented(next) {
-                            ToolbarHover::New
-                        } else {
-                            next
-                        },
-                    );
-                    return false;
-                }
-                KeyCode::Down => {
-                    if matches!(selected, ToolbarHover::Header(_)) {
-                        self.toolbar_selected = Some(if self.toolbar_presented(ToolbarHover::Owner(0)) {
-                            ToolbarHover::Owner(0)
-                        } else {
-                            ToolbarHover::New
-                        });
-                        return false;
-                    }
-                    if matches!(selected, ToolbarHover::Owner(_)) {
-                        self.toolbar_selected = Some(ToolbarHover::New);
-                        return false;
-                    }
-                    self.activate_board_selection();
-                    self.toolbar_selected = None;
-                    return false;
-                }
-                KeyCode::Up => {
-                    if matches!(selected, ToolbarHover::Owner(_)) {
-                        self.toolbar_selected = Some(ToolbarHover::Header(HeaderControl::View(self.dashboard_view)));
-                    } else if !self.workflow.active && self.confirmed_project_selected() {
-                        self.toolbar_selected = Some(ToolbarHover::Owner(0));
-                    }
-                    return false;
-                }
+                KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right => return false,
                 KeyCode::Enter => {
-                    self.dispatch_toolbar(selected);
+                    if self.dashboard_stops().any(|(_, stop)| stop == DashboardStop::Toolbar(selected)) {
+                        self.dispatch_toolbar(selected);
+                    }
                     return false;
                 }
                 _ => {}
             }
-        }
-        if self.workflow.active {
-            if self.connections.has_inspector() {
-                match key.code {
-                    KeyCode::PageDown => {
-                        self.detail_scroll = self.detail_scroll.saturating_add(3);
-                        return false;
-                    }
-                    KeyCode::PageUp => {
-                        self.detail_scroll = self.detail_scroll.saturating_sub(3);
-                        return false;
-                    }
-                    _ => {}
-                }
-            }
-            if key.code == KeyCode::Up && self.workflow.at_first_node() {
-                self.toolbar_selected = Some(ToolbarHover::New);
-                return false;
-            }
-            if matches!(
-                key.code,
-                KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down
-            ) {
-                self.activate_board_selection();
-            }
-            match key.code {
-                KeyCode::Char(' ')
-                    if self
-                        .playback_blocked_reason(!self.workflow.paused())
-                        .is_some() => {}
-                KeyCode::Char('v' | 'V') => {
-                    self.set_dashboard_view(if self.dashboard_view == DashboardView::Dag {
-                        DashboardView::Kanban
-                    } else {
-                        DashboardView::Dag
-                    })
-                }
-                KeyCode::Char('o' | 'O') => self.orchestrate(),
-                KeyCode::Char('q' | 'Q') => return true,
-                KeyCode::Delete => self.dispatch_toolbar(ToolbarHover::Delete),
-                KeyCode::Char('d' | 'D') => self.dispatch_toolbar(ToolbarHover::Duplicate),
-                _ => self.workflow.key(key, &self.work, &mut self.clipboard),
-            }
-            return false;
         }
         match key.code {
             KeyCode::Char('b' | 'B')
@@ -4907,10 +5041,9 @@ impl App {
             self.set_menu_hover(None);
             self.send(Work::Playback(false));
         }
-        self.refresh(true);
-        if !self.models_loading {
-            self.models_loading = true;
-            models::discover(self.update_sender.clone());
+        self.refresh();
+        if self.confirmed_project_selected() && !self.models_loading {
+            self.refresh_catalog();
         }
     }
 
@@ -4991,20 +5124,62 @@ impl App {
             _ => None,
         };
         if let Some(action) = clipboard_action {
-            self.clipboard_key(action);
+            if self.form.as_ref().is_some_and(|form| {
+                !matches!(form.stop(), form::FormStop::Close | form::FormStop::Resize(_))
+            }) {
+                self.clipboard_key(action);
+            }
             return;
         }
         let form = self.form.as_mut().expect("form exists");
-        if form.header_close {
-            match key.code {
-                KeyCode::Down => {
-                    form.enter_field(form.fields()[0]);
-                }
-                KeyCode::Enter => {
-                    self.form = None;
-                    self.set_menu_hover(None);
-                }
-                _ => {}
+        let stop = form.stop();
+        let width = self.geometry.description_width.max(1);
+        if let form::FormStop::Field(field) = stop
+            && matches!(key.code, KeyCode::Up | KeyCode::Down)
+            && (key.modifiers == KeyModifiers::SHIFT
+                || key.modifiers.is_empty() && form.editing && Form::multiline(field))
+            && let Some(input) = form.input_mut(field)
+            // A boundary arrow leaves the editor; it must not erase a range
+            // selected there before moving focus to the next control.
+            && (!key.modifiers.is_empty() || input.selection().is_none()
+                || input.keeps_arrow(key, width, true))
+            && input.move_vertical_selecting(key.code == KeyCode::Down, width, !key.modifiers.is_empty())
+        {
+            form.editing = true;
+            form.follow_focus = true;
+            return;
+        }
+        if key.modifiers.is_empty()
+            && matches!(key.code, KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down)
+            && !(form.editing && matches!(stop, form::FormStop::Field(_))
+                && form.input(form.focus).is_some_and(|input| input.keeps_arrow(key, width, false)))
+        {
+            self.geometry.move_form_focus(form, key.code);
+            return;
+        }
+        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+            let back = key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT);
+            self.geometry.move_form_focus(form, if back { KeyCode::BackTab } else { KeyCode::Tab });
+            return;
+        }
+        if (key.code == KeyCode::Enter || key.code == KeyCode::Char(' ') && Form::is_action(form.focus))
+            && !self.geometry.form_stops.iter().any(|&(target, _)| target == stop)
+        {
+            return;
+        }
+        if stop == form::FormStop::Close {
+            if key.code == KeyCode::Enter {
+                self.form = None;
+                self.set_menu_hover(None);
+            }
+            return;
+        }
+        if let form::FormStop::Resize(field) = stop {
+            if key.code == KeyCode::Enter {
+                form.editing = !form.editing;
+                form.follow_focus = true;
+            } else if input::Input::expansion_key(key) {
+                form.toggle_input_expansion(field);
             }
             return;
         }
@@ -5013,6 +5188,7 @@ impl App {
             return;
         }
         if let Some(forward) = view::selector_adjustment(key)
+            && form.enabled(form.focus)
             && form.input(form.focus).is_none()
             && !Form::is_action(form.focus)
             && !matches!(form.focus, Field::Mode | Field::Save | Field::Cancel)
@@ -5025,54 +5201,7 @@ impl App {
             }
             return;
         }
-        if key.modifiers.is_empty()
-            && key.code == KeyCode::Up
-            && form.fields().first() == Some(&form.focus)
-            && !form.input(form.focus).is_some_and(|input| {
-                input.keeps_arrow(key, self.geometry.description_width.max(1), true)
-            })
-        {
-            form.header_close = true;
-            return;
-        }
         match key.code {
-            KeyCode::Tab => form.navigate(!key.modifiers.contains(KeyModifiers::SHIFT)),
-            KeyCode::BackTab => form.navigate(false),
-            KeyCode::Up | KeyCode::Down => {
-                let down = key.code == KeyCode::Down;
-                let multiline = Form::multiline(form.focus)
-                    || key.modifiers.contains(KeyModifiers::SHIFT)
-                        && form.input(form.focus).is_some();
-                let input = form.input_mut(form.focus);
-                if !multiline
-                    || !input.is_some_and(|input| {
-                        input.move_vertical_selecting(
-                            down,
-                            self.geometry.description_width.max(1),
-                            key.modifiers.contains(KeyModifiers::SHIFT),
-                        )
-                    })
-                {
-                    let fields = form.fields();
-                    let index = fields
-                        .iter()
-                        .position(|field| *field == form.focus)
-                        .unwrap_or(0);
-                    if matches!(form.focus, Field::Save | Field::Cancel) {
-                        if !down {
-                            form.focus = fields[fields.len() - 3];
-                        }
-                    } else {
-                        form.focus = fields[if down {
-                            (index + 1).min(fields.len() - 2)
-                        } else {
-                            index.saturating_sub(1)
-                        }];
-                    }
-                    form.enter_field(form.focus);
-                }
-                form.follow_focus = true;
-            }
             KeyCode::PageDown => {
                 form.scroll = form.scroll.saturating_add(self.geometry.body.height.max(1));
                 form.follow_focus = false;
@@ -5081,41 +5210,14 @@ impl App {
                 form.scroll = form.scroll.saturating_sub(self.geometry.body.height.max(1));
                 form.follow_focus = false;
             }
-            KeyCode::Left | KeyCode::Right
-                if key.modifiers.is_empty()
-                    && !form.input(form.focus).is_some_and(|input| {
-                        input.keeps_arrow(key, self.geometry.description_width.max(1), false)
-                    }) =>
-            {
-                let forward = key.code == KeyCode::Right;
-                if matches!(form.focus, Field::Save | Field::Cancel) {
-                    form.focus = if forward { Field::Cancel } else { Field::Save };
-                } else if form.focus == Field::Mode {
-                    form.focus_component =
-                        (form.focus_component + if forward { 1 } else { -1 }).clamp(0, form::FORM_TASK_KINDS.len() as i8 - 1);
-                } else if form.input(form.focus).is_none() && !Form::is_action(form.focus) {
-                    form.focus_component =
-                        (form.focus_component + if forward { 1 } else { -1 }).clamp(-1, 1);
-                } else {
-                    form.navigate(forward);
-                }
-                form.follow_focus = true;
-            }
             KeyCode::Enter if form.focus == Field::Mode => {
                 form.select_kind(form::FORM_TASK_KINDS[form.focus_component as usize]);
             }
-            KeyCode::Enter
-                if form.input(form.focus).is_none()
-                    && !Form::is_action(form.focus)
-                    && !matches!(form.focus, Field::Save | Field::Cancel) =>
-            {
-                form.change(form.focus, form.focus_component >= 0, &self.models);
-                if form.is_list_maker() {
-                    self.orchestrate_usage_policy = form.usage_policy;
-                    self.orchestrate_preferences = form.task_type_preferences;
+            KeyCode::Enter if form.focus == Field::Save => {
+                if form.enabled(Field::Save) {
+                    self.save();
                 }
             }
-            KeyCode::Enter if form.focus == Field::Save => self.save(),
             KeyCode::Enter if form.focus == Field::Cancel => {
                 self.form = None;
                 self.set_menu_hover(None);
@@ -5123,7 +5225,13 @@ impl App {
             KeyCode::Enter | KeyCode::Char(' ') if Form::is_action(form.focus) => {
                 form.action(form.focus);
             }
-            KeyCode::Enter if !Form::multiline(form.focus) => form.navigate(true),
+            KeyCode::Enter if !form.editing && form.input(form.focus).is_some() => {
+                form.editing = true;
+                form.follow_focus = true;
+            }
+            KeyCode::Enter if form.input(form.focus).is_some() && !Form::multiline(form.focus) => {
+                self.geometry.move_form_focus(form, KeyCode::Tab);
+            }
             _ => {
                 let field = form.focus;
                 if let Some(input) = form.input_mut(field) {
@@ -5134,6 +5242,7 @@ impl App {
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
                     if input.key(key, Form::maximum(field), Form::multiline(field)) {
+                        form.editing = true;
                         if edits_text && !form.uncertain {
                             form.error.clear();
                         }
@@ -5172,7 +5281,7 @@ impl App {
                 return;
             }
             match self.project_action {
-                Some(ProjectAction::Rename { .. }) => {
+                Some(ProjectAction::Rename { .. }) if self.menu_focus == 0 => {
                     self.project_draft.name.insert(text, 100, false)
                 }
                 _ => {}
@@ -5181,10 +5290,6 @@ impl App {
         }
         if self.connections.modal() && self.form.is_none() {
             self.connections.paste(text);
-            return;
-        }
-        if self.workflow.modal() {
-            self.workflow.paste(text);
             return;
         }
         if self.busy {
@@ -5241,17 +5346,13 @@ impl App {
         if self.geometry.dag_heading_at(x, y) {
             return None;
         }
-        let card = self
-            .geometry
-            .target(x, y)
-            .and_then(|(target, _)| self.task_id_for_target(&target));
+        let hit = self.geometry.target(x, y);
+        if matches!(hit, Some((Target::ChecklistToggle(_), _))) {
+            return None;
+        }
+        let card = hit.as_ref().and_then(|(target, _)| self.task_id_for_target(target));
         if self.dashboard_view == DashboardView::Dag && view::contains(self.geometry.dag, x, y) {
-            if self
-                .connections
-                .arrow_hits
-                .iter()
-                .any(|(rect, _)| view::contains(*rect, x, y))
-            {
+            if (hit.is_some() && card.is_none()) || self.connections.route_hit_at(x, y) {
                 return None;
             }
             // At fractional zoom an arrow can share a terminal cell with a
@@ -5291,6 +5392,60 @@ impl App {
             .map(|column| [Status::Todo, Status::Doing, Status::Done][column])
     }
 
+    /// A different Graph band owns the entire drop: an ineligible assignment
+    /// must not fall through to FIFO insertion on a card underneath the pointer.
+    fn cross_lane_assignment(
+        &self, drag: &TaskDrag, x: u16, y: u16,
+    ) -> Option<Result<(&herdr_trackr::types::ManagedAgent, Option<(usize, bool)>), &'static str>> {
+        let source = drag.source_lane.as_ref()?;
+        let Some(lane) = self.graph_drop_lane_at(x, y) else {
+            return Some(Err("Drop inside an agent lane, not on a control."));
+        };
+        if lane == source {
+            return None;
+        }
+        let KanbanAgent::Managed(agent_id) = lane else {
+            return Some(Err("Drop on a named managed agent to change ownership."));
+        };
+        if !self.geometry.dag_heading_at(x, y) {
+            if !view::contains(view::rounded().inner(self.geometry.dag), x, y) {
+                return Some(Err("Drop inside the destination agent lane."));
+            }
+            if self.connections.route_hit_at(x, y) {
+                return Some(Err("Drop on the agent lane, not a saved connection."));
+            }
+        }
+        if self.geometry.target(x, y).is_some_and(|(target, _)| {
+            matches!(target, Target::ChecklistToggle(_))
+                || self.task_id_for_target(&target).is_none_or(|id| self.native_task(id))
+        }) {
+            return Some(Err("Drop on the agent lane, not a control or native observation."));
+        }
+        let task = self.tasks.iter().find(|task| task.id == drag.source)?;
+        if task.agent_id == Some(*agent_id) {
+            return Some(Err("The task already belongs to this agent."));
+        }
+        if task.native_source.is_some()
+            || !matches!(task.task_kind, TaskKind::Standard | TaskKind::AgenticLoop)
+        {
+            return Some(Err("Only managed agent tasks can change owners."));
+        }
+        if task.status == Status::Doing || task.execution_state == ExecutionState::Running
+            || self.queue.active_task_ids.contains(&task.id)
+        {
+            return Some(Err("Active tasks cannot change owners."));
+        }
+        let agent = self.managed_agents.iter().find(|agent| {
+            agent.id == *agent_id && agent.project_id == task.project_id
+                && Some(agent.project_id) == self.project_id
+        }).filter(|_| self.confirmed_project_selected() && !self.project_loading && self.project_watch_error.is_none());
+        Some(agent.ok_or("The destination agent is unavailable; refresh before moving.")
+            .and_then(|agent| {
+                self.task_graph.lane_slot(&self.geometry, &self.tasks, agent, x, y)
+                    .map(|slot| (agent, slot))
+            }))
+    }
+
     fn task_drag_mouse(&mut self, mouse: MouseEvent) -> bool {
         if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
             self.cancel_task_drag();
@@ -5307,9 +5462,11 @@ impl App {
             return false;
         };
         let valid = !self.busy
+            && drag.layout_stamp.as_ref().is_none_or(|pressed|
+                self.task_graph.layout_stamp.as_ref().is_some_and(|current| std::sync::Arc::ptr_eq(pressed, current)))
+            && !self.project_loading
             && !self.drag_snapshot_stale
             && !self.interventions.modal()
-            && !self.workflow.active
             && !self.connections.picking
             && !self.connections.modal()
             && self.form.is_none()
@@ -5321,6 +5478,7 @@ impl App {
                 task.id == drag.source
                     && task.native_source.is_none()
                     && task.status == drag.source_status
+                    && task.agent_id == drag.expected_agent_id
             })
             && drag
                 .task_ids
@@ -5350,7 +5508,45 @@ impl App {
                 drag.destination_status = self
                     .task_drop_status(mouse.column, mouse.row)
                     .filter(|status| *status != drag.source_status);
-                drag.moved |= drag.target.is_some_and(|target| target != drag.source);
+                drag.moved |= drag.pointer != drag.start && drag.target.is_some_and(|target| target != drag.source);
+                if drag.moved
+                    && let Some(assignment) = self.cross_lane_assignment(&drag, mouse.column, mouse.row)
+                {
+                    let release = mouse.kind == MouseEventKind::Up(MouseButton::Left);
+                    let mut write = None;
+                    self.message = match assignment {
+                        Ok((agent, slot)) if release => {
+                            let from = drag.task_ids.iter().position(|id| *id == drag.source).unwrap();
+                            place_in_lane(&mut drag.task_ids, &self.tasks, from, slot);
+                            write = Some(Work::Reorder(ReorderTasks {
+                                expected_version: drag.expected_version,
+                                task_ids: std::mem::take(&mut drag.task_ids),
+                                lane_move: Some(herdr_trackr::types::TaskLaneMove {
+                                    task_id: drag.source, expected_agent_id: drag.expected_agent_id,
+                                    agent_id: agent.id, model: agent.model.clone(),
+                                }),
+                            }));
+                            format!("Moving task into {}…", agent.name)
+                        }
+                        Ok((agent, slot)) => {
+                            let position = slot.map_or_else(|| "empty lane".into(), |(index, before)| {
+                                format!("{} task {}", if before { "before" } else { "after" }, self.task_number(index))
+                            });
+                            format!("Release to assign to {} ({}) · {} · Esc cancels", agent.name, agent.model, position)
+                        }
+                        Err(reason) => reason.into(),
+                    };
+                    self.hovered_task_id = None;
+                    if let Some(work) = write {
+                        self.busy = true;
+                        self.send(work);
+                    }
+                    if !release {
+                        drag.target = None;
+                        self.task_drag = Some(drag);
+                    }
+                    return true;
+                }
                 if mouse.kind == MouseEventKind::Up(MouseButton::Left) {
                     if drag.moved {
                         if self
@@ -5375,13 +5571,19 @@ impl App {
                             self.send(Work::Reorder(ReorderTasks {
                                 expected_version: drag.expected_version,
                                 task_ids,
+                                lane_move: None,
                             }));
                         } else {
                             self.message = "Task order unchanged.".into();
                         }
                     }
                     if !drag.moved && self.dashboard_view == DashboardView::Dag {
-                        self.queue_dag_camera(DagCameraRequest::RevealSelected);
+                        if let Some((phase, item)) = drag.clicked_todo {
+                            self.native_todos.focus = Some((drag.source, phase, item));
+                            self.inspector.show_details();
+                        } else {
+                            self.queue_dag_camera(DagCameraRequest::RevealSelected);
+                        }
                     }
                 } else {
                     if drag.moved {
@@ -5403,7 +5605,7 @@ impl App {
                                 self.task_number(index)
                             ),
                             None if self.dashboard_view == DashboardView::Kanban => "Drop on a managed task to reorder or another column to change status · native positions fixed · Esc cancels".into(),
-                            None => "Drag onto a managed task or FIFO arrow to insert · native positions fixed · Esc cancels".into(),
+                            None => "Drop in another managed agent lane to reassign, or on a same-lane task or FIFO arrow to reorder · Esc cancels".into(),
                         }
                         };
                     }
@@ -5451,6 +5653,7 @@ impl App {
         }
         if mouse.kind == MouseEventKind::Moved {
             let hovered = hit.and_then(|(target, _)| match target {
+                Target::ProjectSource(source) => Some(MenuHover::ProjectSource(source)),
                 Target::ProjectRename | Target::ProjectRenameSave => Some(MenuHover::ProjectRename),
                 Target::ProjectDelete => Some(MenuHover::ProjectDelete),
                 Target::ProjectConfirmDelete => Some(MenuHover::ProjectConfirmDelete),
@@ -5471,6 +5674,9 @@ impl App {
             return true;
         }
         match hit {
+            Some((Target::ProjectSource(source), _)) if self.project_action == Some(ProjectAction::New) => {
+                self.submit_project_create(Some(source));
+            }
             Some((Target::ProjectRename, _)) => {
                 if let Some(ProjectAction::Menu { id, .. }) = self.project_action {
                     self.begin_project_rename(id);
@@ -5487,12 +5693,12 @@ impl App {
                     }
                 }
             }
-            Some((Target::ProjectNameInput { lines, row, content }, _)) => {
+            Some((Target::ProjectNameInput { lines, left, content }, _)) => {
                 self.menu_focus = 0;
                 self.project_draft.name.place_cursor(
                     &lines,
-                    row,
-                    usize::from(mouse.column.saturating_sub(content.x)),
+                    0,
+                    left + usize::from(mouse.column.saturating_sub(content.x)),
                 );
             }
             Some((Target::ProjectRenameSave, _)) => {
@@ -5556,8 +5762,6 @@ impl App {
                 || self.dag_drag.is_some()
                 || self.dragging_input.is_some()
                 || self.connections.modal()
-                || self.workflow.modal()
-                || self.workflow.active
                 || self.project_action.is_some()
                 || self.form.is_some()
                 || self.deleting.is_some()
@@ -5579,6 +5783,7 @@ impl App {
             self.roster
                 .sync_native(project, &self.hierarchy, &self.tasks, &self.managed_agents);
             self.roster.project_playback_available = self.project_playback_restriction().is_none();
+            if self.roster.context_mouse(mouse, &self.managed_agents, &mut self.clipboard) { return; }
             self.roster
                 .mouse(mouse, &self.managed_agents, &self.models, &self.work);
             if let Some(owner) = self.roster.take_pick() {
@@ -5592,7 +5797,7 @@ impl App {
             return;
         }
         if self.todos.active {
-            self.todos.mouse(mouse);
+            self.todos.mouse(mouse, &self.work);
             return;
         }
         if interventions::available(self) {
@@ -5611,10 +5816,6 @@ impl App {
         if self.connections.modal() && self.form.is_none() {
             self.connections
                 .mouse(mouse, &self.work, &self.models, &self.hierarchy);
-            return;
-        }
-        if self.workflow.modal() {
-            self.workflow.mouse(mouse, &self.work);
             return;
         }
         if self.task_drag_mouse(mouse) {
@@ -5667,21 +5868,6 @@ impl App {
             if inspector::mouse(self, mouse) {
                 return;
             }
-            if self.workflow.active
-                && view::contains(self.geometry.details, mouse.column, mouse.row)
-                && self.connections.has_inspector()
-                && matches!(
-                    mouse.kind,
-                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                )
-            {
-                self.detail_scroll = if mouse.kind == MouseEventKind::ScrollDown {
-                    self.detail_scroll.saturating_add(3)
-                } else {
-                    self.detail_scroll.saturating_sub(3)
-                };
-                return;
-            }
             if self.geometry.dag_heading_at(mouse.column, mouse.row)
                 && matches!(mouse.kind, MouseEventKind::Moved | MouseEventKind::Down(_))
             {
@@ -5708,40 +5894,32 @@ impl App {
                 }
                 return;
             }
-            let reference = if self.workflow.active {
-                self.workflow.ref_at(mouse.column, mouse.row)
-            } else {
-                target
-                    .as_ref()
-                    .and_then(|target| self.task_id_for_target(target))
-                    .map(connection::task_ref)
-            };
+            let reference = target.as_ref()
+                .and_then(|target| self.task_id_for_target(target))
+                .map(connection::task_ref);
             if mouse.kind == MouseEventKind::Moved {
                 self.connections.hover_routes(mouse.column, mouse.row);
                 self.connections.hovered = reference.clone();
-                if self.workflow.active {
-                    self.workflow.hovered_node = reference
-                        .as_ref()
-                        .and_then(|r| r["node_id"].as_str())
-                        .map(str::to_owned);
-                }
             }
             if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-                if !self.workflow.active
-                    && let Some(Target::ChecklistToggle(index)) = target.as_ref()
+                if let Some(Target::ChecklistToggle(index)) = target.as_ref()
                 {
                     if !self.connections.picking {
+                        if let Some(task) = self.tasks.get(*index) { self.focus_toolbar(ToolbarHover::Checklist(task.id)); }
                         self.toggle_checklist(*index, false);
                     }
                     return;
                 }
                 match target.as_ref() {
                     Some(Target::Project(index)) => {
-                        self.select_project(*index);
+                        if let Some(project) = self.projects.get(*index) {
+                            self.dispatch_toolbar(ToolbarHover::Header(HeaderControl::Project(project.id)));
+                        }
                         return;
                     }
                     Some(Target::ProjectCreate) => {
-                        self.create_next_project();
+                        let control = ToolbarHover::Header(HeaderControl::CreateProject);
+                        if self.toolbar_available(control) { self.focus_toolbar(control); self.dispatch_toolbar(control); }
                         return;
                     }
                     Some(Target::KanbanAgent | Target::KanbanAgentPrev) => {
@@ -5769,9 +5947,7 @@ impl App {
                 if self.connections.picking {
                     if let Some(reference) = reference {
                         // Picking must commit the same board selection that Enter reads.
-                        if self.workflow.active {
-                            self.workflow.select_reference(&reference);
-                        } else if let Some(id) = reference["task_id"]
+                        if let Some(id) = reference["task_id"]
                             .as_str()
                             .and_then(|id| uuid::Uuid::parse_str(id).ok())
                         {
@@ -5823,28 +5999,11 @@ impl App {
                                 .geometry
                                 .columns
                                 .iter()
-                                .any(|rect| view::contains(*rect, mouse.column, mouse.row))
-                            || (self.workflow.active
-                                && self.workflow.blank_board_point(mouse.column, mouse.row)))
+                                .any(|rect| view::contains(*rect, mouse.column, mouse.row)))
                     {
                         self.connections.clear_selection();
                         self.hide_board_selection();
                     }
-                }
-            }
-            if self.workflow.active {
-                if target.is_none() {
-                    if self.connections.picking
-                        && mouse.kind == MouseEventKind::Down(MouseButton::Left)
-                    {
-                        return;
-                    }
-                    self.workflow.mouse(mouse, &self.work);
-                    if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-                        self.toolbar_selected = None;
-                        self.selection_hidden = self.workflow.selection_hidden;
-                    }
-                    return;
                 }
             }
         }
@@ -5867,11 +6026,7 @@ impl App {
                     (self.toolbar_available(control)
                         || control == ToolbarHover::Play
                             && self
-                                .playback_blocked_reason(if self.workflow.active {
-                                    !self.workflow.paused()
-                                } else {
-                                    self.queue.playing
-                                })
+                                .playback_blocked_reason(self.queue.playing)
                                 .is_some())
                     .then_some(MenuHover::Toolbar(control)),
                 );
@@ -5972,7 +6127,6 @@ impl App {
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
                 let down = mouse.kind == MouseEventKind::ScrollDown;
                 if self.form.is_none()
-                    && !self.workflow.active
                     && self.dashboard_view == DashboardView::Kanban
                     && let Some((Target::ChecklistBody(index), _)) =
                         self.geometry.target(mouse.column, mouse.row)
@@ -6037,7 +6191,7 @@ impl App {
                 if let Some(form) = &mut self.form {
                     form.cancel_input_resize();
                 }
-                if !self.workflow.active && self.form.is_none() && self.deleting.is_none() {
+                if self.form.is_none() && self.deleting.is_none() {
                     if let Some(id) = hit
                         .as_ref()
                         .and_then(|(target, _)| self.task_id_for_target(target))
@@ -6050,11 +6204,16 @@ impl App {
                         self.toolbar_selected = None;
                         self.set_menu_hover(None);
                         self.reconcile_task_interaction(hover_placement);
-                        if let Some((Target::TodoChild { phase, item, .. }, _)) = &hit {
-                            self.native_todos.focus = Some((id, *phase, *item));
-                            self.inspector.show_details();
-                            return;
-                        }
+                        let can_drag = !self.busy && !self.project_loading && !self.drag_snapshot_stale
+                            && !self.connections.picking && mouse.modifiers.is_empty();
+                        let clicked_todo = if let Some((Target::TodoChild { phase, item, .. }, _)) = &hit {
+                            if !can_drag || self.native_task(id) {
+                                self.native_todos.focus = Some((id, *phase, *item));
+                                self.inspector.show_details();
+                                return;
+                            }
+                            Some((*phase, *item))
+                        } else { None };
                         self.native_todos.focus = None;
                         if matches!(hit, Some((Target::ChecklistBody(_), _))) {
                             return;
@@ -6067,29 +6226,12 @@ impl App {
                             self.message = NATIVE_READ_ONLY.into();
                             return;
                         }
-                        if !self.busy && !self.drag_snapshot_stale && !self.connections.picking {
+                        if can_drag {
+                            let task = self.tasks.iter().find(|task| task.id == id).unwrap();
                             let (_, rect) = hit.as_ref().unwrap();
                             let (origin, scale) = match hit.as_ref().map(|(target, _)| target) {
-                                Some(Target::DagTask(index)) => self
-                                    .connections
-                                    .scene
-                                    .graph_transform()
-                                    .zip(self.geometry.routing.anchors.get(*index))
-                                    .map(|(transform, anchor)| {
-                                        (
-                                            transform.point(
-                                                f64::from(
-                                                    anchor.rect.x
-                                                        + self.geometry.routing.viewport.offset_x,
-                                                ),
-                                                f64::from(
-                                                    anchor.rect.y
-                                                        + self.geometry.routing.viewport.offset_y,
-                                                ),
-                                            ),
-                                            transform.scale,
-                                        )
-                                    }),
+                                Some(Target::DagTask(index) | Target::TodoChild { task: index, .. }) =>
+                                    self.geometry.dag_root_origin(*index),
                                 _ => None,
                             }
                             .unwrap_or(((f64::from(rect.x), f64::from(rect.y)), 1.0));
@@ -6097,13 +6239,18 @@ impl App {
                                 source: id,
                                 target: Some(id),
                                 before_target: false,
-                                source_status: self
-                                    .tasks
-                                    .iter()
-                                    .find(|task| task.id == id)
-                                    .unwrap()
-                                    .status,
+                                source_status: task.status,
+                                source_lane: if self.dashboard_view == DashboardView::Dag {
+                                    self.graph_drop_lane_at(mouse.column, mouse.row).cloned()
+                                } else {
+                                    None
+                                },
                                 destination_status: None,
+                                expected_agent_id: task.agent_id,
+                                clicked_todo,
+                                layout_stamp: if self.dashboard_view == DashboardView::Dag {
+                                    self.task_graph.layout_stamp.clone()
+                                } else { None },
                                 task_ids: self.tasks.iter().map(|task| task.id).collect(),
                                 expected_version: self.ordering_version,
                                 project_id: self.project_id,
@@ -6178,14 +6325,19 @@ impl App {
                 match target {
                     Target::Project(index) => self.select_project(index),
                     Target::ProjectCreate => self.create_next_project(),
-                    Target::Window(action) => self.send(Work::Window(action)),
+                    Target::Window(action) => {
+                        let control = ToolbarHover::Header(HeaderControl::Window(action));
+                        self.focus_toolbar(control);
+                        self.dispatch_toolbar(control);
+                    }
                     Target::ProjectPopup
+                    | Target::ProjectSource(_)
                     | Target::ProjectRename
                     | Target::ProjectDelete
                     | Target::ProjectFile(_)
                     | Target::ProjectFileOpen
                     | Target::ProjectFileCancel
-                    | Target::ProjectHistoryScroll(_)
+                    | Target::ProjectFilePage(_)
                     | Target::ProjectNameInput { .. }
                     | Target::ProjectRenameSave
                     | Target::ProjectConfirmDelete
@@ -6217,11 +6369,11 @@ impl App {
                             form.select_kind(kind);
                         }
                     }
-                    Target::Save => {
-                        if !self.busy && let Some(form) = &mut self.form && !form.uncertain {
-                            form.focus_control(Field::Save, 0);
+                    Target::Save if !self.busy => {
+                        if let Some(form) = &mut self.form && form.enabled(Field::Save) {
+                            form.enter_field(Field::Save);
+                            self.save();
                         }
-                        self.save();
                     }
                     Target::Cancel if !self.busy => {
                         self.form = None;
@@ -6238,6 +6390,7 @@ impl App {
                     Target::Field(field) if !self.busy => {
                         if let Some(form) = self.form.as_mut() {
                             form.focus_control(field, 0);
+                            form.editing = form.input(field).is_some();
                             if Form::is_action(field) {
                                 form.pressed_component = Some((field, 0));
                                 form.action(field);
@@ -6247,7 +6400,7 @@ impl App {
                     Target::Arrow(field, forward) if !self.busy => {
                         if let Some(form) = self.form.as_mut() {
                             let component = if forward { 1 } else { -1 };
-                            form.focus_control(field, component);
+                            form.enter_field(field);
                             form.pressed_component = Some((field, component));
                             form.change(field, forward, &self.models);
                             if form.is_list_maker() {
@@ -6259,6 +6412,7 @@ impl App {
                     Target::ResizeInput(field) if !self.busy && mouse.modifiers.is_empty() => {
                         if let Some(form) = self.form.as_mut() {
                             form.focus_control(field, 0);
+                            form.editing = true;
                             if let Some(input) = form.input_mut(field) {
                                 input.begin_resize(mouse.row);
                             }
@@ -6273,6 +6427,7 @@ impl App {
                         self.dragging_input = Some(field);
                         if let Some(form) = self.form.as_mut() {
                             form.focus_control(field, 0);
+                            form.editing = true;
                             if let Some(input) = form.input_mut(field) {
                                 input.place_cursor(
                                     &lines,
@@ -6465,7 +6620,7 @@ pub fn run(api: String, reduced_motion: bool) -> anyhow::Result<()> {
         }
         if app.last_poll.elapsed() >= Duration::from_secs(1) && !app.busy && app.task_drag.is_none()
         {
-            app.refresh(false);
+            app.refresh();
         }
         let continuous_animation_active = view::continuous_animation_active(&app);
         let frame_now = Instant::now();
@@ -6491,7 +6646,6 @@ pub fn run(api: String, reduced_motion: bool) -> anyhow::Result<()> {
             for scene in [
                 &mut app.connections.scene,
                 &mut app.dag_labels_scene,
-                &mut app.workflow.scene,
                 &mut app.task_drag_scene,
                 &mut app.project_tabs_scene,
                 &mut app.header_scene,
@@ -6503,14 +6657,10 @@ pub fn run(api: String, reduced_motion: bool) -> anyhow::Result<()> {
             ] {
                 scene.set_palette(graphics.terminal_palette());
             }
-            if graphics.begin(terminal.backend_mut())? {
-                // Text erasure also deletes old terminal images; invalidate the text diff
-                // before restoring the complete frame and its transparent connector layer.
-                terminal.clear()?;
-            }
-            terminal.draw(|frame| {
+            let full = graphics.begin(terminal.backend_mut())?;
+            let mut retained = false;
+            terminal.try_draw_with_clear(|frame| {
                 view::draw(frame, &mut app);
-                app.workflow.scene.clear_glyphs(frame.buffer_mut());
                 app.connections.scene.clear_glyphs(frame.buffer_mut());
                 if !graphics.notice.is_empty() && app.task_drag.is_none() {
                     let area = frame.area();
@@ -6532,24 +6682,27 @@ pub fn run(api: String, reduced_motion: bool) -> anyhow::Result<()> {
                         ratatui::layout::Rect::new(area.x, row, width, 1),
                     );
                 }
+                retained = full && app.popup_scene.clip.is_empty()
+                    && graphics.retains_editor(&app.header_scene);
+                Ok::<_, std::io::Error>(full && !retained)
             })?;
             app.connections.scene.transient_pan = matches!(redraw.pointer_only, Some(InputBatch::DagPan(_)));
             graphics.set_lane_drag_active(app.graph_lanes.captured());
             graphics.finish(
                 terminal.backend_mut(),
                 &[
-                    &app.workflow.scene,
                     &app.connections.scene,
+                    &app.task_drag_scene,
                     &app.dag_labels_scene,
                     &app.project_tabs_scene,
                     &app.header_scene,
                     &app.form_scene,
                     &app.inspector.scene,
-                    &app.task_drag_scene,
                     &app.usage_display.scene,
                     &app.popup_scene,
                     &app.interventions.scene,
                 ],
+                retained,
             )?;
             if continuous_animation_active {
                 app.menu_repaint = Instant::now();
@@ -6651,6 +6804,7 @@ mod tests {
         observed.status = Status::Doing;
         observed.execution_state = ExecutionState::Running;
         observed.native_source = Some(herdr_trackr::types::NativeTaskSource {
+            occupancy_id: None,
             endpoint: "http://native.invalid".into(),
             workspace_durable_id: uuid::Uuid::from_u128(900),
             session_id: "observed-session".into(),
@@ -6928,6 +7082,7 @@ mod tests {
                     assert!(app.toolbar_available(ToolbarHover::Delete));
                     match entrypoint {
                         "toolbar" => {
+                            render(&mut app, 140, 40);
                             app.toolbar_selected = Some(ToolbarHover::Delete);
                             key(&mut app, KeyCode::Enter);
                         }
@@ -7099,7 +7254,7 @@ mod tests {
                 seen_afk_deletions: HashMap::new(),
                 ordering_version: 0,
                 duplicate_selection: None,
-                status_selection: None,
+                drop_selection: None,
                 drag_snapshot_stale: false,
                 task_drag: None,
                 task_drag_scene: graphics::Scene::default(),
@@ -7119,7 +7274,6 @@ mod tests {
                 model_error: String::new(),
                 dashboard_view: DashboardView::default(),
                 kanban_agent: None,
-                workflow: workflow::State::default(),
                 todos: todos::State::default(),
                 native_todos: todos::Projection::default(),
                 task_graph: view::TaskGraphCache::default(),
@@ -7153,7 +7307,6 @@ mod tests {
                 projects: vec![project],
                 project_activity: HashMap::new(),
                 project_navigation: HashMap::new(),
-                project_workflows: HashMap::new(),
                 project_connections: HashMap::new(),
                 project_action: None,
                 project_context_origin: None,
@@ -7161,6 +7314,8 @@ mod tests {
                 project_draft: ProjectDraft::default(),
                 project_drafts: HashMap::new(),
                 project_creation: None,
+                project_source: None,
+                catalog_request: 0,
                 project_forms: HashMap::new(),
                 project_activity_pending: false,
                 project_membership_pending: false,
@@ -7354,6 +7509,100 @@ mod tests {
     }
 
     #[test]
+    fn arrows_reach_each_rendered_form_control_including_nested_fields() {
+        use form::FormStop;
+        for variant in 0..6 {
+            let (mut app, _requests) = app(variant == 1);
+            if variant == 5 {
+                app.orchestrate();
+            } else {
+                let form = app.form.as_mut().unwrap();
+                if variant == 1 {
+                    assign_form_owner(form);
+                } else if variant == 2 {
+                    form.select_kind(TaskKind::AgenticLoop);
+                } else if variant == 3 {
+                    form.change(Field::NativePlan, true, &[]);
+                    form.action(Field::TodoAddPhase);
+                } else if variant == 4 {
+                    form.change(Field::NativePlan, true, &[]);
+                    form.change(Field::NativePlan, true, &[]);
+                    form.action(Field::SubagentAdd);
+                }
+            }
+            for (width, height) in [(40, 16), (120, 50)] {
+                render(&mut app, width, height);
+                let mut reached = vec![FormStop::Field(Field::Title)];
+                let mut i = 0;
+                while i < reached.len() {
+                    for code in [KeyCode::Up, KeyCode::Down, KeyCode::Left, KeyCode::Right] {
+                        app.form.as_mut().unwrap().focus_stop(reached[i]);
+                        key(&mut app, code);
+                        let stop = app.form.as_ref().unwrap().stop();
+                        if !reached.contains(&stop) {
+                            reached.push(stop);
+                        }
+                    }
+                    i += 1;
+                }
+                let form = app.form.as_ref().unwrap();
+                assert!(reached.contains(&FormStop::Close));
+                for field in form.fields() {
+                    if field == Field::Mode {
+                        for kind in form::FORM_TASK_KINDS {
+                            assert!(reached.contains(&FormStop::Kind(kind)));
+                        }
+                    } else {
+                        assert_eq!(reached.contains(&FormStop::Field(field)), form.enabled(field),
+                            "variant {variant}, {width}×{height}, {field:?}");
+                        if Form::multiline(field) {
+                            assert!(reached.contains(&FormStop::Resize(field)), "{field:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn editor_activation_and_grip_navigation_preserve_text_and_selection() {
+        let (mut app, requests) = app(true);
+        let form = app.form.as_mut().unwrap();
+        form.description = input::Input::new("first\nsecond");
+        form.enter_field(Field::Title);
+        render(&mut app, 70, 25);
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.form.as_ref().unwrap().focus, Field::Title);
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Enter);
+        app.key(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL));
+        app.key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
+        let selection = app.form.as_ref().unwrap().description.selection();
+        assert!(selection.is_some());
+        key(&mut app, KeyCode::Down);
+        assert_eq!(app.form.as_ref().unwrap().stop(), form::FormStop::Resize(Field::Description));
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.form.as_ref().unwrap().description.selection(), selection);
+        key(&mut app, KeyCode::Char('>'));
+        assert_eq!(app.form.as_ref().unwrap().description.text, "first\nsecon>");
+        key(&mut app, KeyCode::Down);
+        assert_eq!(app.form.as_ref().unwrap().stop(), form::FormStop::Resize(Field::Description));
+        key(&mut app, KeyCode::Enter);
+        key(&mut app, KeyCode::Down);
+        assert!(app.form.as_ref().unwrap().description.preferred_height().is_some());
+        assert_eq!(app.form.as_ref().unwrap().stop(), form::FormStop::Resize(Field::Description));
+        key(&mut app, KeyCode::Enter);
+        app.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert!(app.form.as_ref().unwrap().description.expanded);
+        render(&mut app, 70, 25);
+        assert!(app.geometry.hits.iter().any(|hit| matches!(hit.target, Target::ResizeInput(Field::Description))));
+        key(&mut app, KeyCode::Down);
+        assert_eq!(app.form.as_ref().unwrap().focus, Field::TriggerMode);
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
     fn presence_click_then_arrow_does_not_change_availability_until_enter() {
         let (mut app, requests) = app(false);
         app.form = None;
@@ -7497,11 +7746,6 @@ mod tests {
         });
         key(&mut app, KeyCode::Char(' '));
         assert!(requests.try_recv().is_err());
-
-        app.workflow.active = true;
-        key(&mut app, KeyCode::Char(' '));
-        assert!(requests.try_recv().is_err());
-        app.workflow.active = false;
 
         app.queue.ask_user_prompt = None;
         key(&mut app, KeyCode::Char(' '));
@@ -7845,7 +8089,6 @@ mod tests {
                 tasks: Vec::new(),
                 managed_agents: Vec::new(),
                 task_numbers: Vec::new(),
-                runs: serde_json::json!({"runs":[]}),
                 generations: serde_json::json!({"generations":[]}),
                 decisions: serde_json::json!({"decisions":[]}),
             }]),
@@ -7861,19 +8104,10 @@ mod tests {
             app.refresh_pending = true;
             app.hierarchy_pending = true;
             app.project_activity_pending = true;
-            app.workflow.refresh(&app.work);
             app.connections.refresh(&app.work);
             let mut reads = 0;
             for request in requests.try_iter() {
                 let update = match request {
-                    Work::Workflow(request) => Update::Workflow(workflow::Response {
-                        result: Ok(match request.purpose {
-                            workflow::Purpose::Definitions => serde_json::json!({"workflows":[]}),
-                            workflow::Purpose::Runs => serde_json::json!({"runs":[]}),
-                            _ => panic!("unexpected workflow read"),
-                        }),
-                        purpose: request.purpose,
-                    }),
                     Work::Connection(request) => Update::Connection(connection::Response {
                         result: Ok(match request.purpose {
                             connection::Purpose::Defaults => serde_json::json!({
@@ -7890,7 +8124,7 @@ mod tests {
                 reads += 1;
                 send.send(update).unwrap();
             }
-            assert!(reads >= 4, "both listing owners must accept another poll");
+            assert!(reads >= 2, "connection and decision listings must accept another poll");
             send.send(Update::Snapshot(Ok(list.clone()), Ok(queue.clone()))).unwrap();
             send.send(Update::Hierarchy(app.focus_sync.epoch, Ok(app.hierarchy.clone()))).unwrap();
             send.send(Update::NativeTodos(Ok(herdr_trackr::todos::TodoLists { lists: Vec::new() }))).unwrap();
@@ -7927,60 +8161,23 @@ mod tests {
     }
 
     #[test]
-    fn workflow_zoom_batches_match_sequential_reveal_across_card_fit_boundary() {
-        let (mut batched, _requests) = zoom_batch_app();
-        let (mut sequential, _other_requests) = zoom_batch_app();
-        for app in [&mut batched, &mut sequential] {
-            app.workflow.receive(workflow::Response {
-                purpose: workflow::Purpose::Save,
-                result: Ok(serde_json::json!({
-                    "id":"definition", "revision":1, "definition":{
-                        "nodes":(0..21).map(|index| serde_json::json!({
-                            "id":format!("node-{index}"), "title":format!("Node {index}"),
-                            "operation":{"type":"value","value":{}}
-                        })).collect::<Vec<_>>(), "edges":[]
-                    }
-                })),
-            });
-            app.workflow.active = true;
-            app.workflow
-                .select_reference(&connection::node_ref("definition", "node-20"));
-            render(app, 100, 40);
-        }
-        for code in ['+', '-'] {
-            let event = Event::Key(KeyEvent::new(KeyCode::Char(code), KeyModifiers::NONE));
-            let mut queued =
-                std::collections::VecDeque::from(vec![
-                    event.clone();
-                    usize::from(view::DAG_ZOOM_LEVELS) - 1
-                ]);
-            let (_, pending) =
-                process_event_batch(&mut batched, event.clone(), 32, || Ok(queued.pop_front()))
-                    .unwrap();
-            assert!(pending.is_none());
-            assert!(queued.is_empty());
-            render(&mut batched, 100, 40);
-            for _ in 0..view::DAG_ZOOM_LEVELS {
-                key(&mut sequential, KeyCode::Char(code));
-                render(&mut sequential, 100, 40);
-            }
-            assert_eq!(
-                batched.workflow.scene.graph_transform(),
-                sequential.workflow.scene.graph_transform()
-            );
-            assert_eq!(
-                batched.workflow.routing.viewport.offset_x,
-                sequential.workflow.routing.viewport.offset_x
-            );
-            assert_eq!(
-                batched.workflow.routing.viewport.offset_y,
-                sequential.workflow.routing.viewport.offset_y
-            );
-            assert_eq!(
-                batched.workflow.selected_ref(),
-                sequential.workflow.selected_ref()
-            );
-        }
+    fn synchronized_clear_restores_unchanged_cells_without_discarding_the_current_frame() {
+        use ratatui::{backend::Backend, layout::Rect, widgets::Paragraph};
+
+        let mut terminal = Terminal::new(TestBackend::new(12, 2)).unwrap();
+        let render = |frame: &mut ratatui::Frame, text| {
+            frame.render_widget(Paragraph::new(text), Rect::new(0, 0, 12, 1));
+        };
+        terminal.draw(|frame| render(frame, "Alpha")).unwrap();
+        // Simulate an image replacing the physical terminal cells while
+        // Ratatui still has its last submitted text in the previous buffer.
+        terminal.backend_mut().clear().unwrap();
+        terminal.try_draw_with_clear(|frame| {
+            render(frame, "Alpha Beta");
+            Ok::<_, std::io::Error>(true)
+        }).unwrap();
+        let actual: String = (0..10).map(|x| terminal.backend().buffer()[(x, 0)].symbol()).collect();
+        assert_eq!(actual, "Alpha Beta");
     }
 
     #[test]
@@ -8526,7 +8723,10 @@ mod tests {
         move_mouse(&mut app, arrow.x, arrow.y);
         let hover_before = app.menu_hovered;
         key(&mut app, KeyCode::Right);
+        assert_eq!(app.form.as_ref().unwrap().stop(), form::FormStop::Field(Field::Model));
         key(&mut app, KeyCode::Enter);
+        assert_eq!(app.form.as_ref().unwrap().model.as_deref(), Some("provider/model"));
+        app.key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
         assert_eq!(
             app.form.as_ref().unwrap().model.as_deref(),
             Some("provider/alternate")
@@ -8550,12 +8750,13 @@ mod tests {
         assert_eq!(app.form.as_ref().unwrap().focus, Field::TimeLimit);
         key(&mut app, KeyCode::Right);
         assert_eq!(app.form.as_ref().unwrap().time_limit_minutes, 5);
-        key(&mut app, KeyCode::Enter);
+        key(&mut app, KeyCode::Char('>'));
         assert_eq!(app.form.as_ref().unwrap().time_limit_minutes, 15);
         for _ in 0..100 {
             key(&mut app, KeyCode::Down);
         }
-        key(&mut app, KeyCode::Right);
+        assert_eq!(app.form.as_ref().unwrap().stop(), form::FormStop::Field(Field::Cancel));
+        assert!(!app.geometry.form_stops.iter().any(|(stop, _)| *stop == form::FormStop::Field(Field::Save)));
         key(&mut app, KeyCode::Enter);
         assert!(
             app.form.is_none(),
@@ -8728,6 +8929,7 @@ mod tests {
         );
         app.form.as_mut().unwrap().focus =
             Field::TaskPreference(TaskKind::PromptUserToCompleteTask);
+        render(&mut app, 80, 30);
         app.form_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
         assert_eq!(app.orchestrate_preferences.prompt_user_to_complete_task, 0);
         app.form_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
@@ -8879,6 +9081,7 @@ mod tests {
             app.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
             app.paste("Title\r\n界");
             assert_eq!(app.form.as_ref().unwrap().title.text, "Title 界");
+            render(&mut app, 70, 25);
             key(&mut app, KeyCode::Enter);
             assert_eq!(app.form.as_ref().unwrap().focus, Field::Description);
             app.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
@@ -8906,6 +9109,7 @@ mod tests {
         let (mut app, requests) = app(false);
         assign_form_owner(app.form.as_mut().unwrap());
         app.paste("Draft");
+        render(&mut app, 70, 25);
         key(&mut app, KeyCode::Tab);
         app.paste("line one\n界");
         app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
@@ -8933,6 +9137,7 @@ mod tests {
         key(&mut app, KeyCode::Left);
         assert_eq!(app.form.as_ref().unwrap().error, "Rejected");
         app.form.as_mut().unwrap().focus = Field::Save;
+        render(&mut app, 70, 25);
         key(&mut app, KeyCode::Enter);
         let Work::Save(mut snapshot) = requests.try_recv().unwrap() else {
             panic!("retry expected")
@@ -8952,11 +9157,12 @@ mod tests {
         key(&mut app, KeyCode::Backspace);
         app.paste("Updated draft");
         assert_eq!(app.form.as_ref().unwrap().error, "Outcome unknown");
-        app.form.as_mut().unwrap().focus = Field::Model;
+        app.form.as_mut().unwrap().enter_field(Field::ManagedAgent);
+        render(&mut app, 70, 25);
         key(&mut app, KeyCode::Left);
         assert_eq!(app.form.as_ref().unwrap().error, "Outcome unknown");
         app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
-        assert_eq!(app.form.as_ref().unwrap().focus, Field::Model);
+        assert_eq!(app.form.as_ref().unwrap().focus, Field::ManagedAgent);
         render(&mut app, 70, 25);
         let save = app
             .geometry
@@ -9110,14 +9316,6 @@ mod tests {
         assert_eq!(app.tasks[0].status, Status::Doing);
         assert_eq!(app.tasks[0].execution_state, ExecutionState::Running);
         assert_eq!(app.tasks[0].execution_output, original.execution_output);
-        app.workflow.active = true;
-        app.dispatch_toolbar(ToolbarHover::Duplicate);
-        assert!(
-            requests
-                .try_iter()
-                .all(|work| !matches!(work, Work::Duplicate(_))),
-            "workflow navigation must not duplicate an ordinary task"
-        );
     }
 
     fn drag_board(app: &mut App, view: DashboardView) {
@@ -9400,6 +9598,7 @@ mod tests {
         app.send(Work::Reorder(ReorderTasks {
             expected_version: app.ordering_version,
             task_ids: [1, 3, 2].map(uuid::Uuid::from_u128).to_vec(),
+            lane_move: None,
         }));
         assert!(requests.try_recv().is_err());
         assert!(!app.inspector.modal());
@@ -9465,6 +9664,200 @@ mod tests {
     }
 
     #[test]
+    fn graph_card_drop_assigns_exact_owner_and_model_in_both_orientations() {
+        let left = MouseButton::Left;
+        for horizontal in [false, true] {
+            let (mut app, requests) = app(false);
+            let project = app.project_id.unwrap();
+            app.form = None;
+            app.dashboard_view = DashboardView::Dag;
+            app.dag_horizontal = horizontal;
+            app.managed_agents = vec![roster_agent(project, 101), roster_agent(project, 102)];
+            app.managed_agents[1].model = "other/exact-model".into();
+            app.tasks = vec![assigned_task(1, 101)];
+            render(&mut app, 180, 80);
+            let from = app.geometry.hits.iter().find(|hit| matches!(hit.target, Target::DagTask(0))).unwrap().rect;
+            let agent = app.managed_agents[1].id;
+            let heading = app.geometry.dag_headings.iter().find(|(_, key)| key == &KanbanAgent::Managed(agent)).unwrap().0;
+            let to = if horizontal {
+                (from.x + from.width / 2, heading.y + heading.height / 2)
+            } else {
+                (heading.x + heading.width / 2, from.y + from.height / 2)
+            };
+            click(&mut app, from.x + from.width / 2, from.y + from.height / 2);
+            left_mouse(&mut app, MouseEventKind::Drag(left), to.0, to.1);
+            assert!(requests.try_recv().is_err());
+            assert!(app.message.contains("other/exact-model"));
+            left_mouse(&mut app, MouseEventKind::Up(left), to.0, to.1);
+            let Work::Reorder(order) = requests.try_recv().unwrap() else {
+                panic!("cross-lane release must atomically move and reorder");
+            };
+            let source = &app.tasks[0];
+            assert_eq!(order.expected_version, app.ordering_version);
+            assert_eq!(order.task_ids, [source.id]);
+            assert_eq!(source.agent_id, Some(app.managed_agents[0].id));
+            assert_eq!(serde_json::to_value(order.lane_move.unwrap()).unwrap(), serde_json::json!({
+                "task_id": source.id, "expected_agent_id": source.agent_id,
+                "agent_id": agent, "model": "other/exact-model",
+            }));
+            left_mouse(&mut app, MouseEventKind::Up(left), to.0, to.1);
+            assert!(requests.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn graph_todo_drop_places_before_between_and_after_lane_roots_with_native_slot_fixed() {
+        use herdr_trackr::types::{TaskConfig, TodoItemDefinition, TodoPhaseDefinition};
+        for horizontal in [false, true] {
+            for (destination, after, expected) in [
+                (1, false, [1, 4, 3, 2, 5, 6, 7]),
+                (5, false, [1, 2, 3, 5, 4, 6, 7]),
+                (5, true,  [1, 2, 3, 5, 6, 4, 7]),
+            ] {
+                let (mut app, requests) = zoom_batch_app();
+                app.dag_horizontal = horizontal;
+                app.dag_zoom = 1;
+                let project = app.project_id.unwrap();
+                app.managed_agents = vec![roster_agent(project, 101), roster_agent(project, 102)];
+                app.tasks = vec![assigned_task(1, 101), assigned_task(2, 102), observed_task(3),
+                    assigned_task(4, 101), assigned_task(5, 101), assigned_task(6, 102), assigned_task(7, 101)];
+                app.tasks[3].task_config = Some(TaskConfig::TodoList { phases: vec![TodoPhaseDefinition {
+                    id: uuid::Uuid::from_u128(91), title: "Phase".into(), items: vec![TodoItemDefinition {
+                        id: uuid::Uuid::from_u128(92), content: "Grab here".into(), execution: None,
+                    }],
+                }] });
+                let original = app.tasks.clone();
+                render(&mut app, 240, 120);
+                let from = app.geometry.hits.iter().find(|hit| matches!(hit.target,
+                    Target::TodoChild { task: 3, item: Some(0), .. })).unwrap().rect;
+                let root = app.geometry.hits.iter().find(|hit|
+                    matches!(hit.target, Target::DagTask(index) if index == destination)).unwrap().rect;
+                let to = if horizontal {
+                    (if after { root.right() - 1 } else { root.x }, root.y + root.height / 2)
+                } else {
+                    (root.x + root.width / 2, if after { root.bottom() - 1 } else { root.y })
+                };
+                click(&mut app, from.x + from.width / 2, from.y + from.height / 2);
+                left_mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), to.0, to.1);
+                render(&mut app, 240, 120);
+                assert!(requests.try_recv().is_err());
+                left_mouse(&mut app, MouseEventKind::Up(MouseButton::Left), to.0, to.1);
+                let Work::Reorder(order) = requests.try_recv().unwrap() else { panic!("expected atomic move") };
+                assert_eq!(order.task_ids, expected.map(uuid::Uuid::from_u128));
+                assert_eq!(order.expected_version, app.ordering_version);
+                let movement = order.lane_move.unwrap();
+                assert_eq!(movement.task_id, app.tasks[3].id);
+                assert_eq!(movement.expected_agent_id, app.tasks[3].agent_id);
+                assert_eq!(movement.agent_id, app.managed_agents[1].id);
+                assert_eq!(app.tasks, original, "no optimistic model mutation");
+                assert!(requests.try_recv().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_graph_lane_drops_never_fall_back_to_card_reorder() {
+        let left = MouseButton::Left;
+        for guard in ["doing", "running", "active", "human", "native lane", "unassigned",
+            "missing agent", "foreign agent", "authored route", "native card"] {
+            let (mut app, requests) = app(false);
+            drag_board(&mut app, DashboardView::Dag);
+            let project = app.project_id.unwrap();
+            app.managed_agents = vec![roster_agent(project, 101), roster_agent(project, 102)];
+            app.tasks[0] = assigned_task(1, 101);
+            let mut destination = KanbanAgent::Managed(app.managed_agents[1].id);
+            match guard {
+                "doing" => app.tasks[0].status = Status::Doing,
+                "running" => app.tasks[0].execution_state = ExecutionState::Running,
+                "active" => app.queue.active_task_ids.push(app.tasks[0].id),
+                "human" => app.tasks[0].task_kind = TaskKind::PromptUserToCompleteTask,
+                "native lane" => destination = KanbanAgent::Native("pane".into()),
+                "unassigned" => destination = KanbanAgent::Unassigned,
+                "missing agent" => { app.managed_agents.pop(); }
+                "foreign agent" => app.managed_agents[1].project_id = uuid::Uuid::from_u128(999),
+                "authored route" => app.connections.arrow_hits.push((app.geometry.hits[1].rect, "route".into())),
+                "native card" => app.tasks[1] = observed_task(2),
+                _ => unreachable!(),
+            }
+            app.geometry.dag_headings = vec![
+                (ratatui::layout::Rect::new(0, 5, 20, 2), KanbanAgent::Managed(app.managed_agents[0].id)),
+                (ratatui::layout::Rect::new(20, 5, 40, 2), destination),
+            ];
+            click(&mut app, 5, 10);
+            left_mouse(&mut app, MouseEventKind::Drag(left), 25, 10);
+            left_mouse(&mut app, MouseEventKind::Up(left), 25, 10);
+            assert!(requests.try_recv().is_err(), "{guard} must not submit any mutation");
+        }
+    }
+
+    #[test]
+    fn graph_lane_release_refuses_changed_owner_roster_and_cancelled_capture() {
+        for guard in ["source owner", "destination model", "layout", "escape"] {
+            let (mut app, requests) = zoom_batch_app();
+            let project = app.project_id.unwrap();
+            app.managed_agents = vec![roster_agent(project, 101), roster_agent(project, 102)];
+            app.tasks = vec![assigned_task(1, 101), assigned_task(2, 102)];
+            app.dag_zoom = view::DAG_DEFAULT_ZOOM;
+            render(&mut app, 180, 80);
+            let center = |index| {
+                let rect = app.geometry.hits.iter().find(|hit|
+                    matches!(hit.target, Target::DagTask(n) if n == index)).unwrap().rect;
+                (rect.x + rect.width / 2, rect.y + rect.height / 2)
+            };
+            let (from, to) = (center(0), center(1));
+            click(&mut app, from.0, from.1);
+            left_mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), to.0, to.1);
+            assert!(app.task_drag.as_ref().unwrap().moved);
+            match guard {
+                "source owner" => app.tasks[0].agent_id = None,
+                "destination model" => app.managed_agents[1].model = "changed/model".into(),
+                "layout" => {
+                    app.tasks[1].title = "A changed layout during capture".into();
+                    render(&mut app, 180, 80);
+                }
+                _ => { app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)); }
+            }
+            left_mouse(&mut app, MouseEventKind::Up(MouseButton::Left), to.0, to.1);
+            assert!(requests.try_recv().is_err(), "unexpected mutation after {guard}");
+        }
+    }
+
+    #[test]
+    fn uncertain_graph_assignment_refreshes_without_retrying_or_moving_locally() {
+        let (mut app, requests) = app(false);
+        drag_board(&mut app, DashboardView::Dag);
+        let project = app.project_id.unwrap();
+        app.managed_agents = vec![roster_agent(project, 101), roster_agent(project, 102)];
+        app.tasks[0] = assigned_task(1, 101);
+        let id = app.tasks[0].id;
+        app.busy = true;
+        app.update_sender.send(Update::Reordered(Some(id), Err(network::Failure {
+            message: "connection lost".into(), uncertain: true,
+        }))).unwrap();
+        app.receive();
+        assert!(app.message.contains("outcome unknown"));
+        assert_eq!(app.tasks[0].agent_id, Some(app.managed_agents[0].id));
+        assert!(app.drag_snapshot_stale);
+        let mut refreshed = false;
+        for work in requests.try_iter() {
+            assert!(!matches!(work, Work::Reorder(_)));
+            refreshed |= matches!(work, Work::Refresh);
+        }
+        assert!(refreshed);
+        let mut tasks = app.tasks.clone();
+        tasks[0] = assigned_task(1, 102);
+        app.update_sender.send(Update::Snapshot(Ok(TaskList {
+            tasks, managed_agents: app.managed_agents.clone(), default_model: None,
+            ordering_version: app.ordering_version, afk_deletions: Vec::new(),
+        }), Ok(QueueState::default()))).unwrap();
+        app.receive();
+        assert!(!app.busy && !app.drag_snapshot_stale);
+        assert_eq!(app.selected_task().unwrap().id, id);
+        assert_eq!(app.kanban_agent, Some(KanbanAgent::Managed(app.managed_agents[1].id)));
+        assert!(requests.try_iter().all(|work| !matches!(work, Work::Reorder(_))));
+    }
+
+    #[test]
     fn dag_drag_inserts_without_changing_status_or_identity() {
         for (source, target, expected) in [(2, 0, [3, 1, 2]), (0, 2, [2, 3, 1])] {
             let (mut app, requests) = app(false);
@@ -9506,7 +9899,7 @@ mod tests {
                 })
                 .collect();
             app.update_sender
-                .send(Update::Reordered(Ok(TaskList {
+                .send(Update::Reordered(None, Ok(TaskList {
                     managed_agents: Vec::new(),
                     default_model: None,
                     ordering_version: 8,
@@ -9540,7 +9933,7 @@ mod tests {
     }
 
     #[test]
-    fn graph_detail_children_select_owner_without_starting_a_reorder() {
+    fn graph_detail_click_selects_owner_without_submitting_a_reorder() {
         for target in [
             Target::TodoChild {
                 task: 1,
@@ -9559,13 +9952,13 @@ mod tests {
             )];
             left_mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 12, 12);
             assert_eq!(app.selected_task().unwrap().id, owner);
+            assert_eq!(app.task_drag.is_some(), checklist, "only todo nodes arm a group drag");
+            left_mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 12, 12);
             assert_eq!(
                 app.native_todos.focus,
                 checklist.then_some((owner, 0, Some(2)))
             );
             assert!(app.task_drag.is_none());
-            left_mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 45, 18);
-            left_mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 45, 18);
             assert!(requests.try_recv().is_err());
         }
     }
@@ -10078,7 +10471,7 @@ mod tests {
             panic!("save expected")
         };
         app.update_sender
-            .send(Update::Models(Ok(vec![Model {
+            .send(Update::Models(app.project_id.unwrap(), app.catalog_request, Ok(vec![Model {
                 selector: "new/model".into(),
                 name: "New model".into(),
             }])))
@@ -10202,7 +10595,7 @@ mod tests {
     }
 
     #[test]
-    fn workflow_transitions_animate_once_on_the_corresponding_column() {
+    fn task_transitions_animate_once_on_the_corresponding_column() {
         let (mut app, _requests) = app(false);
         app.form = None;
         let mut doing = task(1);
@@ -10266,6 +10659,7 @@ mod tests {
         assert!(!app.busy);
         assert!(app.deleting.is_some());
         assert!(requests.try_recv().is_err());
+        render(&mut app, 90, 24);
         key(&mut app, KeyCode::Enter);
         assert!(app.busy);
         assert!(matches!(requests.try_recv().unwrap(), Work::Delete(_)));
@@ -10457,14 +10851,22 @@ mod tests {
             assert_eq!(app.dag_camera_request, DagCameraRequest::RevealSelected);
         }
         app.dag_selected = 0;
+        app.queue_dag_camera(DagCameraRequest::CenterSelected);
+        render(&mut app, 160, 50);
         key(&mut app, KeyCode::Up);
-        assert_eq!(app.toolbar_selected, Some(ToolbarHover::New));
-        key(&mut app, KeyCode::Down);
-        assert_eq!(app.toolbar_selected, None);
-        assert_eq!(app.dag_selected, 0);
-        app.dag_selected = 10;
+        assert!(app.toolbar_selected.is_some() || app.selection_hidden, "canvas edge enters the neighboring control");
+        app.graph_lanes.clear();
+        app.toolbar_selected = None;
+        app.selection_hidden = false;
+        for _ in 0..10 {
+            key(&mut app, KeyCode::Tab);
+        }
+        assert_eq!(app.dag_selected, 10, "FIFO traversal can run ahead of the last paint");
         key(&mut app, KeyCode::Down);
         assert_eq!(app.dag_selected, 10);
+        render(&mut app, 160, 50);
+        key(&mut app, KeyCode::Down);
+        assert_eq!(app.dag_selected, 10, "leaving the last visible card must not wrap the FIFO");
         assert!(requests.try_recv().is_err());
     }
 
@@ -11432,9 +11834,6 @@ mod tests {
         let project = app.project_id.take().unwrap();
         key(&mut app, KeyCode::Char('U'));
         app.project_id = Some(project);
-        app.workflow.active = true;
-        app.clean_completed();
-        app.workflow.active = false;
         assert!(requests.try_recv().is_err());
         let deleted = task(2).id;
         app.tasks.push(Task { status: Status::Done, agent_id: Some(uuid::Uuid::from_u128(3)), ..task(2) });
@@ -11622,74 +12021,61 @@ mod tests {
         app.form = None;
         app.tasks.push(task(2));
         app.selected[0] = 1;
+        render(&mut app, 140, 40);
 
         key(&mut app, KeyCode::Up);
         assert_eq!(app.selected[0], 0);
         assert_eq!(app.toolbar_selected, None);
         key(&mut app, KeyCode::Up);
-        assert_eq!(app.toolbar_selected, Some(ToolbarHover::New));
+        assert!(app.toolbar_selected.is_some());
         assert_eq!(app.selected[0], 0);
 
-        key(&mut app, KeyCode::Down);
+        app.toolbar_selected = None;
+        app.activate_board_selection();
         assert_eq!(app.toolbar_selected, None);
         key(&mut app, KeyCode::Right);
         assert_eq!(app.column, 1);
         key(&mut app, KeyCode::Up);
-        assert_eq!(app.toolbar_selected, Some(ToolbarHover::New));
+        assert!(app.toolbar_selected.is_some());
         assert_eq!(app.column, 1);
     }
 
     #[test]
-    fn toolbar_navigation_wraps_all_controls_and_down_restores_columns() {
-        let (mut app, _requests) = app(false);
+    fn toolbar_arrows_follow_rendered_neighbors_skipping_disabled_actions_without_work() {
+        let (mut app, requests) = app(false);
         app.form = None;
-        app.toolbar_selected = Some(ToolbarHover::New);
-
-        key(&mut app, KeyCode::Tab);
+        app.tasks.clear();
+        render(&mut app, 140, 40);
+        app.focus_toolbar(ToolbarHover::New);
+        key(&mut app, KeyCode::Right);
         assert_eq!(app.toolbar_selected, Some(ToolbarHover::Connect));
-        for expected in [
-            ToolbarHover::Edit,
-            ToolbarHover::Duplicate,
-            ToolbarHover::Delete,
-            ToolbarHover::Agents,
-            ToolbarHover::ListMaker,
-            ToolbarHover::Decisions,
-            ToolbarHover::Refresh,
-            ToolbarHover::Play,
-            ToolbarHover::New,
-        ] {
-            key(&mut app, KeyCode::Right);
-            assert_eq!(app.toolbar_selected, Some(expected));
-        }
-
-        key(&mut app, KeyCode::BackTab);
-        assert_eq!(app.toolbar_selected, Some(ToolbarHover::Play));
-        for expected in [
-            ToolbarHover::Refresh,
-            ToolbarHover::Decisions,
-            ToolbarHover::ListMaker,
-            ToolbarHover::Agents,
-            ToolbarHover::Delete,
-            ToolbarHover::Duplicate,
-            ToolbarHover::Edit,
-            ToolbarHover::Connect,
-            ToolbarHover::New,
-        ] {
-            key(&mut app, KeyCode::Left);
-            assert_eq!(app.toolbar_selected, Some(expected));
-        }
-
+        key(&mut app, KeyCode::Right);
+        assert!(!matches!(app.toolbar_selected, Some(ToolbarHover::Connect | ToolbarHover::Edit |
+            ToolbarHover::Duplicate | ToolbarHover::Delete | ToolbarHover::Decisions)));
+        assert!(app.dashboard_stops().all(|(_, stop)| !matches!(stop, DashboardStop::Toolbar(
+            ToolbarHover::Edit | ToolbarHover::Duplicate | ToolbarHover::Delete | ToolbarHover::Decisions))));
+        app.focus_toolbar(ToolbarHover::Connect);
         key(&mut app, KeyCode::Up);
-        assert!(matches!(app.toolbar_selected, Some(ToolbarHover::Owner(_))));
-        key(&mut app, KeyCode::Down);
-        assert_eq!(app.toolbar_selected, Some(ToolbarHover::New));
-        key(&mut app, KeyCode::Down);
-        assert_eq!(app.toolbar_selected, None);
+        assert!(matches!(app.toolbar_selected, Some(ToolbarHover::Header(_))));
+        assert!(requests.try_recv().is_err());
+    }
 
-        key(&mut app, KeyCode::Tab);
-        assert_eq!(app.column, 1);
-        key(&mut app, KeyCode::BackTab);
-        assert_eq!(app.column, 0);
+    #[test]
+    fn window_buttons_focus_without_acting_and_enter_activates_the_exact_window_action() {
+        use herdr_trackr::window_control::WindowAction;
+        for width in [100, 180] {
+            let (mut app, requests) = app(false);
+            app.form = None;
+            app.project_files.window_available = true;
+            render(&mut app, width, 40);
+            let window = |action| ToolbarHover::Header(HeaderControl::Window(action));
+            app.focus_toolbar(window(WindowAction::Maximize));
+            key(&mut app, KeyCode::Right);
+            assert_eq!(app.toolbar_selected, Some(window(WindowAction::Close)));
+            assert!(requests.try_recv().is_err(), "moving toward Close cannot close the window");
+            key(&mut app, KeyCode::Enter);
+            assert!(matches!(requests.try_recv(), Ok(Work::Window(WindowAction::Close))));
+        }
     }
 
     #[test]
@@ -11697,12 +12083,14 @@ mod tests {
         let (mut test_app, _requests) = app(false);
         test_app.form = None;
         test_app.toolbar_selected = Some(ToolbarHover::New);
+        render(&mut test_app, 140, 40);
         key(&mut test_app, KeyCode::Enter);
         assert!(!test_app.form.as_ref().unwrap().is_list_maker());
 
         let (mut test_app, _requests) = app(false);
         test_app.form = None;
         test_app.toolbar_selected = Some(ToolbarHover::Edit);
+        render(&mut test_app, 140, 40);
         key(&mut test_app, KeyCode::Enter);
         assert_eq!(test_app.form.as_ref().unwrap().title.text, "Task 1");
 
@@ -11711,24 +12099,28 @@ mod tests {
         test_app.tasks[0].status = Status::Done;
         test_app.column = 2;
         test_app.toolbar_selected = Some(ToolbarHover::Duplicate);
+        render(&mut test_app, 140, 40);
         key(&mut test_app, KeyCode::Enter);
         assert!(matches!(requests.try_recv().unwrap(), Work::Duplicate(_)));
 
         let (mut test_app, requests) = app(false);
         test_app.form = None;
         test_app.toolbar_selected = Some(ToolbarHover::Delete);
+        render(&mut test_app, 140, 40);
         key(&mut test_app, KeyCode::Enter);
         assert!(matches!(requests.try_recv().unwrap(), Work::Delete(_)));
 
         let (mut test_app, _requests) = app(false);
         test_app.form = None;
         test_app.toolbar_selected = Some(ToolbarHover::ListMaker);
+        render(&mut test_app, 140, 40);
         key(&mut test_app, KeyCode::Enter);
         assert!(test_app.form.as_ref().unwrap().is_list_maker());
 
         let (mut test_app, requests) = app(false);
         test_app.form = None;
         test_app.toolbar_selected = Some(ToolbarHover::Play);
+        render(&mut test_app, 140, 40);
         key(&mut test_app, KeyCode::Enter);
         assert!(matches!(requests.try_recv().unwrap(), Work::Playback(true)));
     }
@@ -12125,7 +12517,8 @@ mod tests {
     fn connect_is_keyboard_reachable_and_mouse_cancellable_while_picking() {
         let (mut app, requests) = app(false);
         app.form = None;
-        key(&mut app, KeyCode::Up);
+        render(&mut app, 120, 40);
+        app.focus_toolbar(ToolbarHover::New);
         key(&mut app, KeyCode::Right);
         key(&mut app, KeyCode::Enter);
         assert!(app.connections.picking);
@@ -12144,81 +12537,35 @@ mod tests {
         );
         click(&mut app, connect.x, connect.y);
         assert!(!app.connections.picking);
+        key(&mut app, KeyCode::Char('c'));
+        render(&mut app, 120, 40);
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.toolbar_selected, Some(ToolbarHover::Connect));
+        key(&mut app, KeyCode::Enter);
+        assert!(!app.connections.picking);
         assert!(requests.try_recv().is_err());
     }
 
     #[test]
-    fn workflow_edit_and_node_actions_do_not_use_a_cursor_behind_a_selected_route() {
+    fn f3_leaves_the_board_and_selection_unchanged() {
         let (mut app, requests) = app(false);
         app.form = None;
-        app.workflow.active = true;
-        app.workflow.receive(workflow::Response {
-            purpose: workflow::Purpose::Save,
-            result: Ok(serde_json::json!({
-                "id":"workflow", "revision":1, "definition":workflow::example()
-            })),
-        });
-        let source = connection::node_ref("workflow", "A");
-        app.workflow.select_reference(&source);
-        app.connections.connections.push(serde_json::json!({
-            "id":"saved", "revision":1,
-            "configuration":{"source":source, "kind":"human", "description":"Choose",
-                "options":[{"id":"choice","label":"Next","target":connection::node_ref("workflow", "B")}],
-                "max_traversals":1, "timeout_seconds":30}
-        }));
-        render(&mut app, 140, 45);
-        key(&mut app, KeyCode::F(6));
-        assert_eq!(app.connections.selected.as_deref(), Some("saved"));
-        assert!(app.workflow.selected_ref().is_none());
-        assert!(app.board_reference().is_none());
-        key(&mut app, KeyCode::Char('y'));
-        key(&mut app, KeyCode::Char('d'));
-        assert!(requests.try_recv().is_err());
-        assert!(!app.workflow.modal());
-        key(&mut app, KeyCode::Char('e'));
-        assert!(app.connections.modal());
-        assert!(!app.workflow.modal());
-        key(&mut app, KeyCode::Esc);
-        key(&mut app, KeyCode::Esc);
-        assert!(app.connections.selected.is_none());
-        key(&mut app, KeyCode::Char('e'));
-        assert!(!app.workflow.modal());
-        key(&mut app, KeyCode::Down);
-        assert!(app.workflow.selected_ref().is_some());
-        let node = app
-            .workflow
-            .routing
-            .anchors
-            .iter()
-            .find(|anchor| anchor.reference == source)
-            .unwrap()
-            .rect;
-        let node = app.workflow.routing.viewport.clipped_rect(node);
-        click(&mut app, node.x + 1, node.y + 1);
-        key(&mut app, KeyCode::Up);
-        assert_eq!(app.toolbar_selected, Some(ToolbarHover::New));
-        key(&mut app, KeyCode::Right);
-        key(&mut app, KeyCode::Right);
-        key(&mut app, KeyCode::Enter);
-        assert!(app.workflow.modal());
-        assert!(!app.connections.modal());
-        assert!(app.form.is_none());
-        key(&mut app, KeyCode::Esc);
+        let task = app.selected_task().map(|task| task.id);
+        let view = app.dashboard_view;
         key(&mut app, KeyCode::F(3));
-        assert!(
-            app.workflow.modal(),
-            "workflow chooser stays keyboard accessible"
-        );
+        assert_eq!(app.selected_task().map(|task| task.id), task);
+        assert_eq!(app.dashboard_view, view);
+        assert!(app.form.is_none() && !app.connections.modal() && !app.inspector.modal());
+        assert!(requests.try_recv().is_err());
     }
     #[test]
-    fn project_activity_includes_workflow_and_connection_execution() {
+    fn project_activity_includes_connection_execution() {
         let paused_queue = QueueState::default();
         let mut paused_with_active_task = QueueState::default();
         paused_with_active_task.active_task_ids = vec![uuid::Uuid::from_u128(30)];
         assert_eq!(
             App::derived_project_activity(
                 &paused_with_active_task,
-                &serde_json::json!({"runs":[]}),
                 &serde_json::json!({"generations":[]}),
                 &serde_json::json!({"decisions":[]}),
             ),
@@ -12227,16 +12574,6 @@ mod tests {
         assert_eq!(
             App::derived_project_activity(
                 &paused_queue,
-                &serde_json::json!({"runs":[{"status":"running","paused":false}]}),
-                &serde_json::json!({"generations":[]}),
-                &serde_json::json!({"decisions":[]}),
-            ),
-            ProjectActivity::Running
-        );
-        assert_eq!(
-            App::derived_project_activity(
-                &paused_queue,
-                &serde_json::json!({"runs":[{"status":"running","paused":true}]}),
                 &serde_json::json!({"generations":[{"status":"running"}]}),
                 &serde_json::json!({"decisions":[]}),
             ),
@@ -12245,7 +12582,6 @@ mod tests {
         assert_eq!(
             App::derived_project_activity(
                 &paused_queue,
-                &serde_json::json!({"runs":[{"status":"running","paused":true}]}),
                 &serde_json::json!({"generations":[{"status":"succeeded"}]}),
                 &serde_json::json!({"decisions":[{"status":"evaluating"}]}),
             ),
@@ -12254,7 +12590,6 @@ mod tests {
         assert_eq!(
             App::derived_project_activity(
                 &paused_queue,
-                &serde_json::json!({"runs":[{"status":"succeeded","paused":true}]}),
                 &serde_json::json!({"generations":[{"status":"succeeded"}]}),
                 &serde_json::json!({"decisions":[{"status":"resolved"}]}),
             ),
@@ -12592,6 +12927,11 @@ mod tests {
             },
         ];
         app.project_id = Some(first);
+        app.project_source = Some(Ok(ProjectNativeSource {
+            source: ProjectSourceKind::Single,
+            editor: ProjectEditorCapability::NotInstrumented,
+            private_creation_enabled: false,
+        }));
         (app, requests, first, second)
     }
 
@@ -12957,6 +13297,120 @@ mod tests {
     }
 
     #[test]
+    fn empty_workspace_picker_releases_rejected_private_create_and_accepts_legacy() {
+        let (mut app, requests, _, _) = project_tabs_app();
+        app.reset_project_board();
+        app.project_id = None;
+        app.projects.clear();
+        app.key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT));
+        assert_eq!(app.project_action, Some(ProjectAction::New));
+        render(&mut app, 80, 24);
+        key(&mut app, KeyCode::Right);
+        key(&mut app, KeyCode::Enter);
+        let first = requests.try_iter().find_map(|work| match work {
+            Work::CreateProject(body, Some(NativeSourceChoice::PrivateEditor)) => Some(body),
+            _ => None,
+        }).unwrap();
+        app.receive_project_creation(first.operation_id, Err(network::Failure {
+            message: "Private source is not configured".into(), uncertain: false,
+        }));
+        assert!(app.project_id.is_none() && app.project_creation.is_none());
+        key(&mut app, KeyCode::Esc);
+        render(&mut app, 80, 24);
+        let plus = app.geometry.hits.iter().find(|h| matches!(h.target, Target::ProjectCreate)).unwrap().content;
+        click(&mut app, plus.x, plus.y);
+        render(&mut app, 80, 24);
+        let legacy = app.geometry.hits.iter().find(|h|
+            matches!(h.target, Target::ProjectSource(NativeSourceChoice::Legacy))).unwrap().content;
+        click(&mut app, legacy.x, legacy.y);
+        let second = requests.try_iter().find_map(|work| match work {
+            Work::CreateProject(body, Some(NativeSourceChoice::Legacy)) => Some(body),
+            _ => None,
+        }).unwrap();
+        assert_ne!(first.operation_id, second.operation_id);
+    }
+
+    #[test]
+    fn private_create_retries_original_source_after_navigation_and_capability_change() {
+        let (mut app, requests, _, _) = project_tabs_app();
+        app.project_source = Some(Ok(ProjectNativeSource {
+            source: ProjectSourceKind::Legacy, editor: ProjectEditorCapability::NotInstrumented,
+            private_creation_enabled: true,
+        }));
+        app.create_next_project();
+        render(&mut app, 80, 24);
+        let private = app.geometry.hits.iter().find(|h|
+            matches!(h.target, Target::ProjectSource(NativeSourceChoice::PrivateEditor))).unwrap().content;
+        click(&mut app, private.x, private.y);
+        let sent = requests.try_iter().find_map(|w| match w {
+            Work::CreateProject(body, Some(NativeSourceChoice::PrivateEditor)) => Some(body), _ => None,
+        }).unwrap();
+        app.select_project(1);
+        app.receive_project_creation(sent.operation_id, Err(network::Failure { message: "Disconnected".into(), uncertain: true }));
+        key(&mut app, KeyCode::Esc);
+        app.project_source = Some(Err("Descriptor unavailable".into()));
+        app.create_next_project();
+        let retry = requests.try_iter().find_map(|w| match w {
+            Work::CreateProject(body, source) => Some((body, source)), _ => None,
+        }).unwrap();
+        assert_eq!(retry, (sent, Some(NativeSourceChoice::PrivateEditor)));
+    }
+
+    #[test]
+    fn only_confirmed_single_profile_polls_global_focus() {
+        let (mut app, requests, first, second) = project_tabs_app();
+        app.refresh();
+        assert!(requests.try_iter().any(|w| matches!(w, Work::Hierarchy { single_source: true, .. })));
+        app.select_project(1);
+        let epoch = requests.try_iter().find_map(|w| match w {
+            Work::Hierarchy { epoch, single_source: false } => Some(epoch), _ => None,
+        }).unwrap();
+        let mut foreign = HerdrHierarchy::default();
+        foreign.focused_agent_id = Some("foreign".into());
+        for id in [first, second] {
+            app.update_sender.send(Update::Scoped(id, Box::new(Update::SingleSourceHierarchy(
+                epoch, Ok(foreign.clone()),
+            )))).unwrap();
+        }
+        app.receive();
+        assert_eq!(app.project_id, Some(second));
+        assert!(app.hierarchy.focused_agent_id.is_none());
+    }
+
+    #[test]
+    fn catalog_replies_must_match_current_workspace_and_request() {
+        let (mut app, requests, first, second) = project_tabs_app();
+        let old = app.catalog_request;
+        app.select_project(1);
+        let current = requests.try_iter().find_map(|w| match w { Work::ProjectCatalog(n) => Some(n), _ => None }).unwrap();
+        let descriptor = |source, editor| Ok(ProjectNativeSource { source, editor, private_creation_enabled: true });
+        for (id, serial) in [(first, current), (second, old)] {
+            app.update_sender.send(Update::ProjectNativeSource(id, serial, descriptor(
+                ProjectSourceKind::PrivateEditor, ProjectEditorCapability::RequiresLiveAttestation))).unwrap();
+            app.update_sender.send(Update::Models(id, serial, Ok(vec![Model {
+                name: "Foreign".into(), selector: "wrong/model".into(),
+            }]))).unwrap();
+        }
+        app.receive();
+        assert!(app.project_source.is_none() && app.models.is_empty() && app.models_loading);
+        app.update_sender.send(Update::ProjectNativeSource(second, current, descriptor(
+            ProjectSourceKind::Legacy, ProjectEditorCapability::NotInstrumented))).unwrap();
+        app.receive();
+        assert!(app.native_source_summary().contains("Legacy · Context editor: not instrumented"));
+        app.update_sender.send(Update::ProjectNativeSource(second, current, descriptor(
+            ProjectSourceKind::PrivateEditor, ProjectEditorCapability::RequiresLiveAttestation))).unwrap();
+        app.receive();
+        assert!(app.native_source_summary().contains("Private editor · Context editor: requires live attestation"));
+        app.update_sender.send(Update::ProjectNativeSource(second, current, Ok(ProjectNativeSource {
+            source: ProjectSourceKind::Single, editor: ProjectEditorCapability::RequiresLiveAttestation,
+            private_creation_enabled: false,
+        }))).unwrap();
+        app.receive();
+        assert!(app.single_source());
+        assert!(app.native_source_summary().contains("Single · Context editor: requires live attestation"));
+    }
+
+    #[test]
     fn project_creation_replays_unknown_request_without_overriding_newer_navigation() {
         let (mut app, requests, _, second) = project_tabs_app();
         render(&mut app, 80, 24);
@@ -12971,7 +13425,7 @@ mod tests {
         let body = requests
             .try_iter()
             .find_map(|work| match work {
-                Work::CreateProject(body) => Some(body),
+                Work::CreateProject(body, None) => Some(body),
                 Work::ProjectScope(None, _) => None,
                 _ => panic!("provisional creation must not dispatch project work"),
             })
@@ -13008,7 +13462,7 @@ mod tests {
         app.begin_project_rename(second);
         key(&mut app, KeyCode::Esc);
         app.create_next_project();
-        let Work::CreateProject(retry) = requests.try_recv().unwrap() else {
+        let Work::CreateProject(retry, None) = requests.try_recv().unwrap() else {
             panic!("retry expected")
         };
         assert_eq!(retry, body);
@@ -13026,7 +13480,7 @@ mod tests {
         app.receive();
         while requests.try_recv().is_ok() {}
         app.create_next_project();
-        let Work::CreateProject(retry) = requests.try_recv().unwrap() else {
+        let Work::CreateProject(retry, None) = requests.try_recv().unwrap() else {
             panic!("same uncertain operation expected")
         };
         assert_eq!(retry, body);
@@ -13072,11 +13526,11 @@ mod tests {
                 .try_iter()
                 .all(|work| !matches!(work, Work::SelectProject(id) if id == created.id))
         );
-        app.create_next_project();
+        app.submit_project_create(Some(NativeSourceChoice::Legacy));
         let next = requests
             .try_iter()
             .find_map(|work| match work {
-                Work::CreateProject(body) => Some(body),
+                Work::CreateProject(body, Some(NativeSourceChoice::Legacy)) => Some(body),
                 _ => None,
             })
             .expect("a resolved operation permits a new workspace");
@@ -13287,9 +13741,136 @@ mod tests {
     }
 
     #[test]
-    fn workspace_context_has_two_actions_and_compact_retry_geometry() {
+    fn project_rename_uses_field_boundaries_and_nearest_footer_without_editing_from_buttons() {
+        let (mut app, requests, first, _) = project_tabs_app();
+        app.begin_project_rename(first);
+        app.project_draft.name = input::Input::new("workspace");
+        render(&mut app, 100, 30);
+        key(&mut app, KeyCode::End);
+        app.key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
+        assert_eq!(app.project_draft.name.selection(), Some((8, 9)));
+        key(&mut app, KeyCode::Left);
+        assert_eq!(app.menu_focus, 0);
+        assert_eq!(app.project_draft.name.cursor, 8);
+        key(&mut app, KeyCode::Down);
+        assert_eq!(app.menu_focus, 2, "Cancel is directly beneath the name field");
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Right);
+        assert_eq!(app.menu_focus, 2);
+        key(&mut app, KeyCode::Left);
+        assert_eq!(app.menu_focus, 1);
+        app.paste("ignored");
+        assert_eq!(app.project_draft.name.text, "workspace");
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.menu_focus, 0);
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Enter);
+        assert!(app.project_action.is_none());
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn project_and_task_delete_buttons_only_move_horizontally() {
+        for project in [true, false] {
+            let (mut app, requests, first, _) = project_tabs_app();
+            if project {
+                app.begin_project_delete(first);
+            } else {
+                app.deleting = Some(app.tasks[0].id.to_string());
+                app.menu_focus = 0;
+            }
+            render(&mut app, 100, 30);
+            key(&mut app, KeyCode::Down);
+            key(&mut app, KeyCode::Left);
+            assert_eq!(app.menu_focus, 0);
+            key(&mut app, KeyCode::Right);
+            key(&mut app, KeyCode::Up);
+            key(&mut app, KeyCode::Right);
+            assert_eq!(app.menu_focus, 1);
+            key(&mut app, KeyCode::Enter);
+            assert!(app.deleting.is_none() && app.project_action.is_none());
+            assert!(requests.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn file_explorer_arrows_reach_rows_and_both_footer_actions() {
+        use herdr_trackr::project_saves::{ProjectSaveList, SavedProject};
+        for (count, close) in [(2, false), (2, true), (0, true), (40, false)] {
+            let (mut app, requests, _, _) = project_tabs_app();
+            app.open_project_files();
+            let Work::ProjectSaves(request) = requests.try_recv().unwrap() else { panic!("missing listing") };
+            app.project_files.dialog.as_mut().unwrap().listing = Some(project_files::Listing::Projects(ProjectSaveList {
+                directory: "saves".into(),
+                saves: (0..count).map(|i| SavedProject {
+                    filename: format!("save-{i}.json"), project_name: format!("Project {i}"),
+                    saved_at_ms: 0, task_count: 2,
+                }).collect(),
+            }));
+            app.receive_project_picker(request, project_files::PickerResult::Explorer("test".into()));
+            render(&mut app, 120, 40);
+            let mut expected = 1;
+            if count == 40 {
+                let visible = app.geometry.hits.iter().filter(|hit| matches!(hit.target, Target::ProjectFile(_))).count();
+                assert!(visible > 0 && visible < count);
+                for _ in 0..visible { key(&mut app, KeyCode::Down); }
+                key(&mut app, KeyCode::Enter); // Next visible page, not a jump over hidden files
+                render(&mut app, 120, 40);
+                assert!(app.geometry.hits.iter().any(|hit| matches!(hit.target, Target::ProjectFile(i) if i == visible)));
+                expected = visible;
+            } else if count != 0 {
+                key(&mut app, KeyCode::Down); // second file
+                key(&mut app, KeyCode::Down); // Load
+                key(&mut app, KeyCode::Right); // Close
+                if !close {
+                    key(&mut app, KeyCode::Up); // bottom visible file
+                    key(&mut app, KeyCode::Down); // Load
+                }
+            }
+            key(&mut app, KeyCode::Enter);
+            if close {
+                assert!(app.project_files.dialog.is_none());
+                assert!(requests.try_recv().is_err());
+            } else {
+                assert!(matches!(requests.try_recv(), Ok(Work::LoadProject(file)) if file == format!("save-{expected}.json")));
+            }
+        }
+    }
+
+    #[test]
+    fn imported_history_pages_skip_disabled_directions_and_activate_focused_action() {
+        let (mut app, requests, first, _) = project_tabs_app();
+        app.open_project_history(first);
+        let Work::ProjectHistory(request, _) = requests.try_recv().unwrap() else { panic!("missing history") };
+        app.receive_project_history(request, Ok(herdr_trackr::project_saves::ArchivedProjectHistory {
+            archives: (0..80).map(serde_json::Value::from).collect(),
+        }));
+        render(&mut app, 90, 24);
+        let has = |app: &App, down: bool| app.geometry.hits.iter().any(|hit|
+            matches!(hit.target, Target::ProjectFilePage(value) if value == down));
+        assert!(!has(&app, false) && has(&app, true));
+        key(&mut app, KeyCode::Left); // Prev is disabled
+        key(&mut app, KeyCode::Enter); // Next
+        render(&mut app, 90, 24);
+        assert!(has(&app, false) && has(&app, true));
+        key(&mut app, KeyCode::Left);
+        key(&mut app, KeyCode::Enter); // Prev
+        render(&mut app, 90, 24);
+        assert!(!has(&app, false));
+        key(&mut app, KeyCode::End);
+        render(&mut app, 90, 24);
+        assert!(has(&app, false) && !has(&app, true));
+        key(&mut app, KeyCode::Right); // skip disabled Next to Close
+        key(&mut app, KeyCode::Enter);
+        assert!(app.project_files.dialog.is_none());
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn workspace_context_has_two_actions_and_visible_retry_controls() {
         let (mut app, requests, first, _) = project_tabs_app();
         app.open_project_menu(0, None);
+        render(&mut app, 120, 40);
         for code in [KeyCode::Char('h'), KeyCode::Char('c')] {
             key(&mut app, code);
             assert_eq!(app.project_action, Some(ProjectAction::Menu { id: first, selected: 0 }));
@@ -13298,6 +13879,8 @@ mod tests {
         key(&mut app, KeyCode::End);
         assert_eq!(app.project_action, Some(ProjectAction::Menu { id: first, selected: 1 }));
         key(&mut app, KeyCode::Down);
+        assert_eq!(app.project_action, Some(ProjectAction::Menu { id: first, selected: 1 }));
+        key(&mut app, KeyCode::Up);
         assert_eq!(app.project_action, Some(ProjectAction::Menu { id: first, selected: 0 }));
         render(&mut app, 120, 40);
         let popup = app.geometry.hits.iter().find(|hit| matches!(hit.target, Target::ProjectPopup)).unwrap().rect;
@@ -13308,22 +13891,27 @@ mod tests {
         for size in [(120, 40), (38, 16), (20, 8)] {
             render(&mut app, size.0, size.1);
             let panel = app.geometry.hits.iter().find(|hit| matches!(hit.target, Target::ProjectPopup)).unwrap().rect;
-            assert!(panel.width <= 38 && panel.height <= 10);
+            assert_eq!(panel.width, size.0.min(56));
             assert!(panel.right() <= size.0 && panel.bottom() <= size.1);
             assert!(app.geometry.hits.iter().any(|hit| matches!(hit.target, Target::ProjectNameInput { .. })));
         }
         app.project_draft.uncertain = true;
-        render(&mut app, 120, 40);
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|f| view::draw(f, &mut app)).unwrap();
         let panel = app.geometry.hits.iter().find(|hit| matches!(hit.target, Target::ProjectPopup)).unwrap().rect;
-        assert_eq!(panel.width, 38);
-        assert!(panel.height > 10);
-        assert!(app.geometry.hits.iter().filter(|hit|
-            matches!(hit.target, Target::ProjectRenameSave | Target::ProjectCancel))
-            .all(|hit| hit.rect.intersection(panel) == hit.rect));
+        let buffer = terminal.backend().buffer();
+        let visible: String = (panel.y..panel.bottom()).flat_map(|y|
+            (panel.x..panel.right()).map(move |x| buffer[(x,y)].symbol())).collect();
+        assert!(visible.contains("Outcome unknown.") && visible.contains("same request."));
+        for action in [Target::ProjectRenameSave, Target::ProjectCancel] {
+            let hit = app.geometry.hits.iter().find(|hit| std::mem::discriminant(&hit.target)
+                == std::mem::discriminant(&action)).expect("retry/cancel must be reachable");
+            assert!(!hit.rect.is_empty() && hit.rect.intersection(panel) == hit.rect);
+        }
     }
 
     #[test]
-    fn context_dialogs_use_activation_points_and_restore_after_resize() {
+    fn workspace_modals_center_and_agent_context_keeps_its_anchor_after_resize() {
         use ratatui::layout::Rect;
         for mouse_activation in [false, true] {
             for deleting in [false, true] {
@@ -13354,9 +13942,8 @@ mod tests {
                 render(&mut app, 146, 21);
                 let panel = app.geometry.hits.iter()
                     .find(|hit| matches!(hit.target, Target::ProjectPopup)).unwrap().rect;
-                assert_eq!(panel, view::project_popup_rect(
-                    Rect::new(point.0, point.1, 0, 0), panel.width, panel.height,
-                    Rect::new(0, 0, 146, 21)));
+                assert_eq!(app.project_context_origin, Some(point));
+                assert_eq!((panel.x, panel.y), ((146 - panel.width) / 2, (21 - panel.height) / 2));
                 render(&mut app, 20, 8);
                 render(&mut app, 146, 21);
                 assert_eq!(app.geometry.hits.iter()
@@ -13401,6 +13988,23 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_lane_popup_stops_at_edge_and_targets_the_focused_lane() {
+        let (mut app, requests, project, _) = project_tabs_app();
+        app.dashboard_view = DashboardView::Dag;
+        app.tasks.clear();
+        app.hierarchy.agents.clear();
+        app.managed_agents = vec![roster_agent(project, 901), roster_agent(project, 902)];
+        render(&mut app, 120, 40);
+        let (rect, owner) = app.geometry.dag_context_headers.last().unwrap().clone();
+        app.graph_lanes.set_keyboard_lane(&owner);
+        key(&mut app, KeyCode::Enter);
+        key(&mut app, KeyCode::Up); // Already on Rename; must not wrap to Delete.
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.roster.context_origin, Some((rect.x, rect.bottom())));
+        assert!(requests.try_recv().is_err(), "opening an editor must not mutate the owner");
+    }
+
+    #[test]
     fn graph_title_context_targets_exact_idle_owner_and_rejects_stale_geometry() {
         for rename in [true, false] {
             let (mut app, requests, project, _) = project_tabs_app();
@@ -13418,6 +14022,7 @@ mod tests {
             assert_eq!((panel.width, panel.height), (28, 4));
             click(&mut app, panel.x + 2, panel.y + if rename { 1 } else { 2 });
             if rename {
+                render(&mut app, 120, 40); // Focus/activation is scoped to the newly rendered rename dialog.
                 app.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
                 key(&mut app, KeyCode::Char('X'));
                 key(&mut app, KeyCode::Enter);
@@ -13541,6 +14146,7 @@ mod tests {
             Some(ProjectAction::Rename { id: second })
         );
         app.project_draft.name = input::Input::new("Rosa's space");
+        render(&mut app, 80, 24);
         key(&mut app, KeyCode::Enter);
         let Work::RenameProject(id, _, name) = requests.try_recv().unwrap() else {
             panic!("rename confirmation must send the mutation")
@@ -13565,6 +14171,7 @@ mod tests {
         assert!(requests.try_recv().is_err());
 
         app.key(KeyEvent::new(KeyCode::Delete, KeyModifiers::ALT));
+        render(&mut app, 80, 24);
         key(&mut app, KeyCode::Enter);
         let Work::DeleteProject(id) = requests.try_recv().unwrap() else {
             panic!("explicit confirmation must send delete")
@@ -13573,7 +14180,7 @@ mod tests {
     }
 
     #[test]
-    fn focused_inspector_preserves_project_shortcuts_and_cannot_operate_in_workflow_scope() {
+    fn focused_inspector_preserves_project_shortcuts() {
         for tab in [
             inspector::Tab::Details,
             inspector::Tab::Connections,
@@ -13590,15 +14197,6 @@ mod tests {
                     .all(|work| !matches!(work, Work::Playback(_)))
             );
             assert_eq!(app.inspector.tab, tab);
-            app.workflow.active = true;
-            for code in [KeyCode::Char('a'), KeyCode::Char('n'), KeyCode::Enter] {
-                assert!(!inspector::key(
-                    &mut app,
-                    KeyEvent::new(code, KeyModifiers::NONE)
-                ));
-            }
-            assert!(!app.inspector.modal());
-            assert!(requests.try_recv().is_err());
         }
     }
 
@@ -13827,7 +14425,7 @@ mod tests {
         let list = |tasks, managed_agents, ordering_version| TaskList {
             tasks, managed_agents, ordering_version, default_model: None, afk_deletions: Vec::new(),
         };
-        app.update_sender.send(Update::Reordered(Ok(list(
+        app.update_sender.send(Update::Reordered(None, Ok(list(
             reordered.clone(), app.managed_agents.clone(), 7,
         )))).unwrap();
         app.receive();
@@ -13888,6 +14486,7 @@ mod tests {
             vec![prerequisite.id]
         );
         form.focus = Field::TogglePrerequisite;
+        render(&mut app, 80, 30);
         app.form_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         app.form_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
         app.save();
@@ -13945,7 +14544,6 @@ mod tests {
     fn agents_project_control_uses_queue_guards_and_confirmation_without_saving_a_draft() {
         let (mut app, requests) = app(false);
         let draft = format!("{:?}", app.form);
-        app.workflow.active = true;
         app.queue.playing = false;
         app.roster.open();
         let click_playback = |app: &mut App| {
@@ -13998,7 +14596,7 @@ mod tests {
         click_playback(&mut app);
         assert!(
             requests.try_recv().is_err(),
-            "project prompt guards still apply behind a workflow"
+            "project prompt guards still apply in Agents"
         );
         app.tasks[0].status = Status::Done;
         click_playback(&mut app);
@@ -14011,7 +14609,7 @@ mod tests {
         click_playback(&mut app);
         assert!(
             requests.try_recv().is_err(),
-            "pending playback cannot duplicate or submit a workflow action"
+            "pending playback cannot duplicate the request"
         );
         let mut confirmed = app.queue.clone();
         confirmed.playing = true;
@@ -14028,7 +14626,7 @@ mod tests {
             work,
             Work::Playback(_) | Work::Save(_) | Work::GenerateList(_) | Work::ManagedAgent(_)
         )));
-        key(&mut app, KeyCode::Char(' '));
+        click_playback(&mut app);
         assert!(matches!(requests.try_recv(), Ok(Work::Playback(false))));
         assert!(
             app.queue.playing,
@@ -14176,6 +14774,8 @@ mod tests {
         // Up must start from the externally selected native row, not from the
         // initially highlighted managed row, and target the actual runtime name.
         key(&mut app, KeyCode::Up);
+        assert!(requests.try_recv().is_err(), "arrows only focus the roster row");
+        key(&mut app, KeyCode::Enter);
         let expect_pick = |expected: &herdr_trackr::types::AvailableAgent| {
             let mut picks = requests.try_iter().filter_map(|work| match work {
                 Work::NativeAgent(project, roster::NativeRequest::Focus(epoch, pane, target)) =>
@@ -14487,32 +15087,21 @@ mod tests {
             app.kanban_agent, first,
             "board navigation is not owner adjustment"
         );
-        app.toolbar_selected = Some(ToolbarHover::New);
-        key(&mut app, KeyCode::Up);
-        key(&mut app, KeyCode::Left);
-        assert_eq!(
-            app.kanban_agent, first,
-            "selector component navigation does not change owner"
-        );
+        render(&mut app, 140, 40);
+        let hit = app.geometry.hits.iter().find(|h| matches!(h.target, Target::KanbanAgentFocus)).unwrap().rect;
+        click(&mut app, hit.x, hit.y);
+        assert_eq!(app.dashboard_stops().filter(|(_, s)| matches!(s, DashboardStop::Toolbar(ToolbarHover::Owner(_)))).count(), 1);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.kanban_agent, first, "the center does not click an arrow");
         app.key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
-        assert_eq!(
-            app.kanban_agent,
-            Some(KanbanAgent::Managed(uuid::Uuid::from_u128(42)))
-        );
+        assert_eq!(app.kanban_agent, Some(KanbanAgent::Managed(uuid::Uuid::from_u128(42))));
         key(&mut app, KeyCode::Char('<'));
         assert_eq!(app.kanban_agent, first);
-        key(&mut app, KeyCode::Enter);
-        assert_eq!(
-            app.kanban_agent,
-            Some(KanbanAgent::Managed(uuid::Uuid::from_u128(42)))
-        );
+        render(&mut app, 140, 40);
         key(&mut app, KeyCode::Down);
-        key(&mut app, KeyCode::Down);
+        assert!(!matches!(app.toolbar_selected, Some(ToolbarHover::Owner(_))));
         key(&mut app, KeyCode::Char('>'));
-        assert_eq!(
-            app.kanban_agent,
-            Some(KanbanAgent::Managed(uuid::Uuid::from_u128(42)))
-        );
+        assert_eq!(app.kanban_agent, first);
         assert!(requests.try_recv().is_err(), "owner selection never writes");
     }
 
@@ -14626,7 +15215,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_owner_survives_project_graph_and_workflow_navigation() {
+    fn selected_owner_survives_project_and_graph_navigation() {
         let (mut app, requests, first, second) = project_tabs_app();
         let project_task = |id, owner| {
             let mut task = assigned_task(id, owner);
@@ -14649,13 +15238,6 @@ mod tests {
         assert_eq!(app.selected_task().unwrap().id, task(2).id);
         key(&mut app, KeyCode::Char('v'));
         assert_eq!(app.selected_task().unwrap().id, task(2).id);
-        app.workflow.active = true;
-        key(&mut app, KeyCode::Char('b'));
-        assert_eq!(
-            app.kanban_agent,
-            Some(KanbanAgent::Managed(uuid::Uuid::from_u128(42)))
-        );
-        app.workflow.active = false;
         assert!(requests.try_recv().is_err());
         app.select_project(1);
         assert_eq!(app.project_id, Some(second));

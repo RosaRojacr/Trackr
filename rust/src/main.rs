@@ -21,6 +21,9 @@ use herdr_trackr::{
 #[derive(Debug, Parser)]
 #[command(about = "Trackr HTTP service")]
 struct Args {
+    /// Print the supported installation source contract and exit without opening sockets or databases.
+    #[arg(long, exclusive = true)]
+    native_source_contract: bool,
     /// Absolute SQLite path (or TASK_TRACKER_DB); database and .lock must be private, user-owned, singly linked regular files (use 0600).
     #[arg(long)]
     database: Option<PathBuf>,
@@ -111,7 +114,7 @@ fn migrate_database(database: &Path) -> anyhow::Result<()> {
 }
 
 fn main() -> anyhow::Result<()> {
-    herdr_trackr::handle_workflow_guard();
+    herdr_trackr::handle_command_guard();
     serve()
 }
 
@@ -119,6 +122,10 @@ fn main() -> anyhow::Result<()> {
 async fn serve() -> anyhow::Result<()> {
     herdr_trackr::set_process_name()?;
     let args = Args::parse();
+    if args.native_source_contract {
+        println!("trackr.native_sources/1");
+        return Ok(());
+    }
     if !args.migrate_database_only && !args.listen.ip().is_loopback() {
         bail!("Trackr may only listen on a loopback address");
     }
@@ -135,6 +142,7 @@ async fn serve() -> anyhow::Result<()> {
     if let Some(owner) = args.recover_prelaunch_runtimes {
         ensure!(database.is_file(), "Recovery requires an existing database");
         let _lock = DatabaseLock::acquire(&database)?;
+        store::check_recovery_source_policy(&database)?;
         ensure!(
             herdr_trackr::maintenance::get(&database)?.operation_id == Some(owner),
             "Offline runtime recovery requires the exact maintenance owner"
@@ -174,27 +182,26 @@ async fn serve() -> anyhow::Result<()> {
             )
     };
     let _lock = DatabaseLock::acquire(&database)?;
-    herdr_trackr::retain_workflow_database_lock(&_lock._database)?;
+    herdr_trackr::retain_command_database_lock(&_lock._database)?;
     let workdir = args
         .workdir
         .or_else(|| env::var_os("TASK_TRACKER_WORKDIR").map(PathBuf::from))
         .unwrap_or(env::current_dir()?);
+    let workdir = std::path::absolute(workdir)?;
     let save_directory = match args
         .save_directory
         .or_else(|| env::var_os("TASK_TRACKER_SAVE_DIRECTORY").map(PathBuf::from))
     {
         Some(path) => path,
-        None if workdir.is_absolute() => workdir.join("saves"),
-        None => env::current_dir()?.join(&workdir).join("saves"),
+        None => workdir.join("saves"),
     };
     prepare_save_directory(&save_directory)?;
+    if let Err(error) = herdr_trackr::inspection::prepare_context_presets(&workdir) {
+        eprintln!("Context presets unavailable: {error}");
+    }
     store::initialize(&database)?;
     herdr_trackr::questions::recover(&database)?;
     herdr_trackr::todos::recover(&database)?;
-    store::interrupt_all_running(
-        &database,
-        "Execution interrupted by a backend restart; press Play to retry",
-    )?;
     let api_url = format!("http://{}", listener.local_addr()?);
     println!("Trackr listening on {api_url}");
     let state = AppState::new(
@@ -367,6 +374,6 @@ mod tests {
         db.execute("UPDATE sentinel SET a=1", []).unwrap();
         migrate_database(&database).unwrap();
         assert!(check() > 1);
-        assert_eq!(db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 2);
     }
 }

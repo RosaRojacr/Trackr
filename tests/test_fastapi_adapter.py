@@ -48,7 +48,9 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(task_schema["properties"]["title"]["type"], "string")
             self.assertIn("title", task_schema["required"])
             self.assertIn("201", operation["responses"])
-            self.assertIn("/api/workflow-runs/{id}/control", document["paths"])
+            self.assertIn("/api/connection-decisions/{id}/control", document["paths"])
+            self.assertFalse(any(path.startswith("/api/workflow") for path in document["paths"]))
+            self.assertEqual((await client.get("/api/workflows")).status_code, 404)
             project = document["paths"]["/api/projects/{id}"]
             self.assertIn("patch", project)
             self.assertIn("delete", project)
@@ -67,6 +69,16 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(after["required"])
             self.assertEqual(after["schema"]["format"], "uuid")
             self.assertIn("/api/projects/{id}/reconcile", document["paths"])
+            create = document["paths"]["/api/projects"]["post"]
+            source, = create["parameters"]
+            self.assertEqual((source["in"], source["name"], source["required"]), ("query", "native_source", False))
+            self.assertEqual(document["components"]["schemas"][source["schema"]["$ref"].split("/")[-1]]["enum"],
+                             ["legacy", "private_editor"])
+            self.assertNotIn("parameters", document["paths"]["/api/projects"]["get"])
+            lookup = document["paths"]["/api/project-native-source"]
+            self.assertEqual([(p["name"], p["required"]) for p in lookup["parameters"]], [("project_id", True)])
+            capability = document["components"]["schemas"]["Response_ProjectNativeSource"]
+            self.assertEqual(set(capability["required"]), {"source", "editor", "private_creation_enabled"})
             self.assertNotIn("/api/hierarchy/workspaces", document["paths"])
             self.assertNotIn("space_id", task_schema["properties"])
             self.assertNotIn("space_name", task_schema["properties"])
@@ -92,6 +104,102 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             cleanup = document["paths"]["/api/tasks/completed"]
             self.assertTrue(next(p for p in cleanup["parameters"] if p["name"] == "project_id")["required"])
             self.assertNotIn("requestBody", cleanup["delete"])
+
+    async def test_native_source_preserves_exact_selector_and_rejection(self):
+        project = "00000000-0000-4000-8000-000000000001"
+        create_body = b'{"operation_id":"00000000-0000-4000-8000-000000000002","name":null}'
+        rejected = b'{"detail":"private source unavailable"}'
+        info = b'{"source":"legacy","editor":"not_instrumented","private_creation_enabled":true}'
+        requests = []
+
+        async def backend(request):
+            requests.append((request.method, request.url.raw_path, await request.aread()))
+            code, data = (409, rejected) if request.method == "POST" else (200, info)
+            return upstream_response(code, data, {"content-type": "application/json"})
+
+        read = f"/api/project-native-source?project_id={project}"
+        async with adapter(backend) as client:
+            for suffix in ["", "?native_source=legacy", "?native_source=private_editor"]:
+                reply = await client.post("/api/projects" + suffix, content=create_body,
+                                          headers={"content-type": "application/json"})
+                self.assertEqual((reply.status_code, reply.content), (409, rejected))
+            self.assertEqual((await client.get(read)).content, info)
+        self.assertEqual(requests, [
+            ("POST", b"/api/projects", create_body),
+            ("POST", b"/api/projects?native_source=legacy", create_body),
+            ("POST", b"/api/projects?native_source=private_editor", create_body),
+            ("GET", read.encode(), b""),
+        ])
+
+    async def test_complete_and_streamed_asgi_bodies_keep_rejection_and_bytes(self):
+        seen = []
+
+        async def backend(request):
+            seen.append((request.headers.get("transfer-encoding"), await request.aread()))
+            return upstream_response(409, b"scope refused")
+
+        app = create_app("http://127.0.0.1:18002", transport=httpx.MockTransport(backend))
+        body = b'{"name":null}'
+        for parts, encoding in [([body], None), ([b"", body[:4], body[4:]], "chunked")]:
+            # Uvicorn may deliver an entire POST in one ASGI event; ASGITransport
+            # itself always supplies a separate empty terminal event.
+            messages = iter({"type": "http.request", "body": part, "more_body": i + 1 < len(parts)}
+                            for i, part in enumerate(parts))
+
+            async def framed(scope, receive, send):
+                async def next_frame():
+                    event = next(messages, None)
+                    return event if event is not None else await receive()
+                await app(scope, next_frame, send)
+
+            async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=framed), base_url="http://127.0.0.1:18004",
+            ) as client:
+                result = await client.post("/api/projects?native_source=invalid", json={"name": None})
+                self.assertEqual((result.status_code, result.content), (409, b"scope refused"))
+                self.assertEqual(seen.pop(), (encoding, body))
+
+    async def test_goal_attempts_forward_scoped_read_only_history(self):
+        task = "00000000-0000-4000-8000-000000000001"
+        project = "00000000-0000-4000-8000-000000000002"
+        path = f"/api/tasks/{task}/goal-attempts?project_id={project}"
+        history = {"attempts": [{
+            "attempt_id": "00000000-0000-4000-8000-000000000003",
+            "execution_succeeded": True, "execution_error": None,
+            "report": {"outcome": "partial", "reason": "One file remains", "evidence": "2 of 3 files", "replay_safe": True},
+            "disposition": "retry_scheduled",
+        }], "recoveries": [{
+            "attempt_id": "00000000-0000-4000-8000-000000000004",
+            "run_id": "00000000-0000-4000-8000-000000000005",
+            "runtime_id": "00000000-0000-4000-8000-000000000006",
+            "first_ms": 1, "last_ms": 1200001, "deadline_ms": 1200001, "elapsed_ms": 1200000,
+            "first_failure": "Active command, idle worker", "observation": "stop_unconfirmed",
+            "detail": "Stop response missing", "cleanup_phase": None, "progress": "No new actions",
+            "play_generation": 1, "retry_spent": False, "escalated_ms": 1200001,
+            "resolved_ms": None, "disposition": None, "stop_state": "unconfirmed",
+            "recent_actions": ["started", "tool_finished"], "capabilities": ["read_receipt"],
+            "next_readback": "Read exact terminal receipt",
+        }]}
+        seen = []
+
+        async def backend(request):
+            seen.append((request.method, request.url.raw_path.decode(), await request.aread()))
+            return upstream_response(200, json.dumps(history).encode(), {"content-type": "application/json"})
+
+        async with adapter(backend) as client:
+            document = (await client.get("/openapi.json")).json()
+            attempt = document["components"]["schemas"]["Response_GoalAttempt"]
+            self.assertEqual(set(attempt["required"]), {"attempt_id", "execution_succeeded", "execution_error", "report", "disposition"})
+            self.assertEqual(set(attempt["properties"]["execution_error"]["type"]), {"null", "string"})
+            recovery = document["components"]["schemas"]["Response_WorkerRecovery"]["properties"]
+            self.assertTrue(set(history["recoveries"][0]) <= set(recovery))
+            self.assertEqual(recovery["recent_actions"]["type"], "array")
+            self.assertEqual(recovery["elapsed_ms"]["type"], "integer")
+            response = await client.get(path)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json(), history)
+            self.assertEqual((await client.post(path, json={})).status_code, 405)
+        self.assertEqual(seen, [("GET", path, b"")])
 
     async def test_native_observation_schema_keeps_nullable_evidence_required(self):
         async def backend(request):
@@ -293,6 +401,27 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(set(response.json()), {"detail"})
                 self.assertIsInstance(response.json()["detail"], str)
                 self.assertEqual(len(calls), 1)
+
+    async def test_private_context_routes_do_not_relay_redirect_or_credential(self):
+        project = "f63c6c6a-dcd1-4c71-879c-a8652f952f1a"
+        token = "a7" * 32
+        calls = []
+
+        async def backend(request):
+            calls.append(str(request.url))
+            self.assertEqual(json.loads(await request.aread())["grant"], token)
+            return upstream_response(307, token.encode(), {"location": "http://127.0.0.1:19999/other"})
+
+        async with adapter(backend) as client:
+            for method, resource in (("POST", "context"), ("POST", "context-draft"), ("PUT", "context-draft")):
+                target = f"/api/tasks/{project}/{resource}?project_id={project}"
+                response = await client.request(method, target, json={"owner": {"kind": "managed", "agent_id": project}, "grant": token})
+                self.assertEqual(response.status_code, 502)
+                self.assertNotIn("location", response.headers)
+                self.assertNotIn(token, response.text)
+                self.assertEqual(response.headers["cache-control"], "no-store")
+                self.assertEqual(calls.pop(), "http://127.0.0.1:18002" + target)
+                self.assertEqual(calls, [])
 
     async def test_static_raw_content_and_no_redirect_following(self):
         seen = []

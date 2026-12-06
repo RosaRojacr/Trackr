@@ -1,12 +1,13 @@
-// CPU-only focused DOM contract: bun rust/tests/steering_dom_contract.js
+// CPU-only focused DOM contract: node rust/tests/steering_dom_contract.js (Node 22+)
 // Executes production renderers without browser, package downloads, backend, or writes.
 // Layout metrics are a deterministic document-flow surrogate, not visual proof.
-const assert = require("node:assert/strict");
-const { readFileSync } = require("node:fs");
-const { join } = require("node:path");
-const { runInNewContext } = require("node:vm");
-const source = readFileSync(join(__dirname, "../static/app.js"), "utf8");
-const markup = readFileSync(join(__dirname, "../static/index.html"), "utf8");
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { webcrypto } from "node:crypto";
+import { runInNewContext } from "node:vm";
+const asset = name => readFileSync(new URL(`../static/${name}`, import.meta.url), "utf8");
+const source = asset("app.js"), markup = asset("index.html");
+const TrackrNavigation = runInNewContext(asset("keyboard-navigation.js") + "\nTrackrNavigation");
 const rosterActionMarkup = markup.match(/<div id="roster-actions"[\s\S]*?<\/div>/)[0];
 const rosterActionTags = [...rosterActionMarkup.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g)];
 const rosterActionIds = rosterActionTags.map(([, attributes]) => attributes.match(/\bid="([^"]+)"/)[1]);
@@ -17,8 +18,9 @@ const measuredSteeringOrdinals = [];
 class Element {
   constructor(tag) {
     this.tagName = tag.toUpperCase(); this.children = []; this.dataset = {}; this.attributes = {};
+    this.attributes[Symbol.iterator] = function* () { for (const name of Object.keys(this)) yield { name }; };
     this.nodeType = 1; this.value = "";
-    this.style = { setProperty(name, value) { this[name] = value; }, removeProperty(name) { delete this[name]; } };
+    this.style = { setProperty(name, value) { this[name] = value; }, getPropertyValue(name) { return this[name] || ""; }, removeProperty(name) { delete this[name]; } };
     this.className = ""; this.listeners = new Map(); this.scrollLeft = this.scrollTop = 0;
     this.classList = {
       contains: name => this.className.split(/\s+/).includes(name),
@@ -62,6 +64,7 @@ class Element {
     const copy = new Element(this.tagName);
     Object.assign(copy, { className: this.className, text: this.text, hidden: this.hidden });
     Object.assign(copy.attributes, this.attributes); Object.assign(copy.style, this.style);
+    Object.assign(copy.dataset, this.dataset);
     if (deep) copy.append(...this.children.map(child => child.cloneNode(true)));
     return copy;
   }
@@ -74,7 +77,12 @@ class Element {
     if (name.startsWith("data-")) this.dataset[name.slice(5).replace(/-(\w)/g, (_, c) => c.toUpperCase())] = String(value);
   }
   getAttribute(name) { return this.attributes[name] ?? null; }
+  removeAttribute(name) { delete this.attributes[name]; }
   hasAttribute(name) { return Object.hasOwn(this.attributes, name); }
+  toggleAttribute(name, force = !this.hasAttribute(name)) {
+    if (force) this.setAttribute(name, ""); else this.removeAttribute(name);
+    return force;
+  }
   addEventListener(name, callback) {
     const previous = this.listeners.get(name);
     this.listeners.set(name, previous ? event => { previous(event); return callback(event); } : callback);
@@ -100,12 +108,19 @@ class Element {
   contains(node) { return node === this || this.children.some(child => child.contains(node)); }
   matches(selector) {
     if (selector.includes(",")) return selector.split(/,\s*/).some(part => this.matches(part));
+    if (selector === ":disabled") return Boolean(this.disabled);
+    if (selector === "[hidden]") return Boolean(this.hidden);
+    if (selector === "[inert]") return Boolean(this.inert);
+    if (selector === "[aria-hidden='true']") return this.getAttribute("aria-hidden") === "true";
+    if (selector === "[aria-disabled='true']") return this.getAttribute("aria-disabled") === "true";
     if (selector === 'select[id$="-model"]') return this.tagName === "SELECT" && this.id?.endsWith("-model");
     if (selector === 'select[data-field="model"]') return this.tagName === "SELECT" && this.dataset.field === "model";
     const field = selector.match(/^\[data-field="([^"]+)"\]$/);
     if (selector === "[data-segment]") return this.dataset.segment !== undefined;
     if (selector === "[data-connection-id]") return this.dataset.connectionId !== undefined;
     if (field) return this.dataset.field === field[1];
+    if (selector === ".node-card[data-task-id]") return this.classList.contains("node-card") && this.dataset.taskId !== undefined;
+    if (selector === '[data-native-observed="true"]') return this.dataset.nativeObserved === "true";
     if (selector.startsWith(".")) return this.classList.contains(selector.slice(1));
     const typed = selector.match(/^input\[type='([^']+)'\]$/);
     if (typed) return this.tagName === "INPUT" && this.type === typed[1];
@@ -120,6 +135,9 @@ class Element {
   }
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
   get scrollWidth() { return this.hidden ? 0 : visibleText(this).length * 8 + 26; }
+  get offsetWidth() { return this._width ?? (parseFloat(this.style.width) || 0); }
+  set offsetWidth(width) { this._width = width; }
+  get offsetLeft() { return parseFloat(this.style.left) || 0; }
   get offsetHeight() {
     if (this.style.height) return parseFloat(this.style.height);
     if (this.dataset.nativeSteering) {
@@ -142,10 +160,10 @@ const document = {
   body: new Element("body"), activeElement: null, querySelector: () => null,
   querySelectorAll: selector => $("board").querySelectorAll(selector),
 };
-const S = { scope: "", runId: "", view: "dag", inspectorHeight: 260, inspectorResize: null, selectedProjectId: "fixture", projectEpoch: 1, zoom: 1, selected: "", selectedEdge: "", checklistDisplay: new Map(), tasks: [], connections: [], queue: { playing: false } };
+const S = { view: "dag", inspectorHeight: 260, inspectorResize: null, selectedProjectId: "fixture", projectEpoch: 1, zoom: 1, selected: "", selectedEdge: "", checklistDisplay: new Map(), tasks: [], connections: [], queue: { playing: false } };
 S.managedAgents = []; S.hierarchy = { workspaces: [], agents: [] }; S.agentFilter = ""; S.projectStates = new Map();
 S.laneOrder = []; S.laneSelection = null;
-S.projects = [{ id: "fixture", max_parallel_tasks: 1, max_agents: 16, workspace_binding: { status: "ready", workspace_id: "fixture-workspace", endpoint: "http://fixture", server_incarnation: "fixture-incarnation", durable_id: "fixture-durable" } }]; S.runs = []; S.generations = []; S.decisions = [];
+S.projects = [{ id: "fixture", max_parallel_tasks: 1, max_agents: 16, workspace_binding: { status: "ready", workspace_id: "fixture-workspace", endpoint: "http://fixture", server_incarnation: "fixture-incarnation", durable_id: "fixture-durable" } }]; S.generations = []; S.decisions = [];
 const refKey = ref => `task:${ref.task_id}`;
 const items = () => S.tasks.map(task => ({ ref: { kind: "task", task_id: task.id }, id: task.id, task, title: task.title, kind: task.task_kind, status: task.status, detail: "archived · non-executable" }));
 const noop = () => {};
@@ -160,14 +178,14 @@ const context = {
   boardHelp: () => "Fixture board help", captureProjectNavigation: noop, setTooltip: (node, text) => { node.dataset.tooltip = text; }, checklistResizeObserver: { disconnect: noop },
   drawEdges: () => { S.geometry.glows = new Element("g"); S.geometry.hits = new Element("g"); },
   positionChecklistDisclosures: noop, planGraphLanes: () => new Map(), preview: noop,
-  visibleConnections: () => [], bindingSummary: () => "fixture workspace", renderInspectorAccent: noop,
+  bindingSummary: () => "fixture workspace", renderInspectorAccent: noop,
   renderInspectorConnections: noop, renderTaskActivity: noop, renderSelectedTodo: noop,
   layoutInspector: noop,
-  renderManual: noop, renderHuman: noop, renderHistory: noop, renderTodos: noop,
+  renderHuman: noop, renderHistory: noop, renderTodos: noop,
   displayJson: JSON.stringify, json: JSON.stringify, imageSummary: images => `${images.length} images`, attempt: callback => callback,
   projectBinding: () => ({ workspace_id: "fixture-workspace" }), restoreEditor: noop,
   humanBinding: () => null, currentHuman: () => null, message: noop,
-  sameRef: (a, b) => a && b && refKey(a) === refKey(b), definition: () => null,
+  sameRef: (a, b) => a && b && refKey(a) === refKey(b),
 };
 context.controls = noop;
 context.syncRosterOwner = noop; context.ownerFocusPane = () => null; // The board-only fixture has no roster or Herdr transport.
@@ -182,9 +200,441 @@ function declaration(name) {
     : source.indexOf(";\n", lineEnd) + 1;
   return source.slice(start, end);
 }
+
+// Empty boards can explicitly request the private source. A retry reuses
+// its original URL and UUID even after reloading or changing the selector.
+{
+  const select = { value: "private_editor", selectedOptions: [{ disabled: false }] };
+  const draft = {}, retained = [];
+  const create = runInNewContext(`${declaration("createProject")}\ncreateProject`, {
+    projectDrafts: { create: draft }, $: () => select, crypto: webcrypto,
+    performProjectOperation: (target, op, creating) => {
+      assert.equal(target, draft); assert.equal(creating, true); retained.push(op);
+    },
+  });
+  await create();
+  assert.equal(retained[0].path, "/api/projects?native_source=private_editor");
+  assert.match(retained[0].body.operation_id, /^[a-f0-9-]{36}$/);
+  draft.pending = JSON.parse(JSON.stringify(retained[0]));
+  select.value = "";
+  await create();
+  assert.equal(retained[1], draft.pending);
+  draft.pending.path = "/api/projects"; // Receipt from before the source selector existed.
+  select.value = "private_editor";
+  await create();
+  assert.equal(retained[2].path, "/api/projects");
+}
+
+// A delayed successful private capability reply must not grant a new
+// selection that copy, even if the older read returns after a legacy read.
+{
+  const selection = { selectedProjectId: "private", projectEpoch: 1 }, pending = [];
+  const model = {
+    S: selection, nativeSourceInfo: null, nativeSourceError: "", nativeSourceRead: 0,
+    isProvisionalProject: () => false, renderProjectControls: noop,
+    request: (path, _, id) => new Promise(resolve => pending.push({ path, id, resolve })),
+  };
+  const read = runInNewContext(`${declaration("refreshNativeSource")}\nrefreshNativeSource`, model);
+  const privateRead = read();
+  selection.selectedProjectId = "legacy"; ++selection.projectEpoch;
+  const legacyRead = read();
+  assert.deepEqual(pending.map(({ path, id }) => [path, id]), [
+    ["/api/project-native-source", "private"], ["/api/project-native-source", "legacy"],
+  ]);
+  pending[1].resolve({ source: "legacy", editor: "not_instrumented", private_creation_enabled: true });
+  await legacyRead;
+  pending[0].resolve({ source: "private_editor", editor: "requires_live_attestation", private_creation_enabled: true });
+  await privateRead;
+  assert.equal(model.nativeSourceInfo.source, "legacy");
+}
+
+// Exercise the actual summary renderer, including the switch from a read-only
+// task badge to a selector. The scrollable Context details use the same list
+// builder, but must not acquire the summary's punctuation or presentation.
+{
+  assert.match(markup, /<div class="overview-strip roster-limits">[\s\S]*?<label for="parallelism-limit">Project concurrency:<\/label>[\s\S]*?<label for="agent-limit">Project agent limit:<\/label>/);
+  assert.match(markup, /<dl id="context-strip" class="overview-strip"><div id="context-owner-field"><dt><label for="context-owner">Agent:<\/label>/);
+  const css = asset("style.css").replace(/\s+/g, "");
+  const grids = [...css.matchAll(/:is\(#context-dialog,#roster-dialog\)>\.overview-strip\{([^}]+)\}/g)].map(match => match[1]);
+  assert.ok(grids.some(rule => rule.includes("grid-template-columns:minmax(0,357fr)minmax(0,466fr)repeat(2,minmax(0,228fr))minmax(0,217fr)") && rule.includes("margin-inline:var(--menu-inset)") && rule.includes("border-bottom:1pxsolidvar(--menu-divider)")), "both summaries use the original inset five-column Context grid");
+  assert.ok(grids.some(rule => rule.includes("grid-template-columns:repeat(6,minmax(0,1fr))")), "both summaries reflow at the compact breakpoint");
+  assert.match(css, /#agent-limit-current\{[^}]*grid-column:3\/-1;[^}]*justify-items:start;/, "playback starts in the third track without stretching across the remaining ones");
+  const strip = new Element("dl"), ownerField = new Element("div"), ownerSelect = new Element("select"), stats = new Element("dl");
+  strip.append(ownerField); ownerField.append(ownerSelect);
+  Object.defineProperty(ownerField, "nextElementSibling", { get: () => strip.children[1] });
+  let choices = [{ id: "one", title: "Gather" }, { id: "two", title: "Review" }], opened;
+  const owners = [{id: "a", key: "managed:a", name: "Engineering", color: "#4ad"}];
+  const vm = { document, ownerField, ownerSelect, S: {}, $: id => id === "context-strip" ? strip : stats,
+    json: JSON.stringify, contextCount: new Intl.NumberFormat("en-US"), contextOwner: () => ({id: "a"}), contextOwnerTasks: () => choices,
+    contextOwnerOptions: () => owners, validateContextOwner: () => true, discardBeforeLeaving: () => true,
+    showTaskSnapshot: (_, task) => { opened=task; },
+    menuActionIcon: icon => Object.assign(new Element("svg"), {icon}), menuSelector: noop,
+    Option: function (text, value, _, selected) { return Object.assign(new Element("option"), {textContent: text, value, selected}); },
+  };
+  const {renderContextStrip, contextList} = runInNewContext(
+    `${["el", "contextList", "renderContextStrip"].map(declaration).join("\n")}\n({renderContextStrip, contextList})`, vm);
+  const snapshot = {pinned: true, owner: "a", agent: "Engineering", ownerColor: "#4ad", id: "two", title: "Review", task: "Review"};
+  renderContextStrip(snapshot);
+  const labels = () => strip.querySelectorAll("dt").map(dt => dt.textContent);
+  assert.deepEqual(labels(), ["Task:", "Context used:", "Until compaction:", "Capacity:"]);
+  assert.deepEqual(strip.querySelectorAll("dd").map(dd => [dd.getAttribute("aria-label"), dd.firstChild.icon, dd.tabIndex]), [
+    ["Task: Review", "calendar", 0], ["Context used: Unavailable", "layers", 0],
+    ["Until compaction: Unavailable", "fastForward", 0], ["Capacity: Unavailable", "database", 0],
+  ]);
+  assert.equal(ownerSelect.disabled, true); assert.equal(ownerSelect.style.color, "#4ad");
+  renderContextStrip({...snapshot, pinned: false, usage: {used: 2000, free: 5000, capacity: 8000}});
+  const taskField = strip.children[1], taskSelect = taskField.querySelector("select");
+  assert.equal(taskSelect.getAttribute("aria-labelledby"), taskField.querySelector("dt").id);
+  assert.equal(taskSelect.selectedOptions[0].value, "two");
+  assert.equal(strip.children.length, 5); assert.equal(ownerSelect.disabled, false);
+  assert.deepEqual(strip.querySelectorAll("dd").slice(1).map(dd => dd.textContent), ["2,000", "5,000", "8,000"]);
+  const empty={...snapshot,pinned:false,id:undefined,title:undefined,task:undefined};
+  choices=[]; renderContextStrip(empty);
+  assert.equal(strip.children[1].querySelector("select"),null);
+  strip.children[1].querySelector("dd").focus();
+  choices=[{id:"arrival",title:"Newly observed"}];
+  owners.push({id:"a",key:"exact-native",native:true,name:"Engineering"});
+  renderContextStrip(empty);
+  const arrival=strip.children[1].querySelector("select");
+  assert.equal(document.activeElement,arrival,"refresh preserves focus when the first task makes the placeholder selectable");
+  assert.deepEqual(ownerSelect.options.map(o=>o.textContent),["Engineering · Managed a","Engineering · Native a"]);
+  assert.equal(ownerSelect.selectedOptions[0].value,"managed:a","identical names and IDs cannot shadow the selected owner");
+  assert.equal(arrival.options[0].disabled,true);
+  renderContextStrip(empty);
+  assert.equal(strip.children[1].querySelector("select"),arrival,"unchanged polling does not recreate the focused control");
+  arrival.value="stale"; arrival.onchange();
+  assert.equal(opened,undefined); assert.equal(arrival.value,"");
+  arrival.value="arrival"; arrival.onchange();
+  assert.equal(opened,choices[0]);
+  contextList("context-stats", [["Tokens", 125]]);
+  assert.equal(stats.querySelector("dt").textContent, "Tokens");
+}
+
+// Discover the titled surfaces from the markup, then run their production header
+// initializer. An untitled action popup and the main board are not title owners.
+{
+  const headings = new Map();
+  const surfaces = markup.matchAll(/<(dialog\b|aside\b(?= id="project-switcher"))([^>]*)>([\s\S]*?)<\/(?:dialog|aside)>/g);
+  for (const [, , attributes, content] of surfaces) {
+    const title = content.match(/<h2 id="([^"]+)"[^>]*>([^<]*)<\/h2>/);
+    if (!title) { assert.doesNotMatch(attributes, /aria-labelledby=/); continue; }
+    const [, id, text] = title;
+    assert.ok(attributes.includes(`aria-labelledby="${id}"`), `surface names its heading ${id}`);
+    const heading = Object.assign(new Element("h2"), { textContent: text.replaceAll("&amp;", "&") });
+    new Element("div").append(heading); headings.set(id, heading);
+  }
+  const load = new Element("button"); load.append(new Element("svg"));
+  const setup = source.slice(source.indexOf("  for (const [heading, action]"), source.indexOf("  agentsAction.prepend("));
+  const renderTitle = runInNewContext(`${["el", "svgEl", "agentBotIcon", "menuActionIcon", "setMenuTitle"].map(declaration).join("\n")}\n${setup}\nsetMenuTitle`, {
+    document, $: id => id === "project-load" ? load : headings.get(id),
+  });
+  for (const [id, heading] of headings) {
+    assert.ok(heading.parentElement.classList.contains("menu-header"), id);
+    assert.ok(heading.classList.contains("menu-title"), id);
+    assert.equal(heading.querySelector(".menu-title-icon").getAttribute("aria-hidden"), "true", id);
+    const text = heading.querySelector(".menu-title-text").textContent;
+    for (const word of text.matchAll(/[A-Za-z]+/g)) assert.match(word[0], /^[A-Z][a-z]*$/, id);
+  }
+  const project = Object.assign(new Element("span"), { textContent: "miXed API-fixture" });
+  const intervention = headings.get("intervention-heading");
+  renderTitle(intervention, "person", project, " · PROMPT USER to COMPLETE TASK");
+  assert.equal(intervention.textContent, "miXed API-fixture · Prompt User To Complete Task");
+  assert.equal(intervention.querySelector(".menu-title-text").children[0], project);
+}
+
+// The Context footer and C/V must copy the same presentation of the operator's
+// working text, even when the other tab is visible.
+{
+  const footer = markup.match(/<div id="context-actions" class="dialog-actions agent-actions">([\s\S]*?)<\/div>/)[1];
+  assert.deepEqual([...footer.matchAll(/<button id="([^"]+)"/g)].map(match => match[1]),
+    ["context-copy", "context-copy-formatted", "context-close"]);
+  assert.doesNotMatch(markup, /id="context-edit-copy"/);
+  const entries = ["First", "Second"].map(label => ({ label, raw: "Original", format: "plain" }));
+  const inspection = { tab: 1, selected: { items: entries } };
+  const drafts = new Map([[entries[0], { saved: "Saved A", pending: "Pending A" }], [entries[1], { saved: "Saved B" }]]);
+  const writes = [], controls = new Map();
+  const lookup = id => {
+    if (!controls.has(id)) controls.set(id, new Element("div"));
+    return controls.get(id);
+  };
+  const bindings = source.slice(source.indexOf('  $("context-copy").onclick='),
+    source.indexOf('  $("roster-details-toggle").addEventListener("click",openContext)'));
+  const names = ["el", "contextBlockSelector", "editableBlockSelector", "contextRaw", "formattedContext", "copyContext"];
+  runInNewContext(`${names.map(declaration).join("\n")}\n${bindings}`, {
+    document, $: lookup, inspection, validateContextOwner: () => true,
+    paperCopies: new WeakMap([[inspection, drafts]]), navigator: { clipboard: { writeText: text => writes.push(text) } },
+  });
+  for (const id of ["context-copy", "context-copy-formatted"]) {
+    const button = lookup(id);
+    button.click = () => button.onclick();
+    await button.click();
+  }
+  const keydown = lookup("context-dialog").listeners.get("keydown");
+  for (const key of ["c", "v"]) keydown({ key, target: lookup("context-paper"), preventDefault() {} });
+  const expected = ["Pending A\n\nSaved B", "First\nPending A\nSecond\nSaved B"];
+  assert.deepEqual(writes, [...expected, ...expected]);
+  inspection.id="snapshot";
+  delete entries[0].format;
+  drafts.get(entries[0]).pending="**Pending A**";
+  for (const tab of [1,0,2]) {
+    inspection.tab=tab;
+    await lookup("context-copy-formatted").click();
+  }
+  assert.deepEqual(writes.slice(4),Array(3).fill("First\n**Pending A**\nSecond\nSaved B"),
+    "formatted copy preserves the working text's delimiters in every reader tab");
+  inspection.selected.items = [];
+  await lookup("context-copy-formatted").click();
+  assert.equal(writes.length, 7, "empty selection does not replace the clipboard");
+  assert.deepEqual(entries.map(entry => entry.raw), ["Original", "Original"]);
+}
+// A measured bucket is not a document. A definition is not evidence.
+{
+  const controls=new Map(), lookup=id=>{
+    if (!controls.has(id)) controls.set(id,new Element("div"));
+    return controls.get(id);
+  };
+  const names=["el","publicContextEntries","contextGroups","contextSymbols","contextRows","presentContext",
+    "contextWindowParts","contextCount","contextShare","contextStats","contextList","contextEmpty","contextRaw","contextRowMetric",
+    "contextBranchKey","contextFocusRow","contextBranchVisibility","buildContextTree","renderContextSelection",
+    "renderContextDocument","updateContextComposition","renderContextComposition"];
+  const {publicContextEntries,presentContext}=runInNewContext(
+    `${names.map(declaration).join("\n")}\n({publicContextEntries,presentContext})`,{
+      document,$:lookup,renderContextStrip:noop,styleContextCategory:noop,alignWrappedGutter:noop,markFooterTab:noop,
+      contextCategoryIcon:()=>new Element("span"),menuActionIcon:()=>new Element("span"),
+    });
+  const entries=publicContextEntries({title:"Observed",description:" ",native_source:{todo:{phases:[]}}});
+  assert.equal(entries.length,0,"a generated native title and empty public fields do not create entries");
+  const measured={id:"task",entries};
+  presentContext(measured,{capacity:300,reserved:0,occupied:[0,0,300,0,0,0,0,0,0,0]});
+  assert.deepEqual(Array.from(measured.visibleRows,r=>r.label),["Skills"]);
+  assert.equal(measured.selected,measured.visibleRows[0]);
+  assert.equal(measured.selected.button.children[1].textContent,"300");
+  assert.equal(lookup("context-legend").textContent,"Skills (100%)");
+  assert.match(lookup("context-document").textContent,/No content available/);
+  assert.ok(lookup("context-copy").disabled && lookup("context-order-chronological").disabled);
+  const captured={entries:[{group:6,label:"Task result",raw:"done",tokens:1}]};
+  presentContext(captured);
+  assert.deepEqual(Array.from(captured.visibleRows,r=>r.label),["Assistant Messages","Task result"]);
+  assert.equal(lookup("context-legend").textContent,"Assistant Messages (100%)","sparse categories keep their own labels");
+  assert.equal(lookup("context-document").textContent,"done");
+  for (const id of ["task",undefined]) {
+    const empty={id,entries};
+    presentContext(empty);
+    assert.equal(empty.rows.length,0); assert.equal(empty.selected,undefined);
+    assert.equal(lookup("context-tree").children.length,0);
+    assert.equal(lookup("context-crumb").textContent,"");
+    assert.equal(lookup("context-legend").textContent,"");
+    assert.match(lookup("context-document").textContent,/No disclosed context/);
+    assert.equal(lookup("context-tree-new").disabled,!id);
+  }
+}
+// Dialog-scoped Find searches the disclosed model, not whichever reader nodes
+// happen to be mounted. Exercise the production bindings without a browser.
+{
+  const controls=new Map(), lookup=id=>{
+    if(!controls.has(id))controls.set(id,new Element("div"));
+    return controls.get(id);
+  };
+  const dialog=lookup("context-dialog"), row=lookup("context-query-row"), input=lookup("context-query");
+  const ownerField=lookup("context-owner-field"), ownerSelect=lookup("context-owner");
+  const path=lookup("context-find-path"), passage=lookup("context-find-passage"), count=lookup("context-find-count");
+  const next=lookup("context-find-next"), prev=lookup("context-find-prev");
+  lookup("context-find-nav").append(prev,count,next);
+  input.select=noop; row.hidden=true; dialog.open=true; dialog.close=()=>{dialog.open=false;};
+  assert.match(markup,/<label for="context-query" id="context-query-label">⌕ Find:<\/label>/);
+  assert.match(markup,/<button [^>]*id="context-find-prev"[^>]*>&lt;<\/button>\s*<output [^>]*id="context-find-count"[^>]*>0\/0<\/output>\s*<button [^>]*id="context-find-next"[^>]*>&gt;<\/button>/);
+  const task=(id,title,extras)=>({id,title,project_id:"p",agent_id:"a",...extras});
+  const first=task("one","Alpha",{description:"immutable source"}), second=task("two","Beta",{description:"outside selection",execution_output:".".repeat(900)+"[X] far away"});
+  const foreign=[{agent_id:"other"},{project_id:"elsewhere"},{assigned_agent:{project_id:"p",id:"other"}}]
+    .map((bad,i)=>task(`foreign-${i}`,"Identical name",bad));
+  for(const t of foreign)Object.defineProperty(t,"description",{get(){throw Error("read a foreign task");}});
+  Object.defineProperty(first,"private_reasoning",{get(){throw Error("probed private data");}});
+  const state={tasks:[first,second,...foreign],selectedProjectId:"p",projectEpoch:7,rosterDraft:{id:"a"},rosterNativeId:"",
+    managedAgents:[{id:"a",project_id:"p",name:"Identical name"},{id:"other",project_id:"p",name:"Identical name"}]};
+  const binding={endpoint:"fixture",durable_id:"w",server_incarnation:"server"};
+  let scope="live", live=[], selectedTask=first;
+  let opened=0, allowDiscard=false;
+  const nativeRows=()=>live.map(a=>({id:a.id,name:a.name,tabId:a.tab_id,liveAgent:a}));
+  const vm={S:state,document,$:lookup,json:JSON.stringify,TextEncoder,paperCopies:new WeakMap(),alignWrappedGutter:noop,
+    ownerField,ownerSelect,contextTarget:null,renderContextStrip:noop,
+    projectNativeAgents:nativeRows,agentLaneColor:()=>"#112233",discardBeforeLeaving:()=>allowDiscard,
+    openContext:()=>opened++,editRoster:id=>{state.rosterNativeId=""; state.rosterDraft={id};},
+    selectNativeRoster:id=>{
+      state.rosterNativeId=id;
+      state.rosterDraft={id,native:true,endpoint:binding.endpoint,incarnation:binding.server_incarnation,
+        target:findApi.nativeRosterTarget(nativeRows().find(a=>a.id===id))};
+    },
+    projectBinding:()=>binding,focusScope:()=>scope,projectLiveAgents:()=>live,selected:()=>({task:selectedTask}),inspection:null};
+  const names=["el","contextGroups","contextOwner","nativeContextTaskMatches","managedContextOwnerId","contextOwnerTasks","projectManagedAgents",
+    "publicContextEntries","contextRows","validateContextOwner","syncContextInspector","closeContextSnapshot","locateContextLine","contextOwnerOptions","nativeRosterTarget"];
+  const slice=(a,b)=>source.slice(source.indexOf(a),source.indexOf(b));
+  const findApi=runInNewContext(`${names.map(declaration).join("\n")}
+    ${slice("  const taskScope=", '  $("task-inspect-context").onclick')}
+    ${slice('  ownerSelect.addEventListener("change"', '  for (const [keys, label]')}
+    ${slice("  const paperCopiesFor=", "  const renderContextDocument =")}
+    ${slice("  const contextFindTasks =", '  $("roster-details-toggle").addEventListener("click",openContext)')}
+    ({taskScope,publicContextEntries,contextRows,contextGroups,renderWritablePaper,syncContextInspector,closeContextQuery,contextOwnerOptions,nativeRosterTarget});`,vm);
+  const snapshot=(t,pinned)=>{
+    findApi.closeContextQuery(); dialog.open=true;
+    const categories=Array.from(findApi.contextGroups,(name,id)=>({id,name}));
+    const entries=findApi.publicContextEntries(t);
+    const s={id:t.id,title:t.title,project:"p",epoch:7,owner:t.native_source?.agent_id || "a",scope:findApi.taskScope(t),pinned,
+      occupancy:t.native_source?.occupancy_id,liveScope:t.native_source && scope,entries,categories,entryCategories:new Map(entries.map(e=>[e,categories[e.group]])),tab:1};
+    return vm.inspection=Object.assign(s,findApi.contextRows(s));
+  };
+  const s=snapshot(first,false), root={name:"Archive group",id:20}, nested={name:"Quarterly memo",id:21,parent:root};
+  s.categories.push(root,nested); s.expanded=new Set();
+  const entry=s.entries.find(e=>e.label==="Task request");
+  s.entryCategories.set(entry,nested); Object.assign(s,findApi.contextRows(s)); s.selected={items:[entry]};
+  const doc=lookup("context-document"); findApi.renderWritablePaper(s,s.selected,doc,lookup("context-line-numbers"));
+  const editor=doc.children[0], working="İ <b>[x]</b> then [X].";
+  editor.textContent=editor.innerText=working; editor.oninput();
+  const key=(key,target=input,options={})=>dialog.dispatchEvent({type:"keydown",key,target,...options});
+  const type=q=>{input.value=q; input.oninput();};
+  const marks=()=>passage.querySelectorAll("mark"), active=()=>marks().filter(m=>m.getAttribute("aria-current")==="true");
+  key("f",editor); key("F",editor,{metaKey:true}); key("F",editor,{shiftKey:true,ctrlKey:true});
+  assert.equal(row.hidden,true,"plain F and other modifier combinations do not start Find");
+  key("f",editor,{ctrlKey:true});
+  assert.equal(document.activeElement,input); assert.equal(row.hidden,false);
+  assert.equal(lookup("context-query-label").textContent,"⌕ Find:");
+  type("[x]");
+  assert.equal(count.textContent,"1/3");
+  assert.deepEqual(marks().map(m=>m.textContent),["[x]","[X]"],"exact case-preserving UTF-16 ranges after a length-changing lowercase mapping");
+  assert.equal(active()[0],marks()[0]); assert.equal(passage.textContent,working);
+  assert.equal(passage.querySelector("b"),null,"matched source is never interpreted as HTML");
+  assert.match(path.textContent,/Alpha \/ Archive group \/ Quarterly memo \/ Task request/);
+  key("Enter"); assert.equal(count.textContent,"2/3"); assert.equal(active()[0],marks()[1]);
+  next.onclick(); assert.equal(count.textContent,"3/3"); assert.match(path.textContent,/Beta .*Task result/);
+  assert.match(passage.textContent,/^\u2026.*\[X\] far away$/); assert.deepEqual(active().map(m=>m.textContent),["[X]"]);
+  next.onclick(); assert.equal(count.textContent,"1/3");
+  key("Enter",input,{shiftKey:true}); assert.equal(count.textContent,"3/3");
+  prev.onclick(); assert.equal(count.textContent,"2/3");
+  key("f",input,{ctrlKey:true}); assert.equal(input.value,"[x]"); assert.equal(count.textContent,"2/3");
+  assert.equal(s.selected.items[0],entry); assert.equal(s.expanded.size,0);
+  assert.equal(doc.children[0],editor); assert.equal(vm.paperCopies.get(s).get(entry).pending,working);
+  assert.equal(first.description,"immutable source");
+  state.tasks=state.tasks.map(t=>t===first ? {...first,title:"Refreshed title",description:"Refreshed body",execution_output:"Refreshed result"} : t);
+  findApi.syncContextInspector();
+  type("Refreshed"); assert.equal(count.textContent,"0/0","Find cannot read newer data for the frozen task than the reader displays");
+  type("Alpha"); assert.equal(count.textContent,"1/1","Find retains the captured task title across polls");
+  type("quarterly"); assert.equal(count.textContent,"1/1"); assert.equal(active()[0].textContent,"Quarterly");
+  type("User Messages"); assert.equal(count.textContent,"1/1","a shared category is one tree node, not a repeated hit in every task");
+  type("Private Reasoning"); assert.equal(count.textContent,"0/0","absent defaults in the current task and siblings are not search results");
+  type("Task request"); assert.equal(count.textContent,"1/2","entry labels from both tasks, not ancestors' repeated aggregate text");
+  type("immutable source"); assert.equal(count.textContent,"0/0","working text takes precedence"); assert.ok(next.disabled && prev.disabled);
+  type(""); assert.equal(count.textContent,"0/0"); assert.equal(passage.textContent,"");
+  type("[x]"); next.onclick(); next.onclick();
+  state.tasks=state.tasks.map(t=>t===second ? {...second,agent_id:"other"} : t);
+  findApi.syncContextInspector(); assert.equal(count.textContent,"1/2"); assert.doesNotMatch(path.textContent,/Beta/);
+  editor.textContent=editor.innerText="changed"; editor.oninput();
+  assert.equal(count.textContent,"0/0","working text updates an open query");
+  key("Escape",editor); assert.equal(row.hidden,true); assert.equal(dialog.open,true);
+  key("g",lookup("context-paper")); assert.equal(lookup("context-query-label").textContent,"Jump to line");
+  assert.equal(lookup("context-find-nav").hidden,true); input.value="0"; key("Enter");
+  assert.equal(lookup("context-notice").textContent,"No matching line");
+  key("f",editor,{ctrlKey:true}); type("changed"); state.projectEpoch++;
+  findApi.syncContextInspector(); assert.equal(dialog.open,false); assert.equal(passage.textContent,"");
+
+  // Starting Find from a task never broadens it to siblings or a reused occupancy.
+  const native=(id,delta={})=>task(id,"Observed",{agent_id:null,native_source:{agent_id:"pane",tab_id:"tab",occupancy_id:"one",
+    endpoint:"fixture",workspace_durable_id:"w",session_id:"session",prompt_id:id,activity:"idle",
+    todo:{phases:[{text:"aAa"}]},...delta}});
+  const pinned=native("n1"), sibling=native("n2");
+  const outsiders=[{tab_id:"other"},{endpoint:"other"},{workspace_durable_id:"other"},{occupancy_id:"two"},{agent_id:"other"},
+    {agent_deleted:true},{activity:"archived"},{activity:"offline"}].map((d,i)=>native(`outsider-${i}`,d));
+  for (const t of outsiders) Object.defineProperty(t,"description",{get(){throw Error("read a mismatched native task");}});
+  state.projectEpoch=7; selectedTask=pinned;
+  state.tasks=[pinned,sibling,...outsiders,{...sibling,id:"other-project",project_id:"other"}];
+  live=[{id:"pane",pane_id:"pane",workspace_id:"workspace",tab_id:"tab",occupancy_id:"one",name:"Identical name"}];
+  snapshot(pinned,true); key("f",lookup("context-paper"),{ctrlKey:true}); type("aaa");
+  assert.equal(count.textContent,"1/1"); assert.equal(active()[0].textContent,"aAa");
+  type("todo"); assert.equal(count.textContent,"1/1","the collapsed tool is visible within the pinned task");
+  type("Published checklist"); assert.equal(count.textContent,"1/1"); next.onclick();
+  live=[{...live[0],occupancy_id:"two"}]; findApi.syncContextInspector();
+  assert.equal(count.textContent,"1/1"); assert.equal(vm.inspection.find.docs[0].task,pinned.id);
+  key("Enter",count,{shiftKey:true}); assert.equal(count.textContent,"1/1","group-focused navigation keeps Find open");
+  selectedTask=sibling; findApi.syncContextInspector(); assert.equal(dialog.open,false,"a stale pinned selection cannot retarget even a same-owner sibling");
+  live=[{...live[0],occupancy_id:"one"}]; vm.selectNativeRoster("pane"); snapshot(pinned,false);
+  key("f",lookup("context-paper"),{ctrlKey:true}); type("aaa");
+  assert.equal(count.textContent,"1/2","live owner Find searches only verified same-occupancy project siblings");
+  const categoryDialog=lookup("context-public-dialog");
+  categoryDialog.open=true; categoryDialog.close=()=>{categoryDialog.open=false;};
+  live=[{...live[0],occupancy_id:"two"}]; findApi.syncContextInspector();
+  assert.equal(dialog.open,false); assert.equal(categoryDialog.open,false); assert.equal(passage.textContent,"");
+  state.rosterDraft={id:"a"}; state.rosterNativeId="";
+  selectedTask=first; state.tasks=[first,second,...foreign]; snapshot(first,true);
+  key("f",lookup("context-paper"),{ctrlKey:true}); type("Task request");
+  assert.equal(count.textContent,"1/1","a pinned managed inspection also stays within the selected task");
+  snapshot(first,false); key("f",lookup("context-paper"),{ctrlKey:true}); type("immutable");
+  state.rosterDraft={id:"other"}; findApi.syncContextInspector();
+  assert.equal(dialog.open,false); assert.equal(input.value,""); assert.equal(count.textContent,"0/0");
+  state.rosterDraft={id:"a"};
+  const switchFrom=snapshot(first,false); switchFrom.ownerKey="managed:a";
+  key("f",lookup("context-paper"),{ctrlKey:true}); type("immutable");
+  const changeOwner=value=>{ownerSelect.value=value;ownerSelect.dispatchEvent({type:"change"});};
+  changeOwner("managed:other");
+  assert.equal(ownerSelect.value,"managed:a"); assert.equal(opened,0); assert.equal(input.value,"immutable");
+  allowDiscard=true;
+  const oldNativeKey=findApi.contextOwnerOptions().find(a=>a.native).key;
+  live=[{...live[0],occupancy_id:"three"}]; changeOwner(oldNativeKey);
+  assert.equal(ownerSelect.value,"managed:a"); assert.equal(opened,0,"stale native option cannot accept a replacement occupancy");
+  changeOwner("managed:other");
+  assert.equal(state.rosterDraft.id,"other"); assert.equal(opened,1);
+  assert.equal(input.value,""); assert.equal(passage.textContent,""); assert.equal(document.activeElement,ownerSelect);
+}
+// The inspector loads goal history only on request and discards late replies
+// on selection changes. Execute its actual binding against a deferred read.
+{
+  const start = source.indexOf("  let goalRead = 0;");
+  const end = source.indexOf("  const renderInspector = ", start);
+  assert.ok(start >= 0 && end > start);
+  let finish;
+  const env = { ...context, request: (path, init, project) => {
+    assert.equal(path, "/api/tasks/first/goal-attempts");
+    assert.equal(init.method ?? "GET", "GET");
+    assert.equal(project, S.selectedProjectId);
+    return new Promise(resolve => { finish = resolve; });
+  }};
+  context.bindGoalHistory = runInNewContext(
+    `${declaration("el")}\n${declaration("isNativeTask")}\n${source.slice(start, end)}\nbindGoalHistory`, env);
+  const first = { id: "first", project_id: S.selectedProjectId }, next = { ...first, id: "next" };
+  S.tasks = [first, next]; S.selected = "task:first"; context.bindGoalHistory(first);
+  const history = { attempts: [{ attempt_id: "try-1", execution_succeeded: true, execution_error: null,
+    report: { outcome: "partial", reason: "2/3 finished", evidence: "literal <img> evidence", replay_safe: true },
+    disposition: "retry_scheduled" }] };
+  let pending = $("read-goals").click();
+  finish(history); await pending;
+  assert.match($("goal-attempts").textContent, /Execution: succeeded · Goal: partial · retry_scheduled/);
+  assert.match($("goal-attempts").textContent, /literal <img> evidence/);
+  const legacy = { attempt_id: "try-0", first_ms: 1, last_ms: 2, deadline_ms: 900001,
+    first_failure: "Unverified cleanup", observation: "cleanup", detail: "Exact receipt verified",
+    progress: "verified", play_generation: 1, retry_spent: false, resolved_ms: 3, disposition: "achieved" };
+  const incident = { attempt_id: "try-2", first_ms: 0, last_ms: 1200000, deadline_ms: 1200000,
+    first_failure: "Active command, idle worker", observation: "stop_unconfirmed", detail: "Stop response missing",
+    progress: "No new actions", retry_spent: false, play_generation: 2, escalated_ms: 1200000, resolved_ms: null,
+    runtime_id: "runtime-2", run_id: "run-2", elapsed_ms: 1200000, recent_actions: ["started", "tool_finished"],
+    stop_state: "unconfirmed", capabilities: ["read_receipt"], next_readback: "Read exact terminal receipt" };
+  pending = $("read-goals").click();
+  finish({attempts: [], recoveries: [legacy, incident]}); await pending;
+  const [resolved, open] = $("goal-attempts").children;
+  assert.match(resolved.textContent, /Recovery history: achieved/);
+  assert.doesNotMatch(resolved.textContent, /handoff|Next safe readback|undefined/);
+  for (const evidence of ["Recovery-owner handoff: needs attention (not a user question)", "Attempt: try-2",
+    "Runtime: runtime-2 · Run: run-2", "Outstanding uncertainty (stop_unconfirmed): Stop response missing",
+    "Recent actions: started, tool_finished", "Guarded stop: unconfirmed", "Reported capabilities: read_receipt",
+    "Elapsed (ms): 1200000", "Next safe readback: Read exact terminal receipt"]) {
+    assert.ok(open.textContent.includes(evidence), evidence);
+  }
+  assert.deepEqual(open.children.map(child => child.tagName), ["SUMMARY", "PRE"], "readback is not an action control");
+  pending = $("read-goals").click(); S.selected = "task:next"; context.bindGoalHistory(next);
+  finish(history); await pending;
+  assert.equal($("goal-attempts").textContent, "");
+  assert.equal($("read-goals").disabled, false);
+  S.selected = ""; S.tasks = []; context.bindGoalHistory(null);
+}
 context.pointerPopups = new Map();
 context.clearPointerPopup = runInNewContext(`${declaration("clearPointerPopup")}\nclearPointerPopup`, context);
-const declarations = ["el", "svgEl", "isNativeTask", "isSteeringTask", "steeringCardTitle", "cardTitle", "failedNativeObservation", "nativeActivityLabel", "nativeReadOnlyMessage", "requireManagedTask", "loopCardProgress", "loopElapsed", "elapsedTimePie", "loopCardMetadata", "validManagedTaskOrder", "taskInsertionOrder", "finishTaskDrag", "graphHorizontal", "syncGraphZoom", "toggleGraphDirection", "graphLayoutKey", "graphTaskRight", "graphCompletion", "graphKindIcon", "graphCardHeading", "measureSteeringCard", "layoutGraphTask", "graphLoopLabel", "graphLoopGeometry", "zoomBoardGeometry", "renderBoard", "renderInspector"];
+const declarations = ["el", "svgEl", "isNativeTask", "isSteeringTask", "steeringCardTitle", "cardTitle", "failedTerminalTask", "nativeActivityLabel", "nativeReadOnlyMessage", "requireManagedTask", "loopCardProgress", "loopElapsed", "elapsedTimePie", "loopCardMetadata", "validManagedTaskOrder", "taskInsertionOrder", "finishTaskDrag", "graphHorizontal", "syncGraphZoom", "toggleGraphDirection", "graphLayoutKey", "graphTaskRight", "graphCompletion", "graphKindIcon", "graphCardHeading", "measureSteeringCard", "layoutGraphTask", "graphLoopLabel", "graphLoopGeometry", "zoomBoardGeometry", "renderBoard", "renderInspector"];
 declarations.push("modelDisplayName", "agentDisplayLabel");
 declarations.push("setMenuHint", "menuMoveHint", "MENU_ROOT_SELECTOR", "isMenuField", "menuLabel", "preparedMenuFields", "menuFieldLabel", "prepareMenuFieldLabel", "refreshMenuCounters");
 declarations.push("taskAgentLane", "agentLaneColor", "arrangeAgentLanes", "projectManagedAgents", "agentPlaybackLabel", "taskAssignmentPayload", "taskAssignmentControls", "requireModel");
@@ -192,7 +642,7 @@ declarations.push("graphOwnersFor", "bindEdgeHover", "glowEdge");
 declarations.push("projectBinding", "bindingReady", "projectLiveAgents", "projectDisplayOwner", "projectBoardAgents", "projectNativeAgents");
 declarations.push("taskOwnerColor", "renderInspectorAccent");
 declarations.push("taskSubagentProjection", "taskBoardProjection", "renderSelectedSubagents", "subagentGraphSection");
-declarations.push("agentBotIcon", "positionAgentLabels", "extendGraphWorkspace", "centerAgentLane", "cycleAgentFilter", "setBoardZoom", "bindSegments", "run");
+declarations.push("agentBotIcon", "positionAgentLabels", "extendGraphWorkspace", "centerAgentLane", "cycleAgentFilter", "setBoardZoom", "bindSegments");
 declarations.push("taskAgentKey", "selected", "reconcileBoardSelection", "agentFilterChoices", "renderAgentFilter", "setAgentFilter", "revealTaskResult", "followBoardRef", "selectCard", "boardNavigation", "captureProjectNavigation", "restoreProjectNavigation", "renderInspectorConnections", "titleFor");
 declarations.push("taskDisplayOrdinals", "taskDisplayOrdinal");
 declarations.push("agentFocus", "chooseAgentOwner", "applyBoardOwner");
@@ -202,6 +652,7 @@ declarations.push("TASK_TRIGGER_MODES", "connectionOnly", "requiresConnectionEnt
 declarations.push("syncPick", "cancelPick");
 declarations.push("isProvisionalProject", "cleanupDisabled", "cleanupButton", "cleanCompleted");
 declarations.push("focusScope", "clearSelection", "laneInteractionBlocked", "sameLaneSelection", "currentGraphLanes", "selectLaneHeader", "modifiedGesture", "beginLaneDrag", "laneGestureCurrent", "moveLaneDrag", "finishLaneDrag", "deleteLaneHeader", "moveTaskDrag", "cancelTaskDrag");
+declarations.push("graphLaneAt", "taskCanReassign");
 const laneDeleteBinding = source.split("\n").find(line => line.includes('$("board").addEventListener("keydown", deleteLaneHeader)'));
 assert.ok(laneDeleteBinding);
 const api = runInNewContext(`${declarations.map(declaration).join("\n")}\n${laneDeleteBinding}\n({ modelDisplayName, agentDisplayLabel, moveTaskDrag, cancelTaskDrag, renderBoard, renderInspector, requireManagedTask, validManagedTaskOrder, taskInsertionOrder, finishTaskDrag, toggleGraphDirection, centerAgentLane, taskAssignmentPayload, taskAssignmentControls, selected, agentFilterChoices, setAgentFilter, revealTaskResult, followBoardRef, selectCard, captureProjectNavigation, restoreProjectNavigation, queueInputWait, taskAgentKey, reconcileBoardSelection, setBoardZoom, bindSegments, setMenuHint, menuMoveHint, menuLabel, menuFieldLabel, prepareMenuFieldLabel, refreshMenuCounters });`, context);
@@ -304,39 +755,35 @@ const chooseView = view => viewButtons[view].dispatchEvent({ type: "click", bubb
 const zoomBoard = $("board");
 zoomBoard.clientWidth = 600; zoomBoard.clientHeight = 400; zoomBoard.clientLeft = zoomBoard.clientTop = 0;
 zoomBoard.getBoundingClientRect = () => ({ left: 0, top: 0 });
-for (const scope of ["", "workflow-fixture"]) {
-  S.scope = scope;
-  chooseView("kanban"); api.setBoardZoom(.1);
-  assert.equal(S.geometry.canvas.style.transform, "scale(0.375)", "Kanban retains its 37.5% minimum");
-  assert.ok(zoomBoard.classList.contains("compact-cleanup"), "keep the broom in the gutter at minimum zoom");
-  assert.equal($("zoom-reset").textContent, "38%");
-  chooseView("dag");
-  if (scope) assert.ok($("board").querySelectorAll(".node-card").every(card => card.dataset.displayOrdinal === undefined), "workflow scope never acquires owner-local ordinary-task ordinals");
-  assert.equal(S.geometry.canvas.style.transform, "scale(0.5)", "entering either Graph from lower-zoom Kanban enforces the 50% floor");
-  assert.ok(!zoomBoard.classList.contains("compact-cleanup"), "Kanban sizing must not affect Graph");
-  assert.equal($("graph-zoom-value").textContent, "50%");
-  $("zoom-out").click();
-  assert.equal(S.geometry.canvas.style.transform, "scale(0.5)", "zoom-out cannot cross the Graph floor");
-  zoomBoard.dispatchEvent({ type: "wheel", deltaY: 200, deltaX: 0, deltaMode: 0, clientX: 100, clientY: 100 });
-  assert.equal(S.geometry.canvas.style.transform, "scale(0.5)", "wheel zoom cannot cross the Graph floor");
-  api.setBoardZoom(.1);
-  assert.equal($("graph-zoom-value").textContent, "50%", "the actual setter enforces the Graph floor independently of its caller");
-  $("zoom-in").click();
-  assert.equal(S.geometry.canvas.style.transform, "scale(0.65)");
-  $("zoom-reset").click();
-  assert.equal(S.geometry.canvas.style.transform, "scale(1)", "Graph reset remains 100%");
-  api.setBoardZoom(4);
-  assert.equal(S.geometry.canvas.style.transform, "scale(1.6)", "the browser maximum remains 160%");
-  S.projectStates.set("low-zoom-restore", { ...S.projectStates.get(S.selectedProjectId), view: "dag", scope, zoom: .375 });
-  api.restoreProjectNavigation("low-zoom-restore"); api.renderBoard();
-  assert.equal(S.geometry.canvas.style.transform, "scale(0.5)", "project-local Graph restoration clamps lower saved zoom");
-  assert.equal($("graph-zoom-value").textContent, "50%");
-  S.projectStates.set("low-zoom-restore", { view: "kanban", scope, zoom: .375 });
-  api.restoreProjectNavigation("low-zoom-restore"); api.renderBoard();
-  assert.equal(S.geometry.canvas.style.transform, "scale(0.375)", "restoring Kanban does not acquire the Graph floor");
-}
+chooseView("kanban"); api.setBoardZoom(.1);
+assert.equal(S.geometry.canvas.style.transform, "scale(0.375)", "Kanban retains its 37.5% minimum");
+assert.ok(zoomBoard.classList.contains("compact-cleanup"), "keep the broom in the gutter at minimum zoom");
+assert.equal($("zoom-reset").textContent, "38%");
+chooseView("dag");
+assert.equal(S.geometry.canvas.style.transform, "scale(0.5)", "entering Graph from lower-zoom Kanban enforces the 50% floor");
+assert.ok(!zoomBoard.classList.contains("compact-cleanup"), "Kanban sizing must not affect Graph");
+assert.equal($("graph-zoom-value").textContent, "50%");
+$("zoom-out").click();
+assert.equal(S.geometry.canvas.style.transform, "scale(0.5)", "zoom-out cannot cross the Graph floor");
+zoomBoard.dispatchEvent({ type: "wheel", deltaY: 200, deltaX: 0, deltaMode: 0, clientX: 100, clientY: 100 });
+assert.equal(S.geometry.canvas.style.transform, "scale(0.5)", "wheel zoom cannot cross the Graph floor");
+api.setBoardZoom(.1);
+assert.equal($("graph-zoom-value").textContent, "50%", "the actual setter enforces the Graph floor independently of its caller");
+$("zoom-in").click();
+assert.equal(S.geometry.canvas.style.transform, "scale(0.65)");
+$("zoom-reset").click();
+assert.equal(S.geometry.canvas.style.transform, "scale(1)", "Graph reset remains 100%");
+api.setBoardZoom(4);
+assert.equal(S.geometry.canvas.style.transform, "scale(1.6)", "the browser maximum remains 160%");
+S.projectStates.set("low-zoom-restore", { ...S.projectStates.get(S.selectedProjectId), view: "dag", zoom: .375 });
+api.restoreProjectNavigation("low-zoom-restore"); api.renderBoard();
+assert.equal(S.geometry.canvas.style.transform, "scale(0.5)", "project-local Graph restoration clamps lower saved zoom");
+assert.equal($("graph-zoom-value").textContent, "50%");
+S.projectStates.set("low-zoom-restore", { view: "kanban", zoom: .375 });
+api.restoreProjectNavigation("low-zoom-restore"); api.renderBoard();
+assert.equal(S.geometry.canvas.style.transform, "scale(0.375)", "restoring Kanban does not acquire the Graph floor");
 S.projectStates.delete("low-zoom-restore");
-S.scope = ""; S.view = "dag"; S.zoom = .75; api.renderBoard();
+S.view = "dag"; S.zoom = .75; api.renderBoard();
 assert.equal(JSON.stringify(S.tasks), original, "zoom controls and local navigation never mutate task execution");
 // A loop's live counter is independent of child dispatches; only metadata changes
 // must invalidate the retained card without disturbing canonical graph geometry.
@@ -378,8 +825,9 @@ for (const [sourceId, drop, expected] of [
   ["third", { kind: "card", targetTaskId: "first", placement: "before" }, ["history", "third", "middle", "first", "second", "tail"]],
   ["first", { kind: "fifo", sourceTaskId: "second", targetTaskId: "third", placement: "before" }, ["history", "second", "middle", "first", "third", "tail"]],
 ]) {
-  S.tasks = mixed; S.view = "dag"; S.orderingVersion = 7;
-  S.drag = { pointerId: 1, active: true, card: new Element("button"), taskId: sourceId, sourceStatus: "todo", projectId: S.selectedProjectId, projectEpoch: S.projectEpoch, view: S.view, version: 7, taskIds: mixed.map(task => task.id) };
+  S.tasks = mixed; S.view = "dag"; S.orderingVersion = 7; S.projectLoaded = true;
+  S.drag = { pointerId: 1, active: true, card: new Element("button"), taskId: sourceId, sourceStatus: "todo", projectId: S.selectedProjectId, projectEpoch: S.projectEpoch, view: S.view, direction: S.graphDirection, version: 7, taskIds: mixed.map(task => task.id) };
+  Object.assign(S.drag, { sourceTask: mixed.find(task => task.id === sourceId), sourceOwner: null, sourceLaneKey: "unassigned" });
   context.taskDropTarget = () => drop;
   const writes = [];
   context.mutate = async (path, method, payload) => {
@@ -387,7 +835,7 @@ for (const [sourceId, drop, expected] of [
     assert.equal(method, "PUT");
     writes.push(payload);
   };
-  await api.finishTaskDrag({ pointerId: 1, button: 0 });
+  await api.finishTaskDrag({ pointerId: 1, button: 0, buttons: 0, isPrimary: true });
   assert.equal(writes.length, 1, "interleaved native tasks must not reject a managed drag");
   assert.equal(writes[0].expected_version, 7);
   assert.deepEqual(Array.from(writes[0].task_ids), expected, "drag shifts only managed slots, including before-FIFO insertion");
@@ -399,7 +847,7 @@ assert.equal(api.validManagedTaskOrder(mixed, ["history", "first", "middle", "fi
 assert.equal(api.validManagedTaskOrder(mixed, ["history", "first", "middle", "unknown", "third", "tail"]), false, "a foreign ID cannot replace a managed task");
 assert.equal(api.taskInsertionOrder(mixed, "middle", "first", "before"), null, "native observations cannot be drag sources");
 assert.equal(api.taskInsertionOrder(mixed, "first", "middle", "after"), null, "native observations cannot be drop targets");
-S.drag = null; S.scope = ""; S.view = "dag"; S.graphDirection = "top_to_bottom";
+S.drag = null; S.view = "dag"; S.graphDirection = "top_to_bottom";
 S.tasks = [managed("one"), managed("two")]; S.selected = "task:two"; S.zoom = .75;
 $("board").clientWidth = 600; $("board").clientHeight = 400;
 const beforeDirection = JSON.stringify(S.tasks);
@@ -545,8 +993,9 @@ for (const direction of ["top_to_bottom", "left_to_right"]) {
 const savedOwnerConnection = { id: "explicit-cross-owner", configuration: { source: { kind: "task", task_id: "a" }, options: [{ id: "cross-option", target: { kind: "task", task_id: "b" }, label: "Approved" }] } };
 const ownerEdges = runInNewContext(`${["connectionOnly", "boardEdges"].map(declaration).join("\n")}\nboardEdges`, {
   taskAgentKey: api.taskAgentKey,
-  ...context, isNativeTask: task => Boolean(task?.native_source), nativeRef: () => false, hue: () => "#cba6f7", visibleConnections: () => [savedOwnerConnection],
+  ...context, isNativeTask: task => Boolean(task?.native_source), nativeRef: () => false, hue: () => "#cba6f7",
 });
+S.connections = [savedOwnerConnection];
 const ownerGraphEdges = ownerEdges();
 assert.deepEqual(Array.from(ownerGraphEdges.filter(edge => edge.normal), edge => [edge.source.task_id, edge.target.task_id]), [["a", "c"]], "interleaved owners have no invented sequence dependency");
 assert.equal(ownerGraphEdges.find(edge => edge.connection)?.connection, savedOwnerConnection, "explicit cross-owner routing is retained unchanged");
@@ -577,6 +1026,7 @@ for (const direction of ["top_to_bottom", "left_to_right"]) {
   assert.equal(S.geometry.agentLanes.length, 3, "transient loss restores exact live lanes without losing history");
 }
 context.boardEdges = previousBoardEdges;
+S.connections = [];
 S.hierarchy.agents = [];
 // Durable roster ownership takes precedence over a live runtime and survives
 // runtime loss; identities with the same model and display name remain distinct.
@@ -665,9 +1115,180 @@ const pressLane = (key, extra = {}) => {
   return press;
 };
 const laneKeys = () => Array.from(S.geometry.agentLanes, lane => lane.key);
+// Drive grouped graph gestures to the fetch boundary. Only transport and
+// document-flow measurements are simulated; the renderer, routes and drop logic are production.
+const checklistDeclarations = ["todoListFreshRead", "taskTodoProjection", "hasChecklistPhases", "checklistDisplay", "checklistRegionId", "checklistDisclosure", "ROMAN_NUMERALS", "romanNumeral", "todoPhaseTitle", "todoStatusLabel", "todoGraphGroup"];
+{
+  const previous = { ...S }, oldHit = document.elementFromPoint, writes = [], reads = [], feedback = [];
+  const [originalOwner, second] = roster, destination = { ...second, model: "other-model" };
+  const source = { ...managed("move-me"), agent_id: originalOwner.id, model: originalOwner.model, description: "Keep this text",
+    images: [{ type: "image", data: "AA==", mimeType: "image/png" }], prerequisite_ids: ["stay"], trigger_mode: "connection_only",
+    task_config: { type: "todo_list", phases: [{ id: "p", title: "Phase", items: [{ id: "c1", content: "First" }, { id: "c2", content: "Second" }] }] } };
+  const stay = { ...managed("stay"), agent_id: destination.id, model: destination.model, task_config: source.task_config };
+  const pinned = { ...observed("pinned", "Archived", false), project_id: "fixture" }, last = { ...stay, id: "last", title: "Last", task_config: null }, inspected = [];
+  Object.assign(pinned.native_source, { agent_id: "dest-pane", tab_id: "dest-tab", endpoint: "http://fixture", workspace_durable_id: "fixture-durable" });
+  const scene = runInNewContext(`${[...declarations, ...checklistDeclarations].map(declaration).join("\n")}\n({renderBoard, currentGraphLanes})`, {
+    ...context, inspectTaskTodo: item => inspected.push(item.id), checklistResizeObserver: { disconnect: noop, observe: noop },
+  });
+  let responseStatus = 200;
+  const env = { ...context, taskAgentKey: api.taskAgentKey, message: text => feedback.push(text),
+    renderProjects: noop, render: scene.renderBoard, currentGraphLanes: scene.currentGraphLanes, centerAgentLane: api.centerAgentLane, requireManagedConnection: noop,
+    acceptTaskList: snapshot => { S.tasks = snapshot.tasks; S.orderingVersion = snapshot.ordering_version; },
+    fetch: async (path, init) => {
+      if (!init.method) { reads.push(path); throw new Error("Order receipt should not need a follow-up GET"); }
+      const body = JSON.parse(init.body); writes.push([init.method, path, body]);
+      const before = new Map(S.tasks.map(task => [task.id, task]));
+      assert.equal(before.get(source.id).agent_id ?? null, body.lane_move.expected_agent_id, "no speculative ownership change before acknowledgment");
+      const tasks = body.task_ids.map(id => id === source.id ? { ...before.get(id), agent_id: destination.id, assigned_agent: destination, model: destination.model } : before.get(id));
+      return { status: responseStatus, ok: responseStatus === 200, text: async () => JSON.stringify(responseStatus === 200 ? { tasks, ordering_version: 22, afk_deletions: [] } : { error: "fixture rejected or disconnected" }) };
+    } };
+  const names = ["taskCanReassign", "activeTaskIds", "nativeRef", "isNativeTask", "nativeReadOnlyMessage", "requireManagedTask", "graphLaneAt", "modifiedGesture",
+    "taskDropAgent", "graphLaneSlot", "laneInteractionBlocked", "isProvisionalProject", "projectBinding", "selectedProject", "bindingReady", "requireProjectBinding", "taskDropTarget",
+    "validManagedTaskOrder", "taskInsertionOrder", "beginTaskDrag", "moveTaskDrag", "createTaskDragGhost", "finishTaskDrag", "cancelTaskDrag", "mutate", "scopedPath", "send", "request", "el", "svgEl",
+    "drawEdges", "roundedRoute", "orderedTodoRoutes"];
+  const dragApi = runInNewContext(`${names.map(declaration).join("\n")}\n({ beginTaskDrag, moveTaskDrag, finishTaskDrag, cancelTaskDrag, drawEdges, suppressed: () => suppressDragClick })`, env);
+  const reset = (task = source, empty = false, observationInLane = true) => {
+    Object.assign(S, { view: "dag", boardKey: "", selectedProjectId: "fixture", projectLoaded: true, projectOpen: false, busy: false, uncertain: false, drag: null,
+      pick: null, laneSelection: null, laneOrder: [], tasks: [task, pinned, ...(empty ? [] : [stay]), managed("shared"), ...(empty ? [] : [last])], managedAgents: [originalOwner, destination], selected: "", agentFilter: "",
+      projects: previous.projects.map(project => ({ ...project, workspace_binding: { ...project.workspace_binding, cwd: "/fixture" } })),
+      hierarchyAvailable: true,
+      hierarchy: { ...previous.hierarchy, agents: [{ id: "live", pane_id: "live", tab_id: "tab", workspace_id: "fixture-workspace", name: "Review" },
+        ...(observationInLane ? [{ id: "dest-pane", pane_id: "dest-pane", tab_id: "dest-tab", workspace_id: "fixture-workspace", managed_agent_id: destination.id, name: "Review" }] : [])] },
+      queue: { playing: false, active_task_ids: [] }, orderingVersion: 21 });
+    scene.renderBoard();
+    const g = S.geometry;
+    g.canvas.getBoundingClientRect = () => ({ left: -graphBoard.scrollLeft, top: -graphBoard.scrollTop });
+    for (const [owner, group] of g.todoGroups) {
+      const p = g.positions.get(owner), x = p.x, y = p.checklist.y;
+      const bounds = (left, top, width, height) => () => ({
+        left: left * S.zoom - graphBoard.scrollLeft, right: (left + width) * S.zoom - graphBoard.scrollLeft,
+        top: top * S.zoom - graphBoard.scrollTop, bottom: (top + height) * S.zoom - graphBoard.scrollTop,
+      });
+      group.querySelector(".todo-graph-phase").getBoundingClientRect = bounds(x - 10, y, 360, 300);
+      for (const [i, child] of group.querySelectorAll(".todo-graph-item").entries()) child.getBoundingClientRect = bounds(x, y + 24 + 120 * i, 336, 96);
+    }
+    dragApi.drawEdges(null, new Map());
+    writes.length = reads.length = feedback.length = 0;
+  };
+  const cardFor = id => graphBoard.querySelectorAll(".node-card").find(card => card.dataset.ref === `task:${id}`);
+  const begin = (handle = "card") => {
+    const card = cardFor(source.id), rect = { left: 10, top: 10, width: 336 * S.zoom };
+    card.getBoundingClientRect = () => rect;
+    const target = handle === "card" ? card.querySelector("strong") || card : card.closest(".graph-drag-unit").querySelectorAll(handle).at(-1);
+    const grab = { x: handle === "card" ? 5 : 93, y: handle === "card" ? 5 : 327 };
+    dragApi.beginTaskDrag(lanePointer("pointerdown", rect.left + grab.x, rect.top + grab.y, { target }));
+    return { target, grab };
+  };
+  const aim = (key, hit, extra, progress) => {
+    const { x, y, lane } = frameLane(key), side = S.geometry.horizontal;
+    const px = x + 50, py = y + 45;
+    if (progress !== undefined) graphBoard[side ? "scrollLeft" : "scrollTop"] = progress * S.zoom - (side ? px : py);
+    document.elementFromPoint = () => hit || lane.heading;
+    const pointer = (type) => lanePointer(type, px, py, extra);
+    dragApi.moveTaskDrag(pointer("pointermove"));
+    return { lane, px, py, release: () => dragApi.finishTaskDrag(pointer("pointerup")) };
+  };
+  for (const [direction, zoom] of [["left_to_right", .5], ["top_to_bottom", 1.6]]) {
+    for (const [position, expected] of [
+      ["before", ["move-me", "pinned", "stay", "shared", "last"]],
+      ["between", ["stay", "pinned", "shared", "move-me", "last"]],
+      ["after", ["stay", "pinned", "shared", "last", "move-me"]],
+      ["empty", ["move-me", "pinned", "shared"]],
+      ["observations only", ["move-me", "pinned", "shared"]],
+    ]) {
+      const unassigned = position === "empty" || position === "observations only";
+      const handle = position === "before" ? "card" : position === "between" ? ".todo-graph-phase-title" : ".todo-graph-item";
+      S.graphDirection = direction; S.zoom = zoom; reset(unassigned ? { ...source, agent_id: null } : source, unassigned, position !== "empty");
+      if (unassigned) assert.equal(S.geometry.agentLanes.find(l => l.id === destination.id).items.length, position === "empty" ? 0 : 1);
+      const sourcePositions = JSON.stringify([...S.geometry.positions]), { grab } = begin(handle);
+      const center = id => {
+        const p = S.geometry.positions.get(`task:${id}`);
+        return S.geometry.horizontal ? p.x + p.width / 2 : p.y + p.height / 2;
+      };
+      const progress = unassigned ? 100 : position === "before" ? center("stay") - 1 : position === "between" ? center("stay") : center("last") + 1;
+      const target = aim("managed:named-b", position === "before" ? cardFor(stay.id) : S.geometry.canvas, {}, progress);
+      const ghost = S.drag.ghost, unit = S.drag.unit, origin = ghost.querySelector(".drag-graph-origin"), cloned = ghost.querySelector(".node-card");
+      assert.ok(ghost.inert && unit.classList.contains("drag-source"));
+      assert.equal(ghost.querySelectorAll(".todo-graph-item").length, 2);
+      assert.equal(ghost.querySelectorAll(".todo-graph-phase-title").length, 1);
+      assert.equal(ghost.querySelectorAll(".checklist-disclosure").length, 1);
+      assert.deepEqual(ghost.querySelectorAll(".todo-order-route").map(node => node.attributes.d), Array.from(S.geometry.ownerRoutes.get("task:move-me"), node => node.attributes.d));
+      assert.equal(ghost.querySelectorAll(".todo-order-route").length, 2, "parent entry and ordered sibling link travel with the group");
+      assert.equal(ghost.style.transform, `translate3d(${target.px - grab.x}px, ${target.py - grab.y}px, 0) scale(${zoom})`);
+      assert.equal(parseFloat(origin.style.left) + parseFloat(cloned.style.left), 0);
+      assert.equal(parseFloat(origin.style.top) + parseFloat(cloned.style.top), 0);
+      assert.equal(JSON.stringify([...S.geometry.positions]), sourcePositions);
+      assert.ok(target.lane.panel.classList.contains("owner-drop-available") && target.lane.panel.classList.contains("drop-owner"));
+      assert.match(ghost.dataset.ownerDrop, /Assign to Review \(other-model\)/);
+      await target.release();
+      assert.deepEqual(writes, [["PUT", "/api/tasks/order?project_id=fixture", { expected_version: 21, task_ids: expected,
+        lane_move: { task_id: source.id, expected_agent_id: unassigned ? null : originalOwner.id, agent_id: destination.id, model: destination.model } }]]);
+      assert.deepEqual(reads, []);
+      assert.equal(S.tasks[1].id, "pinned"); assert.equal(S.tasks.find(task => task.id === source.id).status, source.status);
+      assert.equal(S.selected, "task:move-me"); assert.equal(S.agentFilter, "managed:named-b");
+      assert.equal(S.geometry.positions.get("task:move-me").laneKey, "managed:named-b");
+      assert.equal(target.lane.panel.classList.contains("drop-owner"), false);
+      assert.ok(!unit.classList.contains("drag-source") && !ghost.parentElement && dragApi.suppressed(), "release restores the original and suppresses drag click");
+    }
+    reset(); begin(".todo-graph-item");
+    const anchor = S.geometry.positions.get("task:stay"), horizontal = S.geometry.horizontal;
+    const center = horizontal ? anchor.x + anchor.width / 2 : anchor.y + anchor.height / 2;
+    const hover = aim("managed:named-b", S.geometry.canvas, {}, center - 1);
+    assert.match(S.drag.ghost.dataset.ownerDrop, /before/);
+    await dragApi.finishTaskDrag(lanePointer("pointerup", hover.px + (horizontal ? 2 * zoom : 0), hover.py + (horizontal ? 0 : 2 * zoom)));
+    assert.deepEqual(writes[0][2].task_ids, ["stay", "pinned", "shared", "move-me", "last"], "release pointer, not last hovered slot, determines the transaction");
+  }
+  reset();
+  const click = begin(".todo-graph-item"), x = S.drag.startX, y = S.drag.startY;
+  dragApi.moveTaskDrag(lanePointer("pointermove", x + 2, y + 2));
+  assert.equal(S.drag.ghost, null);
+  await dragApi.finishTaskDrag(lanePointer("pointerup", x + 2, y + 2));
+  assert.equal(dragApi.suppressed(), false);
+  click.target.click(); assert.deepEqual(inspected, [source.id]); assert.equal(writes.length, 0);
+  for (const protectedHit of ["native", "disclosure", "saved edge"]) {
+    reset(); begin(".todo-graph-item");
+    let hit;
+    if (protectedHit === "native") hit = cardFor(pinned.id);
+    if (protectedHit === "disclosure") hit = cardFor(stay.id).closest(".graph-drag-unit").querySelector(".checklist-disclosure");
+    if (protectedHit === "saved edge") {
+      hit = new Element("path"); hit.classList.add("edge-hit"); hit.dataset.connectionId = "saved"; S.geometry.hits.append(hit);
+    }
+    await aim("managed:named-b", hit).release();
+    assert.equal(writes.length, 0, `direct release over ${protectedHit} cannot assign or reorder`);
+  }
+  for (const overrides of [{ status: "doing" }, { execution_state: "running" }, { task_kind: "ask_user" }, { task_kind: "prompt_user_to_complete_task" }, { native_source: { activity: "archived" } }]) {
+    reset({ ...source, ...overrides }); begin();
+    const target = aim("managed:named-b", cardFor(stay.id)); await target.release();
+    assert.equal(writes.length, 0, "ineligible cross-lane card drop cannot fall through to a reorder");
+  }
+  for (const cancel of ["same", "unassigned", "native", "outside", "escape", "modified", "roster gone", "epoch changed", "active", "stale version", "uncertain", "rotated", "source owner changed", "model changed", "destination members changed"]) {
+    reset(); begin();
+    const key = ({ same: "managed:named-a", unassigned: "unassigned", native: "native:live" })[cancel] || "managed:named-b";
+    const target = aim(key, cancel === "outside" ? $("graph-direction") : null, cancel === "modified" ? { shiftKey: true } : {});
+    if (cancel === "escape") dragApi.cancelTaskDrag();
+    if (cancel === "roster gone") S.managedAgents = [originalOwner];
+    if (cancel === "epoch changed") S.projectEpoch++;
+    if (cancel === "active") S.queue.active_task_ids = [source.id];
+    if (cancel === "stale version") S.orderingVersion++;
+    if (cancel === "uncertain") S.uncertain = true;
+    if (cancel === "rotated") S.graphDirection = S.graphDirection === "left_to_right" ? "top_to_bottom" : "left_to_right";
+    if (cancel === "source owner changed") S.tasks[0] = { ...source, agent_id: null };
+    if (cancel === "model changed") S.managedAgents = [originalOwner, { ...destination, model: "newer-model" }];
+    if (cancel === "destination members changed") S.tasks[2] = { ...stay, agent_id: originalOwner.id };
+    await target.release(); assert.equal(writes.length, 0, cancel);
+    assert.equal(target.lane.panel.classList.contains("owner-drop-available"), false);
+  }
+  for (responseStatus of [409, 503]) {
+    reset(); begin(); await aim("managed:named-b").release();
+    assert.equal(writes.length, 1); assert.equal(reads.length, 0); assert.equal(S.tasks[0], source);
+    assert.equal(S.uncertain, responseStatus === 503);
+    assert.match(feedback.at(-1), responseStatus === 503 ? /Outcome unknown.*Refresh/ : /Assignment and order were not saved.*fixture rejected/);
+  }
+  Object.assign(S, previous); document.elementFromPoint = oldHit;
+}
 S.tasks = [...JSON.parse(assignedSnapshot), managed("unowned-gesture")];
 const headerHistory = JSON.stringify([S.tasks, S.connections, S.queue]);
-const headingDragApi = runInNewContext(`${declaration("taskDropTarget")}\ntaskDropTarget`, { ...context, nativeRef: () => false });
+const headingDragApi = runInNewContext(`${["graphLaneAt", "taskDropTarget"].map(declaration).join("\n")}\ntaskDropTarget`, { ...context, nativeRef: () => false });
 for (const [direction, zoom] of [["top_to_bottom", .75], ["left_to_right", 1.6]]) {
   S.graphDirection = direction; S.zoom = zoom; S.laneOrder = []; S.laneSelection = null;
   S.selected = "task:named-task-1"; api.renderBoard();
@@ -722,7 +1343,7 @@ S.tasks = JSON.parse(assignedSnapshot); S.laneOrder = []; S.zoom = 1; api.render
 // Named selection inherits its exact owner's model; human payloads clear model
 // and ownership without erasing the hidden assignment draft.
 S.models = [{ selector: "same-model" }, { selector: "other-model" }];
-S.taskDraft = { workflow: false, orchestrate: false };
+S.taskDraft = { orchestrate: false };
 S.busy = false;
 context.modelOptions = (select, value) => { select.value = value; };
 $("task-kind").value = "standard";
@@ -758,9 +1379,8 @@ S.tasks = [
   managed("unowned"),
 ];
 S.connections = [{ id: "cross-agent-route", revision: 1, configuration: { kind: "llm_judge", model: "same-model", source: { kind: "task", task_id: "selected-owner" }, options: [{ id: "route-option", condition: "The output contains APPROVED.", target: { kind: "task", task_id: "other-first" } }] } }];
-context.visibleConnections = () => S.connections;
 context.nativeRef = ref => Boolean(S.tasks.find(task => task.id === ref.task_id)?.native_source);
-S.view = "kanban"; S.scope = ""; S.selected = "task:other-first"; S.selectedEdge = ""; S.busy = false;
+S.view = "kanban"; S.selected = "task:other-first"; S.selectedEdge = ""; S.busy = false;
 const filterSnapshot = JSON.stringify([S.tasks, S.connections, S.queue]);
 const writes = [];
 context.send = context.request = context.mutate = async (...args) => { writes.push(args); throw new Error("Navigation must not write"); };
@@ -907,6 +1527,7 @@ Element.prototype.add = function (option) { this.append(option); };
 const playbackRequests = [];
 let playbackResolve, playbackReject, playbackRefreshes = 0, playbackBindingReady = true;
 const playbackContext = {
+  inspection: null, // The roster fixture starts with the Context inspector closed.
   ...context,
   URLSearchParams, retainEditor: noop, discardEditor: () => { S.rosterDraft = null; },
   modelOptions: (select, value) => { select.value = value; }, showRosterOverview: noop,
@@ -925,8 +1546,8 @@ const playbackContext = {
     });
   },
 };
-const playbackDeclarations = ["el", "svgEl", "agentBotIcon", "options", "message", "attempt", "upsert", "scopedPath", "request", "send", "mutate", "projectManagedAgents", "agentPlaybackLabel", "agentOwnedAttempts", "rosterActivityLabel", "rosterOptions", "renderRosterRows", "renderRosterDetails", "rosterControls", "controlRosterPlayback", "taskManagedAgentOptions", "acceptTaskList", "selectedProject", "projectAgentLimit", "agentLimitDrafts", "agentLimitDraft", "agentLimitControls", "projectPlaybackUnavailable", "queueInputWait", "activeTaskIds", "isNativeTask"];
-playbackDeclarations.push("projectNativeAgents", "projectLiveAgents", "projectDisplayOwner", "taskAgentLane", "projectBinding", "nativeRosterStatus", "nativeRosterModel", "failedNativeObservation", "nativeActivityLabel", "nativeRosterHelp", "nativeRosterTarget", "nativeRosterEditReason", "nativeRosterDeleteReason");
+const playbackDeclarations = ["el", "svgEl", "agentBotIcon", "options", "message", "attempt", "upsert", "scopedPath", "request", "send", "mutate", "projectManagedAgents", "agentPlaybackLabel", "agentOwnedAttempts", "rosterActivityLabel", "rosterOptions", "renderRosterRows", "renderRosterDetails", "rosterControls", "controlRosterPlayback", "taskManagedAgentOptions", "acceptTaskList", "selectedProject", "projectAgentLimit", "agentLimitDrafts", "agentLimitDraft", "lockLimitField", "agentLimitControls", "projectPlaybackUnavailable", "queueInputWait", "activeTaskIds", "isNativeTask"];
+playbackDeclarations.push("projectNativeAgents", "projectLiveAgents", "projectDisplayOwner", "taskAgentLane", "projectBinding", "nativeRosterStatus", "nativeRosterModel", "failedTerminalTask", "nativeActivityLabel", "nativeRosterHelp", "nativeRosterTarget", "nativeRosterEditReason", "nativeRosterDeleteReason");
 playbackDeclarations.push("deleteRoster", "mutateNativeRoster", "editRoster", "selectNativeRoster", "openAgentEditor");
 playbackDeclarations.push("agentFocus", "focusScope", "controlAgentPlayback");
 playbackDeclarations.push("exactRenameName", "requireContextTarget", "saveRoster", "openLaneMenu", "projectBoardAgents", "agentLaneColor");
@@ -945,7 +1566,7 @@ const playbackApi = runInNewContext(`${playbackDeclarations.map(declaration).joi
     { ...managed("label-owned"), agent_id: owner.id, assigned_agent: { ...owner } },
     { ...observed("label-observed", "Observed", false), project_id: "fixture", model: "openai-codex/gpt-6-sol", native_source: { agent_id: native.id, tab_id: native.tab_id, agent_name: native.name, endpoint: "http://fixture", workspace_durable_id: "fixture-durable" } },
   ];
-  S.scope = ""; S.view = "dag"; S.selected = "task:label-owned"; S.selectedEdge = ""; S.agentFilter = `managed:${owner.id}`;
+  S.view = "dag"; S.selected = "task:label-owned"; S.selectedEdge = ""; S.agentFilter = `managed:${owner.id}`;
   S.busy = false; S.uncertain = false; S.pick = null; S.drag = null; S.rosterNativeId = ""; S.rosterDraft = null; S.taskDraft = null;
   S.connections = []; S.models = []; S.queue = {}; rosterForm.reset = noop;
   playbackApi.editRoster(owner.id);
@@ -1025,13 +1646,19 @@ const playbackApi = runInNewContext(`${playbackDeclarations.map(declaration).joi
     assert.equal($("roster-edit-selected").querySelector("kbd").textContent, "E", "control refresh preserves static action shortcuts");
   }
   const project = S.projects.find(project => project.id === "fixture"), limit = project.max_agents;
+  const status = markup.match(/<span id="roster-agent-count"[^>]*tabindex="0"[^>]*role="status"[^>]*aria-live="polite"[^>]*>([^<]*)<span id="roster-agent-total"><\/span><\/span>\s*<button id="roster-project-playback"/);
+  assert.ok(status, "the focusable live count sits directly above its playback action");
+  $("roster-agent-count").textContent = status[1];
+  $("roster-agent-count").append($("roster-agent-total"));
   project.max_agents = 7; S.managedAgents = [S.managedAgents[0]]; playbackApi.rosterControls();
   assert.equal($("roster-agent-count").textContent, "Managed agents: (1/7)");
+  project.max_agents = null; playbackApi.rosterControls();
+  assert.equal($("roster-agent-count").textContent, "Managed agents: (1/unavailable)");
   project.max_agents = limit;
   assert.equal(playbackRequests.length, start, "opening an editor or refreshing labels never mutates the backend");
   Object.assign(S, before); rosterForm.hidden = hidden; $("roster-actions").hidden = false;
 }
-S.selectedProjectId = "fixture"; S.projectEpoch = 10; S.scope = ""; S.agentFilter = ""; S.view = "dag";
+S.selectedProjectId = "fixture"; S.projectEpoch = 10; S.agentFilter = ""; S.view = "dag";
 S.busy = false; S.uncertain = false; S.pick = null; S.drag = null; S.taskDraft = null;
 S.managedAgents = roster.map(agent => ({ ...agent, paused: false }));
 S.tasks = S.managedAgents.map(agent => ({ ...managed(`playback-${agent.id}`), agent_id: agent.id, assigned_agent: agent }));
@@ -1186,7 +1813,7 @@ assert.equal(playbackRefreshes, refreshesBeforeSwitch);
   Object.assign(context, { editRoster: playbackApi.editRoster, selectNativeRoster: playbackApi.selectNativeRoster, deleteRoster: playbackApi.deleteRoster });
   $("roster-dialog").open = false;
   S.managedAgents = roster.slice(); S.tasks = [...JSON.parse(assignedSnapshot), observed("retained-history", body, true), managed("no-owner")];
-  S.scope = ""; S.view = "dag"; S.selected = ""; S.selectedEdge = ""; S.laneOrder = [];
+  S.view = "dag"; S.selected = ""; S.selectedEdge = ""; S.laneOrder = [];
   const history = JSON.stringify([S.tasks, S.connections, S.queue]), requests = playbackRequests.length;
   const keyDelete = (extra = {}) => graphBoard.listeners.get("keydown")({ type: "keydown", key: "Delete", target: graphBoard, preventDefault() { this.defaultPrevented = true; }, ...extra });
   const arm = async key => {
@@ -1233,7 +1860,7 @@ assert.equal(playbackRefreshes, refreshesBeforeSwitch);
   S.busy = S.uncertain = false; S.pick = S.drag = null; S.rosterNativeId = "";
   S.managedAgents = roster.map(agent => ({ ...agent, name: "Quality", paused: true }));
   S.hierarchy = { workspaces: [], tabs: [], agents: [] }; S.hierarchyAvailable = true;
-  S.tasks = []; S.scope = ""; S.view = "dag"; playbackBindingReady = true;
+  S.tasks = []; S.view = "dag"; playbackBindingReady = true;
   let menuTarget;
   playbackContext.showContextMenu = (_event, target) => { menuTarget = target; };
   context.openLaneMenu = playbackApi.openLaneMenu;
@@ -1284,7 +1911,175 @@ assert.equal(playbackRefreshes, refreshesBeforeSwitch);
   const renameDialogApi = runInNewContext(`${popupDeclarations.map(declaration).join("\n")}\n({ showContextMenu, openWorkspaceMenu, renameContextOwner, deleteContextOwner, confirmContextDelete, closeDialog, resizePointerPopups });`, renameContext);
   const pointerEvent = (x, y, detail = 1) => ({ type: "click", clientX: x, clientY: y, detail, preventDefault: noop, stopPropagation: noop, currentTarget: lane.heading });
   const menuEvent = (x, y) => ({ ...pointerEvent(x, y), type: "contextmenu" });
+  {
+    const root={id:0,name:"Root"}, child={id:1,name:"Child",parent:root}, leaf={id:2,name:"Leaf",parent:child};
+    const first={label:"First",tokens:3}, second={label:"Second",tool:"todo",tokens:5};
+    const snapshot={categories:[root,child,leaf],entries:[first,second],entryCategories:new Map([[first,child],[second,leaf]])};
+    const rows=runInNewContext(`${declaration("contextRows")}\ncontextRows(snapshot)`,{snapshot});
+    const [r,c,l]=rows.groups;
+    assert.equal(r.children[0],c); assert.equal(c.children[0],l);
+    assert.deepEqual([r.tokens,c.tokens,l.tokens],[8,8,5],"ancestor breakdowns aggregate descendant entries");
+    assert.deepEqual([r.directTokens,c.directTokens,l.directTokens],[0,3,5],"composition counts each entry only once");
+    assert.equal(rows.chronological[1].parent.parent,l,"tool entries retain their exact nested category");
+
+    const orderMarkup=markup.match(/<div id="context-order"[^>]*>([\s\S]*?)<\/div>/)[1];
+    const tabs=[...orderMarkup.matchAll(/<button id="([^"]+)"[^>]*role="tab"[^>]*>([^<]+)<\/button>/g)]
+      .map(([,id,label])=>Object.assign(new Element("button"),{id,textContent:label}));
+    assert.deepEqual(tabs.map(tab=>tab.textContent),["Breakdown View","Chronological View"]);
+    const inspection={...rows,selected:l,chrono:false,expanded:new Set(),tab:2};
+    let rebuilds=0, readerUpdates=0;
+    runInNewContext(`${declaration("bindFooterTabs")}\n${declaration("selectContextOrder")}\nbindFooterTabs(group,selectContextOrder);`,{
+      inspection,group:{querySelectorAll:()=>tabs},validateContextOwner:()=>true,contextBranchKey:row=>row,
+      buildContextTree:()=>rebuilds++,renderContextSelection:()=>readerUpdates++,
+    });
+    const [breakdown,chrono]=tabs;
+    breakdown.click();
+    assert.equal(rebuilds,0);
+    chrono.click(); chrono.click();
+    assert.equal(inspection.chrono,true);
+    assert.equal(inspection.selected.entry,second);
+    assert.deepEqual([rebuilds,readerUpdates],[1,1],"reselecting Chronological does not rebuild or reset the reader");
+    chrono.dispatchEvent({type:"keydown",key:"Home",preventDefault:noop});
+    assert.equal(document.activeElement,breakdown);
+    assert.equal(inspection.chrono,true,"Home focuses without selecting another view"); breakdown.click();
+    assert.equal(inspection.chrono,false);
+    assert.equal(inspection.selected.entry,second);
+    assert.ok(inspection.expanded.has(l),"the selected entry is visible on return to Breakdown");
+    assert.deepEqual([rebuilds,readerUpdates,inspection.tab],[2,1,2]);
+    chrono.disabled=true; breakdown.dispatchEvent({type:"keydown",key:"End",preventDefault:noop});
+    assert.equal(inspection.chrono,false,"empty inspections cannot select the disabled order");
+  }
+  // Drive the real tree handlers, shared menu dispatch, and snapshot form submission.
+  {
+    class Control extends Element {
+      get isConnected() { return Boolean(this.parentElement); }
+      toggleAttribute(key,on) { if (on) this.setAttribute(key,""); else this.removeAttribute(key); }
+      getBoundingClientRect() { return this.rect || {left:20,top:18,width:100,height:20,bottom:38}; }
+      getClientRects() { return this.hidden ? [] : [this.getBoundingClientRect()]; }
+      matches(selector) {
+        if (selector==="button:not(:disabled)") return this.tagName==="BUTTON" && !this.disabled;
+        return super.matches(selector);
+      }
+      showModal() { this.open=true; }
+      close() { this.open=false; this.dispatchEvent({type:"close"}); }
+    }
+    const controls=new Map(), lookup=(id,tag="div")=>{
+      if (!controls.has(id)) controls.set(id,new Control(tag));
+      return controls.get(id);
+    };
+    const menu=lookup("owner-context-menu","dialog"), box=lookup("context-public-dialog","dialog"), form=lookup("context-public-form");
+    const menuMarkup=markup.match(/<dialog id="owner-context-menu"[\s\S]*?<\/dialog>/)[0];
+    const buttons=[...menuMarkup.matchAll(/<button id="([^"]+)"/g)].map(([,id])=>lookup(id,"button"));
+    menu.append(...buttons);
+    buttons.forEach((button,i)=>{button.rect={left:20,top:38+i*24,width:140,height:24};});
+    for (const id of ["name","symbol","target"]) new Control("label").append(lookup(`context-public-${id}`));
+    const name=lookup("context-public-name"); name.setCustomValidity=noop;
+    const cancel=new Control("button"); form.querySelector=selector=>selector==="[data-close]" ? cancel : null;
+    form.reset=noop; form.requestSubmit=()=>form.onsubmit({preventDefault:noop});
+    const root={id:1,name:"Root"}, child={id:2,name:"Child",parent:root}, legacy={id:3,name:"Legacy",parent:child,custom:true};
+    const protectedRoot={id:4,name:"Uncategorized"}, direct={label:"Owned",tokens:8,raw:"Original"};
+    const s={id:"task",categories:[root,child,legacy,protectedRoot],nextCategory:5,uncategorized:protectedRoot,
+      entries:[direct],entryCategories:new Map([[direct,child]]),expanded:new Set(["1","2"]),chrono:false,tab:2};
+    let ownerCurrent=true;
+    const categoryContext={...renameContext,$:lookup,inspection:s,TextEncoder,Element:Control,TrackrNavigation,
+      document:{...document,get activeElement(){return document.activeElement;},createElement:tag=>new Control(tag)},validateContextOwner:()=>ownerCurrent,
+      Option:function(text,value){return Object.assign(new Control("option"),{textContent:text,value});},
+      getComputedStyle:()=>({getPropertyValue:()=>"#112233"}),contextSymbols:["◇"],menuSelector:noop,rosterPastels:["#abcdef"],
+      styleContextCategory:noop,contextCategoryIcon:()=>new Control("span"),menuActionIcon:()=>new Control("span"),
+      contextRowMetric:()=>({count:"1",share:"—"}),markFooterTab:noop,renderContextSelection:noop,updateContextComposition:noop,
+      attempt:fn=>fn,saveWorkspaceRename:noop,confirmContextDelete:noop};
+    const names=["el","setMenuTitle","contextRows","contextBranchKey","contextFocusRow","contextBranchVisibility","selectContextRow","buildContextTree",
+      "categoryActionLabel","requireContextTarget","showContextMenu","newContextSubcategory","renameContextOwner","deleteContextOwner",
+      "popupOrigin","showPointerPopup","positionPointerPopup","clearPointerPopup","closeDialog"];
+    names.push("navigateMenu","menuTextKeepsArrow","adjustMenuSelector");
+    const bindings=source.slice(source.indexOf('  $("owner-context-new").addEventListener'),source.indexOf('  const closeDialog ='));
+    const formCode=source.slice(source.indexOf("  let openCategoryForm;"),source.indexOf('  $("context-wrap").onclick'));
+    const {navigatePopup,closePopup}=runInNewContext(`${names.map(declaration).join("\n")}\n${bindings}\n${formCode}
+      Object.assign(inspection,contextRows(inspection)); inspection.selected=inspection.groups[0]; buildContextTree(inspection);
+      ({navigatePopup:navigateMenu,closePopup:closeDialog});`,categoryContext);
+    lookup("context-dialog").open=true;
+    const actions=(cat,keyboard=false)=>{
+      const row=s.groups.find(row=>row.category===cat);
+      if (keyboard) {
+        const control=keyboard==="disclosure" ? row.disclosure : row.button;
+        control.onkeydown({...menuEvent(0,0),type:"keydown",key:"F10",shiftKey:true,currentTarget:control});
+      }
+      else row.element.oncontextmenu({...menuEvent(20,38),currentTarget:row.element});
+      assert.equal(menu.open,true);
+      assert.equal(s.selected,row);
+      return buttons.filter(b=>!b.hidden).map(b=>b.textContent);
+    };
+    const save=value=>{name.value=value; form.onsubmit({preventDefault:noop}); assert.equal(box.open,false);};
+    const [add,edit,del]=buttons;
+    assert.deepEqual(actions(root),["New Subcategory","Edit Category","Delete Category"]);
+    assert.equal(del.disabled,false); menu.close();
+    assert.equal(document.activeElement,s.selected.button,"dismissing a pointer menu returns to a focusable row, not its wrapper");
+    assert.deepEqual(actions(root,"disclosure"),["New Subcategory","Edit Category","Delete Category"]);
+    menu.close();
+    assert.deepEqual(actions(child,true),["New Subcategory","Edit Subcategory","Delete Subcategory"]);
+    assert.equal(document.activeElement,add);
+    menu.dispatchEvent({type:"keydown",key:"End"}); assert.equal(document.activeElement,del);
+    const arrowPopup=key=>navigatePopup({key,target:document.activeElement,preventDefault:noop,stopImmediatePropagation:noop});
+    arrowPopup("ArrowUp"); assert.equal(document.activeElement,edit);
+    edit.click(); assert.equal(name.value,"Child");
+    assert.equal(lookup("context-public-heading").querySelector(".menu-title-text").textContent,"Edit Subcategory");
+    name.value="Cancelled";
+    closePopup("context-public-dialog");
+    assert.equal(child.name,"Child"); assert.equal(document.activeElement,s.selected.button);
+    actions(child,true); edit.click();
+    assert.equal(name.value,"Child","reopening a cancelled edit restores the saved category");
+    name.value="Updated"; form.onkeydown({key:"s",ctrlKey:true,preventDefault:noop});
+    assert.equal(box.open,false); assert.equal(child.name,"Updated"); assert.equal(s.entryCategories.get(direct),child);
+    assert.equal(document.activeElement,s.selected.button); assert.equal(s.tab,2);
+    actions(child); edit.click(); ownerCurrent=false;
+    save("Stale change"); assert.equal(child.name,"Updated","a stale dialog cannot change grouping");
+    ownerCurrent=true;
+    const move=lookup("context-tree-move","button"); lookup("context-dialog").append(move);
+    s.chronological[0].button.onclick(); move.onclick();
+    assert.equal(s.groups.some(r=>r.category===protectedRoot),false);
+    assert.ok(lookup("context-public-target").options.some(o=>o.value===String(protectedRoot.id)),
+      "a hidden destination remains in the explicit Move chooser");
+    assert.equal(document.activeElement,lookup("context-public-target"));
+    lookup("context-public-target").value=String(protectedRoot.id); closePopup("context-public-dialog");
+    assert.equal(document.activeElement,move,"cancelling a toolbar action returns to the toolbar");
+    assert.equal(s.entryCategories.get(direct),child);
+    move.onclick(); lookup("context-public-target").value=String(protectedRoot.id); save("");
+    assert.equal(s.entryCategories.get(direct),protectedRoot); assert.equal(s.selected.entry,direct);
+    assert.ok(s.groups.some(r=>r.category===protectedRoot));
+    assert.ok(s.groups.some(r=>r.category===child),"retain the path to an empty, explicit custom descendant");
+    move.onclick(); lookup("context-public-target").value=String(child.id); save("");
+    assert.equal(s.entryCategories.get(direct),child); assert.equal(direct.raw,"Original");
+    assert.equal(s.groups.some(r=>r.category===protectedRoot),false,"moving the last entry away hides an implicit bucket again");
+    for (const cat of [root,child,legacy]) {
+      actions(cat); add.click(); save(`From ${cat.name}`);
+      assert.equal(s.selected.category.parent,root);
+      assert.equal(s.categories.at(-2),s.selected.category,"insert after the root's descendants and before the next root");
+    }
+    assert.equal(legacy.parent,child);
+    actions(child); del.click(); save("");
+    assert.equal(s.categories.includes(child),false); assert.equal(legacy.parent,root);
+    assert.equal(s.entryCategories.get(direct),protectedRoot); assert.equal(direct.raw,"Original");
+    assert.equal(s.chronological[0].element.oncontextmenu,undefined,"ordinary entries do not acquire category actions");
+    actions(root); del.click(); save(""); assert.equal(s.categories.includes(root),false); assert.equal(legacy.parent,undefined);
+    actions(protectedRoot); assert.equal(del.disabled,true); menu.close();
+    while (s.categories.length<32) s.categories.push({id:s.nextCategory++});
+    actions(protectedRoot); assert.equal(add.disabled,true); assert.equal(edit.disabled,false);
+    arrowPopup("ArrowUp"); arrowPopup("ArrowDown"); assert.equal(document.activeElement,edit,"both disabled actions are skipped"); menu.close();
+    actions(legacy); s.selected=s.groups.find(r=>r.category===protectedRoot);
+    assert.throws(()=>edit.click(),/current category/,"an open menu cannot retarget a different selection");
+    menu.close();
+    const empty={id:"empty",entries:[],categories:[protectedRoot],uncategorized:protectedRoot,nextCategory:5,expanded:new Set()};
+    categoryContext.inspection=empty;
+    lookup("context-tree-new").onclick(); save("Empty custom");
+    assert.equal(empty.rows.length,1);
+    assert.equal(empty.selected.label,"Empty custom");
+    lookup("context-tree-delete").onclick(); save("");
+    assert.equal(empty.rows.length,0); assert.equal(empty.selected,undefined);
+    assert.equal(document.activeElement,lookup("context-tree-new"));
+  }
   renameDialogApi.showContextMenu(menuEvent(0, 0), menuTarget);
+  assert.equal($("owner-context-new").hidden,true);
+  assert.equal($("owner-context-new").disabled,true,"category-only action stays out of lane menu keyboard navigation");
   assert.deepEqual([$("owner-context-menu").style.left, $("owner-context-menu").style.top], ["0px", "0px"], "zero is a cursor coordinate, not a missing origin");
   renameDialogApi.renameContextOwner(pointerEvent(1200, 380));
   assert.deepEqual([dialog.style.left, dialog.style.top], ["893px", "228px"], "follow-on mouse rename clamps only against viewport edges");
@@ -1472,14 +2267,14 @@ assert.equal(playbackRefreshes, refreshesBeforeSwitch);
 // task payload and save operation. Only unrelated controls and transport are fixtures.
 const prerequisiteRequests = [];
 const prerequisiteContext = {
-  ...context, saved: () => null, retainEditor: noop, restoreEditor: () => false,
+  ...context, retainEditor: noop, restoreEditor: () => false,
   taskAgentKey: api.taskAgentKey, reconcileBoardSelection: api.reconcileBoardSelection, centerAgentLane: api.centerAgentLane,
   taskManagedAgentOptions: playbackApi.taskManagedAgentOptions, hierarchyOptions: noop, todoDefinitionCounts: noop,
   prepareMenuFieldLabel: noop, prepareMultiline: noop,
   // These prerequisite scenarios are image-free; image editing has its own smoke fixture.
   taskImageComposer: { initialize: noop, render: noop, payload: () => ({ description: $("task-description").value || null, images: S.taskDraft.images }) },
   requireProjectBinding: noop, controls: noop,
-  crypto: require("node:crypto").webcrypto, TextEncoder,
+  crypto: webcrypto, TextEncoder,
   taskTriggerSelect: $("task-trigger-mode"),
   taskPrerequisiteLabel: $("task-prerequisite-label"),
   requireManagedTask: api.requireManagedTask,
@@ -1489,13 +2284,13 @@ const prerequisiteContext = {
   taskFields: () => prerequisiteApi.renderTaskPrerequisites(),
   mutate: async (path, method, payload) => { prerequisiteRequests.push({ path, method, payload: JSON.parse(JSON.stringify(payload)) }); },
 };
-const prerequisiteDeclarations = ["el", "svgEl", "agentBotIcon", "menuActionIcon", "setMenuTitle", "isNativeTask", "projectManagedAgents", "prerequisiteIdentity", "taskPrerequisiteControls", "renderTaskPrerequisites", "taskPrerequisitePayload", "openTask", "taskPayload", "saveTask", "acceptTaskList", "definitionFromText"];
+const prerequisiteDeclarations = ["el", "svgEl", "agentBotIcon", "menuActionIcon", "setMenuTitle", "isNativeTask", "projectManagedAgents", "prerequisiteIdentity", "taskPrerequisiteControls", "renderTaskPrerequisites", "taskPrerequisitePayload", "openTask", "taskPayload", "saveTask", "acceptTaskList"];
 prerequisiteDeclarations.push("TASK_TRIGGER_MODES", "canonical", "taskContentSha256");
 prerequisiteDeclarations.push("validatedSubagentPlan", "standardPlanPayload", "subagentDefinitionControls", "subagentDefinitionRow", "todoOriginalText", "todoDefinitionValue", "field", "todoDefinitionRows", "todoDefinitionPayload", "todoEncoder", "TODO_LIMITS");
-const planBindings = source.slice(source.indexOf('  $("standard-plan-mode").addEventListener("change",'), source.indexOf('  $("node-operation").addEventListener("change",'));
-const prerequisiteApi = runInNewContext(`${prerequisiteDeclarations.map(declaration).join("\n")}\n${planBindings}\n({ openTask, renderTaskPrerequisites, taskPrerequisiteControls, taskPayload, saveTask, acceptTaskList, definitionFromText });`, prerequisiteContext);
+const planBindings = source.slice(source.indexOf('  $("standard-plan-mode").addEventListener("change",'), source.indexOf('  $("task-tab").addEventListener("change",'));
+const prerequisiteApi = runInNewContext(`${prerequisiteDeclarations.map(declaration).join("\n")}\n${planBindings}\n({ openTask, renderTaskPrerequisites, taskPrerequisiteControls, taskPayload, saveTask, acceptTaskList });`, prerequisiteContext);
 $("task-form").reset = noop; $("task-dialog").showModal = noop; $("task-dialog").close = noop;
-S.selectedProjectId = "fixture"; S.projectEpoch = 50; S.projectLoaded = true; S.scope = ""; S.agentFilter = ""; S.busy = false; S.uncertain = false; S.pick = null; S.drag = null;
+S.selectedProjectId = "fixture"; S.projectEpoch = 50; S.projectLoaded = true; S.agentFilter = ""; S.busy = false; S.uncertain = false; S.pick = null; S.drag = null;
 S.managedAgents = roster; S.models = [{ selector: "same-model" }]; S.defaultModel = "same-model";
 $("task-managed-agent").value = ""; $("roster-dialog").open = false;
 const prerequisiteId = "00000000-0000-4000-8000-000000000001", dependentId = "00000000-0000-4000-8000-000000000002", missingId = "00000000-0000-4000-8000-000000000003";
@@ -1596,19 +2391,8 @@ assert.equal(prerequisiteInputs().find(input => input.value === prerequisiteId).
 const invalidDraftIds = S.taskDraft.prerequisiteIds;
 S.taskDraft.prerequisiteIds = null; assert.throws(() => prerequisiteApi.taskPayload(), /unique prerequisite/);
 S.taskDraft.prerequisiteIds = invalidDraftIds;
-prerequisiteApi.openTask(null, false, true);
-assert.equal($("task-prerequisites").hidden, true);
-assert.equal(Object.hasOwn(prerequisiteApi.taskPayload(), "prerequisite_ids"), false, "workflow task definitions never receive ordinary selection IDs");
-assert.equal(prerequisiteApi.taskPayload().trigger_mode, "fifo", "workflow task authoring explicitly uses FIFO");
-$("task-trigger-mode").value = "connection_only";
-assert.throws(() => prerequisiteApi.taskPayload(), /Workflow tasks require fifo/);
-$("task-trigger-mode").value = "fifo";
-prerequisiteContext.parse = () => ({ nodes: [{ id: "node", operation: { type: "task", task: { prerequisite_ids: [prerequisiteId] } } }], edges: [], loops: [] });
-assert.throws(() => prerequisiteApi.definitionFromText(), /workflow edges/, "advanced JSON cannot bypass ordinary/workflow separation");
-prerequisiteContext.parse = () => ({ nodes: [{ id: "node", operation: { type: "task", task: { trigger_mode: "connection_only" } } }], edges: [], loops: [] });
-assert.throws(() => prerequisiteApi.definitionFromText(), /trigger_mode fifo/, "advanced JSON cannot smuggle detached admission into workflow tasks");
 
-// Use the real child controls and payload for ordinary tasks and workflow nodes.
+// Use the real child controls and payload for managed tasks.
 {
   const mode = $("standard-plan-mode"), rows = $("subagent-definition-rows"), add = $("subagent-add");
   const choose = value => { mode.value = value; mode.dispatchEvent({ type: "change" }); };
@@ -1645,17 +2429,12 @@ assert.throws(() => prerequisiteApi.definitionFromText(), /trigger_mode fifo/, "
   assert.equal(writes[1][2].task_config, null, "remove the whole plan explicitly, not by sending an invalid empty list");
   assert.equal(Object.hasOwn(writes[1][2], "subagents"), false, "a request never echoes observed child state");
   prerequisiteContext.mutate = originalMutation;
-  const template = { id: "configured", title: "Saved workflow task", operation: { type: "task", task: { title: "Work", task_kind: "standard", model: "same-model", task_config: config([a, b]) } } };
-  prerequisiteApi.openTask(template, false, true); assert.deepEqual(payload(), config([a, b]));
-  rows.children[0].querySelector("button").click(); assert.deepEqual(payload(), config([b]));
-  assert.deepEqual(template.operation.task.task_config, config([a, b]), "editing a pinned definition never mutates its original plan");
-  const rawNode = values => () => ({ nodes: [{ ...template, operation: { type: "task", task: values } }], edges: [], loops: [] });
-  prerequisiteContext.parse = rawNode({ task_config: config([{ ...a, task: ` ${a.task} ` }]) });
-  assert.deepEqual(JSON.parse(JSON.stringify(prerequisiteApi.definitionFromText().nodes[0].operation.task.task_config)), config([a]));
-  for (const [values, error] of [[{ subagents: [] }, /read-only/], [{ task_kind: "ask_user", task_config: config([a]) }, /Standard/], [{ task_config: config(Array(17).fill(a)) }, /1–16/], [{ task_config: config([a, a]) }, /duplicate/]]) {
-    prerequisiteContext.parse = rawNode(values); assert.throws(prerequisiteApi.definitionFromText, error);
-  }
-  assert.throws(() => prerequisiteApi.openTask({ ...template, operation: { type: "task", task: { ...template.operation.task, task_config: { type: "future" } } } }, false, true), /not replaced/);
+  prerequisiteApi.openTask({ id: existing.id, task: existing });
+  assert.deepEqual(S.taskDraft.original.task_config, config([a, b]));
+  rows.children[0].querySelector("button").click();
+  assert.deepEqual(payload(), config([b]));
+  assert.deepEqual(existing.task_config, config([a, b]), "editing a task plan never mutates the original");
+  assert.throws(() => prerequisiteApi.openTask({ id: existing.id, task: { ...existing, task_config: { type: "future" } } }), /not replaced/);
 }
 // Creation, roster refresh and deletion share the current owner without rewriting drafts.
 api.setAgentFilter("managed:named-b");
@@ -1678,7 +2457,7 @@ S.tasks = []; S.managedAgents = []; S.selected = ""; S.agentFilter = "";
 prerequisiteApi.openTask();
 S.managedAgents = roster;
 // Full-snapshot blocker inspection stays accurate through owner navigation and refresh.
-S.taskDraft = null; S.view = "kanban"; S.scope = ""; S.connections = []; S.tasks = [observed("read-only-native", "Observed", false), prerequisiteTask, { ...dependentTask, prerequisite_ids: [prerequisiteId, missingId], blocked_by: [prerequisiteId, missingId] }];
+S.taskDraft = null; S.view = "kanban"; S.connections = []; S.tasks = [observed("read-only-native", "Observed", false), prerequisiteTask, { ...dependentTask, prerequisite_ids: [prerequisiteId, missingId], blocked_by: [prerequisiteId, missingId] }];
 api.setAgentFilter("managed:named-a");
 const blockedCard = () => $("board").querySelectorAll(".node-card").find(card => card.dataset.ref === `task:${dependentId}`);
 assert.equal(blockedCard().dataset.order, 3, "blocked cards retain absolute reorder positions");
@@ -1708,7 +2487,7 @@ for (const view of ["kanban", "dag"]) {
 assert.equal(prerequisiteRequests.length, 4, "inspection, polling and cross-agent reveal make no further task mutations");
 // Activity remains project-wide even while Kanban hides other owners.
 S.selectedProjectId = "fixture"; S.projectEpoch = 80; S.projects = [{ id: "fixture", name: "Fixture", max_parallel_tasks: 4, max_agents: 16 }, { id: "other-project", name: "Other", max_parallel_tasks: 2, max_agents: 16 }];
-S.scope = ""; S.view = "kanban"; S.agentFilter = "managed:named-a"; S.connections = []; S.selectedEdge = "";
+S.view = "kanban"; S.agentFilter = "managed:named-a"; S.connections = []; S.selectedEdge = "";
 S.tasks = [{ ...ownerTask("active-a"), status: "doing", execution_state: "running" }, { ...hiddenTask("active-b"), status: "doing", execution_state: "running" }, { ...managed("ask"), task_kind: "ask_user" }];
 S.queue = { playing: true, active_task_ids: ["active-b", "active-a"], ask_user_status: "Exclusive Ask User connection progress", ask_user_prompt: { questions: [{ question: "Private prompt" }] } };
 S.selected = "task:active-a";
@@ -1764,13 +2543,13 @@ const parallelismContext = {
     });
   },
 };
-const parallelismDeclarations = ["isNativeTask", "selectedProject", "activeTaskIds", "projectParallelismLimit", "message", "attempt", "upsert", "scopedPath", "request", "send", "mutate", "parallelismDrafts", "parallelismDraft", "parallelismUnavailable", "parallelismControls", "editParallelism", "saveParallelism", "refreshParallelism", "stepLimit", "bindMenuSelector", "adjustMenuSelector"];
+const parallelismDeclarations = ["isNativeTask", "selectedProject", "activeTaskIds", "projectParallelismLimit", "message", "attempt", "upsert", "scopedPath", "request", "send", "mutate", "parallelismDrafts", "parallelismDraft", "parallelismUnavailable", "lockLimitField", "parallelismControls", "editParallelism", "saveParallelism", "refreshParallelism", "stepLimit", "bindMenuSelector", "adjustMenuSelector"];
 const parallelismBindings = source.split("\n").filter(line => /^\s*\$\("parallelism-(?:limit|form|refresh|less|more)"\)\.addEventListener/.test(line)).join("\n");
 const parallelismApi = runInNewContext(`${parallelismDeclarations.map(declaration).join("\n")}\n${parallelismBindings}\n({ parallelismControls, bindMenuSelector, adjustMenuSelector });`, parallelismContext);
 const editLimit = value => { $("parallelism-limit").value = value; $("parallelism-limit").listeners.get("input")({ target: $("parallelism-limit") }); };
 const submitLimit = () => $("parallelism-form").listeners.get("submit")({ preventDefault() {} });
 S.projects[0].max_parallel_tasks = 1; S.projectLoaded = true; S.busy = false; S.uncertain = false; S.pick = null; S.drag = null;
-S.tasks = [ownerTask("ready")]; S.selected = "task:ready"; S.runs = []; S.generations = []; S.decisions = []; S.queue = { playing: true, active_task_ids: [] };
+S.tasks = [ownerTask("ready")]; S.selected = "task:ready"; S.generations = []; S.decisions = []; S.queue = { playing: true, active_task_ids: [] };
 parallelismApi.parallelismControls();
 assert.equal($("parallelism-limit").value, "1", "the initial draft reflects the persisted serial default");
 assert.equal($("parallelism-save").disabled, false, "already playing but idle can change policy");
@@ -1815,7 +2594,7 @@ assert.equal(parallelismRefreshes, 1);
 const numericGroup = $("parallelism-stepper"), numericInput = $("parallelism-limit");
 numericInput.tagName = "INPUT"; numericInput.type = "text";
 numericGroup.append($("parallelism-less"), numericInput, $("parallelism-more"), $("parallelism-save"));
-parallelismApi.bindMenuSelector(numericGroup, $("parallelism-less"), numericInput, $("parallelism-more"), true);
+parallelismApi.bindMenuSelector(numericGroup, $("parallelism-less"), numericInput, $("parallelism-more"));
 const numericKey = (key, flags = {}) => {
   const event = { key, target: numericInput, preventDefault() { this.defaultPrevented = true; }, stopImmediatePropagation() { this.stopped = true; }, ...flags };
   parallelismApi.adjustMenuSelector(event, numericInput); return event;
@@ -1826,6 +2605,7 @@ assert.equal(numericKey("ArrowLeft", { shiftKey: true }).defaultPrevented, true)
 assert.deepEqual(parallelismRequests.at(-1), { url: "/api/projects/fixture/parallelism", method: "PUT", body: { max_parallel_tasks: 3 } }, "Shift+Left on 4 requests exactly 3 through the scoped save path");
 assert.equal(parallelismRequests.length, beforeKeyboardRequest + 1);
 assert.equal(S.projects[0].max_parallel_tasks, 4, "keyboard changes wait for backend confirmation");
+assert.equal(document.activeElement,numericGroup,"pending confirmation keeps keyboard focus on this selector");
 numericKey(">");
 assert.equal(parallelismRequests.length, beforeKeyboardRequest + 1, "pending keyboard adjustments cannot submit twice");
 parallelismRespond({ ...S.projects[0], max_parallel_tasks: 3 });
@@ -1858,7 +2638,6 @@ assert.equal($("parallelism-limit").value, "7"); assert.equal($("parallelism-mes
 for (const [field, value] of [
   ["queue", { playing: true, active_task_ids: ["active-owner"] }],
   ["tasks", [{ ...ownerTask("persisted-running"), execution_state: "running" }]],
-  ["runs", [{ id: "owned-workflow", status: "waiting", paused: true }]],
   ["generations", [{ id: "owned-generator", status: "running" }]],
   ["decisions", [{ id: "unresolved-route", status: "interrupted" }]],
 ]) {
@@ -1954,7 +2733,7 @@ const capacityContext = {
     });
   },
 };
-const capacityDeclarations = ["el", "selectedProject", "projectManagedAgents", "isNativeTask", "message", "attempt", "upsert", "scopedPath", "request", "send", "mutate", "projectAgentLimit", "agentLimitDrafts", "agentLimitDraft", "agentLimitControls", "editAgentLimit", "saveAgentLimit", "stepLimit", "projectPlaybackUnavailable", "queueInputWait", "activeTaskIds"];
+const capacityDeclarations = ["el", "selectedProject", "projectManagedAgents", "isNativeTask", "message", "attempt", "upsert", "scopedPath", "request", "send", "mutate", "projectAgentLimit", "agentLimitDrafts", "agentLimitDraft", "lockLimitField", "agentLimitControls", "editAgentLimit", "saveAgentLimit", "stepLimit", "projectPlaybackUnavailable", "queueInputWait", "activeTaskIds"];
 const capacityBindings = source.split("\n").filter(line => /^\s*\$\("agent-limit(?:-(?:form|less|more))?"\)\.addEventListener/.test(line)).join("\n");
 const capacityApi = runInNewContext(`${capacityDeclarations.map(declaration).join("\n")}\n${capacityBindings}\n({ agentLimitControls });`, capacityContext);
 S.selectedProjectId = "fixture"; S.projectEpoch++; S.projects[0].max_agents = 2;
@@ -2002,7 +2781,7 @@ S.uncertain = false; capacityApi.agentLimitControls();
 const staleCapacity = submitCapacity(); S.projectEpoch += 2; capacityRespond({ ...S.projects[0], max_agents: 17 }); await staleCapacity;
 assert.equal(S.projects[0].max_agents, 18, "leave-and-return fences late capacity responses");
 // New task ownership follows navigation, but never silently replaces a missing owner.
-S.scope = ""; S.agentFilter = "managed:named-a"; S.selectedProjectId = "fixture"; S.managedAgents = [...roster];
+S.agentFilter = "managed:named-a"; S.selectedProjectId = "fixture"; S.managedAgents = [...roster];
 prerequisiteApi.openTask();
 assert.equal(prerequisiteApi.taskPayload().agent_id, "named-a", "New Task defaults to the selected named owner");
 const retainedTaskDraft = S.taskDraft;
@@ -2041,22 +2820,22 @@ assert.equal($("task-managed-agent").value, "", "roster arrival does not silentl
 $("task-managed-agent").value = roster[0].id; api.taskAssignmentControls();
 assert.equal(prerequisiteApi.taskPayload().agent_id, roster[0].id, "explicit selection recovers the empty-roster draft");
 // Consumer-visible routing: detached targets lose only their incoming FIFO edge.
-const routingApi = runInNewContext(`${["connectionOnly", "isNativeTask", "boardEdges", "taskDropTarget", "compactRoute", "routeSegmentClear", "orthogonalRoute", "graphRouteObstacles", "planGraphLanes", "graphLoopGeometry", "edgeIdentity"].map(declaration).join("\n")}\n({ boardEdges, taskDropTarget, orthogonalRoute, planGraphLanes, graphRouteObstacles });`, {
-  ...context, taskAgentKey: task => task.agent_id || "shared", visibleConnections: () => [], nativeRef: () => false,
+const routingApi = runInNewContext(`${["connectionOnly", "isNativeTask", "boardEdges", "graphLaneAt", "taskDropTarget", "compactRoute", "routeSegmentClear", "orthogonalRoute", "planGraphLanes", "graphLoopGeometry", "graphRouteObstacles", "edgeIdentity"].map(declaration).join("\n")}\n({ boardEdges, taskDropTarget, orthogonalRoute, planGraphLanes, graphRouteObstacles });`, {
+  ...context, taskAgentKey: task => task.agent_id || "shared", nativeRef: () => false,
 });
-S.scope = ""; S.view = "dag"; S.tasks = [managed("fifo-before"), { ...managed("detached"), trigger_mode: "connection_only" }, managed("fifo-after")];
+S.connections = []; S.view = "dag"; S.tasks = [managed("fifo-before"), { ...managed("detached"), trigger_mode: "connection_only" }, managed("fifo-after")];
 const continuation = routingApi.boardEdges();
 assert.deepEqual(Array.from(continuation, edge => [edge.source.task_id, edge.target.task_id]), [["detached", "fifo-after"]], "detachment removes the incoming arrow, not outgoing continuation");
 // Rendered owner-order arrows, not adjacency in the mixed list, authorize drops.
-S.tasks = ["a1", "b1", "a2", "b2", "moving"].map((id) => ({ ...managed(id), agent_id: id.startsWith("a") ? "A" : id.startsWith("b") ? "B" : "C" }));
+S.tasks = ["a1", "b1", "a2", "b2", "moving"].map((id) => ({ ...managed(id), agent_id: id.startsWith("b") ? "B" : "A" }));
 S.view = "kanban";
-assert.deepEqual(Array.from(routingApi.boardEdges(), edge => [edge.source.task_id, edge.target.task_id]), [["a1", "a2"], ["b1", "b2"]], "Kanban ordering never links an owner through hidden sibling tasks");
+assert.deepEqual(Array.from(routingApi.boardEdges(), edge => [edge.source.task_id, edge.target.task_id]), [["a1", "a2"], ["b1", "b2"], ["a2", "moving"]], "Kanban ordering never links an owner through hidden sibling tasks");
 S.view = "dag";
-S.geometry = { edges: routingApi.boardEdges() };
+S.geometry = { edges: routingApi.boardEdges(), agentLanes: [{ key: "A", start: 0 }], positions: new Map([["task:a2", { laneKey: "A" }]]) };
 const fifoHit = new Element("path"); fifoHit.className = "fifo-drop-hit";
 fifoHit.dataset.sourceTaskId = "a1"; fifoHit.dataset.targetTaskId = "a2";
 $("board").append(fifoHit); document.elementFromPoint = () => fifoHit;
-const interleavedDrag = { view: "dag", taskId: "moving", taskIds: S.tasks.map(task => task.id) };
+const interleavedDrag = { view: "dag", taskId: "moving", sourceLaneKey: "A", taskIds: S.tasks.map(task => task.id) };
 assert.equal(routingApi.taskDropTarget({ clientX: 0, clientY: 0 }, interleavedDrag)?.kind, "fifo", "visible within-owner arrow accepts a drop despite interleaved other owners");
 S.tasks[2].trigger_mode = "connection_only"; S.geometry.edges = routingApi.boardEdges();
 assert.equal(routingApi.taskDropTarget({ clientX: 0, clientY: 0 }, interleavedDrag), null, "a removed FIFO arrow never remains a stale insertion target");
@@ -2081,7 +2860,7 @@ assert.ok(plan.points, "checklist and loop obstacles still permit an authored ro
 const cardObstacles = routingApi.graphRouteObstacles(routeGeometry);
 for (let i = 2; i < plan.points.length - 1; i++) for (const obstacle of cardObstacles) assert.ok(avoids(plan.points[i - 1], plan.points[i], obstacle), "interior route clears cards, complete checklists and loop geometry");
 // Mixed card heights must keep the ordinary FIFO entry on one horizontal axis.
-S.scope = ""; S.view = "dag"; S.graphDirection = "left_to_right"; S.agentFilter = "";
+S.view = "dag"; S.graphDirection = "left_to_right"; S.agentFilter = "";
 S.selected = ""; S.managedAgents = []; S.pick = null; S.drag = null; S.boardKey = "";
 S.geometry = null;
 S.tasks = [managed("before-loop"), {
@@ -2120,7 +2899,7 @@ S.managedAgents = [{ ...roster[0], name: "Blue" }, { ...roster[1], name: "Middle
 S.tasks = S.managedAgents.map((a, i) => ({ ...managed(`portal-${i}`), agent_id: a.id, assigned_agent: a }));
 // The DOM surrogate has no CSS engine: check the rendered buttons' centering
 // transform and actual world-space dimensions separately from the SVG points.
-const graphStyles = readFileSync(join(__dirname, "../static/style.css"), "utf8");
+const graphStyles = asset("style.css");
 const portalStyle = graphStyles.match(/^\.owner-portal \{([^}]+)\}/m)[1];
 assert.match(portalStyle, /transform:\s*translate\(-50%,\s*-50%\)/);
 assert.match(portalStyle, /width:\s*14px/);
@@ -2184,7 +2963,7 @@ const conditionSections = [...conditionKinds, "unconditional"];
 const conditionSource = { kind: "task", task_id: "source" };
 const conditionTargets = [{ kind: "task", task_id: "first" }, { kind: "task", task_id: "second" }];
 const conditionIds = ["00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002"];
-const conditionState = { busy: false, uncertain: false, scope: "", connections: [],
+const conditionState = { busy: false, uncertain: false, connections: [],
   connectionDraft: { source: conditionSource, enabled: ["human"], combination: "and", conditions: {}, draftId: "draft" } };
 for (const kind of conditionSections) {
   conditionState.connectionDraft.conditions[kind] = { normalReturns: [], linkedDirectory: null, defaultFile: "" };
@@ -2210,8 +2989,8 @@ const conditionContext = {
   S: conditionState, $: id => id === "connection-options" ? { children: conditionRows } : conditionNode(id),
   CONNECTION_KINDS: conditionKinds, CONNECTION_SECTIONS: conditionSections, TextEncoder, MAX_CONNECTIONS_PER_SIDE: 5,
   refKey, sameRef: context.sameRef, requireModel: value => value, requireProjectBinding: noop,
-  connectionItems: () => [conditionSource, ...conditionTargets].map((ref, index) => ({ ref, title: `Task ${index}` })),
-  saved: () => null, scopeRef: () => true, connectionDegrees: noop, assertDegrees: noop,
+  items: () => [conditionSource, ...conditionTargets].map((ref, index) => ({ ref, title: `Task ${index}` })),
+  connectionDegrees: noop, assertDegrees: noop,
   invalidateGeneration: noop, connectionControls: noop, message: noop,
   request: async () => ({ code_directory: "/managed", max_traversals: 300, timeout_seconds: 1000 }),
 };
@@ -2282,15 +3061,13 @@ operatorState.uncertain = true;
 operatorGroup.children[0].click();
 assert.equal(operatorState.connectionDraft.combination, "or", "uncertain save keeps the reconciliable operator unchanged");
 
-// Exercise the shared capture handler with real DOM ordering and deterministic
-// geometry, including a scroll body extending below its fixed footer.
+// Exercise the shared capture handler with deterministic control rectangles and shuffled DOM order.
 class MenuControl extends Element {
   constructor(tag, x = 0, y = 0, width = 90, height = 30) {
     super(tag); this.rect = { left: x, top: y, width, height }; this.value = "";
     this.selectionStart = this.selectionEnd = 0; this.activations = 0;
   }
   matches(selector) {
-    if (selector.startsWith(":disabled,")) return Boolean(this.disabled || this.hidden || this.type === "hidden" || (this.tabIndex === -1 && !["BUTTON", "INPUT", "SELECT", "TEXTAREA"].includes(this.tagName)));
     return selector.split(/,\s*/).some(part => {
       if (part === "[tabindex]") return this.tabIndex !== undefined;
       if (part === "[contenteditable='true']") return Boolean(this.isContentEditable);
@@ -2301,14 +3078,17 @@ class MenuControl extends Element {
   }
   getBoundingClientRect() { return this.rect; }
   getClientRects() { for (let node = this; node; node = node.parentElement) if (node.hidden) return []; return [this.rect]; }
-  focus() { menuDocument.activeElement = this; }
+  focus() {
+    if (menuDocument.activeElement && menuDocument.activeElement !== this) delete menuDocument.activeElement.dataset.navigationField;
+    menuDocument.activeElement = this;
+  }
   scrollIntoView() { this.revealed = true; }
   click() { if (!this.disabled) { this.activations++; return super.click(); } }
 }
-const menuDocument = { body: new MenuControl("body"), activeElement: null, createElement: tag => new MenuControl(tag) };
+const menuDocument = { body: new MenuControl("body"), activeElement: null, querySelector: () => null, createElement: tag => new MenuControl(tag) };
 const menuState = { drag: null, projectOpen: false };
-const menuApi = runInNewContext(`${["menuTextKeepsArrow", "menuControlRows", "bindMenuSelector", "adjustMenuSelector", "navigateMenu", "el", "menuSelector", "cycleRosterColor"].map(declaration).join("\n")}\n({ navigateMenu, bindMenuSelector, menuSelector });`, {
-  S: menuState, document: menuDocument, Element: MenuControl,
+const menuApi = runInNewContext(`${["menuTextKeepsArrow", "bindMenuSelector", "adjustMenuSelector", "navigateMenu", "el", "enabledMenuOptions", "stepMenuOption", "menuSelector", "cycleRosterColor"].map(declaration).join("\n")}\n({ navigateMenu, bindMenuSelector, menuSelector });`, {
+  S: menuState, document: menuDocument, Element: MenuControl, TrackrNavigation,
   $,
   Event: class { constructor(type, options = {}) { this.type = type; Object.assign(this, options); } },
   MutationObserver: class { constructor(callback) { this.callback = callback; } observe() {} },
@@ -2326,8 +3106,8 @@ menuNumber.value = "2"; menuNumber.type = "text"; menuNumber.selectionStart = me
 const menuTypes = [addMenuControl("button", 0, 80), addMenuControl("button", 100, 80)];
 const menuSelectorPrevious = addMenuControl("button", 0, 120, 30), menuSelector = addMenuControl("select", 40, 120), menuSelectorNext = addMenuControl("button", 140, 120, 30);
 const menuText = addMenuControl("textarea", 0, 160, 300, 90); menuText.value = "first\nsecond";
-const menuAgentA = addMenuControl("button", 0, 900, 200), menuPermissionA = addMenuControl("button", 220, 900);
-const menuAgentB = addMenuControl("button", 0, 970, 200), menuPermissionB = addMenuControl("button", 220, 970);
+const menuAgentB = addMenuControl("button", 0, 307, 200), menuPermissionB = addMenuControl("button", 220, 307);
+const menuAgentA = addMenuControl("button", 0, 263, 200), menuPermissionA = addMenuControl("button", 220, 263);
 const menuFooter = rosterActionIds.map((id, index) => {
   const button = addMenuControl("button", index * 160, 350, 150); button.id = id; return button;
 });
@@ -2337,13 +3117,17 @@ const menuKey = (key, flags = {}) => {
   const event = { key, target: menuDocument.activeElement, preventDefault() { this.defaultPrevented = true; }, stopImmediatePropagation() { this.stopped = true; }, ...flags };
   menuApi.navigateMenu(event); return event;
 };
-menuLess.focus(); menuKey("ArrowRight");
-assert.equal(menuDocument.activeElement, menuNumber);
-menuKey("ArrowRight", { repeat: true }); assert.equal(menuDocument.activeElement, menuMore);
+for (const [prev,value,next] of [[menuLess,menuNumber,menuMore],[menuSelectorPrevious,menuSelector,menuSelectorNext]]) {
+  const group=new MenuControl("div"); group.append(prev,value,next); menu.append(group);
+  menuApi.bindMenuSelector(group,prev,value,next);
+  assert.equal(prev.tabIndex,-1); assert.equal(next.tabIndex,-1);
+}
+menuTypes[0].focus(); menuKey("ArrowUp"); assert.equal(menuDocument.activeElement,menuNumber);
+menuKey("ArrowDown",{repeat:true}); assert.equal(menuDocument.activeElement,menuTypes[0]);
 assert.equal(menuNumber.value, "2", "directional number navigation never adjusts or saves its draft");
 menuTypes[0].focus(); menuKey("ArrowRight"); assert.equal(menuDocument.activeElement, menuTypes[1]);
-menuSelectorPrevious.focus(); menuKey("ArrowRight"); assert.equal(menuDocument.activeElement, menuSelector);
-menuKey("ArrowRight"); assert.equal(menuDocument.activeElement, menuSelectorNext, "selector values and both arrow buttons are directional targets");
+menuKey("ArrowDown"); assert.equal(menuDocument.activeElement,menuSelector);
+menuKey("ArrowUp"); assert.equal(menuDocument.activeElement,menuTypes[0],"group uses its complete hit box, not the individual arrows");
 menuAgentA.focus(); menuKey("ArrowDown", { repeat: true }); assert.equal(menuDocument.activeElement, menuAgentB);
 menuKey("ArrowDown", { repeat: true }); assert.equal(menuDocument.activeElement, menuFooter[0], "Down leaves the last agent and reaches the footer");
 menuKey("ArrowRight"); menuKey("ArrowRight"); assert.equal(menuDocument.activeElement, menuFooter[2]);
@@ -2357,6 +3141,7 @@ menuKey("ArrowDown"); assert.equal(menuDocument.activeElement, menuFooter[2], "d
 menuKey("ArrowUp"); assert.equal(menuDocument.activeElement, menuPermissionB, "vertical movement follows the adjacent row and nearest column");
 assert.equal(menuButtons.reduce((sum, button) => sum + button.activations, 0), 0, "movement never activates menu buttons or selects roster agents");
 menuNumber.focus(); menuNumber.selectionStart = menuNumber.selectionEnd = 0;
+assert.equal(menuKey("Enter").defaultPrevented,true,"Enter edits a numeric selector without submitting");
 assert.equal(menuKey("ArrowRight").defaultPrevented, undefined, "number text retains ordinary caret motion inside its value");
 menuText.focus(); menuText.selectionStart = menuText.selectionEnd = 6;
 assert.equal(menuKey("ArrowUp").defaultPrevented, undefined, "multiline cursor motion is preserved");
@@ -2380,15 +3165,17 @@ choice.options = ["first", "blocked", "last"].map(value => ({ value, disabled: v
 choice.value = "first";
 let changedChoice = "";
 choice.addEventListener("change", () => { changedChoice = choice.value; });
+choice.focus(); menuKey("ArrowRight",{shiftKey:true});
+assert.equal(changedChoice,"last","standalone selector uses its existing change action, skipping disabled options");
+menuKey("<"); assert.equal(changedChoice,"first");
 menuApi.menuSelector(choice);
 const choiceGroup = choice.parentElement, choicePrevious = choiceGroup.children[0], choiceNext = choiceGroup.children[2];
 choicePrevious.rect = { left: 0, top: 500, width: 30, height: 30 };
 choiceNext.rect = { left: 140, top: 500, width: 30, height: 30 };
-choicePrevious.focus = choiceNext.focus = function () { menuDocument.activeElement = this; };
-choiceNext.focus(); menuKey("ArrowRight", { shiftKey: true });
+choice.focus(); menuKey("ArrowRight", { shiftKey: true });
 assert.equal(choice.value, "last", "Shift adjusts the owning selector rather than the focused arrow's direction");
 assert.equal(changedChoice, "last", "cycling reaches the existing authored change listener");
-assert.equal(menuDocument.activeElement, choiceNext, "cycling preserves per-button Enter focus");
+assert.equal(menuDocument.activeElement, choice, "cycling keeps the selector value focused");
 menuKey(">");
 assert.equal(choice.value, "first", "literal adjustment wraps enabled choices");
 choice.focus(); menuKey("<");
@@ -2411,6 +3198,8 @@ colorText.type = "text"; colorText.value = "#89b4fa"; colorText.selectionStart =
 colorGroup.append(colorPrevious, colorText, colorNext); menu.append(colorGroup);
 menuApi.bindMenuSelector(colorGroup, colorPrevious, colorText, colorNext);
 colorText.focus();
+menuKey("ArrowRight",{shiftKey:true}); assert.equal(colorNext.activations,1,"focused color selector operates its own palette arrow");
+menuKey("Enter");
 assert.equal(menuKey("ArrowLeft", { shiftKey: true }).defaultPrevented, undefined, "editable hex keeps native Shift text selection");
 assert.equal(menuKey("<").defaultPrevented, undefined, "editable hex keeps literal text input");
 assert.equal(menuDocument.activeElement, colorText);
@@ -2427,10 +3216,46 @@ assert.equal(focusGroup.classList.contains("selector-selected"), false, "Save/ad
 focusGroup.dispatchEvent({ type: "pointerover", target: focusPieces[0] });
 assert.equal(focusGroup.classList.contains("selector-selected"), false, "hover alone never becomes selection");
 
+// Workspace geometry crosses the board boundary. A tall neighbor whose center
+// is lower is still a *sideways* target, not a Down target. An open popup
+// cannot leak focus to underlying candidates, even if they are nearer.
+{
+  const priorBody=menuDocument.body, body=menuDocument.body=new MenuControl("body");
+  const board=new MenuControl("div"); board.id="board";
+  const start=new MenuControl("button",60,100,40,25), below=new MenuControl("button",64,145,40,25);
+  const side=new MenuControl("button",103,95,40,80), outside=new MenuControl("button",60,62,40,25);
+  board.append(side,below,start); body.append(outside,board);
+  const disabled=new MenuControl("button",60,126,40,10); disabled.setAttribute("aria-disabled","true");board.append(disabled);
+  const concealed=new MenuControl("div"), hidden=new MenuControl("button",60,129,40,10);concealed.inert=true;concealed.append(hidden);board.append(concealed);
+  start.focus(); menuKey("ArrowRight"); assert.equal(menuDocument.activeElement,side);
+  start.focus(); menuKey("ArrowDown"); assert.equal(menuDocument.activeElement,below);
+  start.focus(); menuKey("ArrowUp"); assert.equal(menuDocument.activeElement,outside);
+  assert.equal([start,below,side,outside,disabled,hidden].reduce((sum,item)=>sum+item.activations,0),0);
+  const popup=new MenuControl("dialog"), confirm=new MenuControl("button",60,100), cancel=new MenuControl("button",60,160);
+  popup.append(cancel,confirm); body.append(popup); confirm.focus(); menuKey("ArrowDown"); assert.equal(menuDocument.activeElement,cancel);
+  menuKey("ArrowDown"); assert.equal(menuDocument.activeElement,cancel); assert.equal(confirm.activations,0);
+  const picker=new MenuControl("select",180,160); popup.append(picker);
+  picker.matches=(base=>selector=>selector===":open" || base.call(picker,selector))(picker.matches);
+  picker.focus(); assert.equal(menuKey("ArrowDown").defaultPrevented,undefined,"open native dropdown owns arrows");
+  const viewport = {documentElement:{clientWidth:500,clientHeight:400},defaultView:{getComputedStyle:node=>node.overflow || {}}};
+  const pane = new MenuControl("div",0,0,200,80); pane.overflow={overflowX:"hidden",overflowY:"auto"};
+  const far = new MenuControl("button",0,100), clipped = new MenuControl("button",0,70), origin = new MenuControl("button",0,30);
+  const visible = new MenuControl("button",40,85);
+  body.replaceChildren(pane,visible); pane.append(far,clipped,origin);
+  for(const node of [body,pane,far,clipped,origin,visible]) node.ownerDocument=viewport;
+  const stops=TrackrNavigation.stops(body,origin);
+  assert.equal(stops.find(item=>item.control===clipped).rect.bottom,80,"partial controls use only their painted hit area");
+  assert.equal(stops.find(item=>item.control===far).offscreen,true);
+  clipped.focus(); menuKey("ArrowDown"); assert.equal(menuDocument.activeElement,visible,"a hidden row cannot beat a visible neighbor outside the pane");
+  visible.disabled=true; clipped.focus(); menuKey("ArrowDown"); assert.equal(menuDocument.activeElement,far,"at an outer edge, reveal the next row in this scroll pane");
+  assert.ok(!TrackrNavigation.stops(body,visible).some(item=>item.control===far),"hidden controls of unrelated scrollers are not navigation targets");
+  menuDocument.body=priorBody;
+}
+
 // Start with no implicit UA click focus. Dispatch through the registered
 // production capture listener, then through the actual choice/render bindings.
 {
-  const html = readFileSync(join(__dirname, "../static/index.html"), "utf8");
+  const html = markup;
   const controls = new Map(), node = id => {
     if (!controls.has(id)) controls.set(id, Object.assign(new MenuControl("div"), { id }));
     return controls.get(id);
@@ -2472,7 +3297,7 @@ assert.equal(focusGroup.classList.contains("selector-selected"), false, "hover a
   const bindings = lines.filter(line => line.startsWith("  editorKindButtons(taskKinds,")
     || line.startsWith('  document.addEventListener("click", focusClickedButton,') || line.startsWith('  setTooltip($("presence-'));
   const presenceStart = source.indexOf('  bindSegments($("presence-control")');
-  const presenceBinding = source.slice(presenceStart, source.indexOf('  $("scope").addEventListener("change"', presenceStart));
+  const presenceBinding = source.slice(presenceStart, source.indexOf('  $("refresh").addEventListener("click"', presenceStart));
   const renderFields = runInNewContext(`${["el", "editorKindButtons", "focusClickedButton", "taskFields", "bindSegments", "renderSegments", "acceptPresence", "setTooltip"].map(declaration).join("\n")}\n${bindings.join("\n")}\n${presenceBinding}\ntaskFields`, ctx);
   const click = (target, detail = 1) => {
     const event = { type: "click", target, bubbles: true, detail };
@@ -2514,7 +3339,7 @@ assert.equal(focusGroup.classList.contains("selector-selected"), false, "hover a
 
 // A complete edit is accepted only after the exact runtime-backed response.
 const modelState = {
-  selectedProjectId: "fixture", projectEpoch: 1, scope: "", busy: false, uncertain: false,
+  selectedProjectId: "fixture", projectEpoch: 1, busy: false, uncertain: false,
   tasks: [{ ...managed("model-task"), agent_id: roster[0].id, assigned_agent: roster[0] }],
   managedAgents: [{ ...roster[0], paused: true }], queue: { playing: false }, projectStates: new Map(),
   rosterDraft: { id: roster[0].id }, models: [{ selector: "provider/new-model" }],
@@ -2571,7 +3396,7 @@ for (const direction of ["top_to_bottom", "left_to_right"]) {
     ],
   };
   S.tasks = []; S.connections = []; S.queue = {}; S.selected = ""; S.selectedEdge = ""; S.agentFilter = "";
-  S.view = "dag"; S.scope = ""; S.graphDirection = direction; S.busy = false; S.uncertain = false; S.pick = null; S.drag = null;
+  S.view = "dag"; S.graphDirection = direction; S.busy = false; S.uncertain = false; S.pick = null; S.drag = null;
   $("roster-dialog").open = false;
   api.renderBoard();
   assert.deepEqual(Array.from(S.geometry.agentLanes, lane => lane.key), ["managed:named-a", "native:native-idle"]);
@@ -2609,7 +3434,7 @@ for (const direction of ["top_to_bottom", "left_to_right"]) {
 
 // Older backends may omit managed_agent_id. A retained completed managed task
 // corroborates display ownership only while its exact runtime is still live.
-const identityApi = runInNewContext(`${["projectManagedAgents", "projectBinding", "selectedProject", "bindingReady", "projectLiveAgents", "projectDisplayOwner", "projectBoardAgents", "projectNativeAgents", "taskAgentLane", "taskAgentKey", "agentPlaybackLabel", "agentLaneColor"].map(declaration).join("\n")}\n({ projectNativeAgents, taskAgentLane });`, context);
+const identityApi = runInNewContext(`${["projectManagedAgents", "projectBinding", "selectedProject", "bindingReady", "projectLiveAgents", "projectDisplayOwner", "projectNativeAgents", "taskAgentLane"].map(declaration).join("\n")}\n({ projectNativeAgents, taskAgentLane });`, { ...context });
 const ownerFixture = () => {
   S.selectedProjectId = "fixture"; S.projectEpoch++; S.projectLoaded = true; S.hierarchyAvailable = true;
   S.projects = [{ id: "fixture", workspace_binding: { status: "ready", workspace_id: "fixture-workspace", endpoint: "http://fixture", server_incarnation: "fixture-incarnation", durable_id: "fixture-durable" } }];
@@ -2619,7 +3444,7 @@ const ownerFixture = () => {
   const prompt = (id, steering) => ({ ...observed(id, "Subsequent native work", steering), project_id: "fixture", native_source: { ...observed(id, "", steering).native_source, agent_id: live.id, tab_id: live.tab_id, agent_name: live.name, endpoint: "http://fixture", workspace_durable_id: "fixture-durable" } });
   const ordinary = prompt("subsequent-ordinary", false), steering = prompt("subsequent-steering", true);
   S.managedAgents = [owner]; S.hierarchy = { workspaces: [{ id: "fixture-workspace", endpoint: "http://fixture", server_incarnation: "fixture-incarnation" }], agents: [live] };
-  S.tasks = [completed, ordinary, steering]; S.connections = []; S.queue = {}; S.scope = ""; S.view = "dag"; S.selected = ""; S.agentFilter = ""; S.selectedEdge = ""; S.pick = null; S.drag = null; S.busy = false; S.uncertain = false;
+  S.tasks = [completed, ordinary, steering]; S.connections = []; S.queue = {}; S.view = "dag"; S.selected = ""; S.agentFilter = ""; S.selectedEdge = ""; S.pick = null; S.drag = null; S.busy = false; S.uncertain = false;
   return { owner, live, completed, ordinary, steering };
 };
 for (const view of ["dag", "kanban"]) {
@@ -2729,7 +3554,6 @@ for (const [boundary, change] of [
 
 // Execute the production projection and nested checklist renderers with an orange
 // owner, then refresh the roster color without changing any checklist generation.
-const checklistDeclarations = ["todoListFreshRead", "taskTodoProjection", "hasChecklistPhases", "checklistDisplay", "checklistRegionId", "checklistDisclosure", "ROMAN_NUMERALS", "romanNumeral", "todoPhaseTitle", "todoStatusLabel", "todoGraphGroup"];
 const checklistContext = { ...context, checklistResizeObserver: { disconnect: noop, observe: noop }, inspectTaskTodo: noop };
 const checklistApi = runInNewContext(`${[...declarations, ...checklistDeclarations].map(declaration).join("\n")}\n({ renderBoard });`, checklistContext);
 const checklistFixture = ownerFixture();
@@ -2889,7 +3713,7 @@ checklistContext.todoState = () => null;
 
 // Selected owner deletion remains available without granting rename/adoption.
 {
-  const lifecycleApi = runInNewContext(`${["selectedProject", "projectBinding", "bindingReady", "projectManagedAgents", "projectLiveAgents", "projectDisplayOwner", "projectNativeAgents", "taskAgentLane", "agentPlaybackLabel", "nativeRosterHelp", "nativeRosterTarget", "nativeRosterEditReason", "nativeRosterDeleteReason"].map(declaration).join("\n")}\n({ projectNativeAgents, nativeRosterTarget, nativeRosterEditReason, nativeRosterDeleteReason });`, context);
+  const lifecycleApi = runInNewContext(`${["selectedProject", "projectBinding", "bindingReady", "projectManagedAgents", "projectLiveAgents", "projectDisplayOwner", "projectNativeAgents", "nativeRosterHelp", "nativeRosterTarget", "nativeRosterEditReason", "nativeRosterDeleteReason"].map(declaration).join("\n")}\n({ projectNativeAgents, nativeRosterTarget, nativeRosterEditReason, nativeRosterDeleteReason });`, { ...context });
   const binding = { status: "ready", workspace_id: "workspace", durable_id: "durable", endpoint: "endpoint", server_incarnation: "incarnation" };
   S.selectedProjectId = "fixture"; S.projects = [{ id: "fixture", workspace_binding: binding }];
   S.projectLoaded = true; S.hierarchyAvailable = true; S.managedAgents = [];
@@ -2915,27 +3739,31 @@ checklistContext.todoState = () => null;
   assert.equal(S.tasks.length, 1, "roster removal retains the historical task");
 }
 
-// Run the actual Delete handler with two identically named definitions, then
-// explicitly align selection and editor. Only the displayed UUID may be deleted.
+// Every board refresh must succeed against only the project services it displays.
 {
-  const editor = { scope: "other-id", definitionBase: { id: "displayed-id", revision: 1 },
-    workflows: [{ id: "displayed-id", name: "Same name" }, { id: "other-id", name: "Same name" }] };
-  const action = $("definition-delete"), confirmations = [], writes = [];
-  const binding = source.slice(source.indexOf('  $("definition-delete").addEventListener('), source.indexOf("  const generationSelect"));
-  runInNewContext(`${declaration("definitionDeleteTarget")}\n${binding}`, {
-    S: editor, $, saved: () => editor.workflows.find(w => w.id === editor.scope),
-    attempt: fn => fn, confirm: prompt => (confirmations.push(prompt), true),
-    mutate: async (path, method, body, apply) => { writes.push({ path, method }); apply(); },
-    setDefinitionDraft: () => { editor.definitionBase = null; }, clearSelection: noop,
+  const local = "selected", other = "background", calls = [];
+  const queue = { playing: true }, task = { id: "task" }, decision = { id: "decision", status: "evaluating" };
+  const replies = new Map([["/api/tasks", { tasks: [task] }], ["/api/queue", queue], ["/api/connections", { connections: [] }],
+    ["/api/connection-decisions", { decisions: [decision] }], ["/api/connection-generations", { generations: [] }]]);
+  const board = { selectedProjectId: local, projectEpoch: 1, readEpoch: 0, projectActivity: new Map(), projects: [{ id: local }, { id: other }] };
+  const snapshots = new Map();
+  const { refresh, refreshProjectActivity } = runInNewContext(`${["projectActivity", "refresh", "refreshProjectActivity"].map(declaration).join("\n")}\n({ refresh, refreshProjectActivity })`, {
+    S: board, $: () => ({ hidden: true }), interventions: { activityEpoch: 0, snapshots }, isProvisionalProject: () => false,
+    request: async (path, _, id) => { calls.push([id, path]); assert.ok(replies.has(path), `unexpected poll: ${path}`); return replies.get(path); },
+    acceptTaskList: snapshot => { board.tasks = snapshot.tasks; }, readTodoLists: noop, todoState: noop, refreshRosterHierarchy: noop,
+    acceptPresence: noop, followHierarchyFocus: noop, render: noop, renderProjects: noop, controls: noop, renderInterventions: noop,
+    restoreProjectScroll: noop, message: text => assert.fail(text),
   });
-  await assert.rejects(action.click(), /displayed/);
-  assert.deepEqual(writes, []);
-  assert.deepEqual(confirmations, []);
-  editor.scope = "displayed-id";
-  await action.click();
-  assert.deepEqual(writes, [{ path: "/api/workflows/displayed-id", method: "DELETE" }]);
-  assert.match(confirmations[0], /displayed-id/);
-  assert.deepEqual(Array.from(editor.workflows, w => w.id), ["other-id"]);
+  assert.equal(await refresh(), true);
+  await refreshProjectActivity();
+  const pathsFor = id => calls.filter(([project]) => project === id).map(([, path]) => path).sort();
+  assert.deepEqual(pathsFor(local), [...replies.keys()].sort());
+  assert.deepEqual(pathsFor(other), [...replies.keys()].filter(path => path !== "/api/connections").sort());
+  for (const id of [local, other]) {
+    assert.equal(board.projectActivity.get(id), "running");
+    assert.equal(snapshots.get(id).decisions[0], decision);
+    assert.equal(snapshots.get(id).tasks[0], task);
+  }
 }
 
 // The inspector separator owns capture, continuous geometry and local preference;
@@ -3005,7 +3833,8 @@ checklistContext.todoState = () => null;
   }
   modal = true; pointer(grip, "pointerdown", 300); assert.equal(captured, null); modal = false;
   const key = (target, altKey, key) => resizeApi.resizeInspectorKey({ target, altKey, key, preventDefault() {}, stopImmediatePropagation() {} });
-  resizeState.inspectorHeight = 260; key(grip, false, "ArrowUp"); assert.equal(resizeState.inspectorHeight, 284);
+  resizeState.inspectorHeight = 260; key(grip, false, "ArrowUp"); assert.equal(resizeState.inspectorHeight, 260,"plain arrows on the grip are navigation");
+  key(grip, true, "ArrowUp"); assert.equal(resizeState.inspectorHeight,284);
   key(editor, true, "ArrowDown"); assert.equal(resizeState.inspectorHeight, 260, "Alt resizing uses the same 24-pixel unit");
   key(editor, false, "ArrowUp"); assert.equal(resizeState.inspectorHeight, 260, "ordinary editor arrows never resize");
   const before = JSON.parse(snapshot);
@@ -3031,10 +3860,10 @@ checklistContext.todoState = () => null;
     tabs: inventory.map(p => ({ id: p.tab_id, workspace_id: p.workspace_id })), panes: inventory.map(p => ({ ...p })) });
   const retained = { ...managed("retained"), project_id: home.id, native_source: { agent_id: "retired", tab_id: "old", agent_name: a.name, activity: "archived" } };
   Object.assign(S, { selectedProjectId: home.id, projectEpoch: 1, projects: [home, away], projectLoaded: true, hierarchyAvailable: false,
-    projectOpen: false, reading: false, busy: false, uncertain: false, pick: null, drag: null, scope: "", geometry: null,
+    projectOpen: false, reading: false, busy: false, uncertain: false, pick: null, drag: null, geometry: null,
     agentFilter: "", selected: "", selectedEdge: "", managedAgents: [roster[0]], tasks: [retained], rosterNativeId: "", rosterDraft: null, queue: {}, models: [] });
   const before = JSON.stringify(retained), dialog = $("roster-dialog"), list = $("roster-list"), writes = [], projectSelections = [];
-  dialog.append(list); dialog.open = false; $("roster-overview").hidden = false; rosterForm.hidden = true;
+  dialog.tagName="DIALOG"; $("roster-new").tagName="BUTTON"; dialog.append(list,$("roster-new")); dialog.open = false; $("roster-overview").hidden = false; rosterForm.hidden = true;
   dialog.showModal = () => { dialog.open = true; }; rosterForm.reset = noop;
   let latest = hierarchy(a), heldRead = null, hold = false;
   const reply = body => ({ ok: true, status: 200, text: async () => JSON.stringify(body) });
@@ -3042,6 +3871,7 @@ checklistContext.todoState = () => null;
   const query = document.querySelector;
   document.querySelector = selector => selector === "dialog[open]" ? dialog.open ? dialog : null : query(selector);
   const focusContext = { ...playbackContext, document, Element, projectSelection: {}, render: () => focusApi.renderAgentFilter(),
+    nativeSourceInfo: { source: "single", editor: "not_instrumented", private_creation_enabled: false },
     controls: noop, centerAgentLane: noop, captureProjectNavigation: noop, refreshProjectActivity: noop,
     persistProjectSelection: () => projectSelections.push(S.selectedProjectId),
     activateProject: project => {
@@ -3053,9 +3883,13 @@ checklistContext.todoState = () => null;
       S.tasks = S.selectedProjectId === home.id ? [retained] : []; S.projectLoaded = true;
       return focusApi.refreshRosterHierarchy();
     },
-    menuControlRows: () => [[{ control: $("roster-new"), x: 0 }], ...list.querySelectorAll(".roster-entry").map(control => [{ control, x: 0 }])],
+    TrackrNavigation,
     showRosterOverview: () => { $("roster-overview").hidden = false; rosterForm.hidden = true; focusApi.rosterOptions(); },
     fetch: (url, init) => {
+      if (focusContext.nativeSourceInfo?.source !== "single") {
+        assert.equal(url, `/api/hierarchy?project_id=${S.selectedProjectId}`);
+        return Promise.resolve(reply(latest));
+      }
       if (url === "/api/hierarchy") {
         if (!hold) return Promise.resolve(reply(latest));
         hold = false; return new Promise(resolve => { heldRead = body => resolve(reply(body)); });
@@ -3077,7 +3911,17 @@ checklistContext.todoState = () => null;
     assert.equal(list.querySelectorAll(".roster-entry").filter(row => row.getAttribute("aria-pressed") === "true").length, 1);
   };
   const row = id => list.querySelectorAll(".roster-entry").find(row => row.dataset.agentId === id);
-  const arrow = (target, key) => focusApi.navigateMenu({ target, key, preventDefault: noop, stopImmediatePropagation: noop });
+  const arrow = (target,key) => {
+    // Layout the real rendered roster controls and its independent footer in this fixture.
+    const all=dialog.querySelectorAll("button, input, select, textarea, summary, [tabindex]");
+    for(const node of all) node.getClientRects=()=>[];
+    const rows=[...list.children];
+    for(const [i,row] of rows.entries()) for(const [j,node] of row.querySelectorAll("button").entries()) {
+      const rect={left:j*110,top:(i+1)*32,width:100,height:28};node.getClientRects=()=>[rect];node.getBoundingClientRect=()=>rect;
+    }
+    const footer=$("roster-new"), rect={left:0,top:0,width:100,height:28};footer.getClientRects=()=>[rect];footer.getBoundingClientRect=()=>rect;
+    target.focus(); focusApi.navigateMenu({target,key,preventDefault:noop,stopImmediatePropagation:noop});
+  };
   const checkWrite = (index, p) => {
     assert.equal(writes[index]?.url, `/api/hierarchy/agents/${encodeURIComponent(p.id)}/focus?project_id=${home.id}`);
     assert.deepEqual(writes[index].target, { workspace_id: p.workspace_id, tab_id: p.tab_id, expected_name: p.name });
@@ -3097,7 +3941,9 @@ checklistContext.todoState = () => null;
   heldRead(hierarchy(b)); assert.equal(await oldPoll, false);
   writes[0].respond(hierarchy(a)); await tick(); checkWrite(1, c);
   writes[1].respond(hierarchy(c)); await tick(); selectedOwner(`native:${c.id}`, `native:${c.id}`);
-  arrow(row(c.id), "ArrowUp"); checkWrite(2, a); writes[2].respond(hierarchy(a)); await tick();
+  arrow(row(c.id), "ArrowUp"); assert.equal(document.activeElement,row(a.id));
+  selectedOwner(`native:${c.id}`,`native:${c.id}`); assert.equal(writes.length,2,"arrow browsing sends no Herdr focus request");
+  document.activeElement.click(); checkWrite(2, a); writes[2].respond(hierarchy(a)); await tick();
   arrow(row(roster[0].id), "ArrowUp"); assert.equal(document.activeElement, $("roster-new"));
   assert.equal(writes.length, 3, "moving to a control never sends focus");
   dialog.open = false;
@@ -3125,6 +3971,12 @@ checklistContext.todoState = () => null;
   writes[5].respond({ ...hierarchy(c), workspaces: [{ id: c.workspace_id, endpoint: "socket", server_incarnation: "server-1" }] });
   await tick(); assert.equal(S.agentFilter, "", "a reply from an old incarnation cannot select or install its hierarchy");
   assert.equal(S.hierarchy.focused_agent_id, a.id); assert.equal(writes.length, 6);
+  for (const source of [null, "private_editor", "legacy"]) {
+    focusContext.nativeSourceInfo = source && { source, private_creation_enabled: true,
+      editor: source === "legacy" ? "not_instrumented" : "requires_live_attestation" };
+    await poll(d); // Even a stale off-project focus in a reply cannot retarget selection.
+    assert.equal(S.selectedProjectId, home.id, "unknown and coexisting source polls never leave their project");
+  }
   document.querySelector = query;
 }
 
@@ -3132,7 +3984,7 @@ checklistContext.todoState = () => null;
 {
   const project = "00000000-0000-0000-0000-000000000001", retained = { id: "a", status: "doing" };
   const completed = [{ id: "b", status: "done", agent_id: "hidden-owner" }, { id: "c", status: "done", native_source: {} }];
-  const state = { view: "dag", scope: "", selectedProjectId: project, projectEpoch: 1, projectLoaded: true, projectStates: new Map(),
+  const state = { view: "dag", selectedProjectId: project, projectEpoch: 1, projectLoaded: true, projectStates: new Map(),
     tasks: [retained, ...completed], agentFilter: "other-owner", selected: "task:c", queue: { playing: true } };
   const calls = [], notices = [];
   let reply;
@@ -3167,13 +4019,13 @@ checklistContext.todoState = () => null;
   const failure = make("kanban").click(); reply({ detail: "Project is under maintenance." }, 409); await failure;
   assert.match(notices.at(-1), /maintenance/); assert.equal(state.tasks.length, 3);
   const guarded = make("kanban"), before = calls.length;
-  state.scope = "workflow"; await guarded.click(); state.scope = ""; state.selectedProjectId = ""; await guarded.click();
-  assert.equal(calls.length, before, "no workflow or unscoped cleanup, even for a retained button");
+  state.selectedProjectId = ""; await guarded.click();
+  assert.equal(calls.length, before, "no unscoped cleanup, even for a retained button");
 }
 
 {
   // A definite conflict must not be retried with the retained fingerprint.
-  Object.assign(S, { scope: "", selectedProjectId: "fixture", projectLoaded: true, busy: false, uncertain: false });
+  Object.assign(S, { selectedProjectId: "fixture", projectLoaded: true, busy: false, uncertain: false });
   const original = { ...dependentTask, task_kind: "prompt_user_to_complete_task", description: "Before image", images: [] };
   const image = { type: "image", mimeType: "image/png", data: "aW1hZ2U=" };
   const current = { ...original, description: "Peer image\n[Image #1]", images: [image] };
@@ -3207,6 +4059,7 @@ checklistContext.todoState = () => null;
     matches(selector) {
       return selector.split(/,\s*/).some(part => {
         if (part === "[data-inspector-tab]") return Boolean(this.dataset.inspectorTab);
+        if (part === '[role="tab"]') return this.getAttribute("role") === "tab";
         if (part === "input:not([type='radio']):not([type='checkbox'])")
           return this.tagName === "INPUT" && !["radio", "checkbox"].includes(this.type);
         if (part.includes(" ")) {
@@ -3236,10 +4089,14 @@ checklistContext.todoState = () => null;
       capture.push(callback);
     },
     querySelectorAll: selector => body.querySelectorAll(selector),
+    querySelector: selector => selector === "#inspector .inspector-tabs" ? tabGroup : body.querySelector(selector),
   };
   const inspector = add(body, "aside", "inspector");
+  const tabGroup = add(inspector, "div", "fixture-tab-group");
+  tabGroup.className = "inspector-tabs";
   const tabs = ["details", "connections", "activity"].map((name, index) => {
-    const button = add(inspector, "button", `tab-${name}`, index * 100, 0);
+    const button = add(tabGroup, "button", `tab-${name}`, index * 100, 0);
+    button.setAttribute("role", "tab");
     button.setAttribute("data-inspector-tab", name);
     button.setAttribute("aria-controls", `panel-${name}`);
     add(inspector, "section", `panel-${name}`, 0, 50);
@@ -3263,9 +4120,7 @@ checklistContext.todoState = () => null;
   footer.className = "intervention-actions";
   const later = add(footer, "button", "intervention-later", 0, 220);
   const submit = add(footer, "button", "intervention-submit", 100, 220);
-  const names = ["menuTextKeepsArrow", "menuControlRows", "adjustMenuSelector", "navigateMenu",
-    "selectInspectorTab", "interventionOptionSelector", "interventionEditable", "interventionOptions",
-    "revealInterventionOption", "navigateInterventionOptions", "focusInterventionEditor", "focusInterventionFooter"];
+  const names = ["menuTextKeepsArrow", "adjustMenuSelector", "navigateMenu", "selectInspectorTab", "markFooterTab", "bindFooterTabs", "interventionEditable"];
   const block = (from, to, start = 0) => {
     const at = source.indexOf(from, start), end = source.indexOf(to, at + from.length);
     assert.ok(at >= 0 && end > at);
@@ -3274,10 +4129,10 @@ checklistContext.todoState = () => null;
   const resizeCapture = block('  document.addEventListener("keydown", (event) => {', "  const moveMultilineResize");
   const menuCapture = block('  document.addEventListener("keydown", navigateMenu', "\n");
   const interventionBubble = block('  $("intervention-dialog").addEventListener("keydown"', '  $("intervention-dialog").addEventListener("wheel"');
-  const tabTarget = block('  for (const tab of document.querySelectorAll("[data-inspector-tab]"))', '  $("open-todos")', source.indexOf(interventionBubble));
+  const tabTarget = block('  bindFooterTabs(document.querySelector("#inspector .inspector-tabs")', '\n', source.indexOf(interventionBubble));
   let transport = 0, resized = 90;
   const api = runInNewContext(`${names.map(declaration).join("\n")}\n${resizeCapture}\n${menuCapture}\n${interventionBubble}\n${tabTarget}\n({selectInspectorTab});`, {
-    document: host, Element: KeyControl, $: id => local.get(id),
+    document: host, Element: KeyControl, $: id => local.get(id), TrackrNavigation,
     S: {}, interventions: { selected: { kind: "omp", key: "one" }, drafts: new Map([["one", { footerChoice: later.id }]]) },
     multilineAvailable: input => input === editor, multilineDrag: null, prepareMultiline: noop,
     multilineHeight: () => ({ row: 24, rendered: resized }),
@@ -3295,20 +4150,21 @@ checklistContext.todoState = () => null;
   api.selectInspectorTab("details", true);
   press("ArrowRight");
   assert.equal(host.activeElement, tabs[1]);
-  assert.equal(tabs[1].getAttribute("aria-selected"), "true");
-  assert.equal(tabs[1].tabIndex, 0);
-  assert.equal(local.get("panel-connections").hidden, false);
-  assert.equal(local.get("panel-details").hidden, true);
+  assert.equal(tabs[1].getAttribute("aria-selected"), "false");
+  assert.equal(local.get("panel-details").hidden, false, "moving to a tab does not open it");
+  assert.equal(press("Enter").defaultPrevented, undefined); host.activeElement.click(); // native button default
+  assert.equal(local.get("panel-connections").hidden, false); assert.equal(local.get("panel-details").hidden, true);
   press("ArrowLeft"); press("ArrowLeft");
-  assert.equal(host.activeElement, tabs[2], "Left wraps from the first tab");
-  press("ArrowRight");
-  assert.equal(host.activeElement, tabs[0], "Right wraps from the last tab");
+  assert.equal(host.activeElement, tabs[0], "Left does not wrap at the edge");
+  press("ArrowRight"); press("ArrowRight"); press("ArrowRight");
+  assert.equal(host.activeElement, tabs[2], "Right does not wrap at the edge");
   options[1].focus();
   press("ArrowDown");
   assert.equal(host.activeElement, editor);
   press("ArrowUp");
   assert.equal(host.activeElement, options[1]);
   press("ArrowDown"); editor.value = "First\nSecond";
+  assert.equal(press("Enter").defaultPrevented, true,"Enter switches an arrow-focused text field into caret mode");
   editor.selectionStart = editor.selectionEnd = 6;
   assert.equal(press("ArrowUp").defaultPrevented, undefined, "ordinary multiline caret motion stays native");
   assert.equal(press("Enter").defaultPrevented, undefined, "Enter in an editor stays a newline");
@@ -3513,15 +4369,17 @@ for (const [code, stale] of [[200, screenshotsClean], [503, { detail: "Old read 
 
   // Drag guidance names owner-local endpoints, while insertion still uses exact IDs.
   let drop;
-  const dragApi = runInNewContext(`${declaration("moveTaskDrag")}\nmoveTaskDrag`, { ...context, taskDropTarget: () => drop, cancelTaskDrag: noop });
+  const dragApi = runInNewContext(`${["modifiedGesture", "moveTaskDrag"].map(declaration).join("\n")}\nmoveTaskDrag`, { ...context, taskDropTarget: () => drop, cancelTaskDrag: () => assert.fail("primary pointer move unexpectedly cancelled") });
   const target = $("board").querySelectorAll(".node-card").find(card => card.dataset.taskId === b2.id);
   S.drag = { active: true, pointerId: 51, ghost: new Element("div"), grabX: 0, grabY: 0, scale: 1, view: "dag", taskIds: S.tasks.map(task => task.id) };
   drop = { kind: "card", card: target, placement: "before" };
-  dragApi({ pointerId: 51, buttons: 1, clientX: 0, clientY: 0, preventDefault: noop });
-  assert.ok($("board-help").textContent.startsWith(`Release to move before #2 ${b2.title};`));
+  const move = () => dragApi(lanePointer("pointermove", 0, 0, { pointerId: 51 }));
+  move();
+  assert.ok(target.classList.contains("drop-before") && $("board-help").textContent.includes(`#2 ${b2.title}`));
   drop = { kind: "fifo", sourceTaskId: b1.id, targetTaskId: b2.id };
-  dragApi({ pointerId: 51, buttons: 1, clientX: 0, clientY: 0, preventDefault: noop });
-  assert.ok($("board-help").textContent.startsWith(`Release to insert between #1 ${b1.title} and #2 ${b2.title}.`));
+  move();
+  const guidance = $("board-help").textContent, first = guidance.indexOf(`#1 ${b1.title}`);
+  assert.ok(!target.classList.contains("drop-before") && first >= 0 && guidance.indexOf(`#2 ${b2.title}`) > first);
   S.drag = null;
 
   S.tasks = [b3, ...S.tasks.filter(task => task !== b3)];

@@ -10,7 +10,7 @@ use uuid::Uuid;
 #[derive(Debug, Parser)]
 #[command(
     name = "trackr-task",
-    about = "Script Trackr task CRUD, duplication, ordering and status operations"
+    about = "Script Trackr task CRUD, duplication, ordering, status and goal history"
 )]
 struct Arguments {
     #[command(subcommand)]
@@ -24,6 +24,8 @@ enum Command {
     /// preserving older observed prompt order. Steering follows its observed or corroborated managed
     /// parent and earlier steering for that parent, never becoming managed queued work.
     /// Task JSON is emitted unchanged, including required nullable native_source.
+    /// For live-agent Context, native_source.occupancy_id must be non-null and match
+    /// the selected hierarchy occupancy as well as the scoped workspace, tab and pane.
     /// Kanban and Graph display 1-based numbers within each resolved agent's FIFO order,
     /// across statuses, including native observations and connection-only tasks. Numbers
     /// repeat across agents; IDs and this complete persisted order remain authoritative.
@@ -71,6 +73,13 @@ enum Command {
         #[arg(value_parser = parse_id)]
         id: String,
     },
+    /// Read goal reports and attempt-scoped recovery-owner handoffs, oldest first.
+    /// Inspect evidence, actions, uncertainty, capabilities and the next safe readback.
+    /// An incident is not a user question. Reading does not stop, approve or retry work.
+    GoalAttempts {
+        #[arg(value_parser = parse_id)]
+        id: String,
+    },
     /// Create a task from a JSON object, optionally appending image files.
     /// Workspace and cwd are inherited from the project; omit workspace fields.
     /// JSON agent_id or --agent-id selects a durable named roster identity, not a native agent.
@@ -96,9 +105,9 @@ enum Command {
     /// Standard tasks accept 1..16 distinct child names, exact OMP roles and nonblank assignments.
     /// Creation does not dispatch children; inspect read-only subagents on list/get for native outcomes.
     /// prerequisite_ids or repeated --prerequisite UUID authors ordinary-task dependencies.
-    /// Only persisted Done satisfies a prerequisite; native observations cannot participate.
+    /// Prerequisites require nonfailed Done and, if reported, an achieved goal. Native observations cannot participate.
     /// trigger_mode defaults to fifo; entry and exit can independently require Connections.
-    /// Connection-only entry requires a fresh selected traversal; manual Doing cannot bypass it.
+    /// Connection-only entry requires a selected traversal; manual Doing cannot bypass it.
     Create {
         /// JSON file, or - to read from stdin.
         json_source: String,
@@ -126,6 +135,8 @@ enum Command {
     /// Optional JSON expected_content_sha256 checks the original description and images together before saving; stale content returns 409.
     /// Omitted agent_id preserves assignment; JSON null or --shared-model-agent returns to
     /// Shared model agent mode. --agent-id selects a named identity; model conflicts reject.
+    /// To match a cross-agent Graph drop, retain title/description and set the
+    /// destination's exact model together with --agent-id; leave images omitted.
     /// Busy retargeting rejects rather than changing an in-flight conversation.
     /// Omitted prerequisite_ids preserves dependencies; [] clears; null is invalid.
     /// Omitted trigger_mode preserves mode; null rejects; active mode changes reject.
@@ -167,8 +178,9 @@ enum Command {
         #[arg(value_parser = parse_id)]
         id: String,
     },
-    /// Submit {expected_version, task_ids} from the same list snapshot, with every project task ID exactly once.
-    /// Reorder managed IDs within existing managed slots; keep native observations at their current absolute indices.
+    /// Submit expected_version and every project task ID exactly once, preserving native observation slots.
+    /// Omit lane_move for an order-only change. To move one task between agent lanes atomically,
+    /// include lane_move: {task_id, expected_agent_id (UUID or null), agent_id, model}.
     Reorder {
         /// JSON file, or - to read from stdin.
         json_source: String,
@@ -176,7 +188,9 @@ enum Command {
     /// Change status; Doing starts the task, preempts current work, and enables playback.
     ///
     /// Unmet prerequisites reject with HTTP 409 before preemption, cleanup or reordering.
-    /// connection_only rejects manual Doing; only a new selected Connection traversal can start it.
+    /// A held goal cannot be manually marked Done. After waiting or escalation, only explicit
+    /// Doing can start a fresh cycle, subject to all entry and ownership checks.
+    /// Connection-only entry rejects manual Doing. Its single safe goal retry requires its original verified selection.
     /// Waits for cancellation and cleanup before starting. The interrupted task returns to
     /// Todo/Idle next in line; remaining tasks retain their relative order. Ask User and
     /// Prompt User to Complete Task pause when Active; when AFK, eligible tasks are deleted
@@ -194,7 +208,7 @@ enum Command {
     /// Delete a task and release its reference; named roster base runtimes remain idle and owned.
     ///
     /// Sends a bodyless DELETE; HTTP success is 204 (CLI prints null).
-    /// Deleting a Done prerequisite detaches its links without deleting dependents or their other prerequisites. Referenced unfinished tasks reject with HTTP 409.
+    /// Deleting a satisfied Done prerequisite detaches its links without deleting dependents. Referenced unfinished, failed or unachieved prerequisites reject with HTTP 409.
     /// Cancels unresolved routing decisions referencing the task as source or destination
     /// without answering, choosing a route or traversing; decision history is retained.
     /// Waits for matching owned routing cleanup. Cancelling related routing pauses ordinary
@@ -251,6 +265,7 @@ fn execute(command: Command) -> Result<Value> {
             .delete(&format!("/api/tasks/completed?project_id={project_id}"))
             .map_err(Into::into),
         Command::List => client.get("/api/tasks").map_err(Into::into),
+        Command::GoalAttempts { id } => client.get(&format!("/api/tasks/{id}/goal-attempts")).map_err(Into::into),
         Command::Get { id } => {
             let list = client.get("/api/tasks")?;
             find_task(list, &id)
@@ -453,6 +468,14 @@ mod tests {
         assert!(parse_id("../../api/tasks").is_err());
         assert!(parse_id("123e4567e89b12d3a456426614174000").is_err());
         assert!(parse_id("123e4567-e89b-12d3-a456-42661417400z").is_err());
+    }
+
+    #[test]
+    fn goal_attempts_reads_one_exact_task_id() {
+        let parsed = Arguments::try_parse_from(["trackr-task", "goal-attempts", ID]).unwrap();
+        assert!(matches!(parsed.command, Command::GoalAttempts { id } if id == ID));
+        assert!(Arguments::try_parse_from(["trackr-task", "goal-attempts", "../tasks"]).is_err());
+        assert!(Arguments::try_parse_from(["trackr-task", "goal-attempts", ID, "retry"]).is_err());
     }
 
     #[test]

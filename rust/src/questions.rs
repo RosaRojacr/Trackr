@@ -5,19 +5,18 @@ use std::{collections::HashSet, path::Path, time::Duration};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 #[cfg(test)]
 use crate::store;
 use crate::{
+    execution_support::{ExecutionError, now_ms},
     routing,
     types::{HumanOutcome, Task, TaskKind},
-    workflow::{self, WorkflowError},
 };
 
-type Result<T, E = WorkflowError> = std::result::Result<T, E>;
+type Result<T, E = ExecutionError> = std::result::Result<T, E>;
 pub const SESSION_LEASE_MS: u64 = 45_000;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -32,12 +31,9 @@ pub enum QuestionSource {
         task_id: Uuid,
         attempt_id: Uuid,
     },
+    Recovery { task_id: Uuid, attempt_id: Uuid, operation_id: Uuid },
     Routing {
         decision_id: Uuid,
-    },
-    Manual {
-        run_id: Uuid,
-        attempt_id: Uuid,
     },
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -86,16 +82,6 @@ pub enum QuestionAnswer {
     Routing {
         choice: String,
     },
-    Manual {
-        #[serde(deserialize_with = "required_json")]
-        output: Value,
-        error: Option<String>,
-    },
-}
-fn required_json<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Value, D::Error> {
-    Value::deserialize(deserializer)
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -169,11 +155,11 @@ pub struct CancelQuestion {
     pub reason: String,
 }
 
-fn invalid(message: impl Into<String>) -> WorkflowError {
-    WorkflowError::Validation(message.into())
+fn invalid(message: impl Into<String>) -> ExecutionError {
+    ExecutionError::Validation(message.into())
 }
-fn conflict(message: impl Into<String>) -> WorkflowError {
-    WorkflowError::Conflict(message.into())
+fn conflict(message: impl Into<String>) -> ExecutionError {
+    ExecutionError::Conflict(message.into())
 }
 fn text(value: &str, max: usize, name: &str, empty: bool) -> Result<()> {
     if (!empty && value.trim().is_empty()) || value.len() > max || value.contains('\0') {
@@ -211,7 +197,7 @@ pub fn initialize(db: &Connection) -> rusqlite::Result<()> {
         first_question_row INTEGER NOT NULL);")?;
     // Explicitly migrate persisted pre-capability questions, never incoming API
     // payloads. Native OMP always offered Other; authored domain questions only
-    // support custom input for their actual response/output/error fields.
+    // support custom input for their actual response fields.
     db.execute_batch(
         "UPDATE shared_questions
          SET snapshot=json_set(snapshot, '$.questions', (
@@ -220,8 +206,6 @@ pub fn initialize(db: &Connection) -> rusqlite::Result<()> {
                      WHEN json_extract(shared_questions.snapshot, '$.source.kind')='omp'
                        OR (json_extract(shared_questions.snapshot, '$.source.kind')='prompt_user_to_complete_task'
                            AND json_extract(entry.value, '$.id')='response')
-                       OR (json_extract(shared_questions.snapshot, '$.source.kind')='manual'
-                           AND json_extract(entry.value, '$.id') IN ('output','error'))
                      THEN 'true' ELSE 'false' END)))
              FROM json_each(shared_questions.snapshot, '$.questions') AS entry
          ))
@@ -255,7 +239,7 @@ fn load_db(db: &Connection, id: Uuid) -> Result<Question> {
             |r| r.get(0),
         )
         .optional()?
-        .ok_or(WorkflowError::NotFound)?;
+        .ok_or(ExecutionError::NotFound)?;
     Ok(serde_json::from_str(&raw)?)
 }
 fn persist(db: &Connection, q: &Question) -> Result<()> {
@@ -312,7 +296,7 @@ fn cancel_matching(
     Ok(())
 }
 fn expire(db: &Connection) -> Result<()> {
-    let cutoff = workflow::now_ms().saturating_sub(SESSION_LEASE_MS);
+    let cutoff = now_ms().saturating_sub(SESSION_LEASE_MS);
     cancel_matching(
         db,
         "instance_id IN (SELECT instance_id FROM question_sessions WHERE active=0 OR heartbeat_ms<?1)",
@@ -326,7 +310,7 @@ fn expire(db: &Connection) -> Result<()> {
     Ok(())
 }
 fn session_db(db: &Connection, instance: Uuid) -> Result<QuestionSession> {
-    let raw = db.query_row("SELECT snapshot FROM question_sessions WHERE instance_id=?1 AND active=1 AND heartbeat_ms>=?2", params![instance.to_string(), workflow::now_ms().saturating_sub(SESSION_LEASE_MS)], |r| r.get::<_, String>(0)).optional()?.ok_or_else(|| conflict("OMP session instance is closed, expired, or not enrolled"))?;
+    let raw = db.query_row("SELECT snapshot FROM question_sessions WHERE instance_id=?1 AND active=1 AND heartbeat_ms>=?2", params![instance.to_string(), now_ms().saturating_sub(SESSION_LEASE_MS)], |r| r.get::<_, String>(0)).optional()?.ok_or_else(|| conflict("OMP session instance is closed, expired, or not enrolled"))?;
     Ok(serde_json::from_str(&raw)?)
 }
 pub fn register_session(path: &Path, input: QuestionSessionInput) -> Result<QuestionSession> {
@@ -379,7 +363,7 @@ pub fn register_session(path: &Path, input: QuestionSessionInput) -> Result<Ques
     )? {
         return Err(conflict("This OMP session already has a live instance"));
     }
-    tx.execute("INSERT INTO question_sessions VALUES(?1,?2,?3,?4,1) ON CONFLICT(instance_id) DO UPDATE SET snapshot=excluded.snapshot,heartbeat_ms=excluded.heartbeat_ms", params![session.instance_id.to_string(), session.session_id, encoded(&session)?, workflow::now_ms()])?;
+    tx.execute("INSERT INTO question_sessions VALUES(?1,?2,?3,?4,1) ON CONFLICT(instance_id) DO UPDATE SET snapshot=excluded.snapshot,heartbeat_ms=excluded.heartbeat_ms", params![session.instance_id.to_string(), session.session_id, encoded(&session)?, now_ms()])?;
     tx.commit()?;
     Ok(session)
 }
@@ -391,7 +375,7 @@ pub fn close_session(path: &Path, instance: Uuid) -> Result<()> {
         [instance.to_string()],
         |r| r.get::<_, bool>(0),
     )? {
-        return Err(WorkflowError::NotFound);
+        return Err(ExecutionError::NotFound);
     }
     tx.execute(
         "UPDATE question_sessions SET active=0 WHERE instance_id=?1",
@@ -492,7 +476,7 @@ pub fn publish(path: &Path, input: PublishQuestion) -> Result<Question> {
     let binding: Option<(String, String)> = tx.query_row("SELECT project_id,task_id FROM question_bindings WHERE session_id=?1 AND instance_id=?2", params![session.session_id, input.instance_id.to_string()], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
     let binding = binding
         .map(|(p, t)| {
-            Ok::<_, WorkflowError>((
+            Ok::<_, ExecutionError>((
                 Uuid::parse_str(&p).map_err(|_| invalid("corrupt project binding"))?,
                 Uuid::parse_str(&t).map_err(|_| invalid("corrupt task binding"))?,
             ))
@@ -530,7 +514,7 @@ pub fn cancel(path: &Path, id: Uuid, input: CancelQuestion) -> Result<Question> 
             |r| r.get(0),
         )
         .optional()?
-        .ok_or(WorkflowError::NotFound)?;
+        .ok_or(ExecutionError::NotFound)?;
     if owner.as_deref() != Some(input.instance_id.to_string().as_str()) {
         return Err(conflict(
             "Only the originating OMP instance may cancel this question",
@@ -591,6 +575,13 @@ fn pending(
         error: None,
     }
 }
+pub(crate) fn recovery_permission(db:&Connection,project:Uuid,source:QuestionSource,task:Uuid,title:&str,retry:bool,follow:bool)->Result<Uuid>{
+    let mut choices=vec!["Leave held".into(),"Close as failed".into()];
+    if retry {choices.push("Authorize one retry".into())}
+    let explanation=if follow {" To authorize a separate goal in a fresh conversation under the same owner, enter “Follow up: ” followed by the new task. It cannot satisfy the original."}else{""};
+    let question=format!("The native attempt ended without achieving {title}. Its completion is recorded; no further attempt is authorized. Which disposition do you authorize?{explanation}");
+    Ok(insert(db,pending(project,source,format!("Recovery permission: {title}"),vec![display_question("decision",question,choices,follow)]),None,Some(task))?.id)
+}
 pub(crate) fn claim_human_db(db: &Connection, task: &Task) -> Result<()> {
     if task.task_kind != TaskKind::PromptUserToCompleteTask {
         return Ok(());
@@ -630,7 +621,7 @@ pub(crate) fn claim_human_db(db: &Connection, task: &Task) -> Result<()> {
     )?;
     Ok(())
 }
-/// Reconcile literal routing/manual waits, not OMP JSONL. Terminal sources invalidate pending editors.
+/// Reconcile literal routing waits, not OMP JSONL. Terminal sources invalidate pending editors.
 pub fn refresh(path: &Path) -> Result<()> {
     let mut db = connect(path)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -695,55 +686,6 @@ pub fn refresh(path: &Path) -> Result<()> {
         q.choices = choices;
         insert(&tx, q, None, None)?;
     }
-    let runs = tx.prepare("SELECT project_id,snapshot FROM workflow_runs WHERE status IN ('waiting','paused','running') AND EXISTS (SELECT 1 FROM json_each(workflow_runs.snapshot,'$.attempts') a WHERE json_extract(a.value,'$.status')='waiting')")?
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    for (project, snapshot) in runs {
-        let project =
-            Uuid::parse_str(&project).map_err(|_| invalid("corrupt workflow project identity"))?;
-        let run: workflow::WorkflowRun = serde_json::from_str(&snapshot)?;
-        if run.terminal() || run.expired() {
-            continue;
-        }
-        for attempt in &run.attempts {
-            if attempt.status != "waiting"
-                || !run
-                    .nodes
-                    .iter()
-                    .any(|n| n.attempt_id == Some(attempt.id) && n.visit == attempt.visit)
-            {
-                continue;
-            }
-            let Some(node) = run
-                .definition
-                .nodes
-                .iter()
-                .find(|n| n.id == attempt.node_id)
-            else {
-                continue;
-            };
-            let workflow::Operation::Manual { prompt } = &node.operation else {
-                continue;
-            };
-            insert(
-                &tx,
-                pending(
-                    project,
-                    QuestionSource::Manual {
-                        run_id: run.id,
-                        attempt_id: attempt.id,
-                    },
-                    node.title.clone(),
-                    vec![
-                        display_question("output", prompt.clone(), vec![], true),
-                        display_question("error", "Error (optional)".into(), vec![], true),
-                    ],
-                ),
-                None,
-                None,
-            )?;
-        }
-    }
     let rows = tx
         .prepare("SELECT snapshot FROM shared_questions WHERE status='pending'")?
         .query_map([], |r| r.get::<_, String>(0))?
@@ -753,6 +695,9 @@ pub fn refresh(path: &Path) -> Result<()> {
         if !source_current(path, &tx, &q)? {
             q.status = QuestionStatus::Cancelled;
             q.error = Some("Source wait ended, was cancelled, or its attempt is stale".into());
+            if let QuestionSource::Recovery {operation_id,..}=q.source {
+                tx.execute("UPDATE recovery_owner_turns SET state='held',diagnostic='Recovery permission expired: original scope, intent or attempt changed. No authorized action.' WHERE operation=?1 AND state='waiting_input'",[operation_id.to_string()])?;
+            }
             persist(&tx, &q)?;
         }
     }
@@ -766,13 +711,18 @@ fn source_current(path: &Path, db: &Connection, q: &Question) -> Result<bool> {
     Ok(match q.source {
         QuestionSource::PromptUserToCompleteTask { task_id, attempt_id } => db.query_row("SELECT EXISTS(SELECT 1 FROM tasks t JOIN connection_task_attempts a ON a.task_id=t.id WHERE t.id=?1 AND t.project_id=?2 AND t.status='doing' AND t.execution_state='running' AND a.attempt_id=?3)", params![task_id.to_string(),project.to_string(),attempt_id.to_string()], |r| r.get(0))?,
         QuestionSource::Routing { decision_id } => routing_wait_current(path, db, project, decision_id)?,
-        QuestionSource::Manual { run_id, attempt_id } => {
-            match workflow::get_run_in(path, project, run_id) {
-                Ok(run) => !run.terminal() && !run.expired() && run.attempts.iter().any(|a| a.id == attempt_id && a.status == "waiting" && run.nodes.iter().any(|n| n.attempt_id == Some(a.id) && n.visit == a.visit)),
-                Err(WorkflowError::NotFound) => false,
-                Err(error) => return Err(error),
-            }
-        },
+        QuestionSource::Recovery {task_id,attempt_id,operation_id} => {
+            let scope:Option<String>=db.query_row("SELECT k.scope FROM goal_recovery_permissions k
+            JOIN recovery_owner_turns o USING(operation) JOIN task_worker_incidents i ON i.task_id=k.task_id AND i.attempt_id=k.attempt_id
+            JOIN tasks t ON t.id=k.task_id JOIN connection_task_attempts a ON a.task_id=t.id JOIN project_playback_intent p ON p.project_id=t.project_id
+            WHERE k.operation=?1 AND k.task_id=?2 AND k.attempt_id=?3 AND a.attempt_id=k.attempt_id AND k.question_id=?4 AND t.project_id=?5
+              AND p.playing AND p.generation=o.play_generation AND i.resolved_ms IS NULL AND k.applied_ms IS NULL AND t.status='todo' AND t.execution_state='failed'",
+                params![operation_id.to_string(),task_id.to_string(),attempt_id.to_string(),q.id.to_string(),project.to_string()],|r|r.get(0)).optional()?;
+            if let Some(expected)=scope {
+                let task=crate::store::get_connection_in(db,project,task_id).map_err(|e| conflict(&e.to_string()))?;
+                crate::store::goal_recovery::fingerprint(&task)? == expected
+            } else { false }
+        }
         QuestionSource::Omp { .. } => db.query_row(
             "SELECT EXISTS(SELECT 1 FROM shared_questions q JOIN question_bindings b ON b.instance_id=q.instance_id AND b.task_id=q.task_id JOIN tasks t ON t.id=b.task_id AND t.project_id=b.project_id WHERE q.id=?1 AND t.status='doing' AND t.execution_state='running' AND q.rowid>=b.first_question_row)",
             [q.id.to_string()], |r| r.get(0),
@@ -782,37 +732,13 @@ fn source_current(path: &Path, db: &Connection, q: &Question) -> Result<bool> {
 fn routing_wait_current(path: &Path, db: &Connection, project: Uuid, id: Uuid) -> Result<bool> {
     let decision = match routing::decision_in(path, project, id) {
         Ok(decision) => decision,
-        Err(WorkflowError::NotFound) => return Ok(false),
+        Err(ExecutionError::NotFound) => return Ok(false),
         Err(error) => return Err(error),
     };
     if decision.status != "waiting" {
         return Ok(false);
     }
-    if let Some(run_id) = decision.run_id {
-        let run = match workflow::get_run_in(path, project, run_id) {
-            Ok(run) => run,
-            Err(WorkflowError::NotFound) => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        let gate: Option<String> = db
-            .query_row(
-                "SELECT gate_attempt FROM connection_decisions WHERE id=?1",
-                [id.to_string()],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten();
-        return Ok(gate.is_some()
-            && !run.terminal()
-            && !run.expired()
-            && run.nodes.iter().any(|node| {
-                node.status == "waiting"
-                    && node.attempt_id.map(|attempt| attempt.to_string()) == gate
-            }));
-    }
-    let routing::BoardRef::Task { task_id } = decision.source else {
-        return Ok(false);
-    };
+    let routing::BoardRef::Task { task_id } = decision.source;
     let current: Option<String> = db
         .query_row(
             "SELECT attempt_id FROM connection_task_attempts WHERE task_id=?1",
@@ -854,14 +780,18 @@ pub fn for_source(path: &Path, source: &QuestionSource) -> Result<Question> {
             |r| r.get(0),
         )
         .optional()?
-        .ok_or(WorkflowError::NotFound)?;
+        .ok_or(ExecutionError::NotFound)?;
     Ok(serde_json::from_str(&raw)?)
 }
 impl QuestionAnswer {
     pub fn validate(&self, q: &Question) -> Result<()> {
         match (&q.source, self) {
             (QuestionSource::Omp { .. }, Self::Chat) => {}
-            (QuestionSource::Omp { .. }, Self::Submit { results }) => {
+            (QuestionSource::Omp { .. } | QuestionSource::Recovery { .. }, Self::Submit { results }) => {
+                if matches!(q.source,QuestionSource::Recovery{..}) && (results.len()!=1 || results[0].timed_out==Some(true) || results[0].note.is_some() ||
+                    results[0].custom_input.as_ref().is_some_and(|text| !text.strip_prefix("Follow up: ").is_some_and(|s|!s.trim().is_empty() && s.len()<=1000))) {
+                    return Err(invalid("Recovery requires one explicit offered decision or an offered Follow up: goal (1–1000 bytes); no note or timeout."));
+                }
                 if results.len() != q.questions.len() {
                     return Err(invalid(
                         "Submit must answer every original question exactly once",
@@ -929,12 +859,6 @@ impl QuestionAnswer {
                     ));
                 }
             }
-            (QuestionSource::Manual { .. }, Self::Manual { output, error }) => {
-                workflow::bounded_json(output, "manual output")?;
-                if let Some(error) = error {
-                    text(error, 5000, "error", false)?;
-                }
-            }
             _ => {
                 return Err(invalid(
                     "Answer kind does not match the immutable question source",
@@ -985,6 +909,9 @@ pub(crate) fn reserve(path: &Path, id: Uuid, answer: &QuestionAnswer) -> Result<
         q.status = QuestionStatus::Answered;
         q.answer = Some(answer.clone());
         persist(&tx, &q)?;
+    } else if matches!(q.source,QuestionSource::Recovery{..}) {
+        if !source_current(path,&tx,&q)? {return Err(conflict("Recovery permission is no longer current"))}
+        q.status=QuestionStatus::Answered;q.answer=Some(answer.clone());persist(&tx,&q)?;
     } else {
         if !source_current(path, &tx, &q)? {
             return Err(conflict("Question source is no longer waiting"));
@@ -1327,7 +1254,7 @@ mod tests {
         };
         assert!(matches!(
             publish(&path, input.clone()),
-            Err(WorkflowError::Conflict(_))
+            Err(ExecutionError::Conflict(_))
         ));
         assert_eq!(get(&path, existing.id).unwrap(), existing);
         crate::presence::set(
@@ -1493,7 +1420,7 @@ mod tests {
         q.questions[0].allow_custom_input = false;
         assert!(matches!(
             answer("unsupported").validate(&q),
-            Err(WorkflowError::Validation(_))
+            Err(ExecutionError::Validation(_))
         ));
         let mut mixed = answer("additional answer");
         if let QuestionAnswer::Submit { results } = &mut mixed {
@@ -1550,16 +1477,6 @@ mod tests {
                     false,
                 )],
             ),
-            (
-                QuestionSource::Manual {
-                    run_id: Uuid::new_v4(),
-                    attempt_id: Uuid::new_v4(),
-                },
-                vec![
-                    display_question("output", "JSON".into(), vec![], true),
-                    display_question("error", "Error".into(), vec![], true),
-                ],
-            ),
         ];
         let mut expected = Vec::new();
         for (source, questions) in sources {
@@ -1592,7 +1509,7 @@ mod tests {
     }
 
     #[test]
-    fn native_empty_selection_and_required_manual_null_follow_native_contract() {
+    fn native_empty_selection_requires_multi_select() {
         let (_directory, path, session) = fixture();
         let mut q = ask(&path, &session, "empty-selection");
         let empty = QuestionAnswer::Submit {
@@ -1607,22 +1524,6 @@ mod tests {
         assert!(empty.validate(&q).is_err());
         q.questions[0].multi = true;
         empty.validate(&q).unwrap();
-        assert!(
-            serde_json::from_value::<QuestionAnswer>(
-                serde_json::json!({"kind":"manual","error":null})
-            )
-            .is_err()
-        );
-        assert!(matches!(
-            serde_json::from_value::<QuestionAnswer>(
-                serde_json::json!({"kind":"manual","output":null,"error":null})
-            )
-            .unwrap(),
-            QuestionAnswer::Manual {
-                output: Value::Null,
-                ..
-            }
-        ));
     }
 }
 
@@ -1659,7 +1560,7 @@ mod project_authority_tests {
         .unwrap();
         assert!(matches!(
             bind_session_file(&path, &file, &task),
-            Err(WorkflowError::Conflict(_))
+            Err(ExecutionError::Conflict(_))
         ));
         let question = publish(
             &path,
@@ -1789,7 +1690,7 @@ mod project_authority_tests {
         let bound = publish(&path, publish_input("bound")).unwrap();
         assert_eq!(bound.project_id, Some(project.id));
         store::delete_project(&path, project.id).unwrap();
-        assert!(matches!(get(&path, bound.id), Err(WorkflowError::NotFound)));
+        assert!(matches!(get(&path, bound.id), Err(ExecutionError::NotFound)));
         assert_eq!(
             get(&path, global.id).unwrap().status,
             QuestionStatus::Pending

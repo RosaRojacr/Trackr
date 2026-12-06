@@ -21,6 +21,7 @@ type Question = {
 	id: string; project_id: string | null; title: string; intent: string;
 	source: { kind: "omp"; session_id: string; tool_call_id: string }
 		| { kind: "prompt_user_to_complete_task"; task_id: string; attempt_id: string }
+		| { kind: "recovery"; task_id: string; attempt_id: string; operation_id: string }
 		| { kind: "routing"; decision_id: string }
 		| { kind: "manual"; run_id: string; attempt_id: string };
 	questions: AskQuestion[]; choices: { id: string; label: string }[];
@@ -29,6 +30,7 @@ type Question = {
 type UserPresence = "active" | "afk";
 type QuestionOptions = {
 	apiUrl: string; managed?: boolean; allowAsk?: () => boolean; canContinue?: () => boolean;
+	enrollmentOnly?: boolean;
 	// A private root with no admitted work is still a native interactive
 	// terminal. Only its owning bridge can attest that going local is safe.
 	managedWork?: () => boolean;
@@ -183,6 +185,10 @@ function trackrAnswer(question: Question, result: ExtensionAskDialogResult): Que
 		return item;
 	};
 	switch (question.source.kind) {
+		case "recovery": {
+			const answer=get("decision");
+			return {kind:"submit",results:[{id:"decision",selected_options:answer.selectedOptions,custom_input:answer.customInput}]};
+		}
 		case "prompt_user_to_complete_task": {
 			const selected = get("outcome");
 			const label = selected.selectedOptions.length === 1 && selected.customInput === undefined ? selected.selectedOptions[0] : undefined;
@@ -211,7 +217,8 @@ function trackrAnswer(question: Question, result: ExtensionAskDialogResult): Que
 }
 
 /** Each agent UI owns its lease; duplicate extensions in one session share its controller. */
-export function installQuestions(pi: ExtensionAPI, initialOptions: QuestionOptions): QuestionBridge {
+export function installQuestions(pi: ExtensionAPI, initialOptions: QuestionOptions,
+	notePolicyNotice?: (sessionId: string, payload: object) => void): QuestionBridge {
 	// v1 belongs to the retired public-UI adapter, not this native-policy ABI.
 	const key = Symbol.for("herdr-trackr.questions.v2");
 	type AskExecution = ToolDefinition<InstanceType<ExtensionAPI["pi"]["AskTool"]>["parameters"]>["execute"];
@@ -430,7 +437,12 @@ export function installQuestions(pi: ExtensionAPI, initialOptions: QuestionOptio
 					try { await refreshPolicy(); } catch { /* Current policy reflects this probe. */ }
 				}
 				const reason = denialReason();
-				if (reason && ownsSession(api, ctx)) return { message: { customType: "trackr-unattended", content: reason, display: false } };
+				if (reason && ownsSession(api, ctx)) {
+					const message = Object.freeze({ customType: "trackr-unattended", content: reason, display: false });
+					// The private root callback never enters the shared question-policy registry.
+					if (api === pi && ctx.hasUI) notePolicyNotice?.(ctx.sessionManager.getSessionId(), message);
+					return { message };
+				}
 			});
 			api.on("tool_call", async event => {
 				if (event.toolName !== "ask") return;
@@ -908,7 +920,7 @@ export function installQuestions(pi: ExtensionAPI, initialOptions: QuestionOptio
 				throw error;
 			} finally { asksWaiting--; }
 	};
-	pi.registerTool({
+	if (!initialOptions.enrollmentOnly) pi.registerTool({
 		name: "ask", label: native.label, description: native.description, parameters: native.parameters,
 		approval: native.approval, strict: native.strict, loadMode: native.loadMode,
 		execute: executeAsk,

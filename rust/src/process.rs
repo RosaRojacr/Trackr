@@ -16,10 +16,10 @@ use tokio::{
 #[cfg(test)]
 use tokio::process::ChildStdin;
 
-mod workflow_guard;
+mod command_guard;
 #[cfg(not(test))]
-pub(crate) use workflow_guard::WorkflowChild;
-pub use workflow_guard::{handle_workflow_guard, retain_workflow_database_lock};
+pub(crate) use command_guard::GuardedChild;
+pub use command_guard::{handle_command_guard, retain_command_database_lock};
 
 /// Give Trackr executables one Linux task-manager label without changing their
 /// executable paths, command-line arguments, PIDs, or service ownership.

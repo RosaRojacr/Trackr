@@ -55,6 +55,13 @@ impl State {
     pub fn selected(&self, key: &KanbanAgent) -> bool {
         self.selected.as_ref().is_some_and(|o| &o.key == key)
     }
+    pub(super) fn selected_owner(&self, owner: &Owner) -> bool {
+        self.selected.as_ref() == Some(owner)
+    }
+    pub(super) fn set_keyboard_lane(&mut self, owner: &Owner) {
+        self.drag = None;
+        self.selected = Some(owner.clone());
+    }
     pub fn displacement(&self) -> Option<(i32, i32)> {
         let (start, current) = self.drag?;
         (current != start).then(|| {
@@ -144,6 +151,14 @@ impl App {
         self.graph_lanes.clear();
     }
 
+    fn open_lane_menu(&mut self, owner: Owner, anchor: Rect) {
+        if owner.key != KanbanAgent::Unassigned && !self.busy && !self.project_loading
+            && !self.roster.editing_or_saving() && self.lane_owner(&owner.key).as_ref() == Some(&owner)
+        {
+            self.graph_lanes.menu = Some(Menu { owner, anchor, selected: 0, panel: Rect::default() });
+        }
+    }
+
     pub(super) fn graph_lane_menu_key(&mut self, key: KeyEvent) -> bool {
         let Some(menu) = &mut self.graph_lanes.menu else { return false };
         if key.kind != KeyEventKind::Press { return true; }
@@ -151,7 +166,9 @@ impl App {
             KeyCode::Esc => self.graph_lanes.clear(),
             KeyCode::Home => menu.selected = 0,
             KeyCode::End => menu.selected = 1,
-            KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab => menu.selected ^= 1,
+            KeyCode::Up => menu.selected = menu.selected.saturating_sub(1),
+            KeyCode::Down => menu.selected = (menu.selected + 1).min(1),
+            KeyCode::Tab | KeyCode::BackTab => menu.selected ^= 1,
             KeyCode::Enter => {
                 let rename = menu.selected == 0;
                 self.graph_lane_menu_action(rename);
@@ -166,6 +183,20 @@ impl App {
         let Some(owner) = self.graph_lanes.selected.as_ref() else {
             return false;
         };
+        if key.modifiers.is_empty() && self.graph_lanes.drag.is_none() {
+            match key.code {
+                KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down => return false,
+                KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                    if let Some((rect, rendered)) = self.geometry.dag_context_headers.iter()
+                        .find(|(_, rendered)| rendered == owner)
+                    {
+                        self.open_lane_menu(rendered.clone(), Rect::new(rect.x, rect.bottom(), 0, 0));
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
         if key.code != KeyCode::Delete || !key.modifiers.is_empty() {
             let cancel =
                 key.code == KeyCode::Esc || self.graph_lanes.drag.is_some_and(|(p, q)| p != q);
@@ -214,7 +245,7 @@ impl App {
         true
     }
 
-    fn drop_graph_lane(&mut self, x: u16, y: u16) {
+    pub(super) fn graph_drop_lane_at(&self, x: u16, y: u16) -> Option<&KanbanAgent> {
         if !view::contains(self.geometry.dag, x, y)
             || matches!(
                 self.geometry.target(x, y),
@@ -227,18 +258,22 @@ impl App {
                 ))
             )
         {
-            return;
+            return None;
         }
-        let Some(owner) = &self.graph_lanes.selected else {
-            return;
-        };
-        let Some((_, dest)) = self.geometry.dag_headings.iter().find(|(r, _)| {
+        self.geometry.dag_headings.iter().find(|(r, _)| {
             if self.dag_horizontal {
                 (r.y..r.bottom()).contains(&y)
             } else {
                 (r.x..r.right()).contains(&x)
             }
-        }) else {
+        }).map(|(_, lane)| lane)
+    }
+
+    fn drop_graph_lane(&mut self, x: u16, y: u16) {
+        let Some(owner) = &self.graph_lanes.selected else {
+            return;
+        };
+        let Some(dest) = self.graph_drop_lane_at(x, y) else {
             return;
         };
         if &owner.key == dest
@@ -259,7 +294,6 @@ impl App {
 
     pub(super) fn graph_lane_mouse(&mut self, e: MouseEvent) -> bool {
         if self.dashboard_view != DashboardView::Dag
-            || self.workflow.active
             || self.connections.picking
         {
             self.graph_lanes.clear();
@@ -297,13 +331,7 @@ impl App {
             let Some((_, owner)) = self.geometry.dag_context_headers.iter()
                 .find(|(rect, owner)| view::contains(*rect, p.0, p.1)
                     && owner.key != KanbanAgent::Unassigned) else { return false };
-            if self.lane_owner(&owner.key).as_ref() != Some(owner) { return true; }
-            self.graph_lanes.menu = Some(Menu {
-                owner: owner.clone(),
-                anchor: Rect::new(p.0, p.1, 0, 0),
-                selected: 0,
-                panel: Rect::default(),
-            });
+            self.open_lane_menu(owner.clone(), Rect::new(p.0, p.1, 0, 0));
             return true;
         }
         if let Some((start, cursor)) = &mut self.graph_lanes.drag {

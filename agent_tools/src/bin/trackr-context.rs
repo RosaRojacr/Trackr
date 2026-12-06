@@ -1,12 +1,16 @@
+use std::path::PathBuf;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use herdr_trackr::{context_client::{PrivateGrant, mint}, inspection::ContextOwner};
 use serde_json::{Value, json};
-use trackr_agent_tools::{ApiClient, parse_id, print_json, read_json};
+use trackr_agent_tools::{ApiClient, configured_api_url, parse_id, print_json, read_json};
+use uuid::Uuid;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "trackr-context",
-    about = "Manage shared file-backed context spaces and task assignments"
+    about = "Inspect authorized task context or manage shared file-backed context spaces"
 )]
 struct Arguments {
     #[command(subcommand)]
@@ -15,6 +19,51 @@ struct Arguments {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Inspect or edit current OMP context through the selected owner's Unix socket.
+    /// TRACKR_CONTEXT_TRUSTED_LOCAL_SOCKET explicitly trusts all processes of the backend's
+    /// non-root login for owner operations only. Unset: use the separate operator socket.
+    /// Read the exact owner first. live.snapshot describes the loaded context; live.entries lists editable targets only.
+    /// For a conditional read, send op "read_since" with the returned session_id, stamp and live_scope.epoch.
+    /// live_unchanged is meaningful only for that exact session, authority epoch and stamp.
+    /// live.edit_guards identifies each eligible destination. Within the same session and epoch,
+    /// compare its fence and category_stamp to distinguish unrelated changes from a conflict.
+    /// For `save_live`, send that session_id and stamp: text to add, id + text to replace, or id to remove.
+    /// Omit expected_revision. Never resend an unconfirmed save without reading current context.
+    /// `list_presets` lists ContextPresets/*.zip; `save_preset` and `load_preset` take
+    /// name (without .zip), session_id and stamp. Load replaces history as well as context;
+    /// no confirmation, model turn or tool replay. No public HTTP or MCP access.
+    /// Future-request policy (notes/exclusions) is separate. Source is a JSON file or "-" for stdin.
+    Owner { json_source: String },
+    /// Authorize one target through the private OS operator socket. Never prints the credential.
+    Grant {
+        #[arg(long)] socket: PathBuf,
+        /// Expected backend OS user ID, independent of the operator account.
+        #[arg(long)] backend_uid: u32,
+        #[arg(long)] project_id: Uuid,
+        #[arg(long)] task_id: Uuid,
+        /// Exact managed or native ContextOwner JSON object; not a grant.
+        #[arg(long)] owner: String,
+        /// Also permit separately approved public entries (metrics only by default).
+        #[arg(long)] disclosed_entries: bool,
+        /// Also permit durable working copies for this selection; requires --disclosed-entries.
+        #[arg(long, requires = "disclosed_entries")] draft: bool,
+        /// New file in a private 0700 directory, both supplied as an absolute path.
+        #[arg(long)] grant_file: PathBuf,
+    },
+    /// Read the exact target delegated through this private file; no selected-project default.
+    Inspect {
+        #[arg(long)] grant_file: PathBuf,
+    },
+    /// Reopen a saved draft without loading or copying original text.
+    DraftOpen {
+        #[arg(long)] grant_file: PathBuf,
+    },
+    /// Start or edit a draft from DraftChange JSON; add_subcategory requires an existing parent_id.
+    DraftSave {
+        #[arg(long)] grant_file: PathBuf,
+        /// JSON file, or - to read from stdin; do not include credentials.
+        json_source: String,
+    },
     /// List every shared context space in stable creation order.
     List,
     /// Read one shared context space.
@@ -69,31 +118,62 @@ fn main() -> Result<()> {
 }
 
 fn execute(command: Command) -> Result<Value> {
-    let client = ApiClient::from_env()?;
+    // The credential transport builds its own origin-pinned, no-redirect client.
+    let client = ApiClient::from_env;
     match command {
-        Command::List => client.get("/api/context-spaces").map_err(Into::into),
-        Command::Get { id } => client
+        Command::Owner { json_source } => {
+            let request = serde_json::from_value(read_json(&json_source)?)
+                .map_err(|_| anyhow::anyhow!("Invalid agent context request JSON"))?;
+            let document = herdr_trackr::context_client::configured_owner_request(&configured_api_url()?, &request)?;
+            Ok(serde_json::to_value(document)?)
+        }
+        Command::Grant { socket, backend_uid, project_id, task_id, owner, disclosed_entries, draft, grant_file } => {
+            let owner: ContextOwner = serde_json::from_str(&owner)
+                .map_err(|_| anyhow::anyhow!("Invalid context owner JSON"))?;
+            mint(&socket, backend_uid, &configured_api_url()?, project_id, task_id,
+                 &owner, disclosed_entries, draft, &grant_file)?;
+            Ok(json!({"granted":true,"project_id":project_id,"task_id":task_id}))
+        }
+        Command::Inspect { grant_file } => {
+            let grant = PrivateGrant::load(&grant_file)?;
+            let report = grant.read_blocking(&configured_api_url()?, grant.project_id, grant.task_id, &grant.owner)?;
+            Ok(serde_json::to_value(report)?)
+        }
+        Command::DraftOpen { grant_file } => {
+            let grant = PrivateGrant::load(&grant_file)?;
+            let slot = grant.open_draft_blocking(&configured_api_url()?, grant.project_id, grant.task_id, &grant.owner)?;
+            Ok(serde_json::to_value(slot)?)
+        }
+        Command::DraftSave { grant_file, json_source } => {
+            let grant = PrivateGrant::load(&grant_file)?;
+            let change = serde_json::from_value(read_json(&json_source)?)
+                .map_err(|_| anyhow::anyhow!("Invalid context draft change JSON"))?;
+            let draft = grant.save_draft_blocking(&configured_api_url()?, grant.project_id, grant.task_id, &grant.owner, &change)?;
+            Ok(serde_json::to_value(draft)?)
+        }
+        Command::List => client()?.get("/api/context-spaces").map_err(Into::into),
+        Command::Get { id } => client()?
             .get(&format!("/api/context-spaces/{id}"))
             .map_err(Into::into),
-        Command::Create { json_source } => client
+        Command::Create { json_source } => client()?
             .post("/api/context-spaces", &read_json(&json_source)?)
             .map_err(Into::into),
-        Command::Update { id, json_source } => client
+        Command::Update { id, json_source } => client()?
             .put(
                 &format!("/api/context-spaces/{id}"),
                 &read_json(&json_source)?,
             )
             .map_err(Into::into),
-        Command::Delete { id } => client
+        Command::Delete { id } => client()?
             .delete(&format!("/api/context-spaces/{id}"))
             .map_err(Into::into),
-        Command::Assignments { task_id } => client
+        Command::Assignments { task_id } => client()?
             .get(&format!("/api/tasks/{task_id}/context-spaces"))
             .map_err(Into::into),
         Command::Assign {
             task_id,
             context_space_id,
-        } => client
+        } => client()?
             .post(
                 &format!("/api/tasks/{task_id}/context-spaces"),
                 &json!({"context_space_id": context_space_id}),
@@ -102,7 +182,7 @@ fn execute(command: Command) -> Result<Value> {
         Command::CancelAssignment {
             task_id,
             context_space_id,
-        } => client
+        } => client()?
             .delete(&format!(
                 "/api/tasks/{task_id}/context-spaces/{context_space_id}"
             ))

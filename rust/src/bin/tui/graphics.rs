@@ -214,8 +214,9 @@ pub(super) struct TabEdgeCell {
 pub(super) struct HeaderButton {
     pub rect: Rect,
     pub label: Rect,
-    /// Physical-pixel y translation; input hit boxes stay cell-anchored.
-    pub pixel_offset_y: i32,
+    /// Physical-pixel deltas to the left, top, right and bottom of the
+    /// silhouette. The cell-aligned label slot and hit rectangle do not move.
+    pub pixel_edges: [i32; 4],
     /// Center rasterized icon/text ink together without moving the hit rectangle.
     pub center_contents: bool,
     pub background: Color,
@@ -227,6 +228,11 @@ pub(super) struct HeaderButton {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum IconKind {
     Save,
+    Document,
+    Calendar,
+    FastForward,
+    Database,
+    ChevronLeft,
     Load,
     Kanban,
     Graph,
@@ -242,6 +248,8 @@ pub(super) enum IconKind {
     Connect,
     Edit,
     Duplicate,
+    Layers,
+    Cube,
     Delete,
     Orchestrate,
     Refresh,
@@ -284,6 +292,16 @@ pub(super) struct MenuLabel {
     pub column_colors: Option<Arc<[Color]>>,
     pub background: Color,
     pub scale_percent: u16,
+    /// Use tighter tracking and a half-cell leading inset without changing face weight.
+    pub compact_heading: bool,
+}
+
+impl MenuLabel {
+    /// Ordinary menu face at its configured advance and line height.
+    pub(super) fn regular(rect: Rect, text: &str, color: Color, background: Color) -> Self {
+        Self { rect, text: Arc::from(text), color, background, pixel_offset_y: 0,
+            column_colors: None, scale_percent: 100, compact_heading: false }
+    }
 }
 
 /// Canonical cell allocation. Borders run through the centers of its outer cells.
@@ -467,6 +485,8 @@ pub(super) struct Scene {
     pub enabled: bool,
     pub clip: Rect,
     pub output_clip: Option<Rect>,
+    /// Paint a whole-screen opaque image without scrolling at the last row.
+    pub fixed_screen: bool,
     cells: Vec<Cell>,
     pub elapsed_ms: u128,
     graph_buffer: Option<Buffer>,
@@ -494,6 +514,9 @@ pub(super) struct Scene {
     pub tab_exclusion: Rect,
     /// Terminal-owned text; protect its glyphs without cutting background pixels.
     pub native_text: Rect,
+    /// Pinned menu region whose captions use the terminal's own typeface.
+    /// Unlike `native_text` (the editable viewport), blank cells retain pixel chrome.
+    pub native_captions: Rect,
 }
 impl Scene {
     /// Empty scenes have no bounds; Rect::union would include the origin.
@@ -508,6 +531,7 @@ impl Scene {
         self.enabled = enabled;
         self.clip = Rect::default();
         self.output_clip = None;
+        self.fixed_screen = false;
         self.cells.clear();
         self.tabs.clear();
         self.tab_edge_cells.clear();
@@ -517,6 +541,7 @@ impl Scene {
         self.tab_baseline = None;
         self.tab_exclusion = Rect::default();
         self.native_text = Rect::default();
+        self.native_captions = Rect::default();
         if let Some(buffer) = &mut self.graph_buffer {
             // Keep the allocation, not the previous scope's drawable contents.
             buffer.resize(Rect::default());
@@ -769,7 +794,6 @@ impl Scene {
             }
         }
     }
-    /// Taking the buffer a second time preserves the workflow's text for authored routes.
     pub fn take_graph_buffer(&mut self) -> Buffer {
         self.graph_buffer
             .take()
@@ -927,12 +951,26 @@ pub(super) struct Metrics {
     pub(super) width: i32,
     pub(super) height: i32,
 }
+// Some terminals include the unused edge of a partial cell in TIOCGWINSZ.
+// An explicit CSI 16 t measurement remains valid across resizes only while
+// both new extents contain exactly the reported number of complete cells.
+thread_local! {
+    static REPORTED_CELL: std::cell::Cell<Option<Metrics>> = const { std::cell::Cell::new(None) };
+}
+
 impl Metrics {
     pub(super) fn current() -> Option<Self> {
         Self::measured().map(|(metrics, _)| metrics)
     }
     fn measured() -> Option<(Self, (u16, u16))> {
         let size = crossterm::terminal::window_size().ok()?;
+        if let Some(cell) = REPORTED_CELL.get()
+            && size.columns != 0 && size.rows != 0
+            && i32::from(size.width) / cell.width == i32::from(size.columns)
+            && i32::from(size.height) / cell.height == i32::from(size.rows)
+        {
+            return Some((cell, (size.columns, size.rows)));
+        }
         if size.columns == 0
             || size.rows == 0
             || size.width == 0
@@ -971,12 +1009,12 @@ pub(super) struct Renderer {
 impl Renderer {
     /// Probe before crossterm starts its input reader. Unexpected input aborts rather than losing keys.
     pub fn detect(output: &mut impl Write) -> anyhow::Result<Self> {
-        let mut query = String::from("\x1b[c\x1b]4");
+        let mut query = String::from("\x1b[c\x1b[16t");
         for index in 0..16 {
             use std::fmt::Write;
-            write!(query, ";{index};?")?;
+            write!(query, "\x1b]4;{index};?\x1b\\")?;
         }
-        query.push_str("\x1b\\\x1b]10;?\x1b\\\x1b]11;?\x1b\\");
+        query.push_str("\x1b]10;?\x1b\\\x1b]11;?\x1b\\");
         output.write_all(query.as_bytes())?;
         output.flush()?;
         let mut replies = Vec::new();
@@ -1008,6 +1046,7 @@ impl Renderer {
             );
         }
         let mut sixel = false;
+        REPORTED_CELL.set(None);
         let mut colors = [None; 18];
         let mut offset = 0;
         while offset < replies.len() {
@@ -1022,6 +1061,15 @@ impl Renderer {
                     anyhow::anyhow!("Incomplete terminal graphics reply; restart the dashboard")
                 })?;
                 let body = std::str::from_utf8(&replies[offset + 2..end])?;
+                if replies[end] == b't' && let Some(dimensions) = body.strip_prefix("6;") {
+                    let (h, w) = dimensions.split_once(';').ok_or_else(|| anyhow::anyhow!("Invalid cell geometry reply"))?;
+                    let (height, width) = (h.parse::<i32>()?, w.parse::<i32>()?);
+                    if (8..=256).contains(&height) && (4..=128).contains(&width) {
+                        REPORTED_CELL.set(Some(Metrics { width, height }));
+                    }
+                    offset = end + 1;
+                    continue;
+                }
                 anyhow::ensure!(
                     replies[end] == b'c' && body.starts_with('?'),
                     "Unexpected input during terminal graphics detection; restart the dashboard"
@@ -1123,6 +1171,11 @@ impl Renderer {
         self.graph.present_lane_drag(output, offset)
     }
 
+    pub fn retains_editor(&self, scene: &Scene) -> bool {
+        self.painted && self.metrics.zip(self.palette.as_ref())
+            .is_some_and(|(m,p)| self.graph.retains_editor(scene,m,p))
+    }
+
     pub fn begin(&mut self, output: &mut impl Write) -> io::Result<bool> {
         let full = self.palette.is_some() || self.painted;
         if full {
@@ -1130,8 +1183,8 @@ impl Renderer {
         }
         Ok(full)
     }
-    pub fn finish(&mut self, output: &mut impl Write, scenes: &[&Scene]) -> io::Result<()> {
-        let result = self.paint(output, scenes);
+    pub fn finish(&mut self, output: &mut impl Write, scenes: &[&Scene], retained: bool) -> io::Result<()> {
+        let result = if retained { Ok(()) } else { self.paint(output, scenes) };
         if self.palette.is_some() || self.painted {
             output.write_all(b"\x1b[?2026l")?;
         }
@@ -1293,7 +1346,7 @@ impl Renderer {
             write!(
                 output,
                 "#{};2;{};{};{}",
-                index + 1,
+                sixel_register(index + 1),
                 color[0],
                 color[1],
                 color[2]
@@ -1640,6 +1693,13 @@ struct SixelRun {
     len: u8,
 }
 
+/// Zero in the working surface is transparent and never emits a selector.
+/// The 256th opaque ink therefore owns wire register #0, not the invalid #256.
+fn sixel_register(ink: usize) -> usize {
+    debug_assert!((1..=256).contains(&ink));
+    ink & 255
+}
+
 #[derive(Default)]
 struct SixelEncoder {
     bands: SixelBands,
@@ -1862,7 +1922,7 @@ impl SixelBands {
                 }
                 used(color);
                 output.push(b'#');
-                Self::decimal(output, color);
+                Self::decimal(output, sixel_register(color));
                 let mut position = 0;
                 let mut index = 0;
                 while index < columns.len() {
@@ -2009,7 +2069,9 @@ mod tests {
             offset += 1;
             match command {
                 b'#' => {
-                    color = number(bytes, &mut offset) as u16;
+                    let register = number(bytes, &mut offset);
+                    assert!(register < 256, "out-of-range SIXEL color register");
+                    color = if register == 0 { 256 } else { register as u16 };
                     if bytes.get(offset) == Some(&b';') {
                         for _ in 0..4 {
                             assert_eq!(bytes[offset], b';');
@@ -2082,6 +2144,7 @@ mod tests {
 
             // Reusing the encoder must not leak old colors, runs or dimensions.
             for (mut pixels, width, height, colors) in [
+                (vec![255, 256, 0, 1], 4, 1, 256),
                 (vec![1; 24], 4, 6, 1),
                 (vec![0; 35], 5, 7, 1),
                 (vec![], 0, 7, 0),
@@ -2641,7 +2704,7 @@ mod tests {
         popup.buttons.push(HeaderButton {
             rect: panel,
             label: super::super::view::rounded().inner(panel),
-            pixel_offset_y: 0,
+            pixel_edges: [0; 4],
             center_contents: false,
             background: Color::Reset,
             border: Color::Magenta,

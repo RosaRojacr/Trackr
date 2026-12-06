@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use herdr_trackr::project_saves::LoadProject;
-use herdr_trackr::types::{CreateProject, ProjectAgentLimit, ProjectParallelism, UpdateProject};
+use herdr_trackr::types::{CreateProject, NativeSourceChoice, ProjectAgentLimit, ProjectParallelism, UpdateProject};
 use serde_json::{Value, json};
 use trackr_agent_tools::{ApiClient, parse_id, print_json};
 use uuid::Uuid;
@@ -10,7 +10,7 @@ use uuid::Uuid;
 #[command(
     name = "trackr-project",
     about = "Manage projects and their Herdr workspaces, snapshots and imported history",
-    after_help = "Create needs no workspace identity or directory: the backend creates the matching Herdr workspace and derives its configuration. Omitting NAME requests Workspace N. Create generates an operation UUID unless --operation-id is supplied, and prints the exact request to stderr before sending it. Retain that evidence; an explicit retry must use the same API origin, name choice and operation UUID. Never use a fresh UUID to retry an unknown outcome. Rename requires the observed binding revision and your retained operation UUID. For a disconnected workspace, restore its exact configured directory then reconcile ID. Reconcile refreshes the same durable workspace and can reopen a safely closed queue paused; it never creates a workspace or executes a task. Project selection never focuses Herdr."
+    after_help = "Create needs no workspace identity or directory: the backend creates the matching Herdr workspace and derives its configuration. Omitting NAME requests Workspace N. Without --native-source, create uses the historical primary. Create generates an operation UUID unless --operation-id is supplied, and prints the exact request to stderr before sending it. Retain that evidence; an explicit retry must use the same API origin, source choice, name choice and operation UUID. Never use a fresh UUID to retry an unknown outcome. Rename requires the observed binding revision and your retained operation UUID. For a disconnected workspace, restore its exact configured directory then reconcile ID. Reconcile refreshes the same durable workspace and can reopen a safely closed queue paused; it never creates a workspace or executes a task. Project selection never focuses Herdr."
 )]
 struct Arguments {
     #[command(subcommand)]
@@ -27,6 +27,14 @@ enum Command {
         /// Reuse the original UUID for an exact retry; generated when omitted.
         #[arg(long, value_parser = parse_id)]
         operation_id: Option<String>,
+        /// Select a source for this NEW workspace. private_editor requires configured coexistence.
+        #[arg(long, value_enum)]
+        native_source: Option<NativeSourceChoice>,
+    },
+    /// Inspect a project's source and editor capability; never an edit grant.
+    NativeSource {
+        #[arg(value_parser = parse_id)]
+        id: String,
     },
     /// Rename the bound project/workspace using the last observed binding revision.
     /// Workspace-tab Rename opens a cursor-anchored compact overlay with Name, Save and Cancel.
@@ -63,6 +71,8 @@ enum Command {
         id: String,
     },
     /// Reconnect the exact workspace after restoring its directory; safely closed queues reopen paused.
+    /// Exact Ready readback wakes an existing queue for guarded attempt reconciliation.
+    /// The wake does not advance watchdog evidence, change Play/Pause intent or release holds.
     Reconcile {
         #[arg(value_parser = parse_id)]
         id: String,
@@ -107,23 +117,29 @@ fn main() -> Result<()> {
 fn execute(client: ApiClient, command: Command) -> Result<Value> {
     match command {
         Command::List => Ok(client.get("/api/projects")?),
-        Command::Create { name, operation_id } => {
+        Command::NativeSource { id } => Ok(client.get(&format!("/api/project-native-source?project_id={id}"))?),
+        Command::Create { name, operation_id, native_source } => {
             let operation_id = match operation_id {
                 Some(id) => id.parse()?,
                 None => Uuid::new_v4(),
             };
             let input = CreateProject { name, operation_id }.normalize()?;
             let body = serde_json::to_value(input)?;
+            let path = match native_source {
+                None => "/api/projects",
+                Some(NativeSourceChoice::Legacy) => "/api/projects?native_source=legacy",
+                Some(NativeSourceChoice::PrivateEditor) => "/api/projects?native_source=private_editor",
+            };
             eprintln!(
                 "Project creation request (retain for exact retry): {}",
                 json!({
                     "api_url": client.base_url(),
                     "method": "POST",
-                    "path": "/api/projects",
+                    "path": path,
                     "body": body,
                 })
             );
-            Ok(client.post("/api/projects", &body)?)
+            Ok(client.post(path, &body)?)
         }
         Command::Rename {
             id,
@@ -190,6 +206,18 @@ fn execute(client: ApiClient, command: Command) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_source_is_an_exact_create_only_choice() {
+        for choice in ["legacy", "private_editor"] {
+            let cli = Arguments::try_parse_from(["trackr-project", "create", "--native-source", choice]).unwrap();
+            assert!(matches!(cli.command, Command::Create { native_source: Some(source), .. } if source.as_str() == choice));
+        }
+        for choice in ["single", "private-editor", "/tmp/receiver", ""] {
+            assert!(Arguments::try_parse_from(["trackr-project", "create", "--native-source", choice]).is_err());
+        }
+        assert!(Arguments::try_parse_from(["trackr-project", "native-source"]).is_err());
+    }
 
     #[test]
     fn agent_limit_requires_explicit_valid_identity_and_integer_limit() {

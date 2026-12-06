@@ -10,7 +10,8 @@ use std::{
 
 use herdr_trackr::questions::{Question, QuestionAnswer, QuestionList, QuestionStatus};
 use herdr_trackr::types::{
-    CreateProject, HerdrHierarchy, Project, ProjectChanges, ProjectList, QueueState, ReorderTasks,
+    CreateProject, HerdrHierarchy, NativeSourceChoice, Project, ProjectChanges, ProjectList,
+    ProjectNativeSource, QueueState, ReorderTasks,
     Status, Task, TaskConfig, TaskKind, TaskList, UserMode, UserPresence,
 };
 use reqwest::{Method, blocking::Client};
@@ -37,7 +38,8 @@ pub enum Work {
     SelectProject(uuid::Uuid),
     ProjectScope(Option<uuid::Uuid>, u64),
     LoadBoard,
-    CreateProject(CreateProject),
+    ProjectCatalog(u64),
+    CreateProject(CreateProject, Option<NativeSourceChoice>),
     RenameProject(uuid::Uuid, uuid::Uuid, Value),
     ProjectParallelism(uuid::Uuid, u16),
     ProjectAgentLimit(uuid::Uuid, u16),
@@ -47,11 +49,12 @@ pub enum Work {
     ProjectSaves(u64),
     LoadProject(String),
     ProjectHistory(u64, uuid::Uuid),
+    GoalAttempts(uuid::Uuid, uuid::Uuid),
     Window(WindowAction),
     WindowCapability,
     Refresh,
     FocusEpoch(u64),
-    Hierarchy(u64),
+    Hierarchy { epoch: u64, single_source: bool },
     Playback(bool),
     UserPresence(UserMode),
     Save(Box<Form>),
@@ -65,7 +68,6 @@ pub enum Work {
     CleanCompleted(uuid::Uuid, u64),
     Intervention(super::interventions::Request),
     Postpone(super::interventions::PostponeRequest),
-    Workflow(super::workflow::Request),
     Connection(super::connection::Request),
     Todo(super::todos::Request),
     Screenshot(ScreenshotHotkeyAction, LocalScreenshot, ScreenshotForwarder),
@@ -88,12 +90,14 @@ pub enum Update {
     ProjectSaves(u64, Result<ProjectSaveList, String>),
     ProjectLoaded(Result<LoadedProject, String>),
     ProjectHistory(u64, Result<ArchivedProjectHistory, String>),
+    GoalAttempts(uuid::Uuid, Result<herdr_trackr::api::GoalAttemptList, String>),
     ProjectFilePicked(u64, super::project_files::PickerResult),
     Window(Result<(), String>),
     WindowCapability(bool),
     Snapshot(Result<TaskList, String>, Result<QueueState, String>),
     NativeTodos(Result<herdr_trackr::todos::TodoLists, String>),
     Hierarchy(u64, Result<HerdrHierarchy, String>),
+    SingleSourceHierarchy(u64, Result<HerdrHierarchy, String>),
     AgentFocused(u64, Result<HerdrHierarchy, Failure>),
     Playback(Result<QueueState, String>),
     UserPresence(Result<UserPresence, String>),
@@ -102,7 +106,7 @@ pub enum Update {
     NativeAgent(Result<HerdrHierarchy, Failure>, Option<HerdrHierarchy>),
     ListGenerated(Box<Form>, Result<TaskList, String>),
     Duplicated(Result<Task, String>),
-    Reordered(Result<TaskList, String>),
+    Reordered(Option<uuid::Uuid>, Result<TaskList, Failure>),
     StatusChanged(
         uuid::Uuid,
         Result<herdr_trackr::types::TaskStatusResult, String>,
@@ -111,8 +115,8 @@ pub enum Update {
     Postponed(super::interventions::PostponeResponse),
     Deleted(String, Result<(), String>),
     Cleaned(uuid::Uuid, u64, Result<herdr_trackr::types::CleanupCompletedResponse, Failure>),
-    Models(Result<Vec<Model>, String>),
-    Workflow(super::workflow::Response),
+    ProjectNativeSource(uuid::Uuid, u64, Result<ProjectNativeSource, String>),
+    Models(uuid::Uuid, u64, Result<Vec<Model>, String>),
     Connection(super::connection::Response),
     Todo(super::todos::Response),
     Screenshot { release: bool, message: Option<String> },
@@ -129,7 +133,7 @@ impl Update {
                 | Self::NativeAgent(_, _)
                 | Self::ListGenerated(_, _)
                 | Self::Duplicated(_)
-                | Self::Reordered(_)
+                | Self::Reordered(..)
                 | Self::StatusChanged(_, _)
                 | Self::Deleted(_, _)
                 | Self::Cleaned(..)
@@ -242,7 +246,7 @@ pub fn worker(base: String) -> anyhow::Result<(Sender<Work>, Sender<Update>, Rec
         }
     });
     // Capture the local scope at ingress, not when a blocking write eventually
-    // executes. All producers share this FIFO, including workflow/question/Todo
+    // executes. All producers share this FIFO, including question/Todo
     // controls that send directly rather than going through App::send.
     let (ordered_tx, ordered_rx) = mpsc::channel();
     let (read_tx, read_rx) = mpsc::channel::<(uuid::Uuid, u64)>();
@@ -285,6 +289,26 @@ pub fn worker(base: String) -> anyhow::Result<(Sender<Work>, Sender<Update>, Rec
             }
         });
     }
+    // Model discovery may block on OMP. Keep it off the mutation and board
+    // workers, and collapse requests queued by rapid workspace navigation.
+    let (catalog_tx, catalog_rx) = mpsc::channel::<(uuid::Uuid, u64)>();
+    let mut catalog_api = api.clone();
+    let catalog_updates = update_tx.clone();
+    thread::spawn(move || {
+        while let Ok(first) = catalog_rx.recv() {
+            let (id, serial) = catalog_rx.try_iter().last().unwrap_or(first);
+            catalog_api.project_id = Some(id);
+            let source = catalog_api.get("/api/project-native-source").map_err(|e| e.message);
+            if catalog_updates.send(Update::ProjectNativeSource(id, serial, source)).is_err() {
+                break;
+            }
+            let models = catalog_api.get::<super::models::Catalog>("/api/models")
+                .map(|catalog| catalog.models).map_err(|e| e.message);
+            if catalog_updates.send(Update::Models(id, serial, models)).is_err() {
+                break;
+            }
+        }
+    });
     let (selection_tx, selection_rx) = mpsc::channel::<(uuid::Uuid, u64)>();
     let selection_api = api.clone();
     let selection_updates = update_tx.clone();
@@ -329,6 +353,13 @@ pub fn worker(base: String) -> anyhow::Result<(Sender<Work>, Sender<Update>, Rec
                         }
                     }
                 }
+                Work::ProjectCatalog(serial) => {
+                    if let Some((id, _)) = scope
+                        && catalog_tx.send((id, serial)).is_err()
+                    {
+                        break;
+                    }
+                }
                 Work::SelectProject(id) => {
                     if selection_tx
                         .send((id, scope.map_or(0, |(_, serial)| serial)))
@@ -342,12 +373,12 @@ pub fn worker(base: String) -> anyhow::Result<(Sender<Work>, Sender<Update>, Rec
                         break;
                     }
                 }
-                Work::CreateProject(request) => {
+                work @ Work::CreateProject(..) => {
                     let mut gate = ingress_gate.lock().expect("workspace membership gate");
                     gate.0 = gate.0.wrapping_add(1);
                     gate.1 += 1;
                     if ordered_tx
-                        .send((Work::CreateProject(request), scope))
+                        .send((work, scope))
                         .is_err()
                     {
                         break;
@@ -370,7 +401,7 @@ pub fn worker(base: String) -> anyhow::Result<(Sender<Work>, Sender<Update>, Rec
                 &work,
                 Work::RefreshProjects
                     | Work::SelectProject(_)
-                    | Work::CreateProject(_)
+                    | Work::CreateProject(..)
                     | Work::RenameProject(_, _, _)
                     | Work::ProjectParallelism(_, _)
                     | Work::ProjectAgentLimit(_, _)
@@ -385,15 +416,13 @@ pub fn worker(base: String) -> anyhow::Result<(Sender<Work>, Sender<Update>, Rec
                     | Work::ProjectHistory(_, _)
                     | Work::Window(_)
                     | Work::WindowCapability
-                    | Work::Hierarchy(_)
-                    | Work::NativeAgent(_, super::roster::NativeRequest::Focus(..))
                     | Work::UserPresence(_)
                     | Work::Todo(_)
                     | Work::Screenshot(..)
                     | Work::ScreenshotState
             );
             let update = match work {
-                Work::FocusEpoch(_) | Work::ProjectScope(_, _) | Work::LoadBoard | Work::SelectProject(_) | Work::ProjectActivity(_, _) => {
+                Work::FocusEpoch(_) | Work::ProjectScope(_, _) | Work::LoadBoard | Work::ProjectCatalog(_) | Work::SelectProject(_) | Work::ProjectActivity(_, _) => {
                     unreachable!("navigation and activity work is dispatched at ingress")
                 }
                 Work::ProjectParallelism(id, limit) => Update::ProjectParallelism(
@@ -448,6 +477,11 @@ pub fn worker(base: String) -> anyhow::Result<(Sender<Work>, Sender<Update>, Rec
                     });
                     Update::ProjectLoaded(result)
                 }
+                Work::GoalAttempts(request, task) => Update::GoalAttempts(
+                    request,
+                    api.get(&format!("/api/tasks/{task}/goal-attempts"))
+                        .map_err(|error| error.message),
+                ),
                 Work::ProjectHistory(request, id) => Update::ProjectHistory(
                     request,
                     api.get(&format!("/api/project-history?project_id={id}"))
@@ -461,15 +495,8 @@ pub fn worker(base: String) -> anyhow::Result<(Sender<Work>, Sender<Update>, Rec
                         api.get("/api/project-changes").map_err(|error| error.message);
                     Update::ProjectMembership(result)
                 }
-                Work::CreateProject(request) => {
-                    let body = match request.name {
-                        Some(name) => json!({"name": name, "operation_id": request.operation_id}),
-                        None => json!({"operation_id": request.operation_id}),
-                    };
-                    Update::ProjectCreated(
-                        request.operation_id,
-                        api.request(Method::POST, "/api/projects", Some(body), true),
-                    )
+                Work::CreateProject(request, source) => {
+                    Update::ProjectCreated(request.operation_id, api.create_project(request, source))
                 }
                 Work::RenameProject(id, operation_id, body) => Update::ProjectRenamed(
                     id,
@@ -500,30 +527,7 @@ pub fn worker(base: String) -> anyhow::Result<(Sender<Work>, Sender<Update>, Rec
                     };
                     Update::Connection(super::connection::Response {
                         purpose: request.purpose,
-                        result: result.map_err(|error| super::workflow::WorkflowFailure {
-                            message: error.message,
-                            uncertain: error.uncertain,
-                        }),
-                    })
-                }
-                Work::Workflow(request) => {
-                    use super::workflow::{Response, WorkflowFailure};
-                    let result = if request.method == Method::DELETE {
-                        api.delete(&request.path).map(|()| Value::Null)
-                    } else {
-                        api.request::<Value>(
-                            request.method.clone(),
-                            &request.path,
-                            request.body.clone(),
-                            false,
-                        )
-                    };
-                    Update::Workflow(Response {
-                        purpose: request.purpose,
-                        result: result.map_err(|error| WorkflowFailure {
-                            message: error.message,
-                            uncertain: error.uncertain,
-                        }),
+                        result,
                     })
                 }
                 Work::Refresh => {
@@ -537,8 +541,10 @@ pub fn worker(base: String) -> anyhow::Result<(Sender<Work>, Sender<Update>, Rec
                     }
                     snapshot
                 }
-                Work::Hierarchy(epoch) => {
-                    Update::Hierarchy(epoch, api.get("/api/hierarchy").map_err(|error| error.message))
+                Work::Hierarchy { epoch, single_source } => {
+                    let result = api.hierarchy(single_source).map_err(|error| error.message);
+                    if single_source { Update::SingleSourceHierarchy(epoch, result) }
+                    else { Update::Hierarchy(epoch, result) }
                 }
                 Work::Playback(playing) => Update::Playback(
                     api.request(
@@ -565,8 +571,8 @@ pub fn worker(base: String) -> anyhow::Result<(Sender<Work>, Sender<Update>, Rec
                     }),
                 ),
                 Work::Reorder(order) => Update::Reordered(
-                    api.request(Method::PUT, "/api/tasks/order", Some(json!(order)), false)
-                        .map_err(|error| error.message),
+                    order.lane_move.as_ref().map(|movement| movement.task_id),
+                    api.request(Method::PUT, "/api/tasks/order", Some(json!(order)), false),
                 ),
                 Work::SetStatus(id, status) => Update::StatusChanged(
                     id,
@@ -589,9 +595,7 @@ pub fn worker(base: String) -> anyhow::Result<(Sender<Work>, Sender<Update>, Rec
                     Update::Intervention(super::interventions::Response {
                         serial: request.serial,
                         key: request.key,
-                        result: result.map_err(|error| super::workflow::WorkflowFailure {
-                            message: error.message, uncertain: error.uncertain,
-                        }),
+                        result,
                     })
                 }
                 Work::Postpone(request) => {
@@ -608,10 +612,7 @@ pub fn worker(base: String) -> anyhow::Result<(Sender<Work>, Sender<Update>, Rec
                         serial: request.serial,
                         key: request.key,
                         project_id: request.project_id,
-                        result: result.map_err(|error| super::workflow::WorkflowFailure {
-                            message: error.message,
-                            uncertain: error.uncertain,
-                        }),
+                        result,
                     })
                 }
                 Work::CleanCompleted(project, epoch) => {
@@ -707,6 +708,29 @@ pub fn worker(base: String) -> anyhow::Result<(Sender<Work>, Sender<Update>, Rec
 }
 
 impl Api {
+    fn hierarchy(&self, single_source: bool) -> Result<HerdrHierarchy, Failure> {
+        let path = "/api/hierarchy";
+        if !single_source {
+            return self.get(path);
+        }
+        // The historical single-source inventory permits following external
+        // focus into another workspace. Its reply is still selection-scoped.
+        self.require_project_scope(path)?;
+        self.request_at(Method::GET, path, format!("{}{path}", self.base), None, false)
+    }
+
+    fn create_project(&self, request: CreateProject, source: Option<NativeSourceChoice>) -> Result<Project, Failure> {
+        let path = match source {
+            None => std::borrow::Cow::Borrowed("/api/projects"),
+            Some(choice) => std::borrow::Cow::Owned(format!("/api/projects?native_source={}", choice.as_str())),
+        };
+        let body = match request.name {
+            Some(name) => json!({"name": name, "operation_id": request.operation_id}),
+            None => json!({"operation_id": request.operation_id}),
+        };
+        self.request(Method::POST, &path, Some(body), true)
+    }
+
     fn screenshot(
         &self,
         action: ScreenshotHotkeyAction,
@@ -769,7 +793,6 @@ impl Api {
                 self.project_id = Some(project.id);
                 let queue = self.get("/api/queue")?;
                 let tasks: TaskList = self.get("/api/tasks")?;
-                let runs = self.get("/api/workflow-runs")?;
                 let generations = self.get("/api/connection-generations")?;
                 let decisions = self.get("/api/connection-decisions")?;
                 states.push(super::interventions::ActivitySnapshot {
@@ -778,7 +801,6 @@ impl Api {
                     tasks: tasks.tasks,
                     managed_agents: tasks.managed_agents,
                     task_numbers: Vec::new(),
-                    runs,
                     generations,
                     decisions,
                 });
@@ -822,16 +844,18 @@ impl Api {
         matches!(
             bare,
             "/api/queue"
+                | "/api/hierarchy"
+                | "/api/hierarchy/tabs"
+                | "/api/hierarchy/agents"
+                | "/api/spaces"
+                | "/api/models"
+                | "/api/project-native-source"
                 | "/api/tasks"
                 | "/api/task-lists"
-                | "/api/workflows"
-                | "/api/workflow-runs"
                 | "/api/connections"
                 | "/api/connection-decisions"
                 | "/api/connection-generations"
         ) || bare.starts_with("/api/tasks/")
-            || (bare.starts_with("/api/workflows/") && bare != "/api/workflows/validate")
-            || bare.starts_with("/api/workflow-runs/")
             || bare.starts_with("/api/connections/")
             || bare.starts_with("/api/connection-decisions/")
             || bare.starts_with("/api/connection-generations/")
@@ -928,8 +952,19 @@ impl Api {
         hierarchy_write: bool,
     ) -> Result<T, Failure> {
         self.require_project_scope(path)?;
+        self.request_at(method, path, self.scoped_url(path), body, hierarchy_write)
+    }
+
+    fn request_at<T: DeserializeOwned>(
+        &self, method: Method, path: &str, url: String, body: Option<Value>, hierarchy_write: bool,
+    ) -> Result<T, Failure> {
         let writing = method != Method::GET;
-        let mut request = self.client.request(method, self.scoped_url(path));
+        let mut request = self.client.request(method, url);
+        // The scoped OMP catalog command alone can take 15 seconds, in
+        // addition to source resolution. It runs on a dedicated read worker.
+        if path == "/api/models" {
+            request = request.timeout(Duration::from_secs(60));
+        }
         if hierarchy_write
             || writing
                 && (path == "/api/tasks"
@@ -1799,6 +1834,31 @@ mod tests {
             listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
+    }
+
+    #[test]
+    fn create_keeps_source_in_query_and_operation_in_body() {
+        let operation_id = uuid::Uuid::from_u128(45);
+        for (source, path) in [
+            (None, "POST /api/projects"),
+            (Some(NativeSourceChoice::Legacy), "POST /api/projects?native_source=legacy"),
+            (Some(NativeSourceChoice::PrivateEditor), "POST /api/projects?native_source=private_editor"),
+        ] {
+            let (mut api, server) = server(vec![response(path, "409 Conflict", json!({"detail":"Rejected"}))]);
+            api.project_id = None;
+            let failure = api.create_project(CreateProject { name: None, operation_id }, source).unwrap_err();
+            assert!(!failure.uncertain);
+            assert_eq!(server.join().unwrap(), [json!({"operation_id": operation_id})]);
+        }
+    }
+
+    #[test]
+    fn native_routes_include_selected_project_and_never_use_selection_for_creation() {
+        let api = Api { base: "http://fixture".into(), client: Client::new(), project_id: Some(uuid::Uuid::from_u128(81)) };
+        for path in ["/api/project-native-source", "/api/hierarchy", "/api/hierarchy/tabs", "/api/hierarchy/agents", "/api/spaces", "/api/models"] {
+            assert_eq!(api.scoped_url(path), format!("http://fixture{path}?project_id={}", api.project_id.unwrap()));
+        }
+        assert_eq!(api.scoped_url("/api/projects?native_source=private_editor"), "http://fixture/api/projects?native_source=private_editor");
     }
 
     #[test]

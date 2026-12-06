@@ -48,12 +48,64 @@ impl State {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Focus {
+    File(usize),
+    Previous,
+    Next,
+    Load,
+    Close,
+}
+
+impl Focus {
+    fn from_target(target: &Target) -> Option<Self> {
+        Some(match target {
+            Target::ProjectFile(index) => Self::File(*index),
+            Target::ProjectFilePage(false) => Self::Previous,
+            Target::ProjectFilePage(true) => Self::Next,
+            Target::ProjectFileOpen => Self::Load,
+            Target::ProjectFileCancel => Self::Close,
+            _ => return None,
+        })
+    }
+}
+
+pub(super) enum Listing {
+    Projects(ProjectSaveList),
+    Presets(Vec<String>),
+}
+
+impl Listing {
+    fn len(&self) -> usize {
+        match self { Self::Projects(p) => p.saves.len(), Self::Presets(names) => names.len() }
+    }
+    fn filename(&self, index: usize) -> Option<&str> {
+        match self {
+            Self::Projects(p) => p.saves.get(index).map(|s| s.filename.as_str()),
+            Self::Presets(names) => names.get(index).map(String::as_str),
+        }
+    }
+    fn row(&self, index: usize, selected: usize) -> Paragraph<'static> {
+        let marker = if index == selected { ">" } else { " " };
+        let text = match self {
+            Self::Projects(p) => {
+                let save = &p.saves[index];
+                format!("{marker} {}\n  {} · {} tasks\n  {}", save.filename, save.project_name,
+                    save.task_count, saved_date(save.saved_at_ms))
+            }
+            Self::Presets(names) => format!("{marker} {}", names[index]),
+        };
+        Paragraph::new(text).wrap(Wrap { trim: false })
+    }
+}
+
 pub(super) struct Dialog {
     request: u64,
-    cancel: Arc<AtomicBool>,
+    cancel: Option<Arc<AtomicBool>>,
     title: String,
-    pub listing: Option<ProjectSaveList>,
+    pub(super) listing: Option<Listing>,
     selected: usize,
+    focus: Focus,
     offset: usize,
     history_lines: usize,
     history_view_rows: usize,
@@ -64,9 +116,56 @@ pub(super) struct Dialog {
     explorer: bool,
 }
 
+impl Dialog {
+    pub(super) fn presets(names: Vec<String>) -> Self {
+        Self { request: 0, cancel: None, title: "Load Context Preset".into(), listing: Some(Listing::Presets(names)),
+            selected: 0, focus: Focus::File(0), offset: 0, history_lines: 0, history_view_rows: 0,
+            text: "Choose a ZIP to replace the selected agent’s current context and conversation.".into(),
+            pending: false, loading: false, history: false, explorer: true }
+    }
+
+    fn max_offset(&self) -> usize {
+        self.history_lines.saturating_sub(self.history_view_rows)
+    }
+
+    fn scroll(&mut self, key: KeyCode, step: usize) {
+        let max = if self.history { self.max_offset() } else {
+            let Some(last) = self.listing.as_ref().and_then(|list| list.len().checked_sub(1)) else { return; };
+            last
+        };
+        let position = if self.history { &mut self.offset } else { &mut self.selected };
+        *position = match key {
+            KeyCode::Home => 0,
+            KeyCode::End => max,
+            KeyCode::Up | KeyCode::PageUp => position.saturating_sub(step),
+            _ => position.saturating_add(step).min(max),
+        };
+        if !self.history { self.focus = Focus::File(*position); }
+    }
+
+    fn page(&mut self, down: bool, geometry: &Geometry) {
+        if self.history {
+            self.scroll(if down { KeyCode::PageDown } else { KeyCode::PageUp }, 8);
+            return;
+        }
+        let mut rows = geometry.hits.iter().filter_map(|hit| match hit.target {
+            Target::ProjectFile(index) if !hit.rect.is_empty() => Some(index),
+            _ => None,
+        });
+        let Some(first) = rows.next() else { return; };
+        let last = rows.next_back().unwrap_or(first);
+        let next = if down { last + 1 } else { first.saturating_sub(last - first + 1) };
+        if self.listing.as_ref().is_some_and(|list| next < list.len()) {
+            self.offset = next;
+            self.selected = next;
+            self.focus = Focus::File(next);
+        }
+    }
+}
+
 impl Drop for Dialog {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(cancel) = &self.cancel { cancel.store(true, Ordering::Relaxed); }
     }
 }
 
@@ -93,16 +192,16 @@ impl App {
     fn file_dialog(&mut self, title: String, history: bool) -> u64 {
         self.cancel_task_drag();
         self.project_action = None;
-        self.menu_focus = 0;
         self.set_menu_hover(None);
         self.project_files.serial = self.project_files.serial.wrapping_add(1);
         let request = self.project_files.serial;
         self.project_files.dialog = Some(Dialog {
             request,
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancel: Some(Arc::new(AtomicBool::new(false))),
             title,
             listing: None,
             selected: 0,
+            focus: Focus::File(0),
             offset: 0,
             history_lines: 0,
             history_view_rows: 0,
@@ -152,8 +251,8 @@ impl App {
         match result {
             Ok(listing) => {
                 let directory = listing.directory.clone();
-                dialog.listing = Some(listing);
-                let cancel = dialog.cancel.clone();
+                dialog.listing = Some(Listing::Projects(listing));
+                let cancel = dialog.cancel.as_ref().expect("workspace picker cancellation").clone();
                 let sender = self.update_sender.clone();
                 // A desktop dialog must not block polling, Save/Load network work, or cancellation.
                 thread::spawn(move || {
@@ -217,8 +316,8 @@ impl App {
             .dialog
             .as_ref()
             .filter(|dialog| dialog.explorer && !dialog.pending && !dialog.loading)
-            .and_then(|dialog| dialog.listing.as_ref()?.saves.get(dialog.selected))
-            .map(|save| save.filename.clone());
+            .and_then(Dialog::selected_file)
+            .map(str::to_owned);
         if let Some(filename) = filename {
             self.load_project_file(filename);
         }
@@ -249,7 +348,7 @@ impl App {
                 self.projects.push(loaded.project);
                 self.inherit_project_context();
                 self.playback_ready = true;
-                self.refresh(false);
+                self.refresh();
                 self.refresh_project_membership();
             }
             Err(error) => {
@@ -301,135 +400,90 @@ impl App {
         self.set_menu_hover(None);
     }
 
+    fn picker_action(&mut self, action: PickAction) {
+        match action {
+            PickAction::None => {}
+            PickAction::Open => self.load_selected_project_file(),
+            PickAction::Close => self.close_project_files(),
+        }
+    }
+
     pub(super) fn project_files_key(&mut self, key: KeyEvent) {
-        let Some(dialog) = self.project_files.dialog.as_mut() else {
-            return;
-        };
-        if dialog.loading {
-            return;
-        }
-        if matches!(
-            key.code,
-            KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down
-        ) {
-            if self.menu_focus > 0 {
-                self.menu_focus = match key.code {
-                    KeyCode::Up => 0,
-                    KeyCode::Left => self.menu_focus.saturating_sub(1).max(1),
-                    KeyCode::Right => (self.menu_focus + 1).min(if dialog.history { 3 } else { 2 }),
-                    _ => self.menu_focus,
-                };
-                return;
-            }
-            let last = if dialog.history {
-                dialog.offset
-                    >= dialog
-                        .history_lines
-                        .saturating_sub(dialog.history_view_rows)
-            } else {
-                dialog
-                    .listing
-                    .as_ref()
-                    .is_none_or(|listing| dialog.selected + 1 >= listing.saves.len())
-            };
-            if matches!(key.code, KeyCode::Left | KeyCode::Right)
-                || key.code == KeyCode::Down && last
-            {
-                self.menu_focus = 1;
-                return;
-            }
-        }
-        if key.code == KeyCode::Enter && self.menu_focus > 0 {
-            if dialog.history && self.menu_focus < 3 {
-                dialog.offset = if self.menu_focus == 1 {
-                    dialog.offset.saturating_sub(8)
-                } else {
-                    dialog.offset.saturating_add(8).min(
-                        dialog
-                            .history_lines
-                            .saturating_sub(dialog.history_view_rows),
-                    )
-                };
-            } else if !dialog.history && self.menu_focus == 1 {
-                self.load_selected_project_file();
-            } else {
-                self.close_project_files();
-            }
-            return;
-        }
-        match key.code {
-            KeyCode::Esc => self.close_project_files(),
-            _ if !dialog.history && !dialog.explorer => {}
-            KeyCode::Enter if !dialog.history => self.load_selected_project_file(),
-            KeyCode::Down
-            | KeyCode::PageDown
-            | KeyCode::Up
-            | KeyCode::PageUp
-            | KeyCode::Home
-            | KeyCode::End => {
-                let down = matches!(key.code, KeyCode::Down | KeyCode::PageDown);
-                let step = if matches!(key.code, KeyCode::PageDown | KeyCode::PageUp) {
-                    8
-                } else {
-                    1
-                };
-                let position = if dialog.history {
-                    &mut dialog.offset
-                } else {
-                    &mut dialog.selected
-                };
-                let max = if dialog.history {
-                    dialog.history_lines.saturating_sub(1)
-                } else {
-                    dialog
-                        .listing
-                        .as_ref()
-                        .map_or(0, |listing| listing.saves.len().saturating_sub(1))
-                };
-                *position = match key.code {
-                    KeyCode::Home => 0,
-                    KeyCode::End => max,
-                    _ if down => position.saturating_add(step).min(max),
-                    _ => position.saturating_sub(step),
-                };
-            }
-            _ => {}
+        if let Some(dialog) = &mut self.project_files.dialog {
+            let action = dialog.key(key, &self.geometry);
+            self.picker_action(action);
         }
     }
 
     pub(super) fn project_files_mouse(&mut self, mouse: MouseEvent) {
-        let target = self
-            .geometry
-            .target(mouse.column, mouse.row)
-            .map(|(target, _)| target);
-        match mouse.kind {
-            MouseEventKind::ScrollUp => self.project_files_key(KeyEvent::from(KeyCode::Up)),
-            MouseEventKind::ScrollDown => self.project_files_key(KeyEvent::from(KeyCode::Down)),
-            MouseEventKind::Down(MouseButton::Left) => match target {
-                Some(Target::ProjectFile(index)) => {
-                    if let Some(dialog) = self
-                        .project_files
-                        .dialog
-                        .as_mut()
-                        .filter(|dialog| !dialog.loading && !dialog.pending)
-                    {
-                        dialog.selected = index;
+        if let Some(dialog) = &mut self.project_files.dialog {
+            let action = dialog.mouse(mouse, &self.geometry, &mut self.project_files.pressed_scroll);
+            self.picker_action(action);
+        }
+    }
+}
+
+pub(super) enum PickAction { None, Open, Close }
+
+impl Dialog {
+    pub(super) fn selected_file(&self) -> Option<&str> { self.listing.as_ref()?.filename(self.selected) }
+
+    pub(super) fn key(&mut self, key: KeyEvent, geometry: &Geometry) -> PickAction {
+        if self.loading { return PickAction::None; }
+        if key.code == KeyCode::Esc { return PickAction::Close; }
+        if !self.history && !self.explorer { return PickAction::None; }
+        match key.code {
+            KeyCode::PageDown | KeyCode::PageUp => self.page(key.code == KeyCode::PageDown, geometry),
+            KeyCode::Home | KeyCode::End => self.scroll(key.code, 1),
+            KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down | KeyCode::Enter
+                if key.modifiers.is_empty() => {
+                let stops = geometry.hits.iter().filter_map(|hit| {
+                    let id = Focus::from_target(&hit.target)?;
+                    Some((id, hit.rect))
+                });
+                let Some(next) = view::dialog_destination(stops, self.focus, key.code) else { return PickAction::None; };
+                if key.code != KeyCode::Enter {
+                    self.focus = next;
+                    if let Focus::File(index) = next { self.selected = index; }
+                } else {
+                    match next {
+                        Focus::File(_) | Focus::Load => return PickAction::Open,
+                        Focus::Previous | Focus::Next => self.page(next == Focus::Next, geometry),
+                        Focus::Close => return PickAction::Close,
                     }
                 }
-                Some(Target::ProjectFileOpen) => self.load_selected_project_file(),
-                Some(Target::ProjectFileCancel) => self.close_project_files(),
-                Some(Target::ProjectHistoryScroll(down)) => {
-                    self.project_files.pressed_scroll = Some(down);
-                    self.project_files_key(KeyEvent::from(if down {
-                        KeyCode::PageDown
-                    } else {
-                        KeyCode::PageUp
-                    }))
+            }
+            _ => {}
+        }
+        PickAction::None
+    }
+
+    pub(super) fn mouse(&mut self, mouse: MouseEvent, geometry: &Geometry, pressed: &mut Option<bool>) -> PickAction {
+        let target = geometry.target(mouse.column, mouse.row).map(|(target, _)| target);
+        match mouse.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                if self.history || self.explorer {
+                    self.scroll(if mouse.kind == MouseEventKind::ScrollUp { KeyCode::Up } else { KeyCode::Down }, 1);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => match target {
+                Some(Target::ProjectFile(index)) if !self.loading && !self.pending => {
+                    self.selected = index;
+                    self.focus = Focus::File(index);
+                    if matches!(self.listing, Some(Listing::Presets(_))) { return PickAction::Open; }
+                }
+                Some(Target::ProjectFileOpen) => return PickAction::Open,
+                Some(Target::ProjectFileCancel) => return PickAction::Close,
+                Some(Target::ProjectFilePage(down)) => {
+                    *pressed = Some(down);
+                    self.focus = if down { Focus::Next } else { Focus::Previous };
+                    self.page(down, geometry);
                 }
                 _ => {}
             },
             _ => {}
         }
+        PickAction::None
     }
 }
 
@@ -440,22 +494,28 @@ fn action_button(
     rect: Rect,
     selected: bool,
     pressed: bool,
+    enabled: bool,
 ) {
     let line = Line::from(Span::styled(
         label,
-        view::normal().fg(if selected {
+        view::normal().fg(if !enabled { view::MUTED } else if selected {
             view::MAUVE
         } else {
             view::MENU_BORDER
         }),
     ));
-    menu::scene_button(frame, scene, line, rect, menu::ButtonState::new(selected, pressed), true, true);
+    menu::scene_button(frame, scene, line, rect, menu::ButtonState::new(selected, pressed), enabled, true);
 }
 
 pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
     let Some(dialog) = app.project_files.dialog.as_mut() else {
         return;
     };
+    draw_picker(frame, &mut app.popup_scene, geometry, dialog, app.project_files.pressed_scroll);
+}
+
+pub(super) fn draw_picker(frame: &mut Frame, scene: &mut super::graphics::Scene, geometry: &mut Geometry,
+    dialog: &mut Dialog, pressed_scroll: Option<bool>) {
     // Listing, desktop selection and import are modal only for input. Their
     // backdrop remains the ordinary dashboard; only the fallback gets a panel.
     if !dialog.history && !dialog.explorer {
@@ -481,7 +541,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
     frame.render_widget(Clear, panel);
     let inner = super::menu::header_at(
         frame,
-        &mut app.popup_scene,
+        scene,
         panel,
         ratatui::text::Line::raw(dialog.title.as_str()),
         // Imported History is text-only; the explorer reuses the Load action artwork.
@@ -494,9 +554,9 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
         return;
     }
     let shortcut = if dialog.history {
-        "↑/↓/PageUp/PageDown/Home/End scroll · ←/→ focus · Enter Prev/Next · Esc close"
+        "Arrows focus · Enter activates · PageUp/PageDown/Home/End scroll · Esc close"
     } else {
-        "↑/↓/PageUp/PageDown/Home/End select · ←/→ focus · Enter Load · Esc close"
+        "Arrows focus · Enter activates · PageUp/PageDown/Home/End select · Esc close"
     };
     let history_count = if dialog.history {
         Paragraph::new(dialog.text.as_str())
@@ -545,52 +605,14 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
             footer_layout.feedback,
         );
     }
-    keycaps::draw_scene_hint(frame, &mut app.popup_scene, footer_layout.hints, shortcut);
+    keycaps::draw_scene_hint(frame, scene, footer_layout.hints, shortcut);
+    let mut next_file_page = false;
     if dialog.history {
         let visible = Paragraph::new(dialog.text.as_str()).wrap(Wrap { trim: false });
         frame.render_widget(
             visible.scroll((dialog.offset.min(u16::MAX as usize) as u16, 0)),
             body,
         );
-        let actions = footer_layout.actions;
-        let button_height = 1.min(actions.height);
-        let button_y = actions.y + actions.height.saturating_sub(button_height) / 2;
-        let prev_x = actions.right().saturating_sub(24).max(actions.x);
-        let prev = Rect::new(
-            prev_x,
-            button_y,
-            6.min(actions.right().saturating_sub(prev_x)),
-            button_height,
-        );
-        let next_x = prev_x.saturating_add(7).min(actions.right());
-        let next = Rect::new(
-            next_x,
-            button_y,
-            6.min(actions.right().saturating_sub(next_x)),
-            button_height,
-        );
-        action_button(
-            frame,
-            &mut app.popup_scene,
-            "Prev",
-            prev,
-            app.menu_focus == 1,
-            app.project_files.pressed_scroll == Some(false),
-        );
-        action_button(
-            frame,
-            &mut app.popup_scene,
-            "Next",
-            next,
-            app.menu_focus == 2,
-            app.project_files.pressed_scroll == Some(true),
-        );
-        geometry
-            .hits
-            .push(Hit::plain(prev, Target::ProjectHistoryScroll(false)));
-        geometry
-            .hits
-            .push(Hit::plain(next, Target::ProjectHistoryScroll(true)));
     } else {
         let notice_height = Paragraph::new(dialog.text.as_str())
             .wrap(Wrap { trim: false })
@@ -607,7 +629,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
                 let label = Rect::new(body.x, y, body.width, 1);
                 frame.render_widget(
                     Paragraph::new(view::menu_label(
-                        "Project save",
+                        match listing { Listing::Projects(_) => "Project save", Listing::Presets(_) => "Context preset" },
                         Some("Required"),
                         None,
                         label.width,
@@ -623,7 +645,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
                 body.bottom().saturating_sub(y + 1),
             );
             let selection =
-                menu::selection_style(app.menu_focus == 0, !dialog.loading && !dialog.pending);
+                menu::selection_style(matches!(dialog.focus, Focus::File(_)), !dialog.loading && !dialog.pending);
             let block = view::rounded()
                 .style(view::normal().bg(selection.bg.unwrap_or(Color::Reset)))
                 .border_style(view::normal().fg(selection.fg.unwrap_or(view::MENU_BORDER)));
@@ -631,7 +653,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
             frame.render_widget(block, control);
             if entries.height > 0 {
                 frame.render_widget(
-                    Paragraph::new(listing.directory.as_str()).style(
+                    Paragraph::new(match listing { Listing::Projects(p) => p.directory.as_str(), Listing::Presets(_) => "ContextPresets" }).style(
                         view::normal()
                             .fg(view::MAUVE)
                             .bg(selection.bg.unwrap_or(Color::Reset)),
@@ -640,9 +662,9 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
                 );
             }
             let rows = entries.height.saturating_sub(1);
-            if listing.saves.is_empty() && rows > 0 {
+            if listing.len() == 0 && rows > 0 {
                 frame.render_widget(
-                    Paragraph::new("No supported project save files found."),
+                    Paragraph::new(match listing { Listing::Projects(_) => "No supported project save files found.", Listing::Presets(_) => "No context presets saved." }),
                     Rect::new(entries.x, entries.y + 1, entries.width, 1),
                 );
             }
@@ -650,43 +672,26 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
                 if dialog.selected < dialog.offset {
                     dialog.offset = dialog.selected;
                 }
-                let entry = |index: usize, save: &herdr_trackr::project_saves::SavedProject| {
-                    Paragraph::new(format!(
-                        "{} {}\n  {} · {} tasks\n  {}",
-                        if index == dialog.selected { ">" } else { " " },
-                        save.filename,
-                        save.project_name,
-                        save.task_count,
-                        saved_date(save.saved_at_ms),
-                    ))
-                    .wrap(Wrap { trim: false })
-                };
                 let mut required = 0;
-                for (index, save) in listing
-                    .saves
-                    .iter()
-                    .enumerate()
-                    .take(dialog.selected + 1)
-                    .skip(dialog.offset)
-                {
-                    required += entry(index, save).line_count(entries.width.max(1));
+                for index in dialog.offset..(dialog.selected + 1).min(listing.len()) {
+                    required += listing.row(index, dialog.selected).line_count(entries.width.max(1));
                     if required > usize::from(rows) {
                         dialog.offset = dialog.selected;
                         break;
                     }
                 }
                 let mut row_y = entries.y + 1;
-                for (index, save) in listing.saves.iter().enumerate().skip(dialog.offset) {
+                for index in dialog.offset..listing.len() {
                     if row_y >= entries.bottom() {
                         break;
                     }
-                    let content = entry(index, save);
+                    let content = listing.row(index, dialog.selected);
                     let height = content
                         .line_count(entries.width.max(1))
                         .min(usize::from(entries.bottom() - row_y))
                         as u16;
                     let rect = Rect::new(entries.x, row_y, entries.width, height);
-                    let selected = index == dialog.selected;
+                    let selected = dialog.focus == Focus::File(index);
                     let selection =
                         menu::selection_style(selected, !dialog.loading && !dialog.pending);
                     let style = view::normal()
@@ -694,6 +699,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
                         .bg(selection.bg.unwrap_or(Color::Reset));
                     frame.render_widget(content.style(style), rect);
                     row_y += height;
+                    next_file_page = index + 1 < listing.len();
                     if !dialog.loading && !dialog.pending {
                         geometry
                             .hits
@@ -702,56 +708,51 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
                 }
             }
         }
-        let actions = footer_layout.actions;
-        if !dialog.loading
-            && !dialog.pending
-            && dialog
-                .listing
-                .as_ref()
-                .is_some_and(|listing| !listing.saves.is_empty())
-        {
-            let button_height = 1.min(actions.height);
-            let button_y = actions.y + actions.height.saturating_sub(button_height) / 2;
-            let open = Rect::new(
-                actions.right().saturating_sub(18).max(actions.x),
-                button_y,
-                6.min(actions.width),
-                button_height,
-            );
-            action_button(
-                frame,
-                &mut app.popup_scene,
-                "Load",
-                open,
-                app.menu_focus == 1,
-                false,
-            );
-            geometry
-                .hits
-                .push(Hit::plain(open, Target::ProjectFileOpen));
-        }
     }
-    if !dialog.loading {
-        let actions = footer_layout.actions;
-        let button_height = 1.min(actions.height);
-        let button_y = actions.y + actions.height.saturating_sub(button_height) / 2;
-        let cancel = Rect::new(
-            actions.right().saturating_sub(11).max(actions.x),
-            button_y,
-            11.min(actions.width),
-            button_height,
-        );
-        action_button(
-            frame,
-            &mut app.popup_scene,
-            "Close",
-            cancel,
-            app.menu_focus == if dialog.history { 3 } else { 2 },
-            false,
-        );
-        geometry
-            .hits
-            .push(Hit::plain(cancel, Target::ProjectFileCancel));
+    let has_files = !dialog.history && dialog.explorer && !dialog.loading && !dialog.pending
+        && dialog.listing.as_ref().is_some_and(|listing| listing.len() > 0);
+    let actions = footer_layout.actions;
+    let buttons: &[(Focus, &str, bool)] = if dialog.history {
+        &[(Focus::Previous, "Prev", dialog.offset > 0),
+          (Focus::Next, "Next", dialog.offset < dialog.max_offset()), (Focus::Close, "Close", true)]
+    } else if has_files && (dialog.offset > 0 || next_file_page) {
+        &[(Focus::Previous, "Prev", dialog.offset > 0), (Focus::Next, "Next", next_file_page),
+          (Focus::Load, "Load", true), (Focus::Close, "Close", true)]
+    } else if has_files {
+        &[(Focus::Load, "Load", true), (Focus::Close, "Close", true)]
+    } else {
+        &[(Focus::Close, "Close", true)]
+    };
+    // On an extremely narrow terminal keep the rightmost actions (especially Close)
+    // instead of splitting all remaining columns into zero-width buttons.
+    let buttons = &buttons[buttons.len().saturating_sub(usize::from(actions.width).max(1))..];
+    let count = buttons.len() as u16;
+    let gap = u16::from(actions.width >= count * 5);
+    let width = 7.min(actions.width.saturating_sub((count - 1) * gap) / count);
+    let start = actions.right().saturating_sub(width * count + (count - 1) * gap);
+    let button_rect = |index: usize| Rect::new(start + index as u16 * (width + gap),
+        actions.y + actions.height.saturating_sub(1) / 2, width, actions.height.min(1));
+    let focused_row = matches!(dialog.focus, Focus::File(_)) && geometry.hits.iter().any(|hit|
+        !hit.rect.is_empty() && Focus::from_target(&hit.target) == Some(dialog.focus));
+    if !focused_row && !buttons.iter().enumerate().any(|(i, &(id, _, enabled))|
+        enabled && dialog.focus == id && !button_rect(i).is_empty())
+        && let Some((_, &(id, _, _))) = buttons.iter().enumerate().find(|(i, (_, _, enabled))|
+            *enabled && !button_rect(*i).is_empty())
+    {
+        dialog.focus = id;
+    }
+    for (index, &(id, label, enabled)) in buttons.iter().enumerate() {
+        let rect = button_rect(index);
+        if rect.is_empty() { continue; }
+        let (target, pressed) = match id {
+            Focus::Previous => (Target::ProjectFilePage(false), pressed_scroll == Some(false)),
+            Focus::Next => (Target::ProjectFilePage(true), pressed_scroll == Some(true)),
+            Focus::Load => (Target::ProjectFileOpen, false),
+            Focus::Close => (Target::ProjectFileCancel, false),
+            Focus::File(_) => unreachable!(),
+        };
+        action_button(frame, scene, label, rect, enabled && dialog.focus == id, pressed, enabled);
+        if enabled { geometry.hits.push(Hit::plain(rect, target)); }
     }
 }
 
@@ -875,5 +876,29 @@ fn pick_file(directory: &str, cancel: &AtomicBool) -> PickerResult {
     match path.file_name().and_then(|name| name.to_str()) {
         Some(filename) => PickerResult::Selected(filename.to_owned()),
         None => PickerResult::Explorer("selected filename is not supported.".into()),
+    }
+}
+
+#[cfg(test)]
+mod preset_picker_tests {
+    use super::*;
+    use crossterm::event::KeyModifiers;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn selecting_a_zip_submits_once_without_a_confirmation_dialog() {
+        let mut terminal = Terminal::new(TestBackend::new(100, 32)).unwrap();
+        let mut geometry = Geometry::default();
+        let mut picker = Dialog::presets(vec!["first.zip".into(), "second.zip".into()]);
+        terminal.draw(|f| draw_picker(f, &mut Default::default(), &mut geometry, &mut picker, None)).unwrap();
+        assert!(matches!(picker.key(KeyEvent::from(KeyCode::Down), &geometry), PickAction::None));
+        assert!(matches!(picker.key(KeyEvent::from(KeyCode::Enter), &geometry), PickAction::Open));
+        assert_eq!(picker.selected_file(), Some("second.zip"));
+        let first = geometry.hits.iter().find(|h| matches!(h.target, Target::ProjectFile(0))).unwrap().rect;
+        let click = MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: first.x, row: first.y,
+            modifiers: KeyModifiers::NONE };
+        assert!(matches!(picker.mouse(click, &geometry, &mut None), PickAction::Open));
+        assert_eq!(picker.selected_file(), Some("first.zip"));
+        assert!(matches!(picker.key(KeyEvent::from(KeyCode::Esc), &geometry), PickAction::Close));
     }
 }

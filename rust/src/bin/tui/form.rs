@@ -65,6 +65,14 @@ pub enum Field {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FormStop {
+    Close,
+    Kind(TaskKind),
+    Field(Field),
+    Resize(Field),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum NativePlan {
     None,
     Checklist,
@@ -244,6 +252,7 @@ pub struct Form {
     retained_model: Option<String>,
     pub hierarchy: HerdrHierarchy,
     pub focus: Field,
+    pub editing: bool,
     pub focus_component: i8,
     pub pressed_component: Option<(Field, i8)>,
     pub header_close: bool,
@@ -455,6 +464,7 @@ impl Form {
             }),
             hierarchy,
             focus: Field::Title,
+            editing: false,
             focus_component: 0,
             pressed_component: None,
             header_close: false,
@@ -866,8 +876,52 @@ impl Form {
         fields
     }
 
+    pub(super) fn stop(&self) -> FormStop {
+        if self.header_close {
+            FormStop::Close
+        } else if self.focus == Field::Mode {
+            FormStop::Kind(FORM_TASK_KINDS[self.focus_component as usize])
+        } else if self.input(self.focus).is_some_and(Input::resize_focused) {
+            FormStop::Resize(self.focus)
+        } else {
+            FormStop::Field(self.focus)
+        }
+    }
+
+    pub(super) fn focus_stop(&mut self, stop: FormStop) {
+        match stop {
+            FormStop::Close => {
+                self.focus_control(Field::Cancel, 0);
+                self.header_close = true;
+            }
+            FormStop::Kind(kind) => {
+                let index = FORM_TASK_KINDS.iter().position(|&tab| tab == kind).expect("task tab");
+                self.focus_control(Field::Mode, index as i8);
+            }
+            FormStop::Resize(field) => {
+                self.focus_control(field, 0);
+                if let Some(input) = self.input_mut(field) {
+                    input.focus_resize();
+                }
+            }
+            FormStop::Field(field) => self.enter_field(field),
+        }
+    }
+
+    pub(super) fn enabled(&self, field: Field) -> bool {
+        match field {
+            Field::Save => !self.uncertain && self.validation().is_none(),
+            Field::Model => self.assignment().is_none(),
+            _ => true,
+        }
+    }
+
     pub fn focus_control(&mut self, field: Field, component: i8) {
+        if let Some(input) = self.input_mut(self.focus) {
+            input.cancel_resize();
+        }
         self.header_close = false;
+        self.editing = false;
         self.focus = field;
         self.focus_component = component;
         self.follow_focus = true;
@@ -889,20 +943,6 @@ impl Form {
         if !self.uncertain {
             self.error.clear();
         }
-    }
-
-    pub fn navigate(&mut self, forward: bool) {
-        let fields = self.fields();
-        let current = fields
-            .iter()
-            .position(|field| *field == self.focus)
-            .unwrap_or(0);
-        let next = if forward {
-            (current + 1) % fields.len()
-        } else {
-            (current + fields.len() - 1) % fields.len()
-        };
-        self.enter_field(fields[next]);
     }
 
     pub fn input(&self, field: Field) -> Option<&Input> {
@@ -973,16 +1013,25 @@ impl Form {
     }
 
     pub fn resize_input_key(&mut self, key: crossterm::event::KeyEvent) -> bool {
-        let field = self.focus;
-        if Self::multiline(field) {
-            let handled = self
-                .input_mut(field)
-                .is_some_and(|input| input.resize_key(key));
-            self.follow_focus |= handled;
-            return handled;
+        use crossterm::event::{KeyCode, KeyModifiers};
+        if !Self::multiline(self.focus) {
+            return false;
         }
-        self.cancel_input_resize();
-        false
+        let editing = self.editing;
+        let Some(input) = self.input_mut(self.focus) else { return false };
+        if input.resizing() && key.code != KeyCode::Esc {
+            input.cancel_resize();
+            input.focus_resize();
+        }
+        let adjust = matches!(key.code, KeyCode::Up | KeyCode::Down)
+            && (key.modifiers == KeyModifiers::ALT
+                || key.modifiers.is_empty() && editing && input.resize_focused());
+        if !input.resizing() && !adjust {
+            return false;
+        }
+        let handled = input.resize_key(key);
+        self.follow_focus |= handled;
+        handled
     }
 
     pub fn resize_input_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
@@ -1347,6 +1396,9 @@ impl Form {
 
     pub fn paste(&mut self, text: &str) {
         use herdr_trackr::task_images::parse_image_paths;
+        if self.header_close || matches!(self.stop(), FormStop::Resize(_)) {
+            return;
+        }
         // Child fields are native text, never parent image attachments.
         let image_paths = if matches!(self.focus, Field::SubagentName | Field::SubagentRole | Field::SubagentTask) {
             Ok(None)
@@ -1367,6 +1419,7 @@ impl Form {
                 return;
             }
             self.focus = Field::Description;
+            self.editing = true;
             self.description.cancel_resize();
             if let Err(error) = composer::import_paths(
                 &mut self.description,
@@ -1385,6 +1438,7 @@ impl Form {
         let field = self.focus;
         if let Some(input) = self.input_mut(field) {
             input.insert(text, Self::maximum(field), Self::multiline(field));
+            self.editing = true;
             self.sync_images();
             if !self.uncertain {
                 self.error.clear();
@@ -2704,9 +2758,9 @@ mod tests {
         for index in 0..MAX_SUBAGENTS {
             form.action(Field::SubagentAdd);
             form.paste(&format!("Child{index}"));
-            form.navigate(true);
+            form.enter_field(Field::SubagentRole);
             form.paste("custom-Role_2");
-            form.navigate(true);
+            form.enter_field(Field::SubagentTask);
             form.paste("/tmp/review.png");
             assert_eq!(form.input(Field::SubagentTask).unwrap().text, "/tmp/review.png");
         }

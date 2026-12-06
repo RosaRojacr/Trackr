@@ -95,6 +95,7 @@ struct TabLayer {
 enum ControlMaskKind {
     Icon(super::super::IconKind, bool),
     Button {
+        compact: bool,
         rounded_left: bool,
         rounded_right: bool,
     },
@@ -941,11 +942,12 @@ pub(super) fn paint_buttons(
     exclusion: Rect,
 ) {
     for button in buttons {
-        let width = i32::from(button.rect.width) * canvas.metrics.width;
-        let height = i32::from(button.rect.height) * canvas.metrics.height;
-        let ox = (i32::from(button.rect.x) - canvas.origin.0) * canvas.metrics.width;
-        let oy = (i32::from(button.rect.y) - canvas.origin.1) * canvas.metrics.height
-            + button.pixel_offset_y;
+        let [dx, dy, right, bottom] = button.pixel_edges;
+        let width = i32::from(button.rect.width) * canvas.metrics.width + right - dx;
+        let height = i32::from(button.rect.height) * canvas.metrics.height + bottom - dy;
+        if width <= 0 || height <= 0 { continue; }
+        let ox = (i32::from(button.rect.x) - canvas.origin.0) * canvas.metrics.width + dx;
+        let oy = (i32::from(button.rect.y) - canvas.origin.1) * canvas.metrics.height + dy;
         let compact = button.rect.height == 1;
         let left = if compact {
             1.0
@@ -972,6 +974,7 @@ pub(super) fn paint_buttons(
         let stroke = rgb(button.border, terminal);
         let key = ControlGeometryKey {
             kind: ControlMaskKind::Button {
+                compact,
                 rounded_left: button.rounded_left,
                 rounded_right: button.rounded_right,
             },
@@ -1169,6 +1172,36 @@ pub(super) fn paint_icons(
                 (20.0 / 24.0, 20.0 / 24.0, 4.0 / 24.0, 20.0 / 24.0),
                 (2.0 / 24.0, 18.0 / 24.0, 2.0 / 24.0, 6.0 / 24.0),
             ],
+            IconKind::Calendar => &[
+                (0.08, 0.20, 0.92, 0.20), (0.92, 0.20, 0.92, 0.91),
+                (0.92, 0.91, 0.08, 0.91), (0.08, 0.91, 0.08, 0.20),
+                (0.30, 0.05, 0.30, 0.34), (0.70, 0.05, 0.70, 0.34),
+                (0.36, 0.50, 0.64, 0.50), (0.50, 0.50, 0.50, 0.66),
+            ],
+            IconKind::FastForward => &[
+                (0.06, 0.15, 0.49, 0.50), (0.49, 0.50, 0.06, 0.85),
+                (0.06, 0.85, 0.06, 0.15), (0.52, 0.15, 0.95, 0.50),
+                (0.95, 0.50, 0.52, 0.85), (0.52, 0.85, 0.52, 0.15),
+            ],
+            IconKind::Database => &[
+                (0.10, 0.20, 0.22, 0.09), (0.22, 0.09, 0.50, 0.04),
+                (0.50, 0.04, 0.78, 0.09), (0.78, 0.09, 0.90, 0.20),
+                (0.90, 0.20, 0.78, 0.32), (0.78, 0.32, 0.50, 0.37),
+                (0.50, 0.37, 0.22, 0.32), (0.22, 0.32, 0.10, 0.20),
+                (0.10, 0.20, 0.10, 0.80), (0.90, 0.20, 0.90, 0.80),
+                (0.10, 0.50, 0.22, 0.61), (0.22, 0.61, 0.50, 0.66),
+                (0.50, 0.66, 0.78, 0.61), (0.78, 0.61, 0.90, 0.50),
+                (0.10, 0.80, 0.22, 0.91), (0.22, 0.91, 0.50, 0.96),
+                (0.50, 0.96, 0.78, 0.91), (0.78, 0.91, 0.90, 0.80),
+            ],
+            IconKind::ChevronLeft => &[(0.61, 0.26, 0.37, 0.50), (0.37, 0.50, 0.61, 0.74)],
+            IconKind::Document => &[
+                (0.19, 0.05, 0.60, 0.05), (0.60, 0.05, 0.84, 0.31),
+                (0.84, 0.31, 0.84, 0.95), (0.84, 0.95, 0.19, 0.95),
+                (0.19, 0.95, 0.19, 0.05), (0.60, 0.05, 0.60, 0.31),
+                (0.60, 0.31, 0.84, 0.31), (0.33, 0.54, 0.70, 0.54),
+                (0.33, 0.72, 0.63, 0.72),
+            ],
             IconKind::Save => &[
                 (0.15, 0.12, 0.72, 0.12),
                 (0.72, 0.12, 0.88, 0.28),
@@ -1262,6 +1295,19 @@ pub(super) fn paint_icons(
                 (0.41, 0.77, 0.16, 0.84),
                 (0.58, 0.24, 0.76, 0.42),
                 (0.23, 0.59, 0.41, 0.77),
+            ],
+            IconKind::Layers => &[
+                (0.05, 0.29, 0.50, 0.07), (0.50, 0.07, 0.95, 0.29),
+                (0.95, 0.29, 0.50, 0.52), (0.50, 0.52, 0.05, 0.29),
+                (0.05, 0.51, 0.50, 0.74), (0.50, 0.74, 0.95, 0.51),
+                (0.05, 0.73, 0.50, 0.95), (0.50, 0.95, 0.95, 0.73),
+            ],
+            IconKind::Cube => &[
+                (0.08, 0.27, 0.50, 0.06), (0.50, 0.06, 0.92, 0.27),
+                (0.92, 0.27, 0.50, 0.49), (0.50, 0.49, 0.08, 0.27),
+                (0.08, 0.27, 0.08, 0.72), (0.08, 0.72, 0.50, 0.94),
+                (0.50, 0.94, 0.92, 0.72), (0.92, 0.72, 0.92, 0.27),
+                (0.50, 0.49, 0.50, 0.94),
             ],
             IconKind::Duplicate => &[
                 (0.12, 0.64, 0.12, 0.12),
@@ -1705,7 +1751,7 @@ mod tests {
                 clip: (0, 0, 90, 60),
             };
             let button = super::super::super::HeaderButton {
-                pixel_offset_y,
+                pixel_edges: [0, pixel_offset_y, 0, pixel_offset_y],
                 rect: Rect::new(u16::from(shifted), 0, 6, 3),
                 label: if clipped {
                     Rect::new(1, 1, 4, 1)
@@ -1801,7 +1847,7 @@ mod tests {
             &mut palette,
             &TERMINAL,
             &[super::super::super::HeaderButton {
-                pixel_offset_y: 0,
+                pixel_edges: [0; 4],
                 rect,
                 label: rect,
                 background: Color::Reset,

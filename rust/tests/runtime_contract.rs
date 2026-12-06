@@ -46,7 +46,7 @@ impl ContractExecutor {
 }
 
 impl herdr_trackr::queue::TaskExecutor for ContractExecutor {
-    fn ready(&self) -> herdr_trackr::queue::CloseFuture {
+    fn ready(&self, _: Uuid) -> herdr_trackr::queue::CloseFuture {
         Box::pin(async { Ok(()) })
     }
     fn provision(&self, task: herdr_trackr::types::Task) -> herdr_trackr::queue::CloseFuture {
@@ -465,56 +465,89 @@ fn production_binary_starts_against_static_native_workspace() {
     assert!(snapshot["tasks"].as_array().unwrap().is_empty());
 }
 
+// Human-only tasks let the production queue reach an approved connection evaluator
+// through its real completion path without provisioning an external model.
+fn start_linked_evaluator(backend: &Backend, client: &Client, source_code: &str) {
+    let post = |path: &str, body: Value| -> Value {
+        client.post(format!("{}/api/{path}", backend.url)).json(&body)
+            .send().unwrap().error_for_status().unwrap().json().unwrap()
+    };
+    let source = post("tasks", json!({"title":"Complete the source","task_kind":"prompt_user_to_complete_task"}));
+    let target = post("tasks", json!({"title":"Destination","task_kind":"prompt_user_to_complete_task","trigger_mode":"connection_only"}));
+    let file = backend.directory.path().join("approved.py");
+    std::fs::write(&file, source_code).unwrap();
+    let mut configuration = connection_configuration(&source, &[&target]);
+    configuration["kind"] = json!("linked_code");
+    configuration["code"] = json!({
+        "language":"python","entrypoint":"choose","file":{"path":file,"sha256":""},
+        "returns":[0,1],"mappings":[{"value":0,"choice":"normal"},
+            {"value":1,"choice":configuration["options"][0]["id"]}]
+    });
+    create_connection(client, backend, configuration);
+    let queue = post("queue", json!({"playing":true}));
+    assert_eq!(queue["active_task_ids"], json!([source["id"]]));
+    let pending: Value = client.get(format!("{}/api/questions", backend.url))
+        .send().unwrap().error_for_status().unwrap().json().unwrap();
+    let question = pending["questions"].as_array().unwrap().iter()
+        .find(|question| question["source"]["task_id"] == source["id"]).unwrap();
+    let answer = post(&format!("questions/{}/answer", question["id"].as_str().unwrap()),
+        json!({"kind":"prompt_user_to_complete_task","outcome":"finished"}));
+    assert_eq!(answer["status"], "answered");
+}
+
+fn sole_decision(backend: &Backend, client: &Client) -> Value {
+    let mut listing: Value = client.get(format!("{}/api/connection-decisions", backend.url))
+        .send().unwrap().error_for_status().unwrap().json().unwrap();
+    let decisions = listing["decisions"].as_array_mut().unwrap();
+    assert_eq!(decisions.len(), 1);
+    decisions.pop().unwrap()
+}
+
+fn assert_interrupted_decision(backend: &Backend, client: &Client, original: &Value) {
+    let decision = sole_decision(backend, client);
+    assert_eq!(decision["status"], "interrupted");
+    assert_eq!(decision["id"], original["id"]);
+    assert!(original["source_attempt_id"].is_string());
+    assert_eq!(decision["source_attempt_id"], original["source_attempt_id"]);
+    assert!(decision["choice"].is_null());
+    let resume = client.post(format!("{}/api/queue", backend.url))
+        .json(&json!({"playing":true})).send().unwrap();
+    assert_eq!(resume.status().as_u16(), 409);
+}
+
 #[test]
-fn engine_lane_backend_death_drains_detached_workflow_before_database_reopen() {
+fn engine_lane_backend_death_drains_detached_connection_before_database_reopen() {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-    // Not in the backend or guard's process tree.
     let mut unrelated = Process(Command::new("/bin/sleep").arg("20").spawn().unwrap());
     let mut backend = Backend::new_with_fixture(false);
-    let project = backend.project_id();
     let client = Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
     let marker = backend.directory.path().join("command-pids");
-    let script = r#"
-import json, os, sys, time
+    start_linked_evaluator(&backend, &client, r#"# trackr-returns: [0,1]
+import os, time
 from pathlib import Path
-json.load(sys.stdin)
-guard = os.getppid()
-if os.fork() == 0:
-    os.setsid()
-    p = Path(sys.argv[1])
-    tmp = p.with_suffix('.tmp')
-    tmp.write_text(f'{guard} {os.getppid()} {os.getpid()}')
-    tmp.rename(p)
-    time.sleep(15)
-    os._exit(0)
-os.wait()
-"#;
-    let origin = backend.url.clone();
-    let url = |path: &str| format!("{origin}/api/{path}?project_id={project}");
-    let post = |path: &str, body: Value| -> Value {
-        client.post(url(path)).json(&body).send().unwrap().error_for_status().unwrap().json().unwrap()
-    };
-    let flow = post("workflows", json!({
-        "name":"Command custody fixture",
-        "nodes":[{"id":"command","title":"Command","operation":{
-            "type":"command","program":"/usr/bin/python3",
-            "args":["-c",script,marker],"timeout_seconds":10
-        },"metadata":{}}],
-        "edges":[],"loops":[],"max_steps":1,"time_limit_seconds":30,"metadata":{}
-    }));
-    let run = post(&format!("workflows/{}/runs", flow["id"].as_str().unwrap()), json!({"inputs":{}}));
-    let path = format!("workflow-runs/{}", run["id"].as_str().unwrap());
-    post(&format!("{path}/control"), json!({"action":"step"}));
+def choose(context):
+    guard = os.getppid()
+    if os.fork() == 0:
+        os.setsid()
+        p = Path("command-pids")
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(f'{guard} {os.getppid()} {os.getpid()}')
+        tmp.rename(p)
+        time.sleep(15)
+        os._exit(0)
+    os.wait()
+    return 0
+"#);
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let marker_text = loop {
-        if let Ok(value) = std::fs::read_to_string(&marker) {
-            break value;
-        }
-        assert!(Instant::now() < deadline, "detached command child did not start");
+        if let Ok(value) = std::fs::read_to_string(&marker) { break value; }
+        assert!(Instant::now() < deadline, "detached evaluator did not start");
         thread::sleep(Duration::from_millis(10));
     };
+    let decision = sole_decision(&backend, &client);
+    assert_eq!(decision["status"], "evaluating");
     let processes = marker_text.split_whitespace().map(|pid| {
         let pid: i32 = pid.parse().unwrap();
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as i32 };
@@ -547,7 +580,7 @@ os.wait()
         }
     }
     assert!(fenced, "database lock escaped the stopped command guard");
-    assert!(!escaped, "command processes survived backend death");
+    assert!(!escaped, "connection processes survived backend death");
     assert!(unrelated.0.try_wait().unwrap().is_none());
     let deadline = Instant::now() + Duration::from_secs(5);
     while lock() != 0 {
@@ -557,62 +590,42 @@ os.wait()
     drop(db);
     backend.process = Backend::spawn(&backend.directory, &backend.address, &backend.native, false);
     backend.ready();
-    let readback: Value = client.get(url(&path)).send().unwrap().error_for_status().unwrap().json().unwrap();
-    assert_eq!(readback["status"], "interrupted");
-    assert_eq!(readback["attempts"].as_array().unwrap().len(), 1);
-    assert_eq!(readback["attempts"][0]["status"], "interrupted");
-    let resume = client.post(url(&format!("{path}/control"))).json(&json!({"action":"resume"})).send().unwrap();
-    assert_eq!(resume.status().as_u16(), 409);
+    assert_interrupted_decision(&backend, &client, &decision);
     assert_eq!(std::fs::read_to_string(marker).unwrap(), marker_text);
 }
 
 #[test]
-fn owner_lane_hard_completion_fault_exits_nonzero_and_reopens_as_unknown() {
+fn routing_write_refusal_reopens_with_original_choice_without_repeating_effect() {
     let mut backend = Backend::new_with_fixture(false);
-    let project = backend.project_id();
     let client = Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
     let marker = backend.directory.path().join("exact-effect");
-    let origin = backend.url.clone();
-    let url = |path: &str| format!("{origin}/api/{path}?project_id={project}");
-    let get = |path: &str| -> Value {
-        client.get(url(path)).send().unwrap().error_for_status().unwrap().json().unwrap()
-    };
-    let post = |path: &str, body: Value| -> Value {
-        client.post(url(path)).json(&body).send().unwrap().error_for_status().unwrap().json().unwrap()
-    };
-    let flow = post("workflows", json!({
-        "name":"Hard finish fault",
-        "nodes":[{"id":"command","title":"One effect","operation":{
-            "type":"command","program":"/bin/sh","args":["-c",
-                "cat >/dev/null; printf 'once\\n' >> \"$1\"; printf '%s\\n' '{\"original\":true}'",
-                "--",marker],"timeout_seconds":10
-        },"metadata":{}}],
-        "edges":[],"loops":[],"max_steps":1,"time_limit_seconds":30,"metadata":{}
-    }));
-    let run = post(&format!("workflows/{}/runs", flow["id"].as_str().unwrap()), json!({"inputs":{}}));
-    let path = format!("workflow-runs/{}", run["id"].as_str().unwrap());
     let db = rusqlite::Connection::open(backend.directory.path().join("tasks.sqlite3")).unwrap();
     db.execute_batch(
-        "CREATE TRIGGER fixture_refuses_terminal BEFORE UPDATE ON workflow_runs
-         WHEN json_extract(NEW.snapshot,'$.attempts[0].status')='succeeded'
+        "CREATE TRIGGER fixture_refuses_terminal BEFORE UPDATE ON connection_decisions
+         WHEN NEW.status='resolved'
          BEGIN SELECT RAISE(ABORT,'synthetic terminal write refusal'); END;"
     ).unwrap();
-    post(&format!("{path}/control"), json!({"action":"step"}));
+    start_linked_evaluator(&backend, &client, r#"# trackr-returns: [0,1]
+def choose(context):
+    with open('exact-effect', 'a') as marker:
+        marker.write('once\n')
+    return 1
+"#);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let queue = get("queue");
+        let queue: Value = client.get(format!("{}/api/queue", backend.url))
+            .send().unwrap().error_for_status().unwrap().json().unwrap();
         if queue["error"].as_str().is_some_and(|message| message.contains("synthetic terminal write refusal")) {
-            assert_eq!(queue["playing"], false);
+            assert_eq!(queue["playing"], true, "a write hold is not user Pause");
             break;
         }
         assert!(Instant::now() < deadline, "{queue}");
         thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), "once\n");
-    let before = get(&path);
-    let attempt = before["attempts"][0]["id"].clone();
-    assert_eq!(before["attempts"][0]["status"], "running");
-    assert!(before["attempts"][0]["output"].is_null());
+    let decision = sole_decision(&backend, &client);
+    assert_eq!(decision["status"], "evaluating");
+    assert!(decision["choice"].is_null());
     assert_eq!(unsafe { libc::kill(backend.process.0.id() as i32, libc::SIGTERM) }, 0);
     let deadline = Instant::now() + Duration::from_secs(30);
     let exit = loop {
@@ -625,16 +638,22 @@ fn owner_lane_hard_completion_fault_exits_nonzero_and_reopens_as_unknown() {
     drop(db);
     backend.process = Backend::spawn(&backend.directory, &backend.address, &backend.native, false);
     backend.ready();
-    let reopened = get(&path);
-    assert_eq!(reopened["status"], "interrupted");
-    assert_eq!(reopened["attempts"].as_array().unwrap().len(), 1);
-    assert_eq!(reopened["attempts"][0]["id"], attempt);
-    assert_eq!(reopened["attempts"][0]["status"], "interrupted");
-    assert!(reopened["attempts"][0]["output"].is_null());
-    let resume = client.post(url(&format!("{path}/control"))).json(&json!({"action":"resume"})).send().unwrap();
-    assert_eq!(resume.status().as_u16(), 409);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let restored = sole_decision(&backend, &client);
+        assert_eq!(restored["id"], decision["id"]);
+        assert_eq!(restored["source_attempt_id"], decision["source_attempt_id"]);
+        if restored["status"] == "resolved" {
+            assert_eq!(restored["choice"], decision["context"]["options"][0]["id"]);
+            let destination = &decision["context"]["options"][0]["target"]["task_id"];
+            let q: Value = client.get(format!("{}/api/queue", backend.url)).send().unwrap()
+                .error_for_status().unwrap().json().unwrap();
+            if q["active_task_ids"] == json!([destination]) { break; }
+        }
+        assert!(Instant::now() < deadline, "original receipt did not advance: {restored}");
+        thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), "once\n");
-    eprintln!("SIGTERM exit={exit}, same attempt={attempt}, reopened interrupted, effect count=1");
 }
 
 #[test]
@@ -900,11 +919,24 @@ fn rpc(
     reply["result"].clone()
 }
 
+fn mcp_client(url: &str, project: Option<Uuid>) -> (Process, BufReader<std::process::ChildStdout>) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_herdr-trackr-mcp"));
+    command.env("TASK_TRACKER_API_URL", url).env_remove("TASK_TRACKER_PROJECT_ID");
+    if let Some(project) = project {
+        command.env("TASK_TRACKER_PROJECT_ID", project.to_string());
+    }
+    let mut process = Process(command.stdin(Stdio::piped()).stdout(Stdio::piped())
+        .stderr(Stdio::inherit()).spawn().unwrap());
+    let output = BufReader::new(process.0.stdout.take().unwrap());
+    (process, output)
+}
+
 #[test]
 fn maintenance_hold_is_owned_global_and_durable_across_http_and_mcp() {
     let mut backend = Backend::new();
     let client = Client::builder()
         .timeout(Duration::from_secs(5))
+        .pool_max_idle_per_host(0)
         .build()
         .unwrap();
     let task: Value = client
@@ -922,17 +954,8 @@ fn maintenance_hold_is_owned_global_and_durable_across_http_and_mcp() {
     let held = json!({"operation_id":owner});
     let clear = json!({"operation_id":null});
     // A stale inherited project must not scope backend-wide maintenance tools.
-    let mut mcp = Process(
-        Command::new(env!("CARGO_BIN_EXE_herdr-trackr-mcp"))
-            .env("TASK_TRACKER_API_URL", &backend.url)
-            .env("TASK_TRACKER_PROJECT_ID", Uuid::new_v4().to_string())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap(),
-    );
-    let mut output = BufReader::new(mcp.0.stdout.take().unwrap());
+    let stale_project = Uuid::new_v4();
+    let (mut mcp, mut output) = mcp_client(&backend.url, Some(stale_project));
     let acquired: Value = client
         .post(format!("{}/api/maintenance/acquire", backend.url))
         .json(&held)
@@ -1034,6 +1057,15 @@ fn maintenance_hold_is_owned_global_and_durable_across_http_and_mcp() {
     assert_eq!(unchanged["execution_state"], "idle");
 
     backend.restart();
+    // Establish new client sockets after killing the old backend; this test
+    // checks durable state, not delivery over a disconnected HTTP stream.
+    drop(mcp);
+    let (mut mcp, mut output) = mcp_client(&backend.url, Some(stale_project));
+    let reopened: Value = client.get(format!("{}/api/queue", backend.url))
+        .send().unwrap().error_for_status().unwrap().json().unwrap();
+    assert_eq!(reopened["playing"], true);
+    assert_eq!(reopened["active_task_ids"], json!([]));
+    assert_eq!(reopened["maintenance"], held);
     let restored = rpc(
         &mut mcp,
         &mut output,
@@ -1121,19 +1153,10 @@ fn http_and_mcp_share_validation_persistence_and_restart_state() {
     let mut backend = Backend::new();
     let client = Client::builder()
         .timeout(Duration::from_secs(5))
+        .pool_max_idle_per_host(0)
         .build()
         .unwrap();
-    let mut mcp = Process(
-        Command::new(env!("CARGO_BIN_EXE_herdr-trackr-mcp"))
-            .env("TASK_TRACKER_API_URL", &backend.url)
-            .env_remove("TASK_TRACKER_PROJECT_ID")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap(),
-    );
-    let mut output = BufReader::new(mcp.0.stdout.take().unwrap());
+    let (mut mcp, mut output) = mcp_client(&backend.url, None);
     let initialized = rpc(
         &mut mcp,
         &mut output,
@@ -1142,6 +1165,17 @@ fn http_and_mcp_share_validation_persistence_and_restart_state() {
         json!({"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"regression","version":"1"}}),
     );
     assert!(initialized["capabilities"].get("tools").is_some());
+    let tools = rpc(&mut mcp, &mut output, 100, "tools/list", json!({}));
+    assert!(!tools["tools"].as_array().unwrap().iter()
+        .any(|tool| tool["name"].as_str().unwrap().contains("workflow")));
+    let retired = rpc(&mut mcp, &mut output, 101, "tools/call",
+        json!({"name":"list_workflows","arguments":{}}));
+    assert_eq!(retired["isError"], true);
+    assert_eq!(retired["content"][0]["text"], "Unknown tool: list_workflows");
+    for path in ["workflows", "workflow-runs"] {
+        assert_eq!(client.get(format!("{}/api/{path}", backend.url))
+            .send().unwrap().status().as_u16(), 404);
+    }
     let created = rpc(
         &mut mcp,
         &mut output,
@@ -1305,6 +1339,8 @@ fn http_and_mcp_share_validation_persistence_and_restart_state() {
     );
     assert_eq!(rejected["isError"], true);
     backend.restart();
+    drop(mcp);
+    let (mut mcp, mut output) = mcp_client(&backend.url, None);
     let listed = rpc(
         &mut mcp,
         &mut output,
@@ -1769,6 +1805,7 @@ fn managed_bridge_dispatch_is_modal_independent_and_never_replays_a_run() {
     let directory = tempfile::tempdir().unwrap();
     let bridge = directory.path().join("bridge.ts");
     std::fs::write(&bridge, include_str!("../assets/omp_bridge.ts")).unwrap();
+    std::fs::write(directory.path().join("context.ts"), include_str!("../assets/omp_context.ts")).unwrap();
     std::fs::write(
         directory.path().join("questions.ts"),
         include_str!("../assets/omp_questions.ts"),
@@ -1791,6 +1828,7 @@ fn managed_bridge_dispatch_is_modal_independent_and_never_replays_a_run() {
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { createConnection } from "node:net";
 import bridge from "./bridge.ts";
 
 const root = process.argv[2];
@@ -1882,19 +1920,21 @@ async function promptly(promise) {
         clearTimeout(timer);
     }
 }
-function fixture(name, input = ["text", "image"], pauseGate = gate(), freshProcess = true) {
+function fixture(name, input = ["text", "image"], pauseGate = gate(), freshProcess = true, watchdog) {
     if (freshProcess) {
         delete globalThis[Symbol.for("herdr-trackr.questions.v2")];
         delete globalThis[Symbol.for("herdr-trackr.todos.v2")];
         delete globalThis[Symbol.for("herdr-trackr.screenshots.v2")];
     }
-    const directory = join(root, name);
-    mkdirSync(directory);
+    const directory = watchdog?.config?.directory ?? join(root, name);
+    if (!watchdog?.config?.directory) mkdirSync(directory);
     const handlers = new Map();
     const tools = new Map();
     const prompts = [];
     const timers = new Set();
-    let activeTools = ["ask", "task", "wait"];
+    let activeTools = ["ask", "task", "wait", "read", "inspect_tool_access", "submit_goal_outcome"];
+    const roster = new Map(["read", "write", "edit", "task", "wait"].map(name =>
+        [name, { name, sourceInfo: { source: "builtin", path: `<builtin:${name}>` } }]));
     let idle = true;
     let pending = false;
     const abort = new AbortController();
@@ -1903,6 +1943,7 @@ function fixture(name, input = ["text", "image"], pauseGate = gate(), freshProce
     const ui = { overlay: "Usage", draft: "keep this draft", history: ["previous turn"] };
     const ctx = {
         hasUI: true,
+        agent: { kind: "main", id: "Main", name: "main", depth: 0 },
         cwd: directory,
         sessionManager: {
             getSessionId: () => "owned-session",
@@ -1929,14 +1970,21 @@ function fixture(name, input = ["text", "image"], pauseGate = gate(), freshProce
         getSessionName: () => name,
         on: (name, callback) => handlers.set(name, [...(handlers.get(name) ?? []), callback]),
         registerCommand: () => {},
-        registerTool: tool => tools.set(tool.name, tool),
+        registerTool: tool => {
+            tools.set(tool.name, tool);
+            roster.set(tool.name, { name: tool.name, sourceInfo: { source: "extension", path: join(directory, "bridge.ts") } });
+        },
         getActiveTools: () => activeTools,
-        getAllTools: () => ["task","wait"].map(name => ({ name, sourceInfo: { source: "builtin", path: `<builtin:${name}>` } })),
+        getAllTools: () => [...roster.values()],
         setActiveTools: async value => { activeTools = value; },
         setHumanInteractionPolicy: () => {},
         sendUserMessage: prompt => { prompts.push(prompt); },
-    }, { directory, apiUrl: "http://127.0.0.1:1" }, pauseGate);
+    }, { directory, apiUrl: "http://127.0.0.1:1", ...watchdog?.config }, pauseGate,
+       watchdog && { version: "trackr.context/1", available: () => true,
+           send: async (_scope, prompt) => { prompts.push(prompt); return true; },
+           open: watchdog.open });
     const emit = async (name, event = {}, context = ctx) => {
+        if (name === "before_agent_start") event = { systemPrompt: [], ...event };
         let result;
         for (const handler of handlers.get(name) ?? []) {
             const value = await promptly(handler(event, context));
@@ -1956,7 +2004,8 @@ function fixture(name, input = ["text", "image"], pauseGate = gate(), freshProce
         quotaPaused: false, dispatchPaused: false, expiresAt: Date.now() + 5000, ...changes,
     }));
     return {
-        directory, prompts, tools, ui, ctx, emit, command, control, gate: pauseGate, signal: abort.signal,
+        directory, prompts, tools, roster, ui, ctx, emit, command, control, gate: pauseGate, signal: abort.signal,
+        enableTool: name => { activeTools = [...activeTools, name]; },
         get aborts() { return aborts; },
         get shutdowns() { return shutdowns; },
         tick: async () => {
@@ -2007,6 +2056,259 @@ for (const onlineAtStartup of [true, false]) {
         globalThis.fetch = onlineFetch;
     }
 }
+const goal = { outcome: "partial", reason: "One item remains", evidence: "Three items checked", replay_safe: false };
+const submit = (f, params, ctx = f.ctx) => f.tools.get("submit_goal_outcome").execute("goal", params, f.signal, undefined, ctx);
+const probeName = "inspect_tool_access";
+const probe = (f, params, ctx = f.ctx, signal = f.signal) =>
+    f.tools.get(probeName).execute("probe", params, signal, undefined, ctx);
+const inspect = async (f, tool, path) => {
+    const params = path === undefined ? { tool } : { tool, path };
+    assert.equal(await f.emit("tool_call", { toolName: probeName, toolCallId: "probe", input: params }), undefined);
+    const result = await probe(f, params);
+    assert.deepEqual(JSON.parse(result.content[0].text), result.details);
+    if (path === undefined) {
+        assert.equal(result.details.target_permission, "unknown");
+        assert.equal(Object.hasOwn(result.details, "target_reason"), false);
+    } else {
+        assert.equal(result.details.path, path);
+        assert.equal(typeof result.details.target_reason, "string");
+        assert.ok(result.details.target_reason.trim());
+    }
+    assert.equal(result.details.tool, tool);
+    return result.details;
+};
+{
+    const recovery = fixture("access-probe-recovery", undefined, undefined, true, { config: { recovery: true } });
+    assert.equal(recovery.tools.has(probeName), false, "incident enrollment must not add an inspection tool");
+}
+{
+    const f = fixture("reported-goal");
+    await f.emit("session_start");
+    for (const run of [first, second]) {
+        const cmd = f.command(run, { attemptId: run, goalReportRequired: true, allowHumanInput: run === first });
+        const payload = { ...goal, attempt_id: run };
+        f.write(cmd);
+        await f.tick();
+        const prompt = f.prompts.at(-1);
+        const prepared = await f.emit("before_agent_start", { prompt, systemPrompt: ["native policy"] });
+        assert.ok(!prompt.includes("submit_goal_outcome"));
+        assert.ok(prepared.systemPrompt.some(s => s.includes("attempt_id " + run)));
+        assert.ok(prepared.systemPrompt.some(s => s.includes("inspect_tool_access")));
+        await assert.rejects(probe(f, { tool: "read" })); // Not started yet.
+        await f.emit("agent_start");
+        unlinkSync(join(f.directory, "command.json")); // Executor consumes dispatch after start acknowledgement.
+        if (run === first) assert.equal((await inspect(f, "ask")).trackr_gate, "conditional");
+        if (run === second) {
+            for (const [tool, registered, active, gate] of [
+                ["read", true, true, "no_role_restriction"], ["write", true, false, "no_role_restriction"],
+                ["absent", false, false, "no_role_restriction"], ["ask", true, true, "blocked"],
+                ["submit_goal_outcome", true, true, "conditional"], ["submit_task_list", true, false, "blocked"],
+            ]) {
+                const result = await inspect(f, tool);
+                assert.deepEqual([result.registered, result.active, result.trackr_gate], [registered, active, gate]);
+            }
+            const path = " subdir/target with spaces ";
+            const query = { tool: "read", path };
+            assert.equal(f.tools.get(probeName).approval, "read", "inspection must go through native read-tier approval");
+            assert.equal((await inspect(f, "read", path)).target_permission, "unknown", "old OMP has no authority");
+            let decision;
+            const queried = [];
+            f.ctx.inspectFileApproval = (tool, target) => {
+                queried.push([tool, target]);
+                return decision;
+            };
+            assert.equal((await inspect(f, "write", path)).target_permission, "unknown", "inactive builtin");
+            assert.equal((await inspect(f, "task", path)).target_permission, "unknown", "not a file tool");
+            const read = f.roster.get("read");
+            f.roster.set("read", { name: "read", sourceInfo: { source: "extension", path: "foreign" } });
+            assert.equal((await inspect(f, "read", path)).target_permission, "unknown");
+            f.roster.set("other-registration", read);
+            assert.equal((await inspect(f, "read", path)).target_permission, "unknown", "ambiguous provenance");
+            f.roster.delete("other-registration");
+            f.roster.set("read", read);
+            await inspect(f, "read");
+            assert.deepEqual(queried, [], "unsupported or name-only probes must not ask for a path decision");
+            f.enableTool("write");
+            f.enableTool("edit");
+            for (const tool of ["read", "write", "edit"]) {
+                for (const policy of ["allow", "prompt", "deny", "unknown"]) {
+                    decision = { policy, reason: `native reason for ${policy}` };
+                    const result = await inspect(f, tool, path);
+                    assert.deepEqual([result.trackr_gate, result.target_permission, result.target_reason],
+                        ["no_role_restriction", policy, decision.reason]);
+                    assert.deepEqual(queried.pop(), [tool, path], "pass exact path bytes, never rewrite the target");
+                    assert.equal(queried.length, 0, "one lookup and no grant");
+                }
+            }
+            for (decision of [undefined, { policy: "yes", reason: "unknown policy" }, { policy: "allow", reason: "" }])
+                assert.equal((await inspect(f, "read", path)).target_permission, "unknown", "malformed native decision");
+            f.ctx.inspectFileApproval = () => { throw new Error("host unavailable"); };
+            assert.equal((await inspect(f, "read", path)).target_permission, "unknown");
+            f.ctx.inspectFileApproval = async () => {
+                f.control({ expiresAt: Date.now() - 1 });
+                return { policy: "allow", reason: "before expiry" };
+            };
+            await assert.rejects(probe(f, query), /live, unpaused/);
+            f.control();
+            f.ctx.inspectFileApproval = async () => {
+                f.roster.delete("read");
+                return { policy: "allow", reason: "before removal" };
+            };
+            assert.equal((await inspect(f, "read", path)).target_permission, "unknown");
+            f.roster.set("read", read);
+            delete f.ctx.inspectFileApproval;
+            f.roster.values = () => { throw new Error("Registry metadata unavailable"); };
+            const unknown = await inspect(f, "read");
+            assert.equal(unknown.registered, null);
+            assert.equal(unknown.active, true);
+            delete f.roster.values;
+            for (const params of [{}, { tool: "read", content: "no execution arguments" }, { tool: "read", path: " " },
+                { tool: "read", path: "/bad\0path" }, { tool: "read", path: [path] }, { tool: "../target" }, { tool: 123 }])
+                await assert.rejects(probe(f, params));
+            await assert.rejects(probe(f, query, f.ctx, AbortSignal.abort()));
+            for (const ctx of [{ ...f.ctx, hasUI: false }, { ...f.ctx, sessionManager: { getSessionId: () => "foreign" } }]) {
+                await assert.rejects(probe(f, query, ctx));
+                assert.equal((await f.emit("tool_call", { toolName: probeName }, ctx)).block, true);
+            }
+            await assert.rejects(submit(f, { ...payload, attempt_id: first }));
+            await assert.rejects(submit(f, payload, { ...f.ctx, hasUI: false }));
+            await assert.rejects(submit(f, payload, { ...f.ctx, sessionManager: { getSessionId: () => "foreign" } }));
+            f.prompts.push("unrelated manual prompt");
+            await assert.rejects(submit(f, payload));
+            await assert.rejects(probe(f, { tool: "read" }));
+            f.prompts.pop();
+            for (const mismatch of [{ runId: first }, { taskId: "foreign" }, { sessionId: "foreign" }, { pid: process.pid + 1 }]) {
+                f.control(mismatch);
+                await assert.rejects(probe(f, { tool: "read" }));
+                await assert.rejects(submit(f, payload));
+            }
+            f.control({ expiresAt: Date.now() - 1 });
+            await assert.rejects(probe(f, { tool: "read" }));
+            for (const paused of [{ quotaPaused: true }, { dispatchPaused: true }]) {
+                f.control(paused);
+                await assert.rejects(probe(f, { tool: "read" }));
+            }
+            f.control({ expiresAt: Date.now() - 1 });
+            await assert.rejects(submit(f, payload));
+            f.control();
+            for (const invalid of [{ reason: " " }, { evidence: "茶".repeat(1667) }, { reason: "茶".repeat(167) },
+                { replay_safe: undefined }, { outcome: "complete" }, { extra: true }])
+                await assert.rejects(submit(f, { ...payload, ...invalid }));
+            await submit(f, { ...payload, reason: "  " + goal.reason });
+            await submit(f, payload);
+            assert.equal((await f.emit("tool_call", { toolName: probeName })).block, true);
+            await assert.rejects(probe(f, query), /final result/);
+            await assert.rejects(submit(f, { ...payload, outcome: "succeeded" }));
+        }
+        await f.emit("agent_end", completed);
+        const receipt = f.read(`completion-${run}.json`);
+        assert.equal(receipt.attemptId, run);
+        assert.deepEqual(receipt.goalReport, run === first ? null : goal);
+        await assert.rejects(submit(f, payload));
+        await assert.rejects(probe(f, { tool: "read" }));
+    }
+    await f.emit("session_shutdown");
+}
+for (const mode of ["task", "list", "loop"]) {
+    const f = fixture("outside-goal-contract-" + mode);
+    await f.emit("session_start");
+    f.write(f.command(first, { mode, attemptId: first, goalReportRequired: false }));
+    await f.tick();
+    await f.emit("before_agent_start", { prompt: f.prompts[0], systemPrompt: [] });
+    await f.emit("agent_start");
+    await assert.rejects(submit(f, { ...goal, attempt_id: first }));
+    await assert.rejects(probe(f, { tool: "read" }));
+    assert.equal((await f.emit("tool_call", { toolName: probeName })).block, true);
+    f.ctx.inspectFileApproval = () => ({ policy: "prompt", reason: "owning root must prompt" });
+    assert.equal((await inspect(f, "read", "report.txt")).target_permission, "prompt");
+    f.control({ dispatchPaused: true });
+    await assert.rejects(probe(f, { tool: "read", path: "report.txt" }), /unpaused/);
+    f.control();
+    if (mode !== "task") {
+        const [tool, params] = mode === "list" ? ["submit_task_list", { items: [{ title: "One", taskKind: "standard" }] }]
+            : ["submit_loop_status", { outcome: "complete", evidence: "Checked" }];
+        await f.tools.get(tool).execute("final", params, f.signal, undefined, f.ctx);
+        await assert.rejects(probe(f, { tool: "read", path: "report.txt" }), /final result/);
+    }
+    await f.emit("session_shutdown");
+}
+// Rebind the private bridge like a native headless task: same run scope, independent registry/session/approval.
+function childFixture(f, id, name) {
+    const child = fixture(id, undefined, f.gate, false, { config: { directory: f.directory } });
+    child.ctx.hasUI = false;
+    child.ctx.agent = { kind: "sub", id, name, parentId: f.ctx.agent.id, depth: 1 };
+    child.ctx.sessionManager.getSessionId = () => `session-${id}`;
+    return child;
+}
+for (const mode of ["todo_setup", "todo_item", "assigned_todo_item"]) {
+    const f = fixture(mode);
+    let revision = "before", applied = 0;
+    const item = "Verify the report";
+    const proof = () => ({ sourceInstanceId: "source", sessionId: "owned-session", branchId: "branch",
+        revision, generationId: "generation", sourceEntryId: "entry-" + revision });
+    const snapshot = () => ({ ...proof(), sessionFile: f.ctx.sessionManager.getSessionFile(), protocolVersion: 1,
+        durability: "committed", error: null, present: true, phases: [{ name: "Plan", tasks: [
+            { content: item, status: applied > 0 ? "in_progress" : "pending" }
+        ] }] });
+    f.ctx.todos = { snapshot, apply: request => {
+        assert.deepEqual(request.operation, { op: "start", task: item });
+        ++applied;
+        revision = "started";
+        return { requestId: request.requestId, outcome: "applied", acceptedSourceEntryId: proof().sourceEntryId, snapshot: snapshot() };
+    } };
+    const execution = mode === "assigned_todo_item" ? { name: "Worker", agent: "scout", model: "provider/model", instructions: "Read report" } : null;
+    const assignment = mode === "todo_setup" ? { mode, todoPlan: [{ phase: "Plan", items: [item] }] }
+        : { mode: "todo_item", todoProof: proof(), todoItem: { content: item, context: "", execution } };
+    globalThis.fetch = async (url, options) => {
+        const path = new URL(url).pathname;
+        if (!path.startsWith("/api/todo-sources")) return onlineFetch(url, options);
+        if (path.endsWith("/poll")) return Response.json({ commands: [] });
+        if (path.endsWith("/close")) return Response.json({});
+        assert.equal(path, "/api/todo-sources");
+        const request = JSON.parse(options.body);
+        return Response.json({ id: request.source_id, sequence: request.sequence });
+    };
+    try {
+        await f.emit("session_start");
+        f.write(f.command(first, assignment));
+        await f.tick();
+        await f.emit("before_agent_start", { prompt: f.prompts[0] });
+        await f.emit("agent_start");
+        const query = { tool: "read", path: "report.txt" };
+        const call = { toolName: probeName, input: query };
+        assert.equal((await f.emit("tool_call", call)).block, true);
+        await assert.rejects(probe(f, query));
+        if (mode !== "todo_setup") {
+            const transition = op => f.tools.get("transition_todo_item").execute("transition", { op }, f.signal, undefined, f.ctx);
+            await transition("start");
+            f.ctx.inspectFileApproval = () => ({ policy: "deny", reason: "root policy" });
+            if (execution) {
+                assert.equal((await f.emit("tool_call", call)).block, true, "dispatch-only TODO root");
+                await assert.rejects(probe(f, query));
+                assert.equal(await f.emit("tool_call", { toolName: "task", input: { tasks: [
+                    { name: execution.name, agent: execution.agent, task: execution.instructions }
+                ] } }), undefined);
+                const child = childFixture(f, "Worker", "scout");
+                await child.emit("session_start");
+                child.ctx.inspectFileApproval = () => ({ policy: "prompt", reason: "child policy" });
+                assert.equal((await inspect(child, query.tool, query.path)).target_permission, "prompt");
+                await child.emit("session_shutdown");
+            } else {
+                assert.equal((await inspect(f, query.tool, query.path)).target_permission, "deny");
+                revision = "out-of-band-change";
+                assert.equal((await f.emit("tool_call", call)).block, true);
+                await assert.rejects(probe(f, query), /plan changed/);
+                revision = "started";
+                await transition("done");
+                await assert.rejects(probe(f, query), /final result/);
+            }
+        }
+        assert.equal(applied, mode === "todo_setup" ? 0 : 1, "only native startup changed the TODO");
+    } finally {
+        await f.emit("session_shutdown");
+        globalThis.fetch = onlineFetch;
+    }
+}
 const childPlan = [
     { name: "Check", agent: "custom-review", task: "Verify the Unicode 茶 receipt." },
     { name: "Inspect", agent: "scout", task: "Inspect the report." },
@@ -2019,7 +2321,7 @@ const singleResults = childPlan.map((child, index) => ({ id: child.name + "-2", 
 for (const scenario of ["complete", "partial", "mismatch", "failed", "aborted", "wrong-call", "root-only", "reloaded"]) {
     const f = fixture("configured-children-" + scenario);
     await f.emit("session_start");
-    f.write(f.command(first, { mode: "subagents", agents: childPlan }));
+    f.write(f.command(first, { mode: "subagents", agents: childPlan, attemptId: first, goalReportRequired: true }));
     if (scenario === "reloaded") writeFileSync(join(f.directory, `dispatch-${first}.json`), "{}");
     await f.tick();
     if (scenario === "reloaded") {
@@ -2032,6 +2334,28 @@ for (const scenario of ["complete", "partial", "mismatch", "failed", "aborted", 
     assert.equal(prepared.systemPrompt[0], "native policy");
     await f.emit("agent_start");
     const call = { toolName: "task", toolCallId: "root-call", input: dispatchInput };
+    if (scenario === "complete") {
+        const genuine = f.roster.get(probeName);
+        f.roster.set(probeName, { name: probeName, sourceInfo: { source: "extension", path: "foreign" } });
+        assert.equal((await f.emit("tool_call", { toolName: probeName })).block, true);
+        f.roster.set(probeName, genuine);
+        assert.equal((await inspect(f, "read")).trackr_gate, "blocked");
+        f.ctx.inspectFileApproval = () => ({ policy: "allow", reason: "native approval policy only" });
+        const result = await inspect(f, "read", "child-owned.txt");
+        assert.deepEqual([result.target_permission, result.trackr_gate], ["allow", "blocked"]);
+        assert.equal((await f.emit("tool_call", { toolName: "read", input: { path: result.path } })).block, true,
+            "a native policy readback cannot override configured-root execution restrictions");
+        assert.equal((await inspect(f, "submit_goal_outcome")).trackr_gate, "blocked");
+        assert.equal((await inspect(f, "wait")).trackr_gate, "blocked");
+        const task = f.roster.get("task");
+        f.roster.set("task", { name: "task", sourceInfo: { source: "extension", path: "foreign" } });
+        assert.equal((await inspect(f, "task")).trackr_gate, "blocked");
+        assert.equal((await f.emit("tool_call", call)).block, true);
+        f.roster.set("task", task);
+        assert.equal((await inspect(f, "task")).trackr_gate, "conditional");
+        // Inspection must not reserve the child or authorize an unclaimed spawn.
+        assert.equal((await f.emit("before_subagent_spawn", { agent: childPlan[0].agent, invocationKind: "task", spawnKey: "Check" })).block, true);
+    }
     assert.equal((await f.emit("tool_call", { ...call, toolName: "eval" })).block, true);
     assert.equal((await f.emit("tool_call", { ...call, input: { ...dispatchInput, context: "different" } })).block, true);
     const wrong = structuredClone(dispatchInput);
@@ -2039,11 +2363,37 @@ for (const scenario of ["complete", "partial", "mismatch", "failed", "aborted", 
     assert.equal((await f.emit("tool_call", { ...call, input: wrong })).block, true);
     if (scenario !== "root-only") {
         assert.equal(await f.emit("tool_call", call), undefined);
+        if (scenario === "complete") assert.equal((await inspect(f, "task")).trackr_gate, "blocked");
         const spawn = { agent: childPlan[0].agent, invocationKind: "task", patterns: ["configured-role"], spawnKey: "Check-2" };
         assert.equal((await f.emit("before_subagent_spawn", { ...spawn, invocationKind: "eval" })).block, true);
         assert.equal((await f.emit("before_subagent_spawn", { ...spawn, agent: "task" })).block, true);
         assert.equal(await f.emit("before_subagent_spawn", spawn), undefined);
         assert.equal((await f.emit("before_subagent_spawn", spawn)).block, true);
+        if (scenario === "complete") {
+            const q = { tool: "read", path: "child-local.txt" };
+            const child = childFixture(f, "Check-2", childPlan[0].agent);
+            let decisions = 0;
+            child.ctx.inspectFileApproval = () => { ++decisions; return { policy: "deny", reason: "child native deny" }; };
+            await assert.rejects(probe(child, q), /enrolled/);
+            await child.emit("session_start");
+            assert.equal((await inspect(child, q.tool, q.path)).target_permission, "deny", "never borrow the root's allow");
+            child.roster.delete("read");
+            assert.equal((await inspect(child, q.tool, q.path)).target_permission, "unknown", "child registry only");
+            await assert.rejects(probe(child, { tool: "read" }));
+            const foreign = childFixture(f, "Check-3", childPlan[0].agent);
+            await foreign.emit("session_start");
+            await assert.rejects(probe(foreign, q), /admitted/);
+            await foreign.emit("session_shutdown");
+            f.control({ quotaPaused: true });
+            await assert.rejects(probe(child, q), /unpaused/);
+            f.control();
+            f.prompts.push("manual turn");
+            await assert.rejects(probe(child, q), /matching managed/);
+            f.prompts.pop();
+            await child.emit("session_shutdown");
+            await assert.rejects(probe(child, q), /enrolled/);
+            assert.equal(decisions, 1);
+        }
         assert.equal((await f.emit("tool_call", { ...call, toolCallId: "replay" })).block, true);
         await f.emit("tool_execution_start", { toolCallId: call.toolCallId, toolName: "task", args: call.input });
         const results = structuredClone(singleResults);
@@ -2054,6 +2404,11 @@ for (const scenario of ["complete", "partial", "mismatch", "failed", "aborted", 
         await f.emit("tool_execution_end", { toolName: "task", toolCallId: scenario === "wrong-call" ? "foreign-call" : call.toolCallId,
             result: { details: { results } }, isError: false });
     }
+    if (scenario === "complete") {
+        assert.equal((await inspect(f, "submit_goal_outcome")).trackr_gate, "conditional");
+        assert.equal(await f.emit("tool_call", { toolName: "submit_goal_outcome", input: { ...goal, attempt_id: first } }), undefined);
+        await submit(f, { ...goal, attempt_id: first });
+    } else await assert.rejects(submit(f, { ...goal, attempt_id: first }));
     await f.emit("agent_end", completed);
     assert.equal(f.exists(`completion-${first}.json`), scenario === "complete", scenario);
     assert.equal(f.exists("bridge-error.json"), scenario !== "complete", scenario);
@@ -2074,7 +2429,7 @@ for (const outcome of ["completed", "failed", "cancelled", "missing"]) {
     let running = [job];
     f.ctx.getAsyncJobSnapshot = () => ({ running, recent: [], delivery: { pendingJobIds: [], delivering: false } });
     await f.emit("session_start");
-    f.write(f.command(first, { mode: "subagents", agents: [child] }));
+    f.write(f.command(first, { mode: "subagents", agents: [child], attemptId: first, goalReportRequired: outcome === "completed" }));
     await f.tick();
     await f.emit("before_agent_start", { prompt: f.prompts[0], systemPrompt: [] });
     await f.emit("agent_start");
@@ -2084,7 +2439,9 @@ for (const outcome of ["completed", "failed", "cancelled", "missing"]) {
         async: { state: "running", type: "task", jobId: id }, results: [],
         progress: [{ id, index: 0, agent: child.agent, assignment: `## Step 1\n${child.task}`, status: "pending" }],
     } } });
+    if (outcome === "completed") assert.equal((await inspect(f, "wait")).trackr_gate, "conditional");
     await f.emit("agent_end", completed);
+    await assert.rejects(probe(f, { tool: "wait" })); // The root already finalized its scheduling turn.
     await f.tick();
     assert.equal(f.exists(`completion-${first}.json`), false);
     const wait = { toolName: "wait", toolCallId: "wait", input: {} };
@@ -2169,6 +2526,7 @@ await f.tick();
 await f.emit("before_agent_start", { prompt: f.prompts[1] });
 await f.emit("agent_start");
 assert.equal(await f.emit("tool_call", { toolName: "ask" }), undefined, "checkpoint must remain interactive");
+await assert.rejects(submit(f, { ...goal, attempt_id: second }));
 await f.tools.get("submit_loop_status").execute("tool", { outcome: "complete", evidence: "checked" }, f.signal, undefined, f.ctx);
 await f.emit("agent_end", completed);
 assert.deepEqual(f.read(`completion-${second}.json`).loopStatus, { outcome: "complete", evidence: "checked" });
@@ -2257,6 +2615,115 @@ async function start(f, control = {}) {
 
 async function flushWaiters() {
     for (let i = 0; i < 8; i++) await Promise.resolve();
+}
+
+// Exercise the production Unix socket and SO_PEERCRED admission (not a
+// receipt-file imitation). Only the SDK session/provenance getters are simulated.
+{
+    const stat = readFileSync("/proc/self/stat", "utf8");
+    const start_ticks = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+    const ids = { projectId: crypto.randomUUID(), attemptId: crypto.randomUUID(), runtimeId: crypto.randomUUID(),
+        occupancyId: crypto.randomUUID(), agentId: crypto.randomUUID() };
+    let busy = false, idleChecks = 0;
+    const w = fixture("watch", undefined, undefined, true, {
+        config: { backendPid: process.pid, backendStartTicks: start_ticks },
+        open(scope, entries) {
+            assert.equal(scope.attempt, ids.attemptId);
+            assert.equal(scope.owner.agent_id, ids.agentId);
+            assert.equal(entries, false);
+            if (busy) throw Error("busy"); // Includes native compaction/post-prompt work.
+            idleChecks++;
+            return { valid: () => !busy };
+        },
+    });
+    let jobs = { running: [], delivery: { delivering: false, pendingJobIds: [] } };
+    w.ctx.getAsyncJobSnapshot = () => jobs;
+    await w.emit("session_start");
+    const ready = w.read("ready.json");
+    assert.equal(ready.watchCapability, "trackr.watch/1");
+    w.write(w.command(first, { ...ids, goalReportRequired: true }));
+    await w.tick();
+    await w.emit("before_agent_start", { prompt: w.prompts[0], systemPrompt: [] });
+    await w.emit("agent_start");
+    unlinkSync(join(w.directory, "command.json"));
+    const rpc = async (op, extra = {}) => {
+        const req = { v: ready.watchCapability, nonce: crypto.randomUUID(), run: first, project: ids.projectId,
+            runtime: ids.runtimeId, attempt: ids.attemptId, occupancy: ids.occupancyId, task: taskId,
+            session: ready.sessionId, instance: ready.questionInstanceId, pid: process.pid, start_ticks, op, ...extra };
+        const socket = createConnection(join(w.directory, "watch.sock"));
+        const response = new Promise((resolve, reject) => {
+            let data = "";
+            socket.on("error", reject).on("data", b => data += b).once("end", () => {
+                try { resolve(JSON.parse(data)); } catch (e) { reject(e); }
+            });
+            socket.once("connect", () => socket.write(JSON.stringify(req) + "\n"));
+        });
+        const timer = setInterval(() => w.tick(), 5);
+        try {
+            const result = await promptly(response);
+            assert.equal(result.nonce, req.nonce);
+            return result;
+        } finally { clearInterval(timer); socket.destroy(); }
+    };
+    const stop = (sample, extra = {}) => rpc("stop", { sequence: sample.sequence, tool_seen: sample.tool_seen,
+        deadline_ms: Date.now() + 2000, ...extra });
+    const sample = await rpc("sample");
+    assert.deepEqual(sample.actions, ["started"]);
+    assert.equal(sample.phase, "stranded");
+    assert.equal((await rpc("sample")).sequence, sample.sequence, "polling alone is not progress");
+    for (const key of ["run", "attempt", "occupancy", "runtime", "instance", "start_ticks"]) {
+        assert.equal((await stop(sample, { [key]: "changed" })).status, "changed");
+    }
+    w.pending(true);
+    assert.equal((await stop(sample)).status, "refused");
+    w.pending(false);
+    jobs.running.push({ id: "native-child" });
+    assert.equal((await rpc("sample")).phase, "wait");
+    jobs.running.length = 0;
+    jobs.delivery.pendingJobIds.push("awaiting-delivery");
+    assert.equal((await stop(sample)).status, "refused");
+    jobs.delivery.pendingJobIds.length = 0;
+    busy = true;
+    assert.equal((await stop(sample)).status, "refused");
+    busy = false;
+    await inspect(w, "read");
+    await w.emit("tool_execution_start", { toolName: probeName, toolCallId: "probe" });
+    const probing = await rpc("sample");
+    assert.equal(probing.phase, "tool");
+    assert.equal(probing.tool_seen, true, "other native tool hooks cannot be certified side-effect free");
+    await w.emit("tool_execution_end", { toolName: probeName, toolCallId: "probe" });
+    assert.equal((await rpc("sample")).tool_seen, true);
+    await w.emit("before_provider_request");
+    assert.equal((await rpc("sample")).phase, "model");
+    assert.equal((await stop(sample)).status, "refused");
+    await w.emit("message_end", { message: completed.messages[0] });
+    await w.emit("tool_execution_start", { toolName: "private-name", toolCallId: "private-id" });
+    const tool = await rpc("sample");
+    assert.equal(tool.phase, "tool");
+    assert.ok(tool.tool_seen);
+    assert.equal((await rpc("sample")).sequence, tool.sequence);
+    await w.emit("tool_execution_end", { toolName: "private-name", toolCallId: "private-id" });
+    const after = await rpc("sample");
+    assert.deepEqual(after.actions, ["started","tool_started","tool_finished","model_started","model_finished","tool_started","tool_finished"]);
+    assert.equal((await stop(sample)).status, "refused", "a late action invalidates old authority");
+    w.control({ dispatchPaused: true });
+    assert.equal((await stop(after)).status, "refused");
+    w.control(); await w.tick();
+    const receipt = join(w.directory, `completion-${first}.json`);
+    writeFileSync(receipt, "{}"); // Even unknown terminal evidence precludes retirement.
+    assert.equal((await stop(after)).status, "terminal");
+    unlinkSync(receipt);
+    const before = idleChecks;
+    assert.equal((await stop(after)).status, "accepted");
+    assert.ok(idleChecks >= before + 2);
+    assert.equal((await rpc("readback", { sequence: after.sequence })).status, "retired");
+    assert.equal((await stop(after)).status, "changed", "no second retirement");
+    await w.emit("agent_end", completed);
+    assert.equal(w.exists(`completion-${first}.json`), false);
+    assert.equal(w.aborts, 0);
+    assert.equal(w.shutdowns, 0);
+    assert.equal(w.prompts.length, 1);
+    await w.emit("session_shutdown");
 }
 
 const realNow = Date.now;
@@ -2490,6 +2957,7 @@ fn configured_todo_execution_runs_root_and_exact_children_without_early_completi
     let directory = tempfile::tempdir().unwrap();
     for (name, source) in [
         ("bridge.ts", include_str!("../assets/omp_bridge.ts")),
+        ("context.ts", include_str!("../assets/omp_context.ts")),
         ("questions.ts", include_str!("../assets/omp_questions.ts")),
         ("todos.ts", include_str!("../assets/omp_todos.ts")),
         ("screenshots.ts", include_str!("../assets/omp_screenshots.ts")),

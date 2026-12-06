@@ -238,7 +238,7 @@ pub(super) struct EdgeText {
     ascent: f32,
     descent: f32,
     // A borrowed str lookup avoids constructing an owned text key on hits.
-    tiles: HashMap<(Metrics, u8, u16, (usize, usize)), HashMap<String, GlyphBitmap>>,
+    tiles: HashMap<(Metrics, u8, u16, u8, (usize, usize)), HashMap<String, GlyphBitmap>>,
     tile_count: usize,
     tile_bytes: usize,
 }
@@ -313,6 +313,7 @@ impl EdgeText {
             metrics,
             modifiers,
             100,
+            100,
             (usize::MAX, usize::MAX),
         )
     }
@@ -325,11 +326,12 @@ impl EdgeText {
         metrics: Metrics,
         modifiers: Modifier,
         scale_percent: u16,
+        advance_percent: u8,
         bounds: (usize, usize),
     ) -> &GlyphBitmap {
         let style = u8::from(modifiers.contains(Modifier::BOLD))
             | (u8::from(modifiers.contains(Modifier::ITALIC)) << 1);
-        let key = (metrics, style, scale_percent, bounds);
+        let key = (metrics, style, scale_percent, advance_percent, bounds);
         if !self
             .tiles
             .get(&key)
@@ -342,6 +344,7 @@ impl EdgeText {
                 metrics,
                 style as usize,
                 scale_percent,
+                advance_percent,
                 bounds,
             );
             let bytes = tile.pixels.len() * std::mem::size_of::<GlyphPixel>() + text.len();
@@ -370,11 +373,15 @@ impl EdgeText {
         metrics: Metrics,
         style: usize,
         scale_percent: u16,
+        advance_percent: u8,
         bounds: (usize, usize),
     ) -> GlyphBitmap {
         let text_scale = f32::from(scale_percent) / 100.0;
-        let cell_width = metrics.width as f32 * text_scale;
-        let width = ((text.width().max(1) as f32 * cell_width).ceil() as usize).min(bounds.0);
+        let natural_slot = metrics.width as f32 * text_scale;
+        let cell_width = natural_slot * f32::from(advance_percent) / 100.0;
+        // Tracking changes origins, not glyph size. Allow the final glyph
+        // its natural extent rather than clipping it to its tighter advance.
+        let width = (((text.width().max(1) - 1) as f32 * cell_width + natural_slot).ceil() as usize).min(bounds.0);
         let height = ((metrics.height as f32 * text_scale).ceil() as usize).min(bounds.1);
         let mut tile = GlyphBitmap {
             width,
@@ -434,7 +441,7 @@ impl EdgeText {
                     .saturating_sub(1);
                 let column = columns.get(at).map_or(0, |(_, column)| *column);
                 let (left, advance, end) = clusters[&glyph.start];
-                let slots = text[glyph.start..end].width().max(1) as f32 * cell_width;
+                let slots = text[glyph.start..end].width().max(1) as f32 * natural_slot;
                 let fit = (slots / advance.max(f32::EPSILON)).min(1.0);
                 let mut positioned = glyph.clone();
                 positioned.font_size *= fit;

@@ -51,6 +51,7 @@ pub(super) enum Action {
     Title,
     Edit,
     Link(Uuid),
+    RepeatedLink(Uuid, usize),
     Help,
     Todos,
     Screenshot(u8),
@@ -58,6 +59,10 @@ pub(super) enum Action {
     CopyId,
     Details,
     Execution,
+    ExecutionSummary,
+    Routing(connection::Action),
+    CloseOverlay,
+    OverlayContext,
     ToggleDirection(bool),
     Overflow(String, Option<Uuid>),
     InspectConnection(String),
@@ -107,11 +112,20 @@ struct ConnectionRow {
     task: Option<Uuid>,
 }
 struct Menu {
+    viewport: Rect,
     anchor: Action,
     options: Vec<(String, Action)>,
     selected: usize,
 }
+
+fn menu_row(viewport: Rect, offset: usize) -> Rect {
+    Rect::new(viewport.x, viewport.y.saturating_add(offset as u16), viewport.width, 1.min(viewport.height))
+}
+
 struct Overlay {
+    context_task: Option<uuid::Uuid>,
+    goal_request: Option<(Uuid, usize)>,
+    context_focused: bool,
     title: &'static str,
     icon: Option<super::graphics::IconKind>,
     text: String,
@@ -131,9 +145,6 @@ pub(super) struct State {
     pub body: Rect,
     pub max_height: u16,
     pub max_scroll: u16,
-    links: Vec<Uuid>,
-    selected_link: usize,
-    follow_link: bool,
     overlay: Option<Overlay>,
     pub hovered_tab: Option<Tab>,
     tab_areas: Vec<(Rect, Tab)>,
@@ -161,9 +172,6 @@ impl Default for State {
             body: Rect::default(),
             max_height: 14,
             max_scroll: 0,
-            links: vec![],
-            selected_link: 0,
-            follow_link: false,
             overlay: None,
             hovered_tab: None,
             tab_areas: Vec::with_capacity(4),
@@ -180,14 +188,25 @@ impl Default for State {
 }
 
 impl State {
-    fn header_controls(&mut self, hits: &[view::Hit], area: Rect) {
-        self.controls.clear();
-        self.controls.extend(hits.iter().filter_map(|hit| {
-            let Target::Dock(action) = &hit.target else {
-                return None;
-            };
-            view::contains(area, hit.rect.x, hit.rect.y).then(|| (hit.rect, action.clone()))
-        }));
+    pub(super) fn focus_control(&mut self, action: Action) {
+        self.focused = true;
+        self.focused_control = Some(action);
+    }
+
+    pub(super) fn focused_control(&self) -> Option<&Action> {
+        self.focused_control.as_ref().filter(|_| self.focused)
+    }
+
+    fn record_controls(&mut self, frame: &mut Frame, hits: &[view::Hit], edit_enabled: bool) {
+        for hit in hits {
+            let Target::Dock(action) = &hit.target else { continue };
+            if hit.rect.is_empty() || matches!(action, Action::Resize)
+                || (*action == Action::Edit && !edit_enabled) { continue; }
+            if self.focused_control() == Some(action) && !matches!(action, Action::Tab(_) | Action::Edit) {
+                frame.buffer_mut().set_style(hit.rect, Style::default().bg(super::menu::FOCUSED_FILL));
+            }
+            self.controls.push((hit.rect, action.clone()));
+        }
     }
 }
 impl State {
@@ -206,9 +225,6 @@ impl State {
     pub fn reset_content(&mut self) {
         self.task = None;
         self.project = None;
-        self.links.clear();
-        self.selected_link = 0;
-        self.follow_link = false;
         self.focused = false;
         self.drag.cancel();
         self.overlay = None;
@@ -216,6 +232,8 @@ impl State {
         self.tab_areas.clear();
         self.hovered_control = None;
         self.menu = None;
+        self.focused_control = None;
+        self.controls.clear();
     }
     fn bind(&mut self, project: Option<Uuid>, task: Option<Uuid>) -> bool {
         if self.task == task && self.project == project {
@@ -223,9 +241,6 @@ impl State {
         }
         self.task = task;
         self.project = project;
-        self.links.clear();
-        self.selected_link = 0;
-        self.follow_link = false;
         self.overlay = None;
         self.menu = None;
         self.focused_control = None;
@@ -252,6 +267,9 @@ impl State {
         text: String,
     ) {
         self.overlay = Some(Overlay {
+            context_task: None,
+            goal_request: None,
+            context_focused: false,
             title,
             icon,
             text,
@@ -266,12 +284,99 @@ impl State {
         text: String,
     ) {
         self.overlay = Some(Overlay {
+            context_task: None,
+            goal_request: None,
+            context_focused: false,
             title,
             icon,
             text,
             scroll: 0,
             rows_above_center: 1,
         });
+    }
+    pub(super) fn receive_goal_attempts(
+        &mut self,
+        request: Uuid,
+        result: Result<herdr_trackr::api::GoalAttemptList, String>,
+    ) -> bool {
+        use std::fmt::Write;
+
+        let Some(overlay) = self.overlay.as_mut() else { return false };
+        let Some((expected, offset)) = overlay.goal_request else { return false };
+        if expected != request { return false; }
+        overlay.goal_request = None;
+        overlay.text.truncate(offset);
+        match result {
+            Err(error) => { let _ = write!(overlay.text, "History unavailable: {error}"); }
+            Ok(list) if list.attempts.is_empty() && list.recoveries.is_empty() =>
+                overlay.text.push_str("No recorded goal attempts or worker recovery incidents."),
+            Ok(list) => {
+                for attempt in list.attempts {
+                    use herdr_trackr::types::GoalOutcome::*;
+                    let report = attempt.report;
+                    let outcome = match report.outcome {
+                        Succeeded => "succeeded",
+                        Partial => "partial",
+                        Failed => "failed",
+                        NeedsInput => "needs_input",
+                    };
+                    let execution = if attempt.execution_succeeded { "succeeded" } else { "failed" };
+                    let _ = writeln!(overlay.text, "{}\nExecution: {execution}", attempt.attempt_id);
+                    if let Some(error) = attempt.execution_error {
+                        let _ = writeln!(overlay.text, "Execution error: {error}");
+                    }
+                    let _ = writeln!(overlay.text, "Goal: {outcome} · {}\nReason: {}\nEvidence: {}\nReplay safe: {}\n",
+                        attempt.disposition, report.reason, report.evidence, report.replay_safe);
+                }
+                for recovery in list.recoveries {
+                    let open = recovery.resolved_ms.is_none();
+                    let state = recovery.disposition.as_deref().unwrap_or(if !open {
+                        "resolved"
+                    } else if recovery.escalated_ms.is_some() { "needs attention" } else { "recovering" });
+                    if open {
+                        let _ = writeln!(overlay.text, "Recovery-owner handoff: {state} (not a user question)");
+                    } else {
+                        let _ = writeln!(overlay.text, "Recovery history: {state}");
+                    }
+                    let _ = writeln!(overlay.text, "Attempt: {}", recovery.attempt_id);
+                    for (label, id) in [("Runtime", recovery.runtime_id), ("Run", recovery.run_id)] {
+                        match id {
+                            Some(id) => { let _ = writeln!(overlay.text, "{label}: {id}"); }
+                            None => { let _ = writeln!(overlay.text, "{label}: unverified"); }
+                        }
+                    }
+                    let latest = if open { "Outstanding uncertainty" } else { "Last observation" };
+                    let _ = writeln!(overlay.text, "First observation: {}\n{latest} ({}): {}\nCleanup: {}\nProgress: {}",
+                        recovery.first_failure, recovery.observation, recovery.detail,
+                        recovery.cleanup_phase.as_deref().unwrap_or("no cleanup proof"), recovery.progress);
+                    for (label, values) in [("Recent actions", recovery.recent_actions), ("Reported capabilities", recovery.capabilities)] {
+                        let _ = write!(overlay.text, "{label}: ");
+                        if values.is_empty() { overlay.text.push_str("none recorded"); }
+                        for (index, value) in values.iter().enumerate() {
+                            if index != 0 { overlay.text.push_str(", "); }
+                            overlay.text.push_str(value);
+                        }
+                        overlay.text.push('\n');
+                    }
+                    let _ = writeln!(overlay.text, "Guarded stop: {}\nRetry spent: {} · Play generation: {}\nFirst/last/deadline (Unix ms): {}/{}/{}",
+                        recovery.stop_state.as_deref().unwrap_or("none recorded"),
+                        recovery.retry_spent, recovery.play_generation, recovery.first_ms, recovery.last_ms, recovery.deadline_ms);
+                    if recovery.elapsed_ms != 0 || recovery.run_id.is_some() {
+                        let _ = writeln!(overlay.text, "Elapsed (ms): {}", recovery.elapsed_ms);
+                    }
+                    if let Some(time) = recovery.escalated_ms {
+                        let _ = writeln!(overlay.text, "Escalated (Unix ms): {time}");
+                    }
+                    if let Some(time) = recovery.resolved_ms {
+                        let _ = writeln!(overlay.text, "Resolved (Unix ms): {time}\n");
+                    } else {
+                        let next = if recovery.next_readback.is_empty() { "not recorded" } else { &recovery.next_readback };
+                        let _ = writeln!(overlay.text, "Next safe readback: {next}\n");
+                    }
+                }
+            }
+        }
+        true
     }
     pub fn modal(&self) -> bool {
         self.overlay.is_some() || self.menu.is_some()
@@ -302,10 +407,7 @@ pub(super) fn task_label(app: &App, reference: &Value) -> String {
         }
         return format!("Task {id} (unavailable)");
     }
-    format!(
-        "Node {}",
-        reference["node_id"].as_str().unwrap_or("unavailable")
-    )
+    "Unavailable task".into()
 }
 fn connection_count(app: &App, task: &Task) -> usize {
     let reference = connection::task_ref(task.id);
@@ -370,14 +472,14 @@ pub(super) fn native_activity(task: &Task) -> Option<&'static str> {
             NativeTaskActivity::Working => "working",
             NativeTaskActivity::Blocked => "blocked",
             NativeTaskActivity::Idle => "idle",
-            NativeTaskActivity::Offline if super::failed_native_observation(task) => "offline",
+            NativeTaskActivity::Offline if super::failed_terminal_task(task) => "offline",
             NativeTaskActivity::Offline => "offline · outcome unknown",
             NativeTaskActivity::Archived => "archived · non-executable",
         })
 }
 
 fn native_status(task: &Task) -> Option<&'static str> {
-    if super::failed_native_observation(task) {
+    if super::failed_terminal_task(task) {
         Some("Done · Failed")
     } else {
         native_activity(task)
@@ -404,7 +506,7 @@ pub(super) fn native_details(task: &Task) -> Option<String> {
         source.session_file,
         source.endpoint,
     );
-    if super::failed_native_observation(task) {
+    if super::failed_terminal_task(task) {
         text.push_str("\nOutcome: Done · Failed");
         if let Some(reason) = &task.execution_error {
             text.push_str("\nError: ");
@@ -586,7 +688,7 @@ pub(super) fn prerequisite_details(app: &App, task: &Task) -> String {
             task.blocked_by.len()
         )
     };
-    text.push_str("All prerequisites must be Done. [] means no explicit prerequisites. Manual Doing cannot bypass.\n");
+    text.push_str("Prerequisites must be Done without failed execution; any latest goal disposition must be achieved. [] means no explicit prerequisites. Manual Doing cannot bypass.\n");
     for id in &task.prerequisite_ids {
         let state = if task.blocked_by.contains(id) {
             "UNRESOLVED"
@@ -858,7 +960,6 @@ fn connections_body(app: &mut App, task_index: usize, width: u16, height: u16) -
     if app.tasks[task_index].native_source.is_some()
         && connection_count(app, &app.tasks[task_index]) == 0
     {
-        app.inspector.links.clear();
         let text = Paragraph::new(super::NATIVE_READ_ONLY).wrap(Wrap { trim: false });
         let rows = text
             .line_count(width.saturating_sub(2).max(1))
@@ -903,8 +1004,8 @@ fn connections_body(app: &mut App, task_index: usize, width: u16, height: u16) -
         )
     };
     divider(&mut body, outgoing);
-    app.inspector.links.clear();
-    let mut selected_rect = None;
+    let mut link_ids = std::collections::HashSet::new();
+    let mut link_ordinal = 0;
     for (out, section, collapsed) in [
         (false, incoming, app.inspector.incoming_collapsed),
         (true, outgoing, app.inspector.outgoing_collapsed),
@@ -986,18 +1087,20 @@ fn connections_body(app: &mut App, task_index: usize, width: u16, height: u16) -
                     );
             }
             if let Some(id) = row.task {
-                let selected = app.inspector.links.len() == app.inspector.selected_link;
-                app.inspector.links.push(id);
-                if selected {
-                    selected_rect = Some(rect);
-                }
+                let link = if link_ids.insert(id) {
+                    Action::Link(id)
+                } else {
+                    Action::RepeatedLink(id, link_ordinal)
+                };
+                let selected = app.inspector.focused_control() == Some(&link);
+                link_ordinal += 1;
                 control(
                     &mut body.buffer,
                     &mut body.hits,
                     app,
                     text,
                     &label,
-                    Action::Link(id),
+                    link,
                 );
                 if selected && app.inspector.focused {
                     body.buffer[(rect.x, rect.y + 1)]
@@ -1030,20 +1133,6 @@ fn connections_body(app: &mut App, task_index: usize, width: u16, height: u16) -
                 );
             }
         }
-    }
-    app.inspector.selected_link = app
-        .inspector
-        .selected_link
-        .min(app.inspector.links.len().saturating_sub(1));
-    if app.inspector.follow_link {
-        if let Some(rect) = selected_rect {
-            if rect.y < app.detail_scroll {
-                app.detail_scroll = rect.y;
-            } else if rect.bottom() > app.detail_scroll.saturating_add(height) {
-                app.detail_scroll = rect.bottom().saturating_sub(height).min(rect.y);
-            }
-        }
-        app.inspector.follow_link = false;
     }
     body
 }
@@ -1141,7 +1230,7 @@ fn activity_body(app: &App, task: &Task, width: u16, height: u16) -> view::Body 
             || format!("◷ Execution: {}", task.execution_state.as_str()),
             |status| format!("◷ Observed: {status}"),
         ),
-        Action::Execution,
+        Action::ExecutionSummary,
     );
     if let Some(text) = live_status {
         Paragraph::new(text)
@@ -1204,6 +1293,8 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, geometry: &mut 
     geometry.details = area;
     app.inspector.tab_areas.clear();
     app.inspector.controls.clear();
+    let first_hit = geometry.hits.len();
+    let edit_enabled = app.toolbar_available(ToolbarHover::Edit);
     if area.is_empty() {
         return;
     }
@@ -1241,84 +1332,29 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, geometry: &mut 
     if tab_height > 0 {
         let full_connection = format!("{} ({connection_count})", Tab::Connections.label());
         let short_connection = format!("↔ {connection_count}");
-        let full = [
-            Tab::Details.label(),
-            full_connection.as_str(),
-            Tab::Context.label(),
-            Tab::Activity.label(),
-        ];
         let short = ["≡ Det", short_connection.as_str(), "▤ Ctx", "◷ Act"];
         let icons = ["≡", "↔", "▤", "◷"];
-        let gap = 1;
-        let preferred_padding = if boxed { 4 } else { 2 };
-        let fits = |labels: &[&str; 4], padding: u16| {
-            labels.iter().map(|label| label.width()).sum::<usize>()
-                + usize::from(padding) * 4
-                + usize::from(gap) * 3
-                <= usize::from(tabs_right.saturating_sub(inner.x))
-        };
-        let labels = if fits(&full, preferred_padding) {
-            full
-        } else if fits(&short, preferred_padding) {
-            short
-        } else {
-            icons
-        };
-        let padding = if fits(&labels, preferred_padding) {
-            preferred_padding
-        } else if boxed {
-            2
-        } else {
-            0
-        };
-        let mut x = inner.x;
-        for (index, (tab, label)) in Tab::ALL.into_iter().zip(labels).enumerate() {
-            if index > 0 {
-                let separator = Rect::new(
-                    x,
-                    tab_y + tab_height / 2,
-                    gap.min(tabs_right.saturating_sub(x)),
-                    1,
-                );
-                frame.render_widget(
-                    Clear,
-                    Rect::new(separator.x, tab_y, separator.width, tab_height),
-                );
-                frame.render_widget(
-                    Paragraph::new("|")
-                        .style(view::normal().fg(Color::DarkGray))
-                        .alignment(ratatui::layout::Alignment::Center),
-                    separator,
-                );
-                x = separator.right();
+        let tabs = std::array::from_fn(|i| {
+            let tab = Tab::ALL[i];
+            let full = if tab == Tab::Connections { full_connection.as_str() } else { tab.label() };
+            view::FooterTab {
+                labels: [full, short[i], icons[i]],
+                state: super::menu::ButtonState::new(
+                    app.inspector.focused_control() == Some(&Action::Tab(tab)), app.inspector.tab == tab,
+                ),
+                available: tab != Tab::Context || index.is_some(),
             }
-            let width = (label.width() as u16 + padding).min(tabs_right.saturating_sub(x));
-            let rect = Rect::new(x, tab_y, width, tab_height);
-            let enabled = tab != Tab::Context;
-            if enabled && !rect.is_empty() {
+        });
+        let slots = view::footer_tabs::<4>(
+            frame, &mut app.inspector.scene, app.started.elapsed().as_millis(),
+            Rect::new(inner.x, tab_y, tabs_right.saturating_sub(inner.x), tab_height), tabs,
+            |i, _| app.inspector.hovered_tab == Some(Tab::ALL[i]),
+        );
+        for (rect, tab) in slots.into_iter().zip(Tab::ALL) {
+            if (tab != Tab::Context || index.is_some()) && !rect.is_empty() {
                 app.inspector.tab_areas.push((rect, tab));
+                geometry.hits.push(view::Hit::segment(rect, Target::Dock(Action::Tab(tab))));
             }
-            view::segmented_button(
-                frame,
-                &mut app.inspector.scene,
-                app.started.elapsed().as_millis(),
-                geometry,
-                view::Segment {
-                    rect,
-                    label,
-                    target: Target::Dock(Action::Tab(tab)),
-                    icon: None,
-                    hovered: app.inspector.hovered_tab == Some(tab),
-                    state: super::menu::ButtonState::new(
-                        app.inspector.focused_control == Some(Action::Tab(tab)),
-                        app.inspector.tab == tab,
-                    ),
-                    available: enabled,
-                    rounded_left: true,
-                    rounded_right: true,
-                },
-            );
-            x = rect.right();
         }
     }
     if edit_width > 0 {
@@ -1368,7 +1404,8 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, geometry: &mut 
             });
         }
     }
-    app.inspector.header_controls(&geometry.hits, area);
+    app.inspector.record_controls(frame, &geometry.hits[first_hit..], edit_enabled);
+    let body_start = geometry.hits.len();
     let heading_height = 1.min(inner.bottom().saturating_sub(tab_y + tab_height));
     let heading = Rect::new(inner.x, tab_y + tab_height, inner.width, heading_height);
     if heading.is_empty() {
@@ -1403,9 +1440,10 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, geometry: &mut 
                 app.inspector.body,
                 source.as_ref(),
                 app.detail_scroll,
-                &[],
+                &mut geometry.hits,
             );
         }
+        app.inspector.record_controls(frame, &geometry.hits[body_start..], edit_enabled);
         return;
     };
     if app.inspector.tab != Tab::Connections {
@@ -1445,7 +1483,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, geometry: &mut 
                 ),
                 Span::styled(
                     format!(" · {status}"),
-                    view::normal().fg(if super::failed_native_observation(task) {
+                    view::normal().fg(if super::failed_terminal_task(task) {
                         view::RED
                     } else {
                         status_color(task.status)
@@ -1455,7 +1493,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, geometry: &mut 
             Rect::new(heading.x, heading_y, text_width, 1),
         );
         geometry.hits.push(view::Hit::plain(
-            Rect::new(heading.x, heading_y, text_width, 1),
+            Rect::new(heading.x, heading_y, (id_width + title_width).min(text_width), 1),
             Target::Dock(Action::Title),
         ));
         let status_x = heading.x + id_width + title_width + 3;
@@ -1481,7 +1519,8 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, geometry: &mut 
             );
         }
     }
-    app.inspector.header_controls(&geometry.hits, area);
+    app.inspector.record_controls(frame, &geometry.hits[body_start..], edit_enabled);
+    let body_start = geometry.hits.len();
     let body = app.inspector.body;
     if body.is_empty() {
         return;
@@ -1493,22 +1532,6 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, geometry: &mut 
         Tab::Activity => activity_body(app, &app.tasks[index], width, body.height),
         Tab::Context => return,
     };
-    app.inspector
-        .controls
-        .extend(content.hits.iter().filter_map(|hit| {
-            let Target::Dock(action) = &hit.target else {
-                return None;
-            };
-            Some((
-                Rect::new(
-                    body.x.saturating_add(hit.rect.x),
-                    body.y.saturating_add(hit.rect.y),
-                    hit.rect.width,
-                    hit.rect.height,
-                ),
-                action.clone(),
-            ))
-        }));
     app.inspector.max_scroll = view::editor_mount(
         frame,
         content,
@@ -1519,6 +1542,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, geometry: &mut 
         false,
         &mut geometry.hits,
     );
+    app.inspector.record_controls(frame, &geometry.hits[body_start..], edit_enabled);
     if app.inspector.max_scroll > 0 {
         view::editor_scrollbar(
             frame,
@@ -1531,6 +1555,13 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, geometry: &mut 
 
 pub(super) fn action(app: &mut App, action: Action) {
     match action {
+        Action::CloseOverlay => app.inspector.overlay = None,
+        Action::OverlayContext => {
+            if let Some(id) = app.inspector.overlay.as_ref().and_then(|overlay| overlay.context_task) {
+                open_task_context(app, id);
+            }
+        }
+        Action::Routing(action) => app.connections.action(action, &app.work, &app.models, &app.hierarchy),
         Action::Todos => app.open_todos(),
         Action::Screenshot(action) => app.screenshot_action(action),
         Action::CopyId => {
@@ -1560,10 +1591,25 @@ pub(super) fn action(app: &mut App, action: Action) {
                     }
                     text.push('\n');
                 }
-                app.inspector.open("Task details · Esc closes", None, text);
+                let id = task.id;
+                let managed = task.native_source.is_none();
+                if managed {
+                    text.push_str("\nGoal attempts and worker recovery (oldest first; separate from execution state)\n");
+                }
+                app.inspector.open("Task Details", None, text);
+                let overlay = app.inspector.overlay.as_mut().unwrap();
+                overlay.context_task = Some(id);
+                if managed {
+                    let request = Uuid::new_v4();
+                    overlay.goal_request = Some((request, overlay.text.len()));
+                    overlay.text.push_str("Reading goal attempts…");
+                    if app.work.send(super::Work::GoalAttempts(request, id)).is_err() {
+                        app.inspector.receive_goal_attempts(request, Err("API worker stopped.".into()));
+                    }
+                }
             }
         }
-        Action::Execution => {
+        Action::Execution | Action::ExecutionSummary => {
             if let Some(task) = app.selected_task() {
                 let mut text = native_details(task).unwrap_or_else(|| format!("Execution: {}", task.execution_state.as_str()));
                 if task.native_source.is_none() && app.queue.active_task_ids.len() == 1 && app.queue.active_task_ids.contains(&task.id)
@@ -1578,13 +1624,13 @@ pub(super) fn action(app: &mut App, action: Action) {
                 for event in events {
                     text.push_str(&format!("\n\n{}\n{}", event.title, event.text));
                 }
-                app.inspector.open("Retained activity · Esc closes", None, text);
+                app.inspector.open("Retained Activity", None, text);
             }
         }
         Action::Event(index) => {
             if let Some(event) = app.selected_task().and_then(|task| activity(app, task).into_iter().nth(index)) {
                 let text = format!("{}\n\n{}", event.title, event.text);
-                app.inspector.open("Retained event · Esc closes", None, text);
+                app.inspector.open("Retained Event", None, text);
             }
         }
         Action::ToggleDirection(outgoing) => {
@@ -1594,7 +1640,6 @@ pub(super) fn action(app: &mut App, action: Action) {
                 app.inspector.incoming_collapsed = !app.inspector.incoming_collapsed;
             }
             app.inspector.focused = true;
-            app.inspector.selected_link = 0;
             app.detail_scroll = 0;
         }
         Action::Overflow(id, linked) => {
@@ -1611,12 +1656,12 @@ pub(super) fn action(app: &mut App, action: Action) {
                     Action::Link(task),
                 ));
             }
-            app.inspector.menu = Some(Menu { anchor: Action::Overflow(id, linked), options, selected: 0 });
+            app.inspector.menu = Some(Menu { viewport: Rect::default(), anchor: Action::Overflow(id, linked), options, selected: 0 });
         }
         Action::InspectConnection(id) => {
             if let Some(record) = app.connections.connections.iter().find(|record| record["id"].as_str() == Some(id.as_str())) {
                 let text = serde_json::to_string_pretty(record).unwrap_or_else(|_| record.to_string());
-                app.inspector.open("Saved connection · read-only · Esc closes", None, text);
+                app.inspector.open("Saved Connection · Read-Only", None, text);
             } else {
                 app.message = "Saved connection is unavailable. Refresh to inspect the current routes.".into();
             }
@@ -1629,6 +1674,7 @@ pub(super) fn action(app: &mut App, action: Action) {
         }
         Action::Filter => {
             app.inspector.menu = Some(Menu {
+                viewport: Rect::default(),
                 anchor: Action::Filter,
                 options: EventFilter::ALL.into_iter().map(|filter| (filter.label().into(), Action::SetFilter(filter))).collect(),
                 selected: EventFilter::ALL.iter().position(|filter| *filter == app.inspector.filter).unwrap_or(0),
@@ -1640,10 +1686,8 @@ pub(super) fn action(app: &mut App, action: Action) {
         }
         Action::Tab(tab) => {
             if tab == Tab::Context {
-                if app.selected_task().is_some_and(|task| task.native_source.is_some()) {
-                    app.explain_native_read_only();
-                } else {
-                    app.message = "Context is unavailable in the native interface.".into();
+                if let Some(id) = app.selected_task().map(|t| t.id) {
+                    open_task_context(app, id);
                 }
                 return;
             }
@@ -1651,7 +1695,6 @@ pub(super) fn action(app: &mut App, action: Action) {
             app.inspector.focused = true;
             app.inspector.focused_control = Some(Action::Tab(tab));
             app.detail_scroll = 0;
-            app.inspector.selected_link = 0;
         }
         Action::Resize => {}
         Action::Edit => {
@@ -1659,7 +1702,7 @@ pub(super) fn action(app: &mut App, action: Action) {
                 app.dispatch_toolbar(ToolbarHover::Edit);
             }
         }
-        Action::Link(id) => {
+        Action::Link(id) | Action::RepeatedLink(id, _) => {
             if app.tasks.iter().any(|t| t.id == id) {
                 app.reveal_task(id);
                 app.detail_scroll = 0;
@@ -1673,18 +1716,21 @@ pub(super) fn action(app: &mut App, action: Action) {
         Action::Title => {
             if let Some(t) = app.selected_task() {
                 let text = format!("{}\n{}\n{}", t.title, t.id, native_details(t).unwrap_or_else(|| status_name(t.status).into()));
-                app.inspector.open("Task title · Esc closes", None, text);
+                app.inspector.open("Task Title", None, text);
             }
         }
         Action::Help => app
             .inspector
-            .open("Keyboard shortcuts · Esc closes", Some(super::graphics::IconKind::Keyboard), format!("SELECTORS\nShift+Left/Right or < / > adjusts the focused selector; plain arrows focus, Enter activates.\nName/HEX keep shifted text selection. Bottom controls show the applicable keys.\n\n{HELP}\n\nTODOS\nT / F9 opens canonical Todos for all tasks and observed project sources.\nTab changes Sources/Lists/Inspector/Draft/History/Outcomes; Enter selects a source/list.\nSources: O observe, E edit binding, U unbind. Other panes: E edits native operation JSON.\nF2 refreshes; F5 explicitly accepts latest identity/revision; Ctrl+S sends guarded intent.\nH history; N next page; PgUp/PgDn scroll full text. Esc closes retaining drafts.\nCtrl+Y in a draft, or Y outside it, replays the exact pending/uncertain operation UUID and guards.\nChecklist CLOSED includes abandoned items and never completes execution.\n\nINSPECTOR CONTROLS\nFocused Details: Enter opens full description and configuration; I copies the full task ID.\nFocused Activity: F opens the event filter; O opens all retained diagnostics and output.\nClick Incoming/Outgoing headings to collapse; ⋮ opens connection edit/navigation actions.\nClick an activity record to read its complete retained content.\nDropdowns: Up/Down selects; Enter activates; Esc or click outside dismisses.")),
+            .open("Keyboard Shortcuts", Some(super::graphics::IconKind::Keyboard), format!("SELECTORS\nShift+Left/Right or < / > adjusts the focused selector; plain arrows focus, Enter activates.\nName/HEX keep shifted text selection. Bottom controls show the applicable keys.\n\n{HELP}\n\nTODOS\nT / F9 opens canonical Todos for all tasks and observed project sources.\nTab changes Sources/Lists/Inspector/Draft/History/Outcomes; Enter selects a source/list.\nSources: O observe, E edit binding, U unbind. Other panes: E edits native operation JSON.\nF2 refreshes; F5 explicitly accepts latest identity/revision; Ctrl+S sends guarded intent.\nH history; N next page; PgUp/PgDn scroll full text. Esc closes retaining drafts.\nCtrl+Y in a draft, or Y outside it, replays the exact pending/uncertain operation UUID and guards.\nChecklist CLOSED includes abandoned items and never completes execution.\n\nINSPECTOR CONTROLS\nFocused Details: Enter opens full description and configuration; I copies the full task ID.\nFocused Activity: F opens the event filter; O opens all retained diagnostics and output.\nClick Incoming/Outgoing headings to collapse; ⋮ opens connection edit/navigation actions.\nClick an activity record to read its complete retained content.\nDropdowns: Up/Down selects; Enter activates; Esc or click outside dismisses.")),
         Action::Status => {
             let mut text = status(app);
+            text.push_str("\n\nWorkspace:\n");
+            text.push_str(&app.native_source_summary());
             for (label, value) in [
                 ("Task/project operation", app.message.as_str()),
                 ("Connection operation", app.connections.message.as_str()),
                 ("Queue diagnostic", app.queue.error.as_deref().unwrap_or("")),
+                ("Idle admission", app.queue.idle_wait.as_ref().map(|w|w.next_readback.as_str()).unwrap_or("")),
                 (
                     "Usage diagnostic",
                     app.queue.usage.error.as_deref().unwrap_or(""),
@@ -1700,11 +1746,17 @@ pub(super) fn action(app: &mut App, action: Action) {
             ));
             if let Some(operation_id) = app.queue.maintenance.operation_id {
                 text.push_str(&format!(
-                    "\n\nAdmission-only maintenance: {operation_id}\nCurrent work can finish; queued work waits. Play records desired intent and cannot bypass the hold. New workflow start/resume/step requires maintenance release. Only the owning operation may release it; release does not fabricate Play or retry failed tasks. Ordinary Pause still pauses active turns at model/tool boundaries."
+                    "\n\nAdmission-only maintenance: {operation_id}\nCurrent work can finish; queued work waits. Play records desired intent and cannot bypass the hold. Only the owning operation may release it; release does not fabricate Play or retry failed tasks. Ordinary Pause still pauses active turns at model/tool boundaries."
                 ));
             }
-            app.inspector.open("Application status · Esc closes", None, text);
+            app.inspector.open("Application Status", None, text);
         }
+    }
+}
+
+fn open_task_context(app: &mut App, id: uuid::Uuid) {
+    if let Some(task) = app.tasks.iter().find(|t| t.id == id && Some(t.project_id) == app.project_id) {
+        app.roster.inspect_task(task);
     }
 }
 
@@ -1712,10 +1764,18 @@ pub(super) fn key(app: &mut App, key: KeyEvent) -> bool {
     if let Some(menu) = app.inspector.menu.as_mut() {
         match key.code {
             KeyCode::Esc => app.inspector.menu = None,
-            KeyCode::Up | KeyCode::Left | KeyCode::BackTab => {
+            KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down if key.modifiers.is_empty() => {
+                // Navigate the same row geometry the popup paints, before clipping.
+                // The next frame scrolls the selected row into a short viewport.
+                let rows = (0..menu.options.len()).map(|index| menu_row(menu.viewport, index));
+                if let Some(index) = view::directional_index(rows, Some(menu.selected), key.code) {
+                    menu.selected = index;
+                }
+            }
+            KeyCode::BackTab => {
                 menu.selected = menu.selected.saturating_sub(1)
             }
-            KeyCode::Down | KeyCode::Right | KeyCode::Tab => {
+            KeyCode::Tab => {
                 menu.selected = (menu.selected + 1).min(menu.options.len().saturating_sub(1))
             }
             KeyCode::Enter => {
@@ -1733,6 +1793,20 @@ pub(super) fn key(app: &mut App, key: KeyEvent) -> bool {
         return true;
     }
     if let Some(overlay) = app.inspector.overlay.as_mut() {
+        if key.modifiers.is_empty() && matches!(key.code, KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down) {
+            let buttons = app.geometry.hits.iter().filter_map(|hit| match hit.target {
+                Target::Dock(Action::CloseOverlay) => Some((hit.rect, false)),
+                Target::Dock(Action::OverlayContext) => Some((hit.rect, true)),
+                _ => None,
+            });
+            let current = buttons.clone().position(|(_, context)| context == overlay.context_focused);
+            if let Some(index) = view::directional_index(buttons.clone().map(|(r, _)| r), current, key.code)
+                && let Some((_, context)) = buttons.clone().nth(index)
+            {
+                overlay.context_focused = context;
+                return true;
+            }
+        }
         match key.code {
             KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 app.message = match app.clipboard.copy(&overlay.text) {
@@ -1740,12 +1814,15 @@ pub(super) fn key(app: &mut App, key: KeyEvent) -> bool {
                     Err(error) => error,
                 };
             }
-            KeyCode::Esc | KeyCode::F(1) => app.inspector.overlay = None,
+            KeyCode::Char('c' | 'C') if let Some(id) = overlay.context_task => open_task_context(app, id),
+            KeyCode::Enter if overlay.context_focused && let Some(id) = overlay.context_task => open_task_context(app, id),
+            KeyCode::Esc | KeyCode::F(1) | KeyCode::Enter => app.inspector.overlay = None,
             KeyCode::Up => overlay.scroll = overlay.scroll.saturating_sub(1),
             KeyCode::Down => overlay.scroll = overlay.scroll.saturating_add(1),
             KeyCode::PageUp => overlay.scroll = overlay.scroll.saturating_sub(10),
             KeyCode::PageDown => overlay.scroll = overlay.scroll.saturating_add(10),
             KeyCode::Home => overlay.scroll = 0,
+            KeyCode::End => overlay.scroll = u16::MAX,
             _ => {}
         }
         return true;
@@ -1754,25 +1831,20 @@ pub(super) fn key(app: &mut App, key: KeyEvent) -> bool {
         action(app, Action::Help);
         return true;
     }
-    if app.workflow.active {
-        if key.modifiers.contains(KeyModifiers::ALT) {
-            match key.code {
-                KeyCode::Char('s' | 'S') => {
-                    action(app, Action::Status);
-                    return true;
-                }
-                _ => {}
-            }
-        }
-        return false;
-    }
     if key.code == KeyCode::F(4) {
         app.inspector.focused = !app.inspector.focused;
+        if app.inspector.focused {
+            app.toolbar_selected = None;
+            app.connections.route_focus = false;
+            if app.inspector.focused_control.is_none() {
+                app.inspector.focused_control = Some(Action::Tab(app.inspector.tab));
+            }
+        }
         return true;
     }
     if key.modifiers.contains(KeyModifiers::ALT) {
         match key.code {
-            KeyCode::Char('1' | '2' | '4') => {
+            KeyCode::Char('1' | '2' | '3' | '4') => {
                 if let KeyCode::Char(c) = key.code {
                     action(app, Action::Tab(Tab::ALL[(c as u8 - b'1') as usize]));
                 }
@@ -1851,29 +1923,21 @@ pub(super) fn key(app: &mut App, key: KeyEvent) -> bool {
             current,
             key.code,
         ) {
-            let (rect, action) = &app.inspector.controls[index];
+            let (_, action) = &app.inspector.controls[index];
             app.inspector.focused_control = Some(action.clone());
-            if rect.y >= app.inspector.body.y {
-                let top = rect.y - app.inspector.body.y;
-                let bottom = top.saturating_add(rect.height.min(app.inspector.body.height));
-                if top < app.detail_scroll {
-                    app.detail_scroll = top;
-                } else if bottom > app.detail_scroll.saturating_add(app.inspector.body.height) {
-                    app.detail_scroll = bottom.saturating_sub(app.inspector.body.height);
-                }
-            }
         }
         return true;
     }
     if key.code == KeyCode::Enter
         && let Some(selected) = app.inspector.focused_control.clone()
+        && app.inspector.controls.iter().any(|(_, action)| *action == selected)
     {
         action(app, selected);
         return true;
     }
     match key.code {
-        KeyCode::Left | KeyCode::BackTab => action(app, Action::Tab(app.inspector.tab.next(false))),
-        KeyCode::Right | KeyCode::Tab => action(app, Action::Tab(app.inspector.tab.next(true))),
+        KeyCode::BackTab => action(app, Action::Tab(app.inspector.tab.next(false))),
+        KeyCode::Tab => action(app, Action::Tab(app.inspector.tab.next(true))),
         KeyCode::Char('t' | 'T') => action(app, Action::Title),
         KeyCode::Char('i' | 'I') => action(app, Action::CopyId),
         KeyCode::Char('f' | 'F') if app.inspector.tab == Tab::Activity => {
@@ -1882,31 +1946,7 @@ pub(super) fn key(app: &mut App, key: KeyEvent) -> bool {
         KeyCode::Char('o' | 'O') if app.inspector.tab == Tab::Activity => {
             action(app, Action::Execution)
         }
-        KeyCode::Enter if app.inspector.tab == Tab::Details => action(app, Action::Details),
-        KeyCode::Enter if app.inspector.tab == Tab::Connections => {
-            if let Some(id) = app
-                .inspector
-                .links
-                .get(app.inspector.selected_link)
-                .copied()
-            {
-                action(app, Action::Link(id));
-            }
-        }
-        KeyCode::Down | KeyCode::Up if app.inspector.tab == Tab::Connections => {
-            let down = key.code == KeyCode::Down;
-            app.inspector.selected_link = if down {
-                app.inspector
-                    .selected_link
-                    .saturating_add(1)
-                    .min(app.inspector.links.len().saturating_sub(1))
-            } else {
-                app.inspector.selected_link.saturating_sub(1)
-            };
-            app.inspector.follow_link = true;
-        }
-        KeyCode::Down => app.detail_scroll = app.detail_scroll.saturating_add(1),
-        KeyCode::Up => app.detail_scroll = app.detail_scroll.saturating_sub(1),
+        KeyCode::Enter => return true,
         KeyCode::PageDown => {
             app.detail_scroll = app
                 .detail_scroll
@@ -1956,10 +1996,10 @@ pub(super) fn mouse(app: &mut App, mouse: MouseEvent) -> bool {
             MouseEventKind::ScrollDown => overlay.scroll = overlay.scroll.saturating_add(3),
             MouseEventKind::ScrollUp => overlay.scroll = overlay.scroll.saturating_sub(3),
             MouseEventKind::Down(MouseButton::Left) => {
-                if let Some((Target::Dock(Action::Help), _)) =
+                if let Some((Target::Dock(selected @ (Action::CloseOverlay | Action::OverlayContext)), _)) =
                     app.geometry.target(mouse.column, mouse.row)
                 {
-                    app.inspector.overlay = None;
+                    action(app, selected);
                 }
             }
             _ => {}
@@ -2046,9 +2086,11 @@ pub(super) fn draw_overlay(frame: &mut Frame, app: &mut App, geometry: &mut view
         geometry
             .hits
             .push(view::Hit::plain(rect, Target::ProjectPopup));
-        for (index, (label, action)) in menu.options.iter().enumerate().take(inner.height as usize)
-        {
-            let row = Rect::new(inner.x, inner.y + index as u16, inner.width, 1);
+        // Keep the focused option on screen in short terminals.
+        let first = (menu.selected + 1).saturating_sub(usize::from(inner.height));
+        for (offset, (label, action)) in menu.options.iter().skip(first).take(inner.height as usize).enumerate() {
+            let index = first + offset;
+            let row = menu_row(inner, offset);
             overlay_control(
                 frame.buffer_mut(),
                 &mut geometry.hits,
@@ -2059,6 +2101,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, app: &mut App, geometry: &mut view
                 index == menu.selected,
             );
         }
+        app.inspector.menu.as_mut().unwrap().viewport = inner;
         return;
     }
     let Some(overlay) = app.inspector.overlay.as_mut() else {
@@ -2085,13 +2128,19 @@ pub(super) fn draw_overlay(frame: &mut Frame, app: &mut App, geometry: &mut view
         overlay.icon,
         None,
     );
+    let close = view::menu_close_at(panel);
+    let context_label = "C Context";
+    let context_row = u16::from(overlay.context_task.is_some() && inner.height > 2 && inner.width >= 3);
+    overlay.context_focused &= context_row > 0;
+    view::window_control_icon(frame, &mut app.popup_scene, close, super::graphics::IconKind::Close,
+        "x", !overlay.context_focused, super::menu::ButtonState::from(!overlay.context_focused));
     let hint = "↑↓ / PageUp/PageDown scroll · Ctrl+C copy · Esc close";
-    let hint_rows = super::keycaps::hint_rows(hint, inner.width).min(inner.height);
+    let hint_rows = super::keycaps::hint_rows(hint, inner.width).min(inner.height.saturating_sub(context_row));
     let body = Rect::new(
         inner.x,
         inner.y,
         inner.width,
-        inner.height.saturating_sub(hint_rows),
+        inner.height.saturating_sub(hint_rows + context_row),
     );
     let text = Paragraph::new(overlay.text.as_str()).wrap(Wrap { trim: false });
     overlay.scroll = overlay.scroll.min(
@@ -2104,10 +2153,20 @@ pub(super) fn draw_overlay(frame: &mut Frame, app: &mut App, geometry: &mut view
     geometry
         .hits
         .push(view::Hit::plain(panel, Target::ProjectPopup));
+    if !close.is_empty() {
+        geometry.hits.push(view::Hit::plain(close, Target::Dock(Action::CloseOverlay)));
+    }
+    if context_row > 0 {
+        let width = (context_label.width() as u16 + 2).min(inner.width);
+        let rect = Rect::new(inner.right() - width, inner.bottom() - 1, width, 1);
+        super::menu::scene_button(frame, &mut app.popup_scene, Line::raw(context_label), rect,
+            overlay.context_focused, true, true);
+        geometry.hits.push(view::Hit::plain(rect, Target::Dock(Action::OverlayContext)));
+    }
     if hint_rows > 0 {
         let hint_rect = Rect::new(
             inner.x,
-            inner.bottom().saturating_sub(hint_rows),
+            inner.bottom().saturating_sub(hint_rows + context_row),
             inner.width,
             hint_rows,
         );
@@ -2116,9 +2175,6 @@ pub(super) fn draw_overlay(frame: &mut Frame, app: &mut App, geometry: &mut view
         } else {
             super::keycaps::draw_hint(frame, hint_rect, hint);
         }
-        geometry
-            .hits
-            .push(view::Hit::plain(hint_rect, Target::Dock(Action::Help)));
     }
 }
 
@@ -2149,6 +2205,10 @@ pub(super) fn status(app: &App) -> String {
     if app.connections.picking {
         return "Pick source → destination · Enter selects · Esc cancels".into();
     }
+    if app.dashboard_view == super::DashboardView::Dag
+        && app.task_drag.as_ref().is_some_and(|drag| drag.moved) {
+        return app.message.clone();
+    }
     if app.task_drag.is_some() {
         return "Dragging task · Esc cancels".into();
     }
@@ -2177,6 +2237,9 @@ pub(super) fn status(app: &App) -> String {
             "Usage held · playback paused"
         }
         .into();
+    }
+    if let Some(w) = &app.queue.idle_wait {
+        return format!("{} · {} · since {} · {}",w.stage,w.task_id,w.since_ms,w.next_readback);
     }
     if let Some(error) = &app.queue.usage.error
         && !app.refresh_pending
@@ -2245,8 +2308,7 @@ pub(super) fn footer(frame: &mut Frame, app: &mut App, area: Rect, geometry: &mu
                 &[
                     ("Shift←/→", "Adjust"),
                     ("</>", "Adjust"),
-                    ("Enter", "Activate"),
-                    ("↓", "Toolbar"),
+                    ("↑↓←→", "Focus"),
                 ],
                 &[("Shift←/→", "Adjust"), ("</>", "Adjust")],
                 &[("Shift←/→", ""), ("</>", "")],
@@ -2304,8 +2366,7 @@ pub(super) fn footer(frame: &mut Frame, app: &mut App, area: Rect, geometry: &mu
         .max(area.x);
     let middle = Rect::new(middle_x, area.y, middle_width, 1);
     let mut hint_x = middle.x;
-    let mut todos_hit = None;
-    let mut screenshot_hits = Vec::new();
+    let first_hit = geometry.hits.len();
     for (index, (key, label)) in hints.iter().enumerate() {
         if index > 0 {
             hint_x = hint_x.saturating_add(3);
@@ -2330,29 +2391,16 @@ pub(super) fn footer(frame: &mut Frame, app: &mut App, area: Rect, geometry: &mu
                 Rect::new(label_x, middle.y, rect.right().saturating_sub(label_x), 1),
             );
         }
-        if *key == "T" {
-            todos_hit = Some(Rect::new(
-                hint_x,
-                middle.y,
-                width.min(middle.right().saturating_sub(hint_x)),
-                1,
-            ));
-        }
-        if let Some(action) = match *key {
-            "Alt+Shift+Z" | "Alt⇧Z" => Some(0),
-            "Alt+Shift+X" | "Alt⇧X" => Some(1),
-            "Alt+Shift+C" | "Alt⇧C" => Some(2),
+        let action = match *key {
+            "T" => Some(Action::Todos),
+            "?" => Some(Action::Help),
+            "Alt+Shift+Z" | "Alt⇧Z" => Some(Action::Screenshot(0)),
+            "Alt+Shift+X" | "Alt⇧X" => Some(Action::Screenshot(1)),
+            "Alt+Shift+C" | "Alt⇧C" => Some(Action::Screenshot(2)),
             _ => None,
-        } {
-            screenshot_hits.push((
-                action,
-                Rect::new(
-                    hint_x,
-                    middle.y,
-                    width.min(middle.right().saturating_sub(hint_x)),
-                    1,
-                ),
-            ));
+        };
+        if let Some(action) = action && !rect.is_empty() {
+            geometry.hits.push(view::Hit::plain(rect, Target::Dock(action)));
         }
         hint_x = hint_x.saturating_add(width);
     }
@@ -2361,27 +2409,19 @@ pub(super) fn footer(frame: &mut Frame, app: &mut App, area: Rect, geometry: &mu
             .alignment(ratatui::layout::Alignment::Right),
         right,
     );
-    geometry
-        .hits
-        .push(view::Hit::plain(middle, Target::Dock(Action::Help)));
-    if let Some(rect) = todos_hit {
-        geometry
-            .hits
-            .push(view::Hit::plain(rect, Target::Dock(Action::Todos)));
-    }
-    for (action, rect) in screenshot_hits {
-        geometry.hits.push(view::Hit::plain(
-            rect,
-            Target::Dock(Action::Screenshot(action)),
-        ));
-    }
+    app.inspector.record_controls(frame, &geometry.hits[first_hit..], true);
 }
 
 const HELP: &str = concat!(
     "CLEAN-UP\nShift+U Clean-up: delete all Done tasks in the active project, across owners. Herdr history is unchanged.\n\n",
     "SCREENSHOTS\nAlt+Shift+Z Take Screenshot: native-resolution full-screen PNG into Screenshots/Armed.\nAlt+Shift+X Prompt Agent with Screenshots: image-only native input to the main-header owner, then archive that batch.\nAlt+Shift+C Clear Screenshots: move all Armed PNGs to Screenshots/Archived without sending or deleting.\nHyprland Lua registers and verifies these keys globally while the launcher-owned Foot dashboard runs, delivering Take/Prompt/Clear directly to that dashboard's private action socket without key synthesis or foreground changes. Startup waits up to five seconds off the render thread for that window to map. Registration failures are logged to the dashboard journal. Existing Alt+Shift bindings disable global registration; local TUI shortcuts remain available.\nPlain F10 retains checklist disclosure.\nRequires grim/Wayland for capture and this Screenshots connector in the selected OMP root.\nRejected input stays Armed; unconfirmed prompts are never retried automatically.\n\n",
-    "BOARD\nN New task · A Agents · E Edit task/connection · D Duplicate · Del Delete\nC / F8 Pick connection endpoints · Enter selects · Esc cancels\nSpace Project Play/Pause · R Refresh · V Kanban/Graph · Q / Esc Quit\nB / Shift+B or ‹ / › selects a managed agent or observed native identity\nSelecting an owner filters Kanban tasks and counters and centers its Graph lane\nGraph retains every project lane; selecting any task follows its owner\nNew managed tasks default to the selected managed agent and its exact model\nNative or unowned selections require explicitly choosing a named New Task owner\nThe initial owner stays first; remaining choices follow lane order\nShared model agent is not selectable; empty rosters require creating an agent\nExisting model-owned edits preserve ownership unless explicitly reassigned\nDuplicate preserves ownership; deleted owners reconcile without retargeting stale drafts\nTask numbers, IDs and persisted order do not change with selection\nB or selector arrows can change owners while picking a Connection destination\nFollowing a linked endpoint selects that exact task and its owner without execution\nConditional Connection sources remain routing barriers until resolved\nArrows / Tab / Shift+Tab select tasks or columns · Up at top enters toolbar\nPgUp/PgDn scroll inspector · Graph wheel zooms (50–300%) · blank drag pans · 0 resets\nG or the Lucide control beneath zoom switches Top to bottom / Left to right\nEach agent has an independent ordered lane; implicit arrows never cross owners\nLane labels show agent name and exact model; exterior tint continues beyond content\nCards, checklists, loops and explicit saved connections retain their behavior\nDrag managed cards/order arrows to reorder; native positions stay fixed\nNative cards and display-order arrows are read-only, not execution dependencies\nF3 Workflow scope · F6 Select/cycle saved connection · Enter edits selected route\nF7 Node/Routing inspector · J Review decision · Y Retry · X Cancel decision\n[ / ] Decision history · H Routing history · Alt+S Full application status\nHover usage bars/reset timers for provider, quota window and reset details\n\nPLAYBACK\nPlay/Pause is project-wide; selecting an agent never plays it\nAgent Pause holds only that owner in parallel mode; project Pause holds all new admission\nThe Linux backend best-effort inhibits idle lock/sleep while ordinary playback,\nunpaused workflow or orchestration/routing work remains active across any project\nQuota waits retain the inhibitor; Active/AFK and dashboard visibility do not affect it\nClosing the dashboard does not release it; pause/completion/failure/closure releases\nonly when no other project requests playback. Shutdown releases all owned handles\nUnavailable D-Bus logs diagnostics without altering playback; no forced unlock or timeout changes\n\nHUMAN TASKS & DECISIONS\nDecisions / Alt+D reopens pending human tasks, dialogues and routing decisions\nLater / Esc closes without resolving; execution remains paused\nDone completes a human task; dialogue text answers only the current prompt\nRouting choices show destinations and require explicit confirmation\n\nINSPECTOR\nF4 Focus inspector/board · Alt+1 Details · Alt+2 Connections · Alt+4 Activity\nFocused: Left/Right or Tab changes enabled tab · Up/Down scrolls or selects links\nEnter follows a link · T shows full title/ID · Home/End first/last · Esc returns\nAlt+Up/Down resize; or drag the centered grip on the top divider\nWhen the divider is focused, Up/Down resize; Left/Right move focus\nContext is unavailable in the native interface\nClick task heading for full title; status for full diagnostics\n\nPROJECTS\nShift+Left/Right Switch project · Alt+N New · Alt+R Rename\nAlt+Delete Delete with confirmation · Alt+H Imported history\nCtrl+S Save project · Ctrl+O Load project · Esc cancels picker",
-    "\n\nAGENTS & LIMITS\nA opens roster · N New · E Edit · Space Agent Play/Pause\nD/Delete immediately removes the selected agent, including its active work; task and session history remain\nNew is disabled at capacity; backend rejects creation atomically; raise limit to add agents\nCapacity cannot be reduced below the existing roster count\n↑↓←→ moves focus; Enter activates arrows or buttons\nName, color and model are editable; HEX requires lowercase #rrggbb\nColor ‹ / › or Alt+Left/Right cycles the shared pastel palette\nNamed same-model identities retain independent conversations",
+    "BOARD\nN New task · A Agents · E Edit task/connection · D Duplicate · Del Delete\nC / F8 Pick connection endpoints · Enter selects · Esc cancels\nSpace Project Play/Pause · R Refresh · V Kanban/Graph · Q / Esc Quit\nB / Shift+B or ‹ / › selects a managed agent or observed native identity\nSelecting an owner filters Kanban tasks and counters and centers its Graph lane\nGraph retains every project lane; selecting any task follows its owner\nNew managed tasks default to the selected managed agent and its exact model\nNative or unowned selections require explicitly choosing a named New Task owner\nThe initial owner stays first; remaining choices follow lane order\nShared model agent is not selectable; empty rosters require creating an agent\nExisting model-owned edits preserve ownership unless explicitly reassigned\nDuplicate preserves ownership; deleted owners reconcile without retargeting stale drafts\nTask numbers, IDs and persisted order do not change with selection\nB or selector arrows can change owners while picking a Connection destination\nFollowing a linked endpoint selects that exact task and its owner without execution\nConditional Connection sources remain routing barriers until resolved\nArrows move focus; Tab / Shift+Tab select tasks or columns\nPgUp/PgDn scroll inspector · Graph wheel zooms (50–300%) · blank drag pans · 0 resets\nG or the Lucide control beneath zoom switches Top to bottom / Left to right\nEach agent has an independent ordered lane; implicit arrows never cross owners\nLane labels show agent name and exact model; exterior tint continues beyond content\nCards, checklists, loops and explicit saved connections retain their behavior\nDrag managed cards/order arrows to reorder; native positions stay fixed\nNative cards and display-order arrows are read-only, not execution dependencies\nF6 Select/cycle saved connection · Enter edits selected route\nF7 Task/Routing inspector · J Review decision · Y Retry · X Cancel decision\n[ / ] Decision history · H Routing history · Alt+S Full application status\nHover usage bars/reset timers for provider, quota window and reset details\n",
+    "\nPLAYBACK\nPlay/Pause is project-wide; selecting an agent never plays it\nStartup restores recorded Play intent; explicit Pause stays paused\nAgent Pause holds only that owner in parallel mode; project Pause holds all new admission\nThe Linux backend best-effort inhibits idle lock/sleep while ordinary playback,\nqueue or orchestration/routing work remains active across any project\nQuota waits retain the inhibitor; Active/AFK and dashboard visibility do not affect it\nClosing the dashboard does not release it; pause/completion/failure/closure releases\nonly when no other project requests playback. Shutdown releases all owned handles\nUnavailable D-Bus logs diagnostics without altering playback; no forced unlock or timeout changes\n",
+    "\nHUMAN TASKS & DECISIONS\nDecisions / Alt+D reopens pending human tasks, dialogues and routing decisions\nLater / Esc closes without resolving; execution remains paused\nDone completes a human task; dialogue text answers only the current prompt\nRouting choices show destinations and require explicit confirmation\n",
+    "\nINSPECTOR\nF4 Focus inspector/board · Alt+1 Details · Alt+2 Connections · Alt+4 Activity\nArrows focus nearby tabs, links and actions without opening them. Enter opens the focused control. Tab switches tabs.\nPgUp/PgDn scroll · Home/End first/last · Esc returns\nAlt+Up/Down resize; or drag the centered grip on the top divider\nWhen the divider is focused, Up/Down resize; Left/Right move focus\nAlt+3 opens Context for the selected task; C opens it from full Task details. F2 refreshes a delegated read.\nClick task heading for full title; status for full diagnostics\n",
+    "\nPROJECTS\nShift+Left/Right Switch project · Alt+N or + New · Alt+R Rename\nNew offers Legacy (primary) and Private editor sources in coexistence or on an empty board. Confirm with arrows and Enter; Esc cancels. The single-source server keeps one-step creation. An unresolved create retries the exact same source and operation.\nHover or focus the selected project tab for its native source and editor capability. This information does not grant editor access.\nAlt+Delete Delete with confirmation · Alt+H Imported history\nCtrl+S Save project · Ctrl+O Load project · Esc cancels picker",
+    "\n\nGRAPH TASK OWNERSHIP\nDrag a task or any attached todo node to move the group. Click a todo without dragging to inspect it. Drop an inactive Default or Agentic Loop group in another named agent lane before, between or after its tasks to set its FIFO position and assign that agent and its exact model together. An empty lane accepts its first task. Within the original lane, drop on a task or FIFO arrow to reorder. Native observations, human tasks and active work cannot be reassigned. Esc cancels.",
+    "\n\nAGENTS & LIMITS\nA opens roster · N New · E Edit · Space Agent Play/Pause\nD/Delete immediately removes the selected agent, including its active work; task and session history remain\nNew is disabled at capacity; backend rejects creation atomically; raise limit to add agents\nCapacity cannot be reduced below the existing roster count\nArrows move focus; Enter activates the focused button\nName, color and model are editable; HEX requires lowercase #rrggbb\nShift+Left/Right or ‹ / › on Color cycles the shared pastel palette\nNamed same-model identities retain independent conversations",
     "\n\nFORMS\nOne scrollable body; fixed header and footer remain reachable on resize\n↑↓←→ Focus · Enter Activate · Tab / Shift+Tab Fields · Ctrl+S Save · Esc Cancel\nCtrl+C Copy selection · Ctrl+V Paste · mouse Select/text · wheel Scroll\nDefault / Agentic Loop / Prompt User to Complete Task / Ask User preserve draft fields\n? / F1 opens this help. Existing playback, routing and validation semantics remain authoritative.",
     "\n\nMULTILINE EDITORS\nDrag a field's centered bottom-border grip down to expand or up to shrink.\nAlt+Up/Down in a field, or Up/Down on its focused grip, resizes one row at a time.\nCtrl+E maximizes/retracts without changing text, cursor, selection or validation.\nDescriptions, prompts, checklist content/instructions, routing criteria, reconciliation evidence, JSON drafts and read-only Information boxes share this presentation control.\nSingle-line Title, name, path and scalar fields have no grips. Disabled fields stay disabled.\nPreferred heights survive polls and temporary window shrinkage; rendering stays inside the footer-safe body. Retracting a task or Connection field restores its previous body viewport.\nThe centered inspector top-border grip and Alt+Up/Down continue to resize the whole inspector without changing board selection."
 );
@@ -2433,6 +2473,65 @@ mod tests {
                 .text
                 .contains(status)
         );
+    }
+
+    #[test]
+    fn goal_history_applies_only_to_the_requested_details_overlay() {
+        let mut state = State::default();
+        let request = Uuid::new_v4();
+        let attempt = Uuid::new_v4();
+        let list = serde_json::from_value(serde_json::json!({"attempts":[{
+            "attempt_id":attempt,"disposition":"waiting",
+            "execution_succeeded":true,"execution_error":null,
+            "report":{"outcome":"needs_input","reason":"Missing decision","evidence":"No approved target","replay_safe":false}
+        }]})).unwrap();
+        state.open("Task Details", None, "Execution: failed\n".into());
+        let overlay = state.overlay.as_mut().unwrap();
+        overlay.goal_request = Some((request, overlay.text.len()));
+        overlay.text.push_str("Reading goal attempts…");
+        assert!(!state.receive_goal_attempts(Uuid::new_v4(), Err("stale".into())));
+        assert!(state.receive_goal_attempts(request, Ok(list)));
+        let text = &state.overlay.as_ref().unwrap().text;
+        for expected in ["Execution: failed", "Execution: succeeded", "Goal: needs_input · waiting", "Missing decision", "No approved target", "Replay safe: false"] {
+            assert!(text.contains(expected));
+        }
+        assert!(text.contains(&attempt.to_string()));
+        assert!(!text.contains("Reading") && !text.contains("stale"));
+        assert!(!state.receive_goal_attempts(request, Err("duplicate".into())));
+    }
+
+    #[test]
+    fn recovery_history_distinguishes_open_handoff_from_resolved_legacy_evidence() {
+        let attempt = Uuid::new_v4();
+        let run = Uuid::new_v4();
+        let legacy = serde_json::json!({
+            "attempt_id":Uuid::new_v4(), "first_ms":1, "last_ms":2, "deadline_ms":900001,
+            "first_failure":"Unverified cleanup", "observation":"cleanup", "detail":"Receipt verified",
+            "progress":"verified", "play_generation":3, "retry_spent":false,
+            "resolved_ms":3, "disposition":"achieved"
+        });
+        let history = serde_json::from_value(serde_json::json!({"attempts":[], "recoveries":[legacy, {
+            "attempt_id":attempt, "first_ms":0, "last_ms":1200000, "deadline_ms":1200000,
+            "first_failure":"Active command, idle worker", "observation":"stop_unconfirmed",
+            "detail":"Stop response missing", "progress":"no new actions",
+            "play_generation":4, "retry_spent":false, "escalated_ms":1200000,
+            "run_id":run, "elapsed_ms":1200000, "recent_actions":["started","model_finished"],
+            "stop_state":"unconfirmed", "capabilities":["read_receipt"], "next_readback":"Read exact terminal receipt"
+        }]})).unwrap();
+        let request = Uuid::new_v4();
+        let mut state = State::default();
+        state.open("Task Details", None, String::new());
+        state.overlay.as_mut().unwrap().goal_request = Some((request, 0));
+        assert!(state.receive_goal_attempts(request, Ok(history)));
+        let text = &state.overlay.as_ref().unwrap().text;
+        for expected in ["Recovery history: achieved", "Resolved (Unix ms): 3",
+            "Recovery-owner handoff: needs attention (not a user question)", "Outstanding uncertainty (stop_unconfirmed): Stop response missing",
+            "Recent actions: started, model_finished", "Guarded stop: unconfirmed", "Reported capabilities: read_receipt",
+            "Next safe readback: Read exact terminal receipt", "Elapsed (ms): 1200000"] {
+            assert!(text.contains(expected), "{expected}");
+        }
+        assert!(text.contains(&attempt.to_string()) && text.contains(&run.to_string()));
+        assert_eq!(text.matches("Next safe readback").count(), 1);
     }
 
     #[test]
@@ -2583,22 +2682,110 @@ mod tests {
         assert_eq!(state.height(0, 7), 0);
     }
     #[test]
+    fn footer_quick_actions_have_separate_hits_and_only_the_focused_one_lights_up() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (mut app, requests) = super::super::tests::app(false);
+        app.form = None;
+        app.inspector.focus_control(Action::Screenshot(1));
+        let mut terminal = Terminal::new(TestBackend::new(100, 1)).unwrap();
+        let mut geometry = view::Geometry::default();
+        terminal.draw(|frame| footer(frame, &mut app, frame.area(), &mut geometry)).unwrap();
+        let bounds = |action| geometry.hits.iter().find(|hit| matches!(&hit.target, Target::Dock(a) if *a == action)).unwrap().rect;
+        let focused = bounds(Action::Screenshot(1));
+        let next = bounds(Action::Screenshot(2));
+        assert!(focused.intersection(next).is_empty());
+        assert!(bounds(Action::Help).intersection(next).is_empty());
+        assert_eq!(terminal.backend().buffer()[(focused.x, focused.y)].bg, super::super::menu::FOCUSED_FILL);
+        assert_ne!(terminal.backend().buffer()[(next.x, next.y)].bg, super::super::menu::FOCUSED_FILL);
+        assert!(key(&mut app, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)));
+        assert_eq!(app.inspector.focused_control(), Some(&Action::Screenshot(2)));
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn compact_dock_focus_reaches_context_without_activating_neighbor_tabs() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (mut app, requests) = super::super::tests::app(false);
+        app.form = None;
+        let mut terminal = Terminal::new(TestBackend::new(37, 9)).unwrap();
+        let mut geometry = view::Geometry::default();
+        terminal.draw(|frame| draw(frame, &mut app, frame.area(), &mut geometry)).unwrap();
+        app.geometry = geometry;
+        let press = |app: &mut App, code| assert!(key(app, KeyEvent::new(code, KeyModifiers::NONE)));
+        press(&mut app, KeyCode::F(4));
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.inspector.focused_control(), Some(&Action::Tab(Tab::Connections)));
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.inspector.focused_control(), Some(&Action::Tab(Tab::Context)));
+        assert_eq!(app.inspector.tab, Tab::Details);
+        assert!(!app.roster.active);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.roster.active);
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn task_details_context_button_requires_enter_and_uses_the_pinned_task() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (mut app, requests) = super::super::tests::app(false);
+        app.form = None;
+        action(&mut app, Action::Details);
+        let overlay = app.inspector.overlay.as_ref().unwrap();
+        let task = app.selected_task().unwrap().id;
+        assert_eq!(overlay.context_task, Some(task));
+        assert!(matches!(requests.try_recv(), Ok(super::super::Work::GoalAttempts(request, id))
+            if id == task && Some(request) == overlay.goal_request.map(|(expected, _)| expected)));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut geometry = view::Geometry::default();
+        terminal.draw(|frame| draw_overlay(frame, &mut app, &mut geometry)).unwrap();
+        app.geometry = geometry;
+        assert!(key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+        assert!(app.inspector.overlay.as_ref().unwrap().context_focused);
+        assert!(!app.roster.active);
+        assert!(key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        assert!(app.roster.active);
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn short_filter_menu_reveals_selected_row_and_ignores_sideways_arrows() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (mut app, _) = super::super::tests::app(false);
+        app.form = None;
+        action(&mut app, Action::Filter);
+        let mut terminal = Terminal::new(TestBackend::new(30, 4)).unwrap();
+        let mut geometry = view::Geometry::default();
+        terminal.draw(|frame| draw_overlay(frame, &mut app, &mut geometry)).unwrap();
+        let press = |app: &mut App, code| assert!(key(app, KeyEvent::new(code, KeyModifiers::NONE)));
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.inspector.menu.as_ref().unwrap().selected, 0);
+        for _ in 1..EventFilter::ALL.len() { press(&mut app, KeyCode::Down); }
+        terminal.draw(|frame| draw_overlay(frame, &mut app, &mut geometry)).unwrap();
+        assert!(geometry.hits.iter().any(|hit| matches!(hit.target, Target::Dock(Action::SetFilter(EventFilter::Routing)))));
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.inspector.filter, EventFilter::All);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.inspector.filter, EventFilter::Routing);
+        assert!(app.inspector.menu.is_none());
+    }
+
+    #[test]
     fn changing_task_or_project_discards_stale_links_and_title_but_not_size() {
         let mut state = State::default();
         let a = Uuid::from_u128(1);
         let b = Uuid::from_u128(2);
         state.bind(Some(a), Some(a));
-        state.links.push(a);
+        state.focus_control(Action::Link(a));
         state.open("Title", None, "Old title".into());
         state.height(50, 7);
         state.resize(15);
         assert!(state.bind(Some(b), Some(a)));
-        assert!(state.links.is_empty());
+        assert!(state.focused_control().is_none());
         assert!(!state.modal());
         assert_eq!(state.height(50, 7), 15);
-        state.links.push(a);
+        state.focus_control(Action::Link(a));
         assert!(state.bind(Some(b), None));
-        assert!(state.links.is_empty());
+        assert!(state.focused_control().is_none());
         assert_eq!(state.height(50, 7), 15);
     }
 }

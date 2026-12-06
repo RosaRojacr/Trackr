@@ -33,7 +33,6 @@ pub struct ActivitySnapshot {
     pub tasks: Vec<Task>,
     pub managed_agents: Vec<herdr_trackr::types::ManagedAgent>,
     pub task_numbers: Vec<usize>,
-    pub runs: Value,
     pub generations: Value,
     pub decisions: Value,
 }
@@ -65,7 +64,7 @@ pub struct Request {
 pub struct Response {
     pub serial: u64,
     pub key: Uuid,
-    pub result: Result<Question, super::workflow::WorkflowFailure>,
+    pub result: Result<Question, super::network::Failure>,
 }
 
 pub struct PostponeRequest {
@@ -78,7 +77,7 @@ pub struct PostponeResponse {
     pub serial: u64,
     pub key: Uuid,
     pub project_id: Uuid,
-    pub result: Result<QueueState, super::workflow::WorkflowFailure>,
+    pub result: Result<QueueState, super::network::Failure>,
 }
 
 #[derive(Clone)]
@@ -98,13 +97,13 @@ enum Kind {
         decision_id: Uuid,
         options: Vec<RouteOption>,
     },
-    Manual,
 }
 
 #[derive(Clone)]
 struct Entry {
     key: Uuid,
     project_id: Option<Uuid>,
+    recovery: bool,
     project: String,
     title: String,
     body: String,
@@ -118,14 +117,14 @@ enum Surface {
     Detail(Uuid),
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     Later,
     Close,
     Select(Uuid),
+    Open(Uuid),
     Choice(usize),
     Primary,
-    Back,
     Input,
     Reconcile,
     Question(usize),
@@ -169,7 +168,6 @@ pub(super) struct State {
     information: Input,
     information_area: Rect,
     information_follow_cursor: bool,
-    confirming: bool,
     scroll: u16,
     route_scroll: u16,
     max_scroll: u16,
@@ -179,7 +177,8 @@ pub(super) struct State {
     title_area: Rect,
     selected: usize,
     focus: Option<Action>,
-    footer_later: bool,
+    // Navigation focuses a field; activation gives its arrows to the text cursor.
+    editing: bool,
     // Keep following focus across resize until explicit scrolling.
     reveal_focus: bool,
     option_area: Rect,
@@ -214,7 +213,6 @@ impl Default for State {
             response: Input::default(),
             error: String::new(),
             choice: None,
-            confirming: false,
             answers: Vec::new(),
             question_index: 0,
             editing_note: false,
@@ -230,7 +228,7 @@ impl Default for State {
             title_area: Rect::default(),
             selected: 0,
             focus: None,
-            footer_later: false,
+            editing: false,
             reveal_focus: false,
             option_area: Rect::default(),
             input_follow_cursor: true,
@@ -271,18 +269,7 @@ fn destination(reference: &Value, snapshot: &ActivitySnapshot) -> String {
             .map(|(index, task)| format!("Task {} · {}", snapshot.task_numbers[index], task.title))
             .unwrap_or_else(|| format!("Task {id}"));
     }
-    let workflow = text(reference, "workflow_id");
-    let node = text(reference, "node_id");
-    let title = array(&snapshot.runs, "runs")
-        .iter()
-        .filter(|run| text(run, "workflow_id") == workflow)
-        .flat_map(|run| array(&run["definition"], "nodes"))
-        .find(|item| text(item, "id") == node)
-        .map(|item| text(item, "title"));
-    match title.filter(|title| !title.is_empty()) {
-        Some(title) => format!("{title} · workflow {workflow} / {node}"),
-        None => format!("Workflow {workflow} / {node}"),
-    }
+    "Unavailable task".into()
 }
 
 fn collect(question: &Question, snapshots: &[ActivitySnapshot]) -> Entry {
@@ -301,7 +288,7 @@ fn collect(question: &Question, snapshots: &[ActivitySnapshot]) -> Entry {
     let mut body = question.intent.clone();
     let mut title = question.title.clone();
     let kind = match &question.source {
-        QuestionSource::Omp { .. } => Kind::Dialogue {
+        QuestionSource::Omp { .. } | QuestionSource::Recovery { .. } => Kind::Dialogue {
             questions: question.questions.clone(),
         },
         QuestionSource::PromptUserToCompleteTask { task_id, .. } => {
@@ -376,10 +363,8 @@ fn collect(question: &Question, snapshots: &[ActivitySnapshot]) -> Entry {
                             if choice.id != "normal" {
                                 return choice.id.clone();
                             }
-                            match snapshot.zip(decision) {
-                                Some((snapshot, decision))
-                                    if decision["source"]["task_id"].is_string() =>
-                                {
+                            match snapshot {
+                                Some(snapshot) => {
                                     snapshot
                                         .tasks
                                         .iter()
@@ -398,7 +383,6 @@ fn collect(question: &Question, snapshots: &[ActivitySnapshot]) -> Entry {
                                             "Finish the queue; no tasks remain queued".into()
                                         })
                                 }
-                                Some(_) => "Continue the current workflow".into(),
                                 None => "Continue normally".into(),
                             }
                         });
@@ -414,33 +398,21 @@ fn collect(question: &Question, snapshots: &[ActivitySnapshot]) -> Entry {
                 options,
             }
         }
-        QuestionSource::Manual { run_id, attempt_id } => {
-            body.clear();
-            body.push_str(
-                question
-                    .questions
-                    .first()
-                    .map_or(question.intent.as_str(), |item| item.question.as_str()),
-            );
-            body.push_str(&format!("\n\nRun {run_id}\nAttempt {attempt_id}\nProvide typed output JSON. Only this waiting attempt is completed."));
-            Kind::Manual
-        }
     };
     let status = if snapshot.is_some_and(|snapshot| !snapshot.queue.playing)
-        && !matches!(kind, Kind::Manual)
     {
-        "Workflow paused"
+        "Queue paused"
     } else {
         match &kind {
             Kind::Task => "Awaiting completion",
             Kind::Dialogue { .. } => "Awaiting answer",
             Kind::Route { .. } => "Awaiting decision",
-            Kind::Manual => "Awaiting output",
         }
     };
     Entry {
         key: question.id,
         project_id: question.project_id,
+        recovery: matches!(question.source, QuestionSource::Recovery { .. }),
         project,
         title,
         body,
@@ -467,7 +439,7 @@ impl State {
     }
     pub fn animation_active(&self) -> bool {
         self.modal()
-            && ((self.editable() && matches!(self.focus, Some(Action::Input | Action::Note)))
+            && ((self.editing && self.editable() && matches!(self.focus, Some(Action::Input | Action::Note)))
                 || self.hits.iter().any(|(rect, action)| {
                     !matches!(
                         action,
@@ -498,6 +470,15 @@ impl State {
             .map(|question| collect(question, snapshots))
             .map(Arc::new)
             .collect();
+        if self.surface == Some(Surface::Selector) {
+            if let Some(Action::Select(id) | Action::Open(id)) = self.focus
+                && let Some(index) = self.entries.iter().position(|entry| entry.key == id)
+            {
+                self.selected = index;
+            } else {
+                self.selected = self.selected.min(self.entries.len().saturating_sub(1));
+            }
+        }
         self.seen.retain(|key| unique.contains(key));
         self.uncertain.retain(|key| unique.contains(key));
         self.drafts.retain(|key, _| unique.contains(key));
@@ -545,8 +526,9 @@ impl State {
             1 => self.open_key(self.entries[0].key.clone()),
             _ => {
                 self.surface = Some(Surface::Selector);
+                self.editing = false;
                 self.selected = 0;
-                self.scroll = 0;
+                self.focus = Some(Action::Select(self.entries[0].key));
                 self.clear_geometry();
             }
         }
@@ -576,9 +558,9 @@ impl State {
             return;
         }
         self.pending_open = None;
+        self.editing = false;
         if self.draft_key.as_ref() == Some(&key) {
             self.surface = Some(Surface::Detail(key));
-            self.confirming = false;
             self.focus = self.initial_focus();
             self.reveal_focus = true;
             self.clear_geometry();
@@ -610,19 +592,16 @@ impl State {
         self.surface = Some(Surface::Detail(key));
         self.response = Input::default();
         self.choice = None;
-        self.confirming = false;
         self.route_scroll = 0;
         self.title_scroll = 0;
         self.input_first = 0;
         self.input_follow_cursor = true;
         self.question_index = 0;
         self.editing_note = false;
-        self.footer_later = false;
         self.answers = match self.current().map(|entry| &entry.kind) {
             Some(Kind::Dialogue { questions, .. }) => {
                 questions.iter().map(|_| AskDraft::default()).collect()
             }
-            Some(Kind::Manual) => vec![AskDraft::default()],
             _ => Vec::new(),
         };
         self.scroll = if self
@@ -662,6 +641,7 @@ impl State {
     pub fn dismiss(&mut self) {
         self.pending_open = None;
         self.surface = None;
+        self.editing = false;
         self.clear_geometry();
     }
     fn clear_geometry(&mut self) {
@@ -721,7 +701,6 @@ impl State {
     fn editable(&self) -> bool {
         self.request.is_none()
             && self.postpone.is_none()
-            && !self.confirming
             && self.current().is_some_and(|entry| {
                 !self.uncertain.contains(&entry.key) && !matches!(entry.kind, Kind::Route { .. })
             })
@@ -729,14 +708,16 @@ impl State {
     fn input_limit(&self) -> usize {
         match self.current().map(|entry| &entry.kind) {
             Some(Kind::Dialogue { .. }) => 64 * 1024,
-            Some(Kind::Manual) if !self.editing_note => 262_144,
             _ => 5_000,
         }
     }
     pub fn paste(&mut self, text: &str) {
-        if self.editable() && self.modal() && self.focus != Some(Action::Information) {
+        if self.editable() && self.modal()
+            && !matches!(self.focus, Some(Action::Information | Action::ResizeInformation | Action::Resize(_)))
+        {
             let limit = self.input_limit();
             self.response.insert(text, limit, true);
+            self.editing = true;
             self.focus = Some(if self.editing_note {
                 Action::Note
             } else {
@@ -805,17 +786,9 @@ impl State {
             self.input_area = *area;
         }
         self.focus = Some(action);
+        self.editing = true;
         self.input_follow_cursor = true;
         self.reveal_focus = true;
-    }
-
-    fn manual_input(&self) -> (&str, &str) {
-        let draft = &self.answers[0];
-        if self.editing_note {
-            (&draft.custom.text, &self.response.text)
-        } else {
-            (&self.response.text, &draft.note.text)
-        }
     }
 
     fn question(&self) -> Option<&AskQuestion> {
@@ -865,10 +838,6 @@ impl State {
                     )
             }
             Kind::Route { options, .. } => self.choice.is_some_and(|index| index < options.len()),
-            Kind::Manual => {
-                !self.answers.is_empty()
-                    && serde_json::from_str::<serde::de::IgnoredAny>(self.manual_input().0).is_ok()
-            }
         }
     }
 
@@ -923,26 +892,6 @@ impl State {
                 };
                 QuestionAnswer::Routing {
                     choice: option.id.clone(),
-                }
-            }
-            Kind::Manual => {
-                let (output, error) = self.manual_input();
-                let output = match serde_json::from_str(output) {
-                    Ok(output) => output,
-                    Err(error) => {
-                        self.error = format!("Enter valid output JSON: {error}");
-                        return;
-                    }
-                };
-                if !self.confirming {
-                    self.confirming = true;
-                    self.focus = Some(Action::Primary);
-                    self.clear_geometry();
-                    return;
-                }
-                QuestionAnswer::Manual {
-                    output,
-                    error: (!error.is_empty()).then(|| error.to_owned()),
                 }
             }
         };
@@ -1022,7 +971,7 @@ impl State {
             self.dismiss();
             return;
         };
-        if !matches!(entry.kind, Kind::Task | Kind::Dialogue { .. }) {
+        if entry.recovery || !matches!(entry.kind, Kind::Task | Kind::Dialogue { .. }) {
             self.dismiss();
             return;
         }
@@ -1104,7 +1053,7 @@ impl State {
         match action {
             Action::Later => self.postpone(work),
             Action::Close => self.dismiss(),
-            Action::Select(key) => self.open_key(key),
+            Action::Select(key) | Action::Open(key) => self.open_key(key),
             Action::Choice(index)
                 if self.request.is_none()
                     && self.postpone.is_none()
@@ -1144,48 +1093,56 @@ impl State {
                     self.choice = Some(index);
                 }
                 self.focus = Some(Action::Choice(index));
+                self.editing = false;
                 self.reveal_focus = true;
-                self.confirming = false;
                 self.error.clear();
             }
             Action::Question(index) if self.editable() => {
                 if let Some(Kind::Dialogue { questions, .. }) =
                     self.current().map(|entry| &entry.kind)
                     && index < questions.len()
+                    && index != self.question_index
                 {
+                    let forward = index > self.question_index;
+                    self.editing = false;
                     self.save_answer_input();
                     self.question_index = index;
                     self.restore_answer_input();
                     self.scroll = u16::MAX;
                     self.sync_answer_editor();
                     self.title_scroll = 0;
+                    let on_stepper = matches!(self.focus, Some(Action::Question(_)));
                     self.focus = self.initial_focus();
                     self.reveal_focus = true;
                     self.clear_geometry();
+                    if on_stepper {
+                        self.focus = Some(Action::Question(if (forward && index + 1 < self.answers.len()) || index == 0 {
+                            index + 1
+                        } else {
+                            index - 1
+                        }));
+                    }
                 }
             }
             Action::Input => self.focus_input(false),
             Action::Note => self.focus_input(true),
             Action::Resize(note) if self.editable() => {
-                self.focus_input(note);
+                self.focus = Some(Action::Resize(note));
                 self.response.focus_resize();
             }
             Action::ResizeInformation => {
-                self.focus = Some(Action::Information);
+                self.focus = Some(Action::ResizeInformation);
                 self.information.focus_resize();
             }
             Action::Information => {
                 self.focus = Some(Action::Information);
+                self.editing = true;
                 self.information_follow_cursor = false;
             }
             Action::Primary => self.primary(work),
-            Action::Back => {
-                self.confirming = false;
-                self.focus = self.initial_focus();
-                self.clear_geometry();
-            }
             Action::Reconcile
-                if self.request.is_none() && self.applied_refresh >= self.minimum_refresh =>
+                if self.request.is_none() && self.postpone.is_none()
+                    && self.applied_refresh >= self.minimum_refresh =>
             {
                 if let Some(entry) = self.current() {
                     let key = entry.key.clone();
@@ -1237,7 +1194,6 @@ impl State {
     fn navigate_options(&mut self, down: bool) -> bool {
         let count = self.option_count();
         if count == 0
-            || self.confirming
             || self.request.is_some()
             || self.postpone.is_some()
             || self
@@ -1256,150 +1212,92 @@ impl State {
         true
     }
 
+    // Previous/Next are the two mouse endpoints of one question stepper. Its
+    // keyboard target spans its enabled endpoints; Enter presses the lit one.
+    fn focus_hits(&self) -> impl Iterator<Item = (Rect, Action)> + Clone + '_ {
+        let mut stepper: Option<(Rect, Action)> = None;
+        for &(rect, action) in &self.hits {
+            if matches!(action, Action::Question(_)) && !rect.is_empty() {
+                stepper = Some(match stepper {
+                    Some((area, target)) => (
+                        area.union(rect),
+                        if self.focus == Some(target) { target } else { action },
+                    ),
+                    None => (rect, action),
+                });
+            }
+        }
+        self.hits.iter().filter_map(move |&(rect, action)| {
+            if rect.is_empty() {
+                None
+            } else if matches!(action, Action::Question(_)) {
+                stepper.filter(|&(_, target)| target == action)
+            } else {
+                Some((rect, action))
+            }
+        })
+    }
+
+    fn set_focus(&mut self, action: Action) {
+        self.editing = false;
+        self.focus = Some(action);
+        if let Action::Select(id) = action
+            && let Some(index) = self.entries.iter().position(|entry| entry.key == id)
+        {
+            self.selected = index;
+        }
+        self.reveal_focus = true;
+    }
+
     fn navigate_direction(&mut self, key: KeyEvent) -> bool {
-        if !key.modifiers.is_empty()
-            || !matches!(
-                key.code,
-                KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right
-            )
+        if self.editing || !key.modifiers.is_empty()
+            || !matches!(key.code, KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down)
         {
             return false;
         }
-        let retain = match self.focus {
-            Some(Action::Input | Action::Note) => {
-                self.response
-                    .keeps_arrow(key, usize::from(self.input_area.width.max(1)), true)
-            }
-            Some(Action::Information) => self.information.keeps_arrow(
-                key,
-                usize::from(self.information_area.width.max(1)),
-                true,
-            ),
-            _ => false,
+        let target = {
+            let mut hits = self.focus_hits();
+            let current = hits.clone().position(|(_, action)| Some(action) == self.focus);
+            view::directional_index(hits.clone().map(|(rect, _)| rect), current, key.code)
+                .and_then(|index| hits.nth(index))
         };
-        if retain {
-            return false;
-        }
-        match (&self.focus, key.code) {
-            (Some(Action::Choice(index)), KeyCode::Down) if index + 1 == self.option_count() => {
-                if self.editable()
-                    && self.current().is_some_and(|entry| {
-                        matches!(entry.kind, Kind::Task | Kind::Dialogue { .. })
-                    })
-                {
-                    self.focus_input(self.editing_note);
-                } else {
-                    self.focus = Some(Action::Primary);
-                }
-                self.reveal_focus = true;
-                return true;
-            }
-            (Some(Action::Input | Action::Note), KeyCode::Down) => {
-                self.focus = Some(if self.footer_later {
-                    Action::Later
-                } else {
-                    Action::Primary
-                });
-                return true;
-            }
-            (Some(Action::Input | Action::Note), KeyCode::Up) if self.option_count() > 0 => {
-                self.focus = Some(Action::Choice(self.option_count() - 1));
-                self.reveal_focus = true;
-                return true;
-            }
-            (Some(Action::Later | Action::Primary), KeyCode::Up) if self.editable() => {
-                self.focus_input(self.editing_note);
-                return true;
-            }
-            (Some(Action::Later | Action::Primary), KeyCode::Left | KeyCode::Right) => {
-                self.footer_later = key.code == KeyCode::Left;
-                self.focus = Some(if self.footer_later {
-                    Action::Later
-                } else {
-                    Action::Primary
-                });
-                return true;
-            }
-            (Some(Action::Later | Action::Primary), KeyCode::Down) => return true,
-            _ => {}
-        }
-        if matches!(key.code, KeyCode::Up | KeyCode::Down)
-            && self.navigate_options(key.code == KeyCode::Down)
-        {
-            return true;
-        }
-        let current = self
-            .focus
-            .as_ref()
-            .and_then(|focus| self.hits.iter().position(|(_, action)| action == focus));
-        if let Some(index) =
-            view::directional_index(self.hits.iter().map(|(rect, _)| *rect), current, key.code)
-        {
-            self.focus = Some(self.hits[index].1.clone());
-            if matches!(self.focus, Some(Action::Input | Action::Note)) {
-                self.focus_input(self.focus == Some(Action::Note));
-            }
-            self.reveal_focus = true;
+        if let Some((_, action)) = target {
+            self.set_focus(action);
         }
         true
     }
 
     fn tab_focus(&mut self, backwards: bool) {
-        // Logical options participate even when their cards are outside the viewport.
-        let mut actions = Vec::new();
-        let mut added_options = false;
-        for (_, action) in &self.hits {
-            if matches!(action, Action::Choice(_)) {
-                if !added_options {
-                    actions.extend((0..self.option_count()).map(Action::Choice));
-                    added_options = true;
-                }
-            } else if !actions.contains(action) {
-                actions.push(action.clone());
+        let target = {
+            let mut hits = self.focus_hits();
+            let count = hits.clone().count();
+            if count == 0 {
+                return;
             }
+            let current = hits.clone().position(|(_, action)| Some(action) == self.focus);
+            let next = match (current, backwards) {
+                (Some(index), true) => (index + count - 1) % count,
+                (Some(index), false) => (index + 1) % count,
+                (None, true) => count - 1,
+                (None, false) => 0,
+            };
+            hits.nth(next)
+        };
+        if let Some((_, action)) = target {
+            self.set_focus(action);
         }
-        if !added_options
-            && !self.confirming
-            && self.request.is_none()
-            && self.postpone.is_none()
-            && self
-                .current()
-                .is_some_and(|entry| !self.uncertain.contains(&entry.key))
-        {
-            actions.splice(0..0, (0..self.option_count()).map(Action::Choice));
-        }
-        if actions.is_empty() {
+    }
+
+    fn move_queue_cursor(&mut self, down: bool, distance: usize) {
+        if self.request.is_some() || self.postpone.is_some() {
             return;
         }
-        let index = self
-            .focus
-            .as_ref()
-            .and_then(|focus| actions.iter().position(|a| a == focus));
-        let next = match index {
-            Some(index) if backwards => (index + actions.len() - 1) % actions.len(),
-            Some(index) => (index + 1) % actions.len(),
-            None if backwards => actions.len() - 1,
-            None => 0,
+        self.selected = if down {
+            self.selected.saturating_add(distance).min(self.entries.len().saturating_sub(1))
+        } else {
+            self.selected.saturating_sub(distance)
         };
-        self.focus = Some(actions[next].clone());
-        if matches!(self.focus, Some(Action::Input | Action::Note)) {
-            self.focus_input(self.focus == Some(Action::Note));
-        }
-        match self.focus.clone() {
-            Some(Action::Resize(note)) => {
-                self.focus_input(note);
-                self.response.focus_resize();
-            }
-            Some(Action::ResizeInformation) => {
-                self.focus = Some(Action::Information);
-                self.information.focus_resize();
-            }
-            _ => {}
-        }
-        if matches!(self.focus, Some(Action::Later | Action::Primary)) {
-            self.footer_later = self.focus == Some(Action::Later);
-        }
-        self.reveal_focus = true;
+        self.focus = self.entries.get(self.selected).map(|entry| Action::Select(entry.key));
     }
 
     pub fn key(&mut self, key: KeyEvent, work: &Sender<Work>, clipboard: &mut Clipboard) -> bool {
@@ -1407,12 +1305,15 @@ impl State {
             return false;
         }
         self.cancelled_resize |= self.response.resizing() || self.information.resizing();
-        if self.focus == Some(Action::Information) && self.information.resize_key(key) {
+        let resizing = self.information.resize_focused() || self.response.resize_focused();
+        if matches!(self.focus, Some(Action::Information | Action::ResizeInformation))
+            && self.information.resize_key(key)
+        {
             self.information_follow_cursor = false;
             return true;
         }
         if self.editable()
-            && matches!(self.focus, Some(Action::Input | Action::Note))
+            && matches!(self.focus, Some(Action::Input | Action::Note | Action::Resize(_)))
             && self.response.resize_key(key)
         {
             self.input_follow_cursor = false;
@@ -1420,33 +1321,49 @@ impl State {
         }
         self.cancel_input_resize();
         if key.code == KeyCode::Esc {
-            self.dismiss();
+            if self.editing || resizing {
+                self.editing = false;
+            } else {
+                self.dismiss();
+            }
             return true;
         }
-        if matches!(self.surface, Some(Surface::Selector)) {
-            match key.code {
-                KeyCode::Up if self.focus == Some(Action::Close) => {}
-                KeyCode::Up if self.selected == 0 => self.focus = Some(Action::Close),
-                KeyCode::Up => {
-                    self.selected = self.selected.saturating_sub(1);
-                    self.focus = None;
+        if self.navigate_direction(key) {
+            return true;
+        }
+        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+            self.tab_focus(key.code == KeyCode::BackTab);
+            return true;
+        }
+        if !self.editing && matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
+            if let Some(action) = self.focus
+                && self.hits.iter().any(|(rect, hit)| !rect.is_empty() && *hit == action)
+            {
+                self.action(action, work);
+            }
+            return true;
+        }
+        if self.surface == Some(Surface::Selector) {
+            if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+                let page = self.hits.iter().filter(|(_, hit)| matches!(hit, Action::Select(_))).count();
+                if page != 0 {
+                    self.move_queue_cursor(key.code == KeyCode::PageDown, page);
                 }
-                KeyCode::Down if self.focus == Some(Action::Close) => {
-                    self.focus = None;
-                    self.selected = 0;
-                }
-                KeyCode::Down => {
-                    self.selected = (self.selected + 1).min(self.entries.len().saturating_sub(1));
-                    self.focus = None;
-                }
-                KeyCode::Left | KeyCode::Right => self.focus = Some(Action::Close),
-                KeyCode::Enter if self.focus == Some(Action::Close) => self.dismiss(),
-                KeyCode::Enter | KeyCode::Char(' ') => {
-                    if let Some(entry) = self.entries.get(self.selected) {
-                        self.open_key(entry.key.clone());
-                    }
-                }
-                _ => {}
+            }
+            return true;
+        }
+        if let Some(forward) = view::selector_adjustment(key)
+            && matches!(self.focus, Some(Action::Question(_)))
+        {
+            let index = if forward {
+                self.question_index.checked_add(1)
+            } else {
+                self.question_index.checked_sub(1)
+            };
+            if let Some(action) = index.map(Action::Question)
+                && self.hits.iter().any(|(_, hit)| *hit == action)
+            {
+                self.action(action, work);
             }
             return true;
         }
@@ -1489,33 +1406,27 @@ impl State {
             }
             return true;
         }
-        if self.navigate_direction(key) {
-            return true;
-        }
         if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+            let page = if self.option_area.is_empty() { 8 } else { self.option_area.height.min(8) };
             let (scroll, maximum) = if matches!(
                 self.current().map(|entry| &entry.kind),
                 Some(Kind::Route { .. })
-            ) && !self.confirming
+            )
             {
                 (&mut self.route_scroll, self.route_max_scroll)
             } else {
                 (&mut self.scroll, self.max_scroll)
             };
             *scroll = if key.code == KeyCode::PageUp {
-                scroll.saturating_sub(8)
+                scroll.saturating_sub(page)
             } else {
-                scroll.saturating_add(8).min(maximum)
+                scroll.saturating_add(page).min(maximum)
             };
             self.reveal_focus = false;
             self.information_follow_cursor = false;
             return true;
         }
-        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
-            self.tab_focus(key.code == KeyCode::BackTab);
-            return true;
-        }
-        if self.focus == Some(Action::Information)
+        if matches!(self.focus, Some(Action::Information | Action::ResizeInformation))
             && !(key.modifiers.contains(KeyModifiers::CONTROL)
                 && matches!(key.code, KeyCode::Char('s' | 'S')))
         {
@@ -1531,7 +1442,7 @@ impl State {
                     Ok(text) => self.paste(&text),
                     Err(error) => self.error = error,
                 },
-                KeyCode::Char('c' | 'C' | 'x' | 'X') => {
+                KeyCode::Char('c' | 'C' | 'x' | 'X') if self.editing => {
                     if let Some(text) = self.response.selected_text() {
                         match clipboard.copy(&text) {
                             Ok(())
@@ -1546,21 +1457,14 @@ impl State {
                     }
                 }
                 _ => {
-                    if self.editable() && matches!(self.focus, Some(Action::Input | Action::Note)) {
+                    if self.editing && self.editable() {
                         self.response.key(key, input_limit, true);
                     }
                 }
             }
             return true;
         }
-        let action = self.focus.clone();
-        if (key.code == KeyCode::Enter || key.code == KeyCode::Char(' '))
-            && !matches!(action, Some(Action::Input | Action::Note))
-        {
-            if let Some(action) = action {
-                self.action(action, work);
-            }
-        } else if self.editable() && matches!(action, Some(Action::Input | Action::Note)) {
+        if self.editing && self.editable() && matches!(self.focus, Some(Action::Input | Action::Note)) {
             if matches!(key.code, KeyCode::Up | KeyCode::Down) {
                 self.response.move_vertical_selecting(
                     key.code == KeyCode::Down,
@@ -1624,11 +1528,9 @@ impl State {
                 };
                 self.information_follow_cursor = false;
             }
-            MouseEventKind::ScrollUp if self.surface == Some(Surface::Selector) => {
-                self.selected = self.selected.saturating_sub(1)
-            }
-            MouseEventKind::ScrollDown if self.surface == Some(Surface::Selector) => {
-                self.selected = (self.selected + 1).min(self.entries.len().saturating_sub(1))
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                if self.surface == Some(Surface::Selector) => {
+                self.move_queue_cursor(mouse.kind == MouseEventKind::ScrollDown, 1);
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
                 if hit.is_some_and(|index| {
@@ -1699,18 +1601,17 @@ impl State {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some(index) = hit {
-                    let action = self.hits[index].1.clone();
-                    self.pressed = Some(action.clone());
+                    let action = self.hits[index].1;
+                    self.pressed = Some(action);
+                    self.set_focus(action);
                     if mouse.modifiers.is_empty() {
                         match action {
-                            Action::Resize(note) if self.editable() => {
-                                self.focus_input(note);
+                            Action::Resize(_) if self.editable() => {
                                 self.response.begin_resize(mouse.row);
                                 self.input_follow_cursor = false;
                                 return true;
                             }
                             Action::ResizeInformation => {
-                                self.focus = Some(Action::Information);
                                 self.information.begin_resize(mouse.row);
                                 self.information_follow_cursor = false;
                                 return true;
@@ -1718,11 +1619,6 @@ impl State {
                             _ => {}
                         }
                     }
-                    if matches!(action, Action::Later | Action::Primary) {
-                        self.footer_later = action == Action::Later;
-                    }
-                    self.focus = Some(action.clone());
-                    self.reveal_focus = true;
                     self.input_follow_cursor = true;
                     if matches!(action, Action::Input | Action::Note) {
                         self.focus_input(action == Action::Note);
@@ -1735,6 +1631,7 @@ impl State {
                         );
                         self.response.begin_selection();
                     } else if action == Action::Information {
+                        self.editing = true;
                         let lines = self
                             .information
                             .lines(self.information_area.width.max(1) as usize);
@@ -1765,7 +1662,6 @@ pub(super) fn available(app: &App) -> bool {
         && app.project_files.dialog.is_none()
         && !app.inspector.modal()
         && !app.connections.modal()
-        && !app.workflow.modal()
 }
 
 const CARD: Color = Color::Reset;
@@ -1833,10 +1729,7 @@ fn control(
     if rect.is_empty() {
         return;
     }
-    let focused = state.focus.as_ref() == Some(&action);
-    let group_focused = matches!(state.focus.as_ref(), Some(Action::Question(_)))
-        && matches!(&action, Action::Question(_));
-    let selected = focused || group_focused;
+    let selected = enabled && state.focus == Some(action);
     let primary = matches!(action, Action::Primary | Action::Reconcile);
     let foreground = if !enabled {
         SECONDARY
@@ -1904,11 +1797,11 @@ fn close_control(frame: &mut Frame, state: &mut State, rect: Rect) {
     state.hits.push((rect, Action::Close));
 }
 
-fn kind_label(entry: &Entry) -> &'static str {
+// (Dialog title, existing card metadata). Neither label is a routing identity.
+fn kind_labels(entry: &Entry) -> (&'static str, &'static str) {
     match &entry.kind {
-        Kind::Task => "PROMPT USER TO COMPLETE TASK",
-        Kind::Dialogue { .. } => "ASK USER",
-        Kind::Manual => "MANUAL GATE",
+        Kind::Task => ("Prompt User To Complete Task", "PROMPT USER TO COMPLETE TASK"),
+        Kind::Dialogue { .. } => ("Ask User", "ASK USER"),
         Kind::Route { options, .. }
             if options.len() == 2
                 && options
@@ -1918,14 +1811,10 @@ fn kind_label(entry: &Entry) -> &'static str {
                     .iter()
                     .any(|option| option.label.eq_ignore_ascii_case("no")) =>
         {
-            "YES / NO DECISION"
+            ("Yes / No Decision", "YES / NO DECISION")
         }
-        Kind::Route { .. } => "MULTIPLE-CHOICE DECISION",
+        Kind::Route { .. } => ("Multiple-Choice Decision", "MULTIPLE-CHOICE DECISION"),
     }
-}
-
-fn scroll_text(frame: &mut Frame, state: &mut State, value: &str, area: Rect) {
-    state.max_scroll = scroll_content(frame, value, area, &mut state.scroll);
 }
 
 fn scroll_content(frame: &mut Frame, value: &str, mut area: Rect, scroll: &mut u16) -> u16 {
@@ -1953,19 +1842,6 @@ fn scroll_indicator(frame: &mut Frame, area: Rect, maximum: u16, position: u16) 
             position,
         );
     }
-}
-
-fn information(frame: &mut Frame, state: &mut State, value: &str, area: Rect) {
-    if area.height < 3 || area.width < 8 {
-        scroll_text(frame, state, value, area);
-        return;
-    }
-    let block = view::rounded()
-        .style(style())
-        .border_style(style().fg(view::MENU_BORDER));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    scroll_text(frame, state, value, inner);
 }
 
 fn task_information(frame: &mut Frame, state: &mut State, area: Rect) {
@@ -2018,7 +1894,12 @@ fn task_information(frame: &mut Frame, state: &mut State, area: Rect) {
             )
         })
         .collect::<Vec<_>>();
-    frame.render_widget(Paragraph::new(content).style(style()), inner);
+    let text_style = if area.height < 3 && state.focus == Some(Action::Information) {
+        style().bg(SELECTED)
+    } else {
+        style()
+    };
+    frame.render_widget(Paragraph::new(content).style(text_style), inner);
     scroll_indicator(frame, viewport, maximum, state.scroll);
     if !inner.is_empty() {
         state.hits.push((inner, Action::Information));
@@ -2028,7 +1909,7 @@ fn task_information(frame: &mut Frame, state: &mut State, area: Rect) {
         &state.information,
         area,
         true,
-        state.focus == Some(Action::Information),
+        state.focus == Some(Action::ResizeInformation),
     );
     state.hits.push((grip, Action::ResizeInformation));
 }
@@ -2045,7 +1926,7 @@ fn composer(
         return;
     }
     let action = if note { Action::Note } else { Action::Input };
-    let focused = state.focus.as_ref() == Some(&action);
+    let focused = state.editable() && state.focus == Some(action);
     let active = state.editing_note == note;
     let (title, requirement) = match entry.kind {
         Kind::Dialogue { .. } if note => ("Add a note", "Optional"),
@@ -2063,8 +1944,6 @@ fn composer(
                 "Optional"
             },
         ),
-        Kind::Manual if note => ("Error", "Optional"),
-        Kind::Manual => ("Requested output · JSON", "Required"),
         _ => ("Add a note", "Optional"),
     };
     let limit = match entry.kind {
@@ -2081,16 +1960,12 @@ fn composer(
     };
     if !area.is_empty() {
         let label_area = rows(&mut area, 1);
-        let label = if matches!(entry.kind, Kind::Manual) && !note {
-            view::menu_label(title, Some(requirement), None, label_area.width)
-        } else {
-            view::menu_label(
-                title,
-                Some(requirement),
-                Some((count, limit, "bytes")),
-                label_area.width,
-            )
-        };
+        let label = view::menu_label(
+            title,
+            Some(requirement),
+            Some((count, limit, "bytes")),
+            label_area.width,
+        );
         frame.render_widget(Paragraph::new(label).style(style().fg(INK)), label_area);
     }
     let selection = menu::selection_style(focused, active);
@@ -2123,11 +1998,11 @@ fn composer(
         input,
         &lines,
         input_area,
-        focused,
+        focused && state.editing,
         &mut first,
         active && state.input_follow_cursor,
         0,
-        style().bg(CARD),
+        style().bg(if focused && control.height < 3 { SELECTED } else { CARD }),
     );
     let maximum = lines.len().saturating_sub(visible_rows);
     let handle = menu::input_affordance(
@@ -2135,7 +2010,7 @@ fn composer(
         input,
         control,
         state.editable(),
-        focused,
+        state.focus == Some(Action::Resize(note)),
     );
     if state.editable() {
         state.hits.push((handle, Action::Resize(note)));
@@ -2154,7 +2029,7 @@ fn composer(
         if state.editable() {
             state.hits.push((input_area, action));
         }
-        if focused && state.editable() && elapsed % 1_000 < 500 {
+        if focused && state.editing && state.editable() && elapsed % 1_000 < 500 {
             if let Some(cursor) = cursor {
                 frame.set_cursor_position(cursor);
             }
@@ -2244,10 +2119,15 @@ fn cards(
         let mut offset = 0u16;
         for ((_, option), &(height, _)) in blocks.iter().zip(&heights) {
             if option.is_some_and(|index| state.focus == Some(Action::Choice(index))) {
-                if offset < scroll || height >= area.height {
-                    scroll = offset;
-                } else if offset.saturating_add(height) > scroll.saturating_add(area.height) {
-                    scroll = offset.saturating_add(height).saturating_sub(area.height);
+                // Keep the adjacent card's edge visible when it fits. Plain
+                // arrows can then follow rendered cards through a long list.
+                let margin = (gap + 1).min(area.height.saturating_sub(height) / 2);
+                let top = offset.saturating_sub(margin);
+                let bottom = offset.saturating_add(height).saturating_add(margin);
+                if top < scroll || height >= area.height {
+                    scroll = top;
+                } else if bottom > scroll.saturating_add(area.height) {
+                    scroll = bottom.saturating_sub(area.height);
                 }
                 break;
             }
@@ -2262,7 +2142,6 @@ fn cards(
     };
     let enabled = state.request.is_none()
         && state.postpone.is_none()
-        && !state.confirming
         && state
             .current()
             .is_some_and(|entry| !state.uncertain.contains(&entry.key));
@@ -2476,6 +2355,8 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
         .or(app.project_id);
     let area = frame.area();
     if area.width < 3 || area.height < 3 {
+        state.focus = None;
+        state.editing = false;
         return;
     }
     let is_dialogue = entry
@@ -2521,25 +2402,6 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
             )
             .max(22);
         height = height.min(desired);
-    } else if let Some(entry) = &entry
-        && matches!(entry.kind, Kind::Manual)
-    {
-        let padding = if width.saturating_sub(2) > 60 { 3 } else { 1 };
-        let title_width = width.saturating_sub(2 + padding * 2).max(1);
-        let lines = |text: &str, width| {
-            Paragraph::new(text)
-                .wrap(Wrap { trim: false })
-                .line_count(width)
-                .min(u16::MAX as usize) as u16
-        };
-        let body_lines = lines(&entry.body, title_width.saturating_sub(7).max(1));
-        let fixed_rows = 19u16;
-        let desired = fixed_rows
-            .saturating_add(lines(&entry.title, title_width))
-            .saturating_add(body_lines)
-            .saturating_add(u16::from(body_lines >= 5))
-            .max(25);
-        height = height.min(desired);
     } else if selector {
         let desired = u16::try_from(state.entries.len())
             .unwrap_or(u16::MAX)
@@ -2562,7 +2424,6 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
     for scene in [
         &mut app.connections.scene,
         &mut app.dag_labels_scene,
-        &mut app.workflow.scene,
         &mut app.project_tabs_scene,
         &mut app.header_scene,
         &mut app.inspector.scene,
@@ -2591,7 +2452,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
     );
     let header_width = inner.width.saturating_sub(padding * 2 + close_width + 1);
     let heading = entry.as_ref().map_or_else(
-        || "Shared questions".to_owned(),
+        || Cow::Borrowed("Shared Questions"),
         |entry| match &entry.kind {
             Kind::Task | Kind::Dialogue { .. } => {
                 let project = app
@@ -2599,14 +2460,14 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
                     .iter()
                     .find(|project| Some(project.id) == state.postpone_project)
                     .map_or(entry.project.as_str(), |project| project.name.as_str());
-                let kind = kind_label(entry);
+                let (kind, _) = kind_labels(entry);
                 let project = view::ellipsis(
                     project,
                     usize::from(header_width).saturating_sub(kind.len() + 3),
                 );
-                format!("{project} · {kind}")
+                Cow::Owned(format!("{project} · {kind}"))
             }
-            _ => kind_label(entry).to_owned(),
+            _ => Cow::Borrowed(kind_labels(entry).0),
         },
     );
     // Match the existing Decisions opener and the human-task action artwork.
@@ -2626,6 +2487,8 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
     );
     geometry.hits.push(Hit::plain(panel, Target::ProjectPopup));
     if body.height < 3 || body.width < 8 {
+        state.focus = (!close.is_empty()).then_some(Action::Close);
+        state.editing = false;
         copy(frame, "Esc to close", body, SECONDARY);
         close_control(frame, state, close);
         return;
@@ -2641,15 +2504,15 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
         |entry| matches!(&entry.kind, Kind::Dialogue { questions } if questions.len() > 1),
     );
     let shortcut = if selector {
-        "↑/↓ select · ←/→ focus close · Enter/Space open · Esc close"
-    } else if multiple_questions && !state.answers.is_empty() {
-        "↑/↓/←/→ navigate/focus · Tab/BackTab focus · Enter/Space activate controls · Ctrl+S submit · PageUp/PageDown scroll · Alt+←/→ step · Alt+N note · Esc close"
+        "Arrows/Tab focus · Enter/Space activate · PageUp/PageDown scroll · Esc close"
+    } else if state.editing {
+        "Arrows move cursor · Shift+arrows select · Esc navigate · Tab next control · Ctrl+S submit"
     } else if multiple_questions {
-        "↑/↓/←/→ navigate/focus · Tab/BackTab focus · Enter/Space activate controls · Ctrl+S submit · PageUp/PageDown scroll · Alt+←/→ step · Esc close"
+        "Arrows/Tab focus · Enter activate/edit · Shift+←/→ or Alt+←/→ step · Alt+N note · Ctrl+S submit · PageUp/PageDown scroll · Esc close"
     } else if !state.answers.is_empty() {
-        "↑/↓/←/→ navigate/focus · Tab/BackTab focus · Enter/Space activate controls · Ctrl+S submit · PageUp/PageDown scroll · Alt+N note · Esc close"
+        "Arrows/Tab focus · Enter activate/edit · Alt+N note · Ctrl+S submit · PageUp/PageDown scroll · Esc close"
     } else {
-        "↑/↓/←/→ navigate/focus · Tab/BackTab focus · Enter/Space activate controls · Ctrl+S submit · PageUp/PageDown scroll · Esc close"
+        "Arrows/Tab focus · Enter activate/edit · Ctrl+S submit · PageUp/PageDown scroll · Esc close"
     };
     let status_rows = u16::from(stacked_status);
     let error_rows = if state.error.is_empty() {
@@ -2669,15 +2532,6 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
         // Prompt, optional stepper, one four-row answer card and the
         // label plus three-row editor remain reachable before optional hints.
         2 + 4 + 4 + u16::from(multiple_questions)
-    } else if entry
-        .as_ref()
-        .is_some_and(|entry| matches!(entry.kind, Kind::Manual))
-        && !state.confirming
-    {
-        view::MENU_CONTROL_HEIGHT
-            .saturating_add(1)
-            .saturating_mul(2)
-            .saturating_add(2)
     } else if entry
         .as_ref()
         .is_some_and(|entry| matches!(entry.kind, Kind::Task))
@@ -2740,17 +2594,17 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
             rows(&mut content, 2),
             INK,
         );
-        state.selected = state.selected.min(state.entries.len().saturating_sub(1));
         let card_height = 4.min(content.height.max(1));
         let visible = usize::from(content.height / card_height).max(1);
-        let start = state.selected.saturating_sub(visible.saturating_sub(1));
+        let start = state.selected.saturating_sub(visible / 2)
+            .min(state.entries.len().saturating_sub(visible));
         let viewport = content;
         content.width = content.width.saturating_sub(2);
         for index in start..state.entries.len().min(start + visible) {
             let entry = &state.entries[index];
             let rect = rows(&mut content, card_height);
-            let selected = index == state.selected;
-            let action = Action::Select(entry.key.clone());
+            let action = Action::Select(entry.key);
+            let selected = state.focus == Some(action);
             let hovered = state.hovered == Some(rect);
             let selection = menu::selection_style(selected, true);
             let background = if selected {
@@ -2765,7 +2619,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
                 .border_style(card_style.fg(border));
             let inner = block.inner(rect);
             frame.render_widget(block, rect);
-            let metadata = format!("{} · {}", entry.project, kind_label(entry));
+            let metadata = format!("{} · {}", entry.project, kind_labels(entry).1);
             let lines = vec![
                 control_line(state, &entry.title, INK, background, hovered),
                 control_line(
@@ -2782,7 +2636,9 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
                     .wrap(Wrap { trim: false }),
                 inner,
             );
-            state.hits.push((rect, action));
+            if !rect.is_empty() && state.request.is_none() && state.postpone.is_none() {
+                state.hits.push((rect, action));
+            }
         }
         scroll_indicator(
             frame,
@@ -2796,8 +2652,8 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
         );
         if let Some(entry) = state.entries.get(state.selected) {
             primary_label = "Open";
-            primary_action = Action::Select(entry.key.clone());
-            primary_enabled = true;
+            primary_action = Action::Open(entry.key);
+            primary_enabled = state.request.is_none() && state.postpone.is_none();
         }
     } else if let Some(entry) = &entry {
         let question = match &entry.kind {
@@ -2880,14 +2736,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
         let blocked = state.request.is_some()
             || state.postpone.is_some()
             || state.uncertain.contains(&entry.key);
-        if state.confirming {
-            let (output, error) = state.manual_input();
-            let confirmation = format!(
-                "Confirm output\n\n{output}\n\nError (optional):\n{error}\n\nCompletion applies only to this waiting attempt."
-            );
-            information(frame, state, &confirmation, content);
-            primary_label = "Confirm output";
-        } else if let Kind::Route { options, .. } = &entry.kind {
+        if let Kind::Route { options, .. } = &entry.kind {
             choices(frame, state, options, content);
             primary_label = "Confirm";
         } else {
@@ -2926,57 +2775,18 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
                     }
                 }
             }
-            let separate_note = matches!(entry.kind, Kind::Manual);
             let collapsed_input_height = if matches!(entry.kind, Kind::Dialogue { .. }) {
                 let options_height = dialogue_options_height.min(content.height.saturating_sub(4));
                 ((panel.height.saturating_mul(17) / 100).max(3) + 2)
                     .min(content.height.saturating_sub(options_height))
-            } else if separate_note {
-                8.min(content.height.saturating_sub(2))
             } else {
                 ((panel.height.saturating_mul(17) / 100).max(3) + 2)
                     .min(content.height.saturating_sub(1))
             };
-            // Each stored answer owns its box height, including the inactive
-            // manual Error/Output box. Labels and the compact switcher are not
-            // part of the resizable control.
-            let compact_manual = separate_note && (state.response.expanded || content.height < 10);
-            let mut manual_reply_height = 0;
-            let input_height = if separate_note && !compact_manual {
-                let available = content.height.saturating_sub(2);
-                let active_height = state
-                    .response
-                    .presentation_height(3, available.saturating_sub(5))
-                    .saturating_add(1)
-                    .min(available);
-                let inactive = if state.editing_note {
-                    &state.answers[0].custom
-                } else {
-                    &state.answers[0].note
-                };
-                let inactive_height = inactive
-                    .presentation_height(3, available.saturating_sub(active_height + 1))
-                    .saturating_add(1)
-                    .min(available.saturating_sub(active_height));
-                manual_reply_height = if state.editing_note {
-                    inactive_height
-                } else {
-                    active_height
-                };
-                active_height.saturating_add(inactive_height)
-            } else {
-                let overhead = if compact_manual { 2 } else { 1 };
-                state
-                    .response
-                    .presentation_height(
-                        collapsed_input_height.saturating_sub(overhead),
-                        content
-                            .height
-                            .saturating_sub(overhead + u16::from(!separate_note)),
-                    )
-                    .saturating_add(overhead)
-                    .min(content.height)
-            };
+            let input_height = state.response.presentation_height(
+                collapsed_input_height.saturating_sub(1),
+                content.height.saturating_sub(2),
+            ).saturating_add(1).min(content.height);
             let mut input = Rect::new(
                 content.x,
                 content.bottom() - input_height,
@@ -3005,46 +2815,16 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
                 state.max_scroll = maximum;
                 input.y = content.y.saturating_add(used).saturating_add(reply_gap);
                 primary_label = "Send";
-            } else if matches!(entry.kind, Kind::Task) {
+            } else {
                 let info_height = state.information.presentation_height(
                     (panel.height.saturating_mul(29) / 100 + 1).max(8),
                     content.height,
                 );
                 task_information(frame, state, rows(&mut content, info_height));
                 primary_label = "Done";
-            } else {
-                information(frame, state, &entry.body, content);
-                primary_label = "Review output";
             }
-            if compact_manual {
-                let tools = rows(&mut input, 1);
-                let half = tools.width / 2;
-                control(
-                    frame,
-                    state,
-                    "Output",
-                    Action::Input,
-                    Rect::new(tools.x, tools.y, half, tools.height),
-                    !blocked,
-                );
-                control(
-                    frame,
-                    state,
-                    "Error",
-                    Action::Note,
-                    Rect::new(tools.x + half, tools.y, tools.width - half, tools.height),
-                    !blocked,
-                );
-                let note = state.editing_note;
-                composer(frame, state, entry, input, elapsed, note);
-            } else if separate_note {
-                let reply = rows(&mut input, manual_reply_height);
-                composer(frame, state, entry, reply, elapsed, false);
-                composer(frame, state, entry, input, elapsed, true);
-            } else {
-                let note = state.editing_note;
-                composer(frame, state, entry, input, elapsed, note);
-            }
+            let note = state.editing_note;
+            composer(frame, state, entry, input, elapsed, note);
         }
         primary_enabled = state.primary_enabled();
         if state.request.is_some() {
@@ -3053,8 +2833,8 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
         if state.uncertain.contains(&entry.key) {
             primary_label = "Reconciled";
             primary_action = Action::Reconcile;
-            primary_enabled =
-                state.request.is_none() && state.applied_refresh >= state.minimum_refresh;
+            primary_enabled = state.request.is_none() && state.postpone.is_none()
+                && state.applied_refresh >= state.minimum_refresh;
         }
     }
     let available_width = buttons.width.saturating_sub(1);
@@ -3099,9 +2879,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
     control(
         frame,
         state,
-        if state.confirming {
-            "Back"
-        } else if state.postpone.is_some() {
+        if state.postpone.is_some() {
             "Pausing…"
         } else {
             match entry.as_ref().map(|entry| &entry.kind) {
@@ -3110,18 +2888,15 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
                 _ => "Later",
             }
         },
-        if state.confirming {
-            Action::Back
-        } else {
-            Action::Later
-        },
+        Action::Later,
         later,
         state.request.is_none() && state.postpone.is_none(),
     );
-    close_control(frame, state, close);
-    if state.focus.is_none() {
-        state.focus = state.hits.first().map(|(_, action)| action.clone());
+    if !state.hits.iter().any(|(rect, action)| !rect.is_empty() && Some(*action) == state.focus) {
+        state.focus = (!close.is_empty()).then_some(Action::Close);
+        state.editing = false;
     }
+    close_control(frame, state, close);
 }
 
 #[cfg(test)]
@@ -3190,6 +2965,20 @@ mod tests {
 
     fn render(app: &mut App) -> String {
         render_size(app, 96, 32)
+    }
+
+    fn press(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+        assert!(app.interventions.key(KeyEvent::new(code, modifiers), &app.work, &mut app.clipboard));
+    }
+
+    fn tab_to(app: &mut App, action: Action) {
+        for _ in 0..=app.interventions.hits.len() {
+            if app.interventions.focus == Some(action) {
+                return;
+            }
+            press(app, KeyCode::Tab, KeyModifiers::NONE);
+        }
+        panic!("No focus stop for {action:?}");
     }
 
     #[test]
@@ -3459,7 +3248,7 @@ mod tests {
             serial: first.serial,
             key: first.key,
             project_id: first.project_id,
-            result: Err(super::super::workflow::WorkflowFailure {
+            result: Err(super::super::network::Failure {
                 message: "Pause failed".into(),
                 uncertain: false,
             }),
@@ -3612,41 +3401,149 @@ mod tests {
     }
 
     #[test]
-    fn arrows_cross_editor_boundaries_and_remember_footer_without_submitting() {
+    fn editor_activation_preserves_multiline_selection_and_esc_returns_to_navigation() {
         let (mut app, requests) = super::super::tests::app(false);
         app.form = None;
         refresh(&mut app.interventions, &[ask(1)]);
         render(&mut app);
-        let press = |app: &mut App, code, modifiers| {
-            app.interventions.key(
-                KeyEvent::new(code, modifiers),
-                &app.work,
-                &mut app.clipboard,
-            );
-        };
+        assert!(!app.interventions.primary_enabled());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        render(&mut app);
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
-        assert!(app.interventions.focus == Some(Action::Input));
+        assert_eq!(app.interventions.focus, Some(Action::Input));
+        assert!(!app.interventions.editing);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.interventions.editing);
+        assert!(app.interventions.response.text.is_empty());
         app.interventions.paste("first line\nlast line");
+        press(&mut app, KeyCode::Left, KeyModifiers::SHIFT);
+        assert_eq!(app.interventions.response.selected_text().as_deref(), Some("e"));
         press(&mut app, KeyCode::Up, KeyModifiers::NONE);
-        assert!(app.interventions.focus == Some(Action::Input));
-        press(&mut app, KeyCode::Up, KeyModifiers::SHIFT);
-        assert!(app.interventions.focus == Some(Action::Input));
         press(&mut app, KeyCode::Up, KeyModifiers::NONE);
-        assert!(app.interventions.focus == Some(Action::Choice(0)));
-        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
-        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
-        assert!(app.interventions.focus == Some(Action::Input));
-        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
-        assert!(app.interventions.focus == Some(Action::Primary));
-        press(&mut app, KeyCode::Left, KeyModifiers::NONE);
+        assert_eq!(app.interventions.focus, Some(Action::Input));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.interventions.modal() && !app.interventions.editing);
+        let cursor = app.interventions.response.cursor;
         press(&mut app, KeyCode::Up, KeyModifiers::NONE);
-        assert!(app.interventions.focus == Some(Action::Input));
-        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
-        assert!(app.interventions.focus == Some(Action::Later));
+        assert_eq!(app.interventions.focus, Some(Action::Choice(0)));
+        assert_eq!(app.interventions.response.cursor, cursor);
+        render(&mut app);
+        tab_to(&mut app, Action::Later);
         press(&mut app, KeyCode::Right, KeyModifiers::NONE);
-        assert!(app.interventions.focus == Some(Action::Primary));
+        assert_eq!(app.interventions.focus, Some(Action::Primary));
+        press(&mut app, KeyCode::Left, KeyModifiers::NONE);
+        assert_eq!(app.interventions.focus, Some(Action::Later));
         assert_eq!(app.interventions.response.text, "first line\nlast line");
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn queue_cards_open_and_footer_actions_have_distinct_focus_and_activation() {
+        let (mut app, requests) = super::super::tests::app(false);
+        app.form = None;
+        let second = route(2);
+        let id = second.id;
+        refresh(&mut app.interventions, &[ask(1), second]);
+        app.interventions.open();
+        render_size(&mut app, 120, 48);
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(app.interventions.focus, Some(Action::Select(id)));
+        render_size(&mut app, 120, 48);
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.interventions.focus, Some(Action::Open(id)));
+        press(&mut app, KeyCode::Left, KeyModifiers::NONE);
+        assert_eq!(app.interventions.focus, Some(Action::Later));
+        press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+        assert_eq!(app.interventions.focus, Some(Action::Open(id)));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.interventions.current().unwrap().key, id);
+        assert!(requests.try_recv().is_err());
+
+        render(&mut app);
+        assert!(!app.interventions.focus_hits().any(|(_, hit)| hit == Action::Primary));
+        tab_to(&mut app, Action::Choice(1));
+        assert_eq!(app.interventions.choice, None);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        render(&mut app);
+        tab_to(&mut app, Action::Primary);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let Work::Intervention(request) = requests.try_recv().unwrap() else {
+            panic!("Expected route confirmation");
+        };
+        assert_eq!(request.key, id);
+        assert!(matches!(request.answer, QuestionAnswer::Routing { choice } if choice == "normal"));
+        render(&mut app);
+        assert_eq!(app.interventions.focus, Some(Action::Close));
+        assert!(app.interventions.focus_hits().all(|(_, action)| action == Action::Close));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!app.interventions.modal());
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn uncertain_answer_only_exposes_reconciliation_after_an_authoritative_refresh() {
+        let (mut app, requests) = super::super::tests::app(false);
+        app.form = None;
+        let pending = human(1);
+        let id = pending.id;
+        refresh(&mut app.interventions, std::slice::from_ref(&pending));
+        render(&mut app);
+        tab_to(&mut app, Action::Primary);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let Work::Intervention(request) = requests.try_recv().unwrap() else {
+            panic!("Expected task completion");
+        };
+        app.interventions.receive(Response {
+            serial: request.serial,
+            key: id,
+            result: Err(super::super::network::Failure {
+                uncertain: true,
+                message: "Disconnected".into(),
+            }),
+        });
+        render(&mut app);
+        assert!(!app.interventions.focus_hits().any(|(_, action)| {
+            matches!(action, Action::Input | Action::Primary | Action::Reconcile)
+        }));
+        refresh(&mut app.interventions, &[pending]);
+        render(&mut app);
+        tab_to(&mut app, Action::Reconcile);
+        assert!(app.interventions.uncertain.contains(&id));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!app.interventions.uncertain.contains(&id));
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn question_stepper_is_one_stop_and_plain_arrows_do_not_change_the_page() {
+        let (mut app, requests) = super::super::tests::app(false);
+        app.form = None;
+        let mut ask = ask(1);
+        for id in ["second", "third"] {
+            let mut question = ask.questions[0].clone();
+            question.id = id.into();
+            ask.questions.push(question);
+        }
+        refresh(&mut app.interventions, &[ask]);
+        render(&mut app);
+        tab_to(&mut app, Action::Question(1));
+        press(&mut app, KeyCode::Left, KeyModifiers::SHIFT);
+        assert_eq!(app.interventions.question_index, 0);
+        press(&mut app, KeyCode::Right, KeyModifiers::SHIFT);
+        assert_eq!(app.interventions.question_index, 1);
+        render(&mut app);
+        assert_eq!(app.interventions.focus_hits().filter(|(_, a)| matches!(a, Action::Question(_))).count(), 1);
+        press(&mut app, KeyCode::Left, KeyModifiers::NONE);
+        assert_eq!(app.interventions.question_index, 1);
+        tab_to(&mut app, Action::Question(2));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.interventions.question_index, 2);
+        render(&mut app);
+        press(&mut app, KeyCode::Right, KeyModifiers::SHIFT);
+        assert_eq!(app.interventions.question_index, 2);
+        press(&mut app, KeyCode::Char('<'), KeyModifiers::NONE);
+        assert_eq!(app.interventions.question_index, 1);
+        assert!(app.interventions.answers.iter().all(|answer| answer.selected.is_empty()));
         assert!(requests.try_recv().is_err());
     }
 
@@ -3754,7 +3651,6 @@ mod tests {
             tasks,
             managed_agents,
             task_numbers: Vec::new(),
-            runs: json!({}),
             generations: json!({}),
             decisions: json!({}),
         };
@@ -3793,7 +3689,6 @@ mod tests {
             tasks: vec![task],
             managed_agents: Vec::new(),
             task_numbers: vec![1],
-            runs: json!({"runs":[]}),
             generations: json!({"generations":[]}),
             decisions: json!({"decisions":[]}),
         };
@@ -3960,7 +3855,6 @@ mod tests {
             tasks: vec![task],
             managed_agents: Vec::new(),
             task_numbers: vec![1],
-            runs: json!({}),
             generations: json!({}),
             decisions: json!({}),
         };
@@ -4088,33 +3982,4 @@ mod tests {
         assert!(!state.modal());
     }
 
-    #[test]
-    fn waiting_manual_attempt_requires_typed_output_and_confirmation() {
-        let question = question(
-            1,
-            json!({"kind":"manual","run_id":Uuid::from_u128(2),"attempt_id":Uuid::from_u128(3)}),
-        );
-        let (work, requests) = mpsc::channel();
-        let mut state = State::default();
-        refresh(&mut state, std::slice::from_ref(&question));
-        state.action(Action::Primary, &work);
-        assert!(requests.try_recv().is_err());
-        state.paste("{\"approved\":false,\"items\":[1,null,true]}");
-        state.action(Action::Note, &work);
-        state.paste("  Evidence rejected.\nRecheck the output.  ");
-        state.dismiss();
-        state.open();
-        state.action(Action::Primary, &work);
-        assert!(requests.try_recv().is_err());
-        state.action(Action::Primary, &work);
-        let Work::Intervention(request) = requests.try_recv().unwrap() else {
-            panic!("Expected exact attempt completion")
-        };
-        assert_eq!(request.key, question.id);
-        assert!(
-            matches!(request.answer, QuestionAnswer::Manual { output, error: Some(error) }
-            if output == json!({"approved":false,"items":[1,null,true]})
-                && error == "  Evidence rejected.\nRecheck the output.  ")
-        );
-    }
 }

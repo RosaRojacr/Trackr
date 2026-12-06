@@ -13,26 +13,7 @@ use schemars::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::{routing, todos::TodoHistoryQuery, workflow};
-
-#[derive(JsonSchema)]
-#[schemars(deny_unknown_fields)]
-pub struct WorkflowList {
-    pub workflows: Vec<workflow::Workflow>,
-}
-
-#[derive(JsonSchema)]
-#[schemars(deny_unknown_fields)]
-pub struct WorkflowRunList {
-    pub runs: Vec<workflow::WorkflowRun>,
-}
-
-#[derive(JsonSchema)]
-#[schemars(deny_unknown_fields)]
-pub struct WorkflowValidation {
-    #[schemars(extend("const" = true))]
-    pub valid: bool,
-}
+use crate::{routing, todos::TodoHistoryQuery};
 
 #[derive(JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -85,9 +66,14 @@ pub enum ErrorCode {
     ProjectSaveNotFound,
     ProjectSaveInvalid,
     ProjectSaveConflict,
-    WorkflowValidation,
-    WorkflowConflict,
-    WorkflowNotFound,
+    ExecutionValidation,
+    ExecutionConflict,
+    ExecutionNotFound,
+    ContextDenied,
+    ContextNotFound,
+    ContextInternal,
+    ContextDraftConflict,
+    ContextDraftInvalid,
 }
 
 const COMPONENTS: &str = "#/components/schemas/";
@@ -287,12 +273,15 @@ pub fn document() -> Value {
                     }));
                 }
                 let explicit_project = matches!(scope, "explicit_project" | "native_agent_focus");
-                let scoped = scope == "project" || explicit_project || native_agent;
+                let scoped = matches!(scope, "project" | "native_read" | "native_create") || explicit_project || native_agent;
                 if scoped {
                     parameters.push(json!({
                         "name": "project_id", "in": "query", "required": explicit_project,
                         "schema": {"type": "string", "format": "uuid"},
                         "description": if explicit_project { "Required persisted project UUID; never inferred from selection." }
+                            else if scope == "native_read" { "Select only this project's configured native source/workspace. Omit to read the historical primary." }
+                            else if scope == "native_create" { "Required in coexistence: overlapping native handles are not project identities. Single-source installations retain their historical unscoped behavior." }
+                            else if native_agent { "Required in coexistence for native mutations. Single-source installations retain their historical optional project scope." }
                             else { "Optional persisted project scope; omitted requests use the selected project." }
                     }));
                 }
@@ -307,6 +296,14 @@ pub fn document() -> Value {
                         body_schema!(responses; $($output)?),
                         $status, &[$($error),*], &error_schema,
                     );
+                    if scope == "projects" && method == "post" {
+                        operation["x-query-schema"] = requests.schema::<crate::types::CreateProjectQuery>();
+                        operation["parameters"] = json!([{
+                            "name": "native_source", "in": "query", "required": false,
+                            "schema": requests.schema::<crate::types::NativeSourceChoice>(),
+                            "description": "Omit for the historical primary. private_editor requires explicitly configured coexistence; no source fallback."
+                        }]);
+                    }
                     if native_agent && method == "delete" {
                         operation["parameters"] = json!([
                             {

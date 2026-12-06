@@ -369,6 +369,23 @@ impl Input {
             .unwrap_or(self.text.len())
     }
 
+    /// Store logical caret/anchor coordinates independently from a rendered projection.
+    pub(super) fn text_position(&self) -> (usize, Option<usize>) {
+        (self.cursor, self.selection_anchor)
+    }
+
+    pub(super) fn place_text_position(&mut self, cursor: usize, anchor: Option<usize>) {
+        self.cursor = self.snap(cursor, true);
+        self.selection_anchor = anchor.map(|pos| self.snap(pos, false));
+        self.preferred_column = None;
+    }
+
+    /// Apply an already validated edit without the generic form paste normalization.
+    pub(super) fn replace_exact(&mut self, start: usize, end: usize, replacement: &str) {
+        self.edit_range(start, end, replacement);
+        self.place_text_position(start + replacement.chars().count(), None);
+    }
+
     pub fn selection(&self) -> Option<(usize, usize)> {
         self.selection_anchor
             .filter(|anchor| *anchor != self.cursor)

@@ -21,11 +21,6 @@ struct LegacyConfig {
     steps: Vec<TodoItemExecution>,
 }
 
-enum Owner<'a> {
-    Task(Uuid),
-    Node(Uuid, &'a str),
-}
-
 // Length-delimited components and sorted object keys make identity independent of
 // JSON whitespace/key ordering, but sensitive to the entire ordered definition.
 fn component(hash: &mut Sha256, bytes: &[u8]) {
@@ -65,7 +60,7 @@ fn identity(seed: &Sha256, discriminator: &[u8], index: usize) -> Uuid {
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     Uuid::from_bytes(bytes)
 }
-fn config(value: &mut Value, owner: Owner<'_>) -> Result<bool> {
+fn config(value: &mut Value, task_id: Uuid) -> Result<bool> {
     if value.get("type").and_then(Value::as_str) != Some("meta_task") {
         return Ok(false);
     }
@@ -75,17 +70,8 @@ fn config(value: &mut Value, owner: Owner<'_>) -> Result<bool> {
     }
     let mut seed = Sha256::new();
     component(&mut seed, b"herdr-trackr/meta-to-todo/v4");
-    match owner {
-        Owner::Task(id) => {
-            component(&mut seed, b"task");
-            component(&mut seed, id.as_bytes());
-        }
-        Owner::Node(id, node) => {
-            component(&mut seed, b"workflow-node");
-            component(&mut seed, id.as_bytes());
-            component(&mut seed, node.as_bytes());
-        }
-    }
+    component(&mut seed, b"task");
+    component(&mut seed, task_id.as_bytes());
     canonical(value, &mut seed);
     let phases = if legacy.steps.is_empty() {
         vec![]
@@ -134,10 +120,11 @@ fn is_legacy_task(value: &Value) -> bool {
         .and_then(Value::as_str)
         == Some("meta_task")
 }
-fn owned_task(value: &mut Value, owner: Owner<'_>) -> Result<bool> {
+fn task(value: &mut Value) -> Result<bool> {
     if !is_legacy_task(value) {
         return Ok(false);
     }
+    let task_id = uuid(value.get("id"))?;
     if value["task_kind"] == "todo_list" {
         let configuration = value
             .get("task_config")
@@ -154,86 +141,23 @@ fn owned_task(value: &mut Value, owner: Owner<'_>) -> Result<bool> {
     let configuration = value
         .get_mut("task_config")
         .ok_or_else(|| invalid("Missing legacy task configuration"))?;
-    if !config(configuration, owner)? {
+    if !config(configuration, task_id)? {
         return Err(invalid("Inconsistent legacy task configuration"));
     }
     value["task_kind"] = json!("standard");
     Ok(true)
 }
-fn task(value: &mut Value) -> Result<bool> {
-    if !is_legacy_task(value) {
-        return Ok(false);
-    }
-    let owner = uuid(value.get("id"))?;
-    owned_task(value, Owner::Task(owner))
-}
-fn node(value: &mut Value, workflow: Option<Uuid>) -> Result<bool> {
-    let Some(operation) = value.get("operation") else {
-        return Ok(false);
-    };
-    if operation.get("type").and_then(Value::as_str) != Some("task")
-        || !operation.get("task").is_some_and(is_legacy_task)
-    {
-        return Ok(false);
-    }
-    let workflow = workflow
-        .ok_or_else(|| invalid("Legacy node configuration is missing its workflow UUID"))?;
-    let node = value
-        .get("id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid("Legacy node configuration is missing its scoped node ID"))?
-        .to_owned();
-    owned_task(
-        &mut value["operation"]["task"],
-        Owner::Node(workflow, &node),
-    )
-}
-fn definition(value: &mut Value, workflow: Option<Uuid>) -> Result<bool> {
-    let mut changed = false;
-    if let Some(nodes) = value.get_mut("nodes").and_then(Value::as_array_mut) {
-        for item in nodes {
-            changed |= node(item, workflow)?;
-        }
-    }
-    Ok(changed)
-}
-fn run(value: &mut Value) -> Result<bool> {
-    let workflow = value
-        .get("workflow_id")
-        .and_then(Value::as_str)
-        .and_then(|id| Uuid::parse_str(id).ok());
-    match value.get_mut("definition") {
-        Some(value) => definition(value, workflow),
-        None => Ok(false),
-    }
-}
 fn decision(value: &mut Value) -> Result<bool> {
-    let workflow = value
-        .get("context")
-        .and_then(|value| value.get("workflow_id"))
-        .or_else(|| {
-            value
-                .get("source")
-                .and_then(|value| value.get("workflow_id"))
-        })
-        .and_then(Value::as_str)
-        .and_then(|id| Uuid::parse_str(id).ok());
     let Some(context) = value.get_mut("context") else {
         return Ok(false);
     };
     let mut changed = false;
     if let Some(source) = context.get_mut("source") {
         changed |= task(source)?;
-        changed |= node(source, workflow)?;
     }
     if let Some(progress) = context.get_mut("progress").and_then(Value::as_array_mut) {
         for item in progress {
             changed |= task(item)?;
-        }
-    }
-    if let Some(targets) = context.get_mut("targets").and_then(Value::as_array_mut) {
-        for item in targets {
-            changed |= node(item, workflow)?;
         }
     }
     Ok(changed)
@@ -245,24 +169,12 @@ fn data(value: &mut Value) -> Result<bool> {
         ("task_history", "snapshot", task),
         ("decisions", "snapshot", decision),
         ("decision_events", "snapshot", decision),
-        ("runs", "snapshot", run),
     ] {
         if let Some(rows) = value.get_mut(collection).and_then(Value::as_array_mut) {
             for row in rows {
                 if let Some(item) = row.get_mut(payload) {
                     changed |= migrate(item)?;
                 }
-            }
-        }
-    }
-    if let Some(rows) = value.get_mut("workflows").and_then(Value::as_array_mut) {
-        for row in rows {
-            let workflow = row
-                .get("id")
-                .and_then(Value::as_str)
-                .and_then(|id| Uuid::parse_str(id).ok());
-            if let Some(value) = row.get_mut("definition") {
-                changed |= definition(value, workflow)?;
             }
         }
     }
@@ -317,7 +229,7 @@ pub(crate) fn legacy_task_configs(db: &Connection) -> rusqlite::Result<Vec<(i64,
             }
             let mut value = serde_json::from_str(raw)?;
             let owner = Uuid::parse_str(&id).map_err(|_| invalid("invalid owner UUID"))?;
-            if !config(&mut value, Owner::Task(owner))? {
+            if !config(&mut value, owner)? {
                 return Err(invalid("expected a Meta task configuration"));
             }
             Ok(Some(value.to_string()))
@@ -335,8 +247,6 @@ pub(crate) fn legacy_task_configs(db: &Connection) -> rusqlite::Result<Vec<(i64,
 pub(crate) fn stored_json(db: &Connection) -> rusqlite::Result<()> {
     for (table, column, owner_column) in [
         ("tasks", "task_config_json", "id"),
-        ("workflow_definitions", "definition", "id"),
-        ("workflow_runs", "snapshot", "NULL"),
         ("afk_task_deletions", "task_json", "NULL"),
         ("connection_task_history", "snapshot", "NULL"),
         ("connection_decisions", "snapshot", "NULL"),
@@ -361,15 +271,8 @@ pub(crate) fn stored_json(db: &Connection) -> rusqlite::Result<()> {
                     serde_json::from_value::<TaskConfig>(value.take()).map(|_| false),
                 "tasks" => config(
                     &mut value,
-                    Owner::Task(
-                        Uuid::parse_str(owner.as_deref().unwrap_or("")).map_err(sql_error)?,
-                    ),
+                    Uuid::parse_str(owner.as_deref().unwrap_or("")).map_err(sql_error)?,
                 ),
-                "workflow_definitions" => definition(
-                    &mut value,
-                    owner.as_deref().and_then(|id| Uuid::parse_str(id).ok()),
-                ),
-                "workflow_runs" => run(&mut value),
                 "afk_task_deletions" | "connection_task_history" => task(&mut value),
                 "connection_decisions" | "connection_decision_events" => decision(&mut value),
                 "project_import_archives" => archive(&mut value),
@@ -403,20 +306,6 @@ mod tests {
             "subtasks":["MetaStep01"],"context_spaces":[]
         })
     }
-    fn legacy_node(instructions: &str) -> Value {
-        let mut task = legacy_task(Uuid::new_v4(), instructions);
-        for key in [
-            "id",
-            "status",
-            "execution_state",
-            "execution_output",
-            "subtasks",
-            "context_spaces",
-        ] {
-            task.as_object_mut().unwrap().remove(key);
-        }
-        json!({"id":"scoped/node-文字","title":"Work","operation":{"type":"task","task":task},"metadata":{}})
-    }
     fn task_config(value: &Value) -> TaskConfig {
         serde_json::from_value(value["task_config"].clone()).unwrap()
     }
@@ -441,6 +330,7 @@ mod tests {
             }]
         }]});
         let source = crate::types::NativeTaskSource {
+            occupancy_id: None,
             agent_deleted: false,
             endpoint: "/disposable/native.sock".into(),
             workspace_durable_id: Uuid::new_v4(),
@@ -496,14 +386,9 @@ mod tests {
         let mut task = legacy_task(Uuid::new_v4(), "Retain exact assignment");
         super::task(&mut task).unwrap();
         task["task_kind"] = json!("todo_list");
-        let mut node = legacy_node("Retain node plan");
-        let workflow = Uuid::new_v4();
-        super::node(&mut node, Some(workflow)).unwrap();
-        node["operation"]["task"]["task_kind"] = json!("todo_list");
         let mut snapshot = json!({
             "format":"herdr-trackr-project","version":5,
             "data":{"tasks":[{"task":task}],
-                "workflows":[{"id":workflow,"definition":{"nodes":[node],"metadata":task}}],
                 "task_history":[{"snapshot":task}],
                 "todos":{"raw_evidence":task}},
             "archives":[{"data":{"tasks":[{"task":task}]}}]
@@ -512,14 +397,6 @@ mod tests {
         let converted = &snapshot["data"]["tasks"][0]["task"];
         assert_eq!(converted["task_kind"], "standard");
         assert_eq!(converted["task_config"], task["task_config"]);
-        assert_eq!(
-            snapshot["data"]["workflows"][0]["definition"]["nodes"][0]["operation"]["task"]["task_kind"],
-            "standard"
-        );
-        assert_eq!(
-            snapshot["data"]["workflows"][0]["definition"]["metadata"],
-            task
-        );
         assert_eq!(snapshot["data"]["todos"]["raw_evidence"], task);
         assert_eq!(snapshot["data"]["task_history"][0]["snapshot"], *converted);
         assert_eq!(
@@ -593,60 +470,13 @@ mod tests {
     }
 
     #[test]
-    fn expanded_workflow_definitions_keep_full_text_without_expanding_arbitrary_values() {
-        let instructions = "x".repeat(5000);
-        let nodes: Vec<_> = (0..18)
-            .map(|index| {
-                let mut node = legacy_node(&instructions);
-                node["id"] = json!(format!("work-{index}"));
-                node
-            })
-            .collect();
-        let mut value = json!({"name":"Expanded legacy workflow","nodes":nodes,"edges":[],"loops":[],
-            "max_steps":18,"time_limit_seconds":60,"metadata":{}});
-        assert!(
-            crate::types::serialized_json_size(&value).unwrap()
-                < crate::workflow::MAX_CONTEXT_BYTES
-        );
-        definition(&mut value, Some(Uuid::new_v4())).unwrap();
-        assert!(
-            crate::types::serialized_json_size(&value).unwrap()
-                > crate::workflow::MAX_CONTEXT_BYTES
-        );
-        let mut migrated: crate::workflow::WorkflowDefinition =
-            serde_json::from_value(value).unwrap();
-        migrated.validate().unwrap();
-        for node in &migrated.nodes {
-            let crate::workflow::Operation::Task { task } = &node.operation else {
-                panic!()
-            };
-            let Some(TaskConfig::TodoList { phases }) = &task.task_config else {
-                panic!()
-            };
-            assert_eq!(
-                phases[0].items[0].execution.as_ref().unwrap().instructions,
-                instructions
-            );
-        }
-        migrated.nodes[0].operation = crate::workflow::Operation::Value {
-            value: json!("x".repeat(crate::workflow::MAX_JSON_BYTES)),
-        };
-        assert!(migrated.validate().is_err());
-    }
-
-    #[test]
     fn saves_convert_only_owned_fields_with_corresponding_historical_identity() {
         let task = legacy_task(Uuid::new_v4(), "Repeat exactly");
-        let workflow = Uuid::new_v4();
-        let node = legacy_node("Workflow instructions");
         let raw = json!({"task_kind":"meta_task","task_config":{"type":"meta_task","steps":[]}});
-        let definition = json!({"nodes":[node,{"id":"raw","operation":{"type":"value","value":raw},"metadata":raw}],"metadata":raw});
         let data = json!({
             "tasks":[{"task":task}],"task_history":[{"snapshot":task}],
-            "workflows":[{"id":workflow,"revision":1,"definition":definition},{"id":workflow,"revision":2,"definition":definition}],
-            "runs":[{"snapshot":{"workflow_id":workflow,"definition":definition,"status":"running","inputs":raw,"attempts":[{"output":raw}]}}],
             "decisions":[{"snapshot":{"context":{"source":task,"progress":[task],"outputs":raw},"message":raw.to_string()}}],
-            "decision_events":[{"snapshot":{"context":{"workflow_id":workflow,"source":node,"targets":[node],"inputs":raw}},"evidence":raw.to_string()}],
+            "decision_events":[{"snapshot":{"context":{"source":task,"progress":[task],"inputs":raw}},"evidence":raw.to_string()}],
             "binding_history":{"audit":raw},"todos":raw
         });
         let mut snapshot = json!({"format":"herdr-trackr-project","version":3,"data":data,"archives":[{"data":data}]});
@@ -665,25 +495,13 @@ mod tests {
             &data["decisions"][0]["snapshot"]["context"]["progress"][0]["task_config"],
             task_config
         );
-        let workflow_config =
-            &data["workflows"][0]["definition"]["nodes"][0]["operation"]["task"]["task_config"];
-        for config in [
-            &data["workflows"][1]["definition"]["nodes"][0]["operation"]["task"]["task_config"],
-            &data["runs"][0]["snapshot"]["definition"]["nodes"][0]["operation"]["task"]["task_config"],
-            &data["decision_events"][0]["snapshot"]["context"]["source"]["operation"]["task"]["task_config"],
-            &data["decision_events"][0]["snapshot"]["context"]["targets"][0]["operation"]["task"]["task_config"],
-        ] {
-            assert_eq!(config, workflow_config);
-        }
-        assert_eq!(snapshot["archives"][0]["data"], *data);
         assert_eq!(
-            data["workflows"][0]["definition"]["nodes"][1]["operation"]["value"],
-            raw
+            &data["decision_events"][0]["snapshot"]["context"]["source"]["task_config"],
+            task_config
         );
-        assert_eq!(data["workflows"][0]["definition"]["metadata"], raw);
-        assert_eq!(data["runs"][0]["snapshot"]["inputs"], raw);
-        assert_eq!(data["runs"][0]["snapshot"]["attempts"][0]["output"], raw);
+        assert_eq!(snapshot["archives"][0]["data"], *data);
         assert_eq!(data["decisions"][0]["snapshot"]["context"]["outputs"], raw);
+        assert_eq!(data["decision_events"][0]["snapshot"]["context"]["inputs"], raw);
         assert_eq!(data["decision_events"][0]["evidence"], raw.to_string());
         assert_eq!(data["binding_history"]["audit"], raw);
         assert_eq!(data["todos"], raw);
@@ -711,7 +529,6 @@ mod tests {
         ); CREATE TABLE afk_task_deletions (
             task_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_json TEXT NOT NULL, position INTEGER NOT NULL, deleted_at_ms INTEGER NOT NULL
         );").unwrap();
-        crate::workflow::initialize(&db).unwrap();
         crate::routing::initialize(&db).unwrap();
         crate::project_saves::initialize(&db).unwrap();
         let id = Uuid::new_v4();
@@ -729,19 +546,7 @@ mod tests {
             params![Uuid::new_v4().to_string(), id.to_string(), raw],
         )
         .unwrap();
-        let workflow = Uuid::new_v4();
-        let definition = json!({"nodes":[legacy_node("Workflow copy")]});
-        for revision in [1, 2] {
-            db.execute(
-                "INSERT INTO workflow_definitions(id,revision,definition) VALUES (?1,?2,?3)",
-                params![workflow.to_string(), revision, definition.to_string()],
-            )
-            .unwrap();
-        }
-        let run = json!({"workflow_id":workflow,"definition":definition,"status":"running","outputs":task});
-        db.execute("INSERT INTO workflow_runs(id,workflow_id,revision,status,snapshot) VALUES (?1,?2,1,'running',?3)",
-            params![Uuid::new_v4().to_string(), workflow.to_string(), run.to_string()]).unwrap();
-        let decision = json!({"context":{"workflow_id":workflow,"source":definition["nodes"][0],"targets":[definition["nodes"][0]],"progress":[task]},"message":raw});
+        let decision = json!({"context":{"source":task,"progress":[task]},"message":raw});
         db.execute("INSERT INTO connection_decisions(id,connection_id,status,snapshot) VALUES (?1,?2,'evaluating',?3)",
             params![Uuid::new_v4().to_string(), Uuid::new_v4().to_string(), decision.to_string()]).unwrap();
         db.execute(
@@ -749,7 +554,7 @@ mod tests {
             params![Uuid::new_v4().to_string(), decision.to_string(), raw],
         )
         .unwrap();
-        let archive = json!({"data":{"tasks":[{"task":task}],"workflows":[{"id":workflow,"definition":definition}],"binding_history":task}});
+        let archive = json!({"data":{"tasks":[{"task":task}],"binding_history":task}});
         db.execute(
             "INSERT INTO project_import_archives VALUES (?1,1,?2)",
             params![Uuid::nil().to_string(), archive.to_string()],
@@ -778,19 +583,10 @@ mod tests {
             let raw: String = db.query_row(sql, [], |row| row.get(0)).unwrap();
             serde_json::from_str(&raw).unwrap()
         };
-        let definition = read_value("SELECT definition FROM workflow_definitions WHERE revision=1");
-        assert_eq!(
-            definition,
-            read_value("SELECT definition FROM workflow_definitions WHERE revision=2")
-        );
-        assert_eq!(
-            definition,
-            read_value("SELECT snapshot FROM workflow_runs")["definition"]
-        );
         for table in ["connection_decisions", "connection_decision_events"] {
             let decision = read_value(&format!("SELECT snapshot FROM {table}"));
-            assert_eq!(decision["context"]["source"], definition["nodes"][0]);
-            assert_eq!(decision["context"]["targets"][0], definition["nodes"][0]);
+            assert_eq!(decision["context"]["source"]["task_config"], migrated_config);
+            assert_eq!(decision["message"], raw);
             assert_eq!(
                 decision["context"]["progress"][0]["task_config"],
                 migrated_config
@@ -807,7 +603,18 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert!(audit.contains("meta_task"));
+        let records: Vec<Value> = serde_json::from_str(&audit).unwrap();
+        let task_evidence = records.iter().find(|entry| entry["source"] == "tasks").unwrap();
+        assert_eq!(
+            task_evidence["record"],
+            json!({
+                "id": id,
+                "space_id": null,
+                "space_name": null,
+                "task_config": task["task_config"].to_string(),
+                "execution_state": "running"
+            })
+        );
         let evidence: String = db
             .query_row(
                 "SELECT evidence FROM connection_decision_events",

@@ -1,12 +1,12 @@
 //! Native OMP is the sole todo authority. This module persists observations and guarded intent,
 //! never a locally editable checklist or execution/scheduling state.
 use crate::{
+    execution_support::{ExecutionError, now_ms},
     project_binding,
     types::{
         MAX_TODO_ITEM_BYTES, MAX_TODO_ITEMS, MAX_TODO_PHASE_BYTES, MAX_TODO_PHASES, Task,
         TaskConfig, TodoItemExecution, serialized_json_size,
     },
-    workflow::{WorkflowError, now_ms},
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::{collections::HashMap, path::Path, time::Duration};
 use uuid::Uuid;
 
-type Result<T, E = WorkflowError> = std::result::Result<T, E>;
+type Result<T, E = ExecutionError> = std::result::Result<T, E>;
 pub const SOURCE_LEASE_MS: u64 = 45_000;
 pub const MAX_SNAPSHOT_BYTES: usize = 1_048_576;
 
@@ -315,14 +315,6 @@ pub struct TodoExecutionLink {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "openapi", derive(schemars::JsonSchema))]
-pub struct TodoWorkflowOwner {
-    pub run_id: Uuid,
-    pub node_id: String,
-    pub attempt_id: Uuid,
-}
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-#[cfg_attr(feature = "openapi", derive(schemars::JsonSchema))]
 pub struct TodoPhase {
     pub id: Uuid,
     pub title: String,
@@ -344,9 +336,6 @@ pub struct TodoList {
     pub task_id: Option<Uuid>,
     pub session_id: String,
     pub source_instance_id: Uuid,
-    #[serde(default)]
-    #[cfg_attr(feature = "openapi", schemars(required))]
-    pub workflow: Option<TodoWorkflowOwner>,
     pub branch_id: String,
     pub generation_id: Option<String>,
     pub native_revision: String,
@@ -440,11 +429,11 @@ pub struct TodoHistoryQuery {
     pub cursor: Option<u64>,
 }
 
-fn invalid(message: impl Into<String>) -> WorkflowError {
-    WorkflowError::Validation(message.into())
+fn invalid(message: impl Into<String>) -> ExecutionError {
+    ExecutionError::Validation(message.into())
 }
-fn conflict(message: impl Into<String>) -> WorkflowError {
-    WorkflowError::Conflict(message.into())
+fn conflict(message: impl Into<String>) -> ExecutionError {
+    ExecutionError::Conflict(message.into())
 }
 fn encode(value: &impl Serialize) -> Result<String> {
     Ok(serde_json::to_string(value)?)
@@ -610,7 +599,7 @@ fn source_db(db: &Connection, id: Uuid) -> Result<TodoSource> {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?
-        .ok_or(WorkflowError::NotFound)?;
+        .ok_or(ExecutionError::NotFound)?;
     let mut source: TodoSource = decode(&raw)?;
     source.connection_state = if !active || closed {
         TodoConnectionState::Offline
@@ -630,7 +619,7 @@ fn authorize_token(db: &Connection, id: Uuid, token: &str) -> Result<()> {
             |r| r.get(0),
         )
         .optional()?
-        .ok_or(WorkflowError::NotFound)?;
+        .ok_or(ExecutionError::NotFound)?;
     let supplied = token_digest(token)?;
     let difference = expected
         .as_bytes()
@@ -662,7 +651,7 @@ fn binding_db(db: &Connection, project: Uuid, id: Uuid) -> Result<TodoBinding> {
             |r| r.get(0),
         )
         .optional()?
-        .ok_or(WorkflowError::NotFound)?;
+        .ok_or(ExecutionError::NotFound)?;
     decode(&raw)
 }
 fn save_binding(db: &Connection, binding: &TodoBinding) -> Result<()> {
@@ -687,7 +676,7 @@ fn list_db(db: &Connection, project: Uuid, id: Uuid) -> Result<TodoList> {
             |r| r.get(0),
         )
         .optional()?
-        .ok_or(WorkflowError::NotFound)?;
+        .ok_or(ExecutionError::NotFound)?;
     decode(&raw)
 }
 fn save_list(db: &Connection, list: &TodoList) -> Result<()> {
@@ -905,31 +894,7 @@ pub fn recover(path: &Path) -> Result<()> {
 
 struct ManagedOwner {
     project_id: Uuid,
-    execution_id: Uuid,
-    workflow: Option<TodoWorkflowOwner>,
-}
-
-fn workflow_owner(
-    db: &Connection,
-    project: Uuid,
-    attempt: Uuid,
-) -> Result<Option<TodoWorkflowOwner>> {
-    let rows = db.prepare("SELECT r.id,json_extract(a.value,'$.node_id') FROM workflow_runs r,
-        json_each(r.snapshot,'$.attempts') a WHERE r.project_id=?1 AND json_extract(a.value,'$.id')=?2
-        AND EXISTS(SELECT 1 FROM json_each(r.snapshot,'$.definition.nodes') n
-            WHERE json_extract(n.value,'$.id')=json_extract(a.value,'$.node_id')
-            AND json_extract(n.value,'$.operation.type')='task') LIMIT 2")?
-        .query_map(params![project.to_string(),attempt.to_string()], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))?
-        .collect::<std::result::Result<Vec<_>,_>>()?;
-    match rows.as_slice() {
-        [] => Ok(None),
-        [(run, node)] => Ok(Some(TodoWorkflowOwner {
-            run_id: Uuid::parse_str(run).map_err(|error| conflict(error.to_string()))?,
-            node_id: node.clone(),
-            attempt_id: attempt,
-        })),
-        _ => Err(conflict("Workflow attempt has ambiguous project ownership")),
-    }
+    task_id: Uuid,
 }
 
 fn managed_owner(db: &Connection, source: &TodoSource) -> Result<Option<ManagedOwner>> {
@@ -948,6 +913,8 @@ fn managed_owner(db: &Connection, source: &TodoSource) -> Result<Option<ManagedO
         .query_row(
             "SELECT p.project_id,p.task_id,s.snapshot,p.endpoint,p.incarnation,p.workspace_id
          FROM project_session_provenance p JOIN question_sessions s ON s.instance_id=p.instance_id
+         JOIN tasks t ON t.id=p.task_id AND t.project_id=p.project_id
+            AND t.space_id=p.workspace_id AND t.native_source_json IS NULL
          WHERE p.instance_id=?1 AND p.session_id=?2 AND s.session_id=p.session_id
          AND s.active=1 AND s.heartbeat_ms>=?3 AND p.active=1",
             params![
@@ -991,20 +958,7 @@ fn managed_owner(db: &Connection, source: &TodoSource) -> Result<Option<ManagedO
     {
         return Ok(None);
     }
-    let task_exists: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND project_id=?2 AND space_id=?3 AND native_source_json IS NULL)",
-        params![task_id.to_string(), project_id.to_string(), workspace],
-        |r| r.get(0),
-    )?;
-    let workflow = workflow_owner(db, project_id, task_id)?;
-    if task_exists == workflow.is_some() {
-        return Ok(None);
-    }
-    Ok(Some(ManagedOwner {
-        project_id,
-        execution_id: task_id,
-        workflow,
-    }))
+    Ok(Some(ManagedOwner { project_id, task_id }))
 }
 fn managed_binding(db: &Connection, source: &TodoSource) -> Result<()> {
     let Some(owner) = managed_owner(db, source)? else {
@@ -1081,36 +1035,28 @@ fn project_snapshot(
     let previous = if same_generation { old } else { None };
     // Activation and acceptance cannot transfer native generation ownership.
     // Preserve an explicitly unowned generation too; a later dispatch did not create it.
-    let owner = if let Some(previous) = previous.as_ref() {
-        Some((previous.task_id, previous.workflow.clone()))
+    let prior_owner = if let Some(previous) = previous.as_ref() {
+        Some(previous.task_id)
     } else if let Some(generation) = source.snapshot.generation_id.as_ref() {
-        db.query_row("SELECT json_extract(snapshot,'$.task_id'),json_extract(snapshot,'$.workflow')
+        db.query_row("SELECT json_extract(snapshot,'$.task_id')
             FROM todo_lists WHERE project_id=?1 AND json_extract(snapshot,'$.source_instance_id')=?2
             AND json_extract(snapshot,'$.session_id')=?3 AND json_extract(snapshot,'$.generation_id')=?4
             ORDER BY rowid LIMIT 1",
             params![binding.project_id.to_string(),source.snapshot.source_instance_id.to_string(),source.snapshot.session_id,generation],
-            |row| Ok((row.get::<_,Option<String>>(0)?,row.get::<_,Option<String>>(1)?))).optional()?
-            .map(|(task,workflow)| -> Result<_> { Ok((
-                task.map(|id| Uuid::parse_str(&id).map_err(|error| conflict(error.to_string()))).transpose()?,
-                workflow.map(|raw| decode::<TodoWorkflowOwner>(&raw)).transpose()?,
-            )) }).transpose()?
+            |row| row.get::<_, Option<String>>(0)).optional()?
+            .map(|task| task.map(|id| Uuid::parse_str(&id)).transpose())
+            .transpose().map_err(|error| conflict(error.to_string()))?
     } else {
         None
     };
-    let (task_id, workflow) = match owner {
-        Some(owner) => owner,
-        None => match managed_owner(db, source)?
+    let task_id = match prior_owner {
+        Some(task_id) => task_id,
+        // A heartbeat or binding of an existing generation is not proof that
+        // the current dispatch created it.
+        None if new_generation => managed_owner(db, source)?
             .filter(|owner| owner.project_id == binding.project_id)
-            // Binding, root-ready, and a heartbeat of previously observed native
-            // state cannot prove that the current dispatch created that generation.
-            .filter(|_| new_generation)
-        {
-            Some(owner) => (
-                owner.workflow.is_none().then_some(owner.execution_id),
-                owner.workflow,
-            ),
-            None => (None, None),
-        },
+            .map(|owner| owner.task_id),
+        None => None,
     };
     let mut phase_counts = HashMap::new();
     let mut item_counts = HashMap::new();
@@ -1210,7 +1156,6 @@ fn project_snapshot(
         source_id: source.id,
         binding_id: binding.id,
         task_id,
-        workflow,
         session_id: source.snapshot.session_id.clone(),
         source_instance_id: source.snapshot.source_instance_id,
         branch_id: source.snapshot.branch_id.clone(),
@@ -1552,7 +1497,7 @@ fn visible_list(db: &Connection, mut list: TodoList) -> Result<TodoList> {
             {
                 TodoSynchronization::Pending
             }
-            Ok(_) | Err(WorkflowError::NotFound) => TodoSynchronization::Offline,
+            Ok(_) | Err(ExecutionError::NotFound) => TodoSynchronization::Offline,
             Err(error) => return Err(error),
         }
     } else {
@@ -1567,7 +1512,7 @@ fn visible_list(db: &Connection, mut list: TodoList) -> Result<TodoList> {
                 }
                 TodoConnectionState::Live => TodoSynchronization::Live,
             },
-            Err(WorkflowError::NotFound) => TodoSynchronization::Offline,
+            Err(ExecutionError::NotFound) => TodoSynchronization::Offline,
             Err(error) => return Err(error),
         }
     };
@@ -1769,7 +1714,7 @@ pub fn poll(path: &Path, source: Uuid, input: TodoSourceToken) -> Result<TodoCom
                 }
                 commands.push(transition.request);
             }
-            Err(WorkflowError::Conflict(reason)) => {
+            Err(ExecutionError::Conflict(reason)) => {
                 transition.outcome = if transition.delivered {
                     TodoOutcome::Uncertain
                 } else {
@@ -1816,7 +1761,7 @@ pub fn receipt(path: &Path, id: Uuid, input: TodoReceiptInput) -> Result<TodoTra
             |r| r.get(0),
         )
         .optional()?
-        .ok_or(WorkflowError::NotFound)?;
+        .ok_or(ExecutionError::NotFound)?;
     let mut transition: TodoTransition = decode(&raw)?;
     if !transition.delivered {
         return Err(conflict(
@@ -2048,7 +1993,7 @@ fn execution_list(
     }
     let owner = managed_owner(db, &source)?
         .ok_or_else(|| conflict("Configured plan lacks exact executor provenance"))?;
-    if owner.project_id != task.project_id || owner.execution_id != task.id {
+    if owner.project_id != task.project_id || owner.task_id != task.id {
         return Err(conflict(
             "Configured native plan belongs to another execution",
         ));
@@ -2062,8 +2007,7 @@ fn execution_list(
     }
     let list = current_list(db, source.id)?
         .ok_or_else(|| conflict("Configured plan has no acknowledged current projection"))?;
-    if list.task_id != owner.workflow.is_none().then_some(task.id)
-        || list.workflow != owner.workflow
+    if list.task_id != Some(task.id)
         || list.native_revision != proof.revision
         || list.branch_id != proof.branch_id
         || list.generation_id.as_deref() != Some(proof.generation_id.as_str())
@@ -2442,19 +2386,19 @@ mod tests {
         impostor.publication_token = "b".repeat(64);
         assert!(matches!(
             publish(&path, impostor),
-            Err(WorkflowError::Conflict(_))
+            Err(ExecutionError::Conflict(_))
         ));
         let mut alias = input.clone();
         alias.source_id = Uuid::new_v4();
         assert!(matches!(
             publish(&path, alias.clone()),
-            Err(WorkflowError::Conflict(_))
+            Err(ExecutionError::Conflict(_))
         ));
         let mut altered = input.clone();
         altered.snapshot.phases[0].tasks[0].status = TodoStatus::Completed;
         assert!(matches!(
             publish(&path, altered),
-            Err(WorkflowError::Conflict(_))
+            Err(ExecutionError::Conflict(_))
         ));
         let first = input.clone();
         input.sequence = 2;
@@ -2473,7 +2417,7 @@ mod tests {
         close(&path, input.source_id, token(&input)).unwrap();
         assert!(matches!(
             publish(&path, input),
-            Err(WorkflowError::Conflict(_))
+            Err(ExecutionError::Conflict(_))
         ));
         // Returning to the same native session enrolls a new source only after terminal close.
         alias.publication_token = "c".repeat(64);
@@ -3068,7 +3012,6 @@ mod tests {
         assert!(!historical.current);
         assert_eq!(historical.phases[0].items[0].status, TodoStatus::Completed);
         assert_eq!(historical.task_id, Some(task.id));
-        assert!(historical.workflow.is_none());
         input.sequence += 1;
         input.snapshot.branch_id = "reactivated-original-branch".into();
         input.snapshot.generation_id = original.generation_id.clone();
@@ -3113,9 +3056,7 @@ mod tests {
         );
     }
 
-    fn configured_fixture(
-        workflow: bool,
-    ) -> (tempfile::TempDir, std::path::PathBuf, TodoPublication, Task) {
+    fn configured_fixture() -> (tempfile::TempDir, std::path::PathBuf, TodoPublication, Task) {
         let (root, path, mut source) = fixture();
         source.snapshot.phases.truncate(1);
         source.snapshot.phases[0].tasks[1].status = TodoStatus::Pending;
@@ -3131,29 +3072,7 @@ mod tests {
                 ]
             }]}
         })).unwrap();
-        let task = if workflow {
-            let flow = crate::workflow::create(&path,serde_json::from_value(serde_json::json!({
-                "name":"Configured workflow","nodes":[{"id":"configured","title":"Configured","operation":{"type":"task","task":input},"metadata":{}}],
-                "edges":[],"loops":[],"max_steps":10,"time_limit_seconds":60,"metadata":{}
-            })).unwrap()).unwrap();
-            let mut run = crate::workflow::start(
-                &path,
-                flow.id,
-                crate::workflow::StartInput {
-                    inputs: serde_json::json!({}),
-                },
-            )
-            .unwrap();
-            let (attempt, crate::workflow::Operation::Task { task: input }) =
-                run.claim(true).unwrap().unwrap()
-            else {
-                panic!("configured task claim")
-            };
-            crate::workflow::save_run(&path, &run).unwrap();
-            crate::workflow::native_task(DEFAULT_PROJECT_ID, input, attempt, &serde_json::json!({}))
-        } else {
-            store::create_in(&path, DEFAULT_PROJECT_ID, input).unwrap()
-        };
+        let task = store::create_in(&path, DEFAULT_PROJECT_ID, input).unwrap();
         let instance = Uuid::new_v4();
         source.question_instance_id = Some(instance);
         crate::questions::register_session(
@@ -3198,7 +3117,7 @@ mod tests {
 
     #[test]
     fn configured_links_follow_native_identity_and_require_actual_completion() {
-        let (_root, path, mut source, task) = configured_fixture(false);
+        let (_root, path, mut source, task) = configured_fixture();
         let Some(TaskConfig::TodoList { phases }) = &task.task_config else {
             panic!("configured plan")
         };
@@ -3258,7 +3177,7 @@ mod tests {
     #[test]
     fn configured_root_items_require_ordered_durable_completion() {
         for root_only in [true, false] {
-            let (_root, path, mut source, mut task) = configured_fixture(false);
+            let (_root, path, mut source, mut task) = configured_fixture();
             if root_only && let Some(TaskConfig::TodoList { phases }) = &mut task.task_config {
                 phases[0].items[0].execution = None;
             }
@@ -3312,28 +3231,6 @@ mod tests {
                 "a first-item receipt cannot acknowledge later work completed out of order"
             );
         }
-    }
-
-    #[test]
-    fn configured_workflow_plan_owns_its_exact_attempt_without_fabricated_task_rows() {
-        let (_root, path, source, task) = configured_fixture(true);
-        assert!(store::get(&path, task.id).is_err());
-        associate_configured_plan(&path, &task, &execution_proof(&source.snapshot)).unwrap();
-        let list = current(&path);
-        assert_eq!(list.task_id, None);
-        let owner = list.workflow.unwrap();
-        assert_eq!(owner.attempt_id, task.id);
-        assert_eq!(owner.node_id, "configured");
-        let run = crate::workflow::get_run(&path, owner.run_id).unwrap();
-        assert!(
-            run.attempts
-                .iter()
-                .any(|attempt| attempt.id == task.id && attempt.node_id == owner.node_id)
-        );
-        assert_eq!(
-            bindings(&path, DEFAULT_PROJECT_ID).unwrap().bindings[0].capability,
-            TodoCapability::Observe
-        );
     }
 
     #[test]

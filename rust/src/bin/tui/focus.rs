@@ -195,7 +195,7 @@ impl App {
                 if self.roster.active {
                     self.roster.feedback(&self.message);
                 }
-                self.refresh(true);
+                self.refresh();
             }
         }
     }
@@ -227,7 +227,6 @@ impl App {
             || self.todos.active
             || self.connections.picking
             || self.connections.modal()
-            || self.workflow.modal()
             || self.task_drag.is_some()
             || self.dag_drag.is_some()
         {

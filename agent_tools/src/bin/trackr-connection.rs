@@ -33,8 +33,8 @@ enum Command {
     /// Save a new group using {expected_revision:null,configuration,generation_id,approve_code,replay_native_tasks?}.
     /// Configuration inherits project workspace/cwd; omit workspace fields, including nulls.
     /// JSON_SOURCE is a filename or - for stdin. Creating never executes a task.
-    /// Choose 1–5 distinct destinations. Each task/node allows five incoming and five outgoing authored arrows.
-    /// Workflow edges count; hidden gate plumbing and ordinary FIFO links do not. The server checks active capacity.
+    /// Choose 1–5 distinct destinations. Each task allows five incoming and five outgoing authored arrows.
+    /// Ordinary FIFO links do not count. The server checks active capacity.
     /// Native prompt endpoints require replay_native_tasks:true (default false).
     /// Unconditional selects every destination; composite uses explicit and/or with 2–4 distinct condition kinds.
     /// Composite Judge/Pre-coded require criteria for every option UUID; Human/Linked Code require {}.
@@ -133,7 +133,7 @@ fn read_connection_json(source: &str) -> Result<Value> {
         .context("configuration.options must be an array of 1–5 distinct destinations")?;
     ensure!(
         (1..=MAX_CONNECTIONS_PER_SIDE).contains(&options.len()),
-        "configuration.options must contain 1–5 distinct destinations; every task/node allows five incoming and five outgoing authored arrows"
+        "configuration.options must contain 1–5 distinct destinations; every task allows five incoming and five outgoing authored arrows"
     );
     Ok(body)
 }

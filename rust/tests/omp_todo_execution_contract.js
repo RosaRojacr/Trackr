@@ -163,7 +163,7 @@ function fixture(name) {
 			await tick();
 			if (prompts.length === before) return false;
 			const content = prompts.at(-1);
-			await emit("before_agent_start", { prompt: typeof content === "string" ? content :
+			await emit("before_agent_start", { systemPrompt: [], prompt: typeof content === "string" ? content :
 				content.filter(block => block.type === "text").map(block => block.text).join("\n") });
 			await emit("agent_start");
 			idle = false;

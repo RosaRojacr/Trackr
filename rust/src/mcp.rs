@@ -11,6 +11,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use uuid::Uuid;
 
 const PROTOCOL_VERSION: &str = "2025-03-26";
+const CONTEXT_GRANT_FILE: &str = "TRACKR_CONTEXT_MCP_GRANT_FILE";
+const CONTEXT_DRAFT_GRANT_FILE: &str = "TRACKR_CONTEXT_MCP_DRAFT_GRANT_FILE";
 
 fn configured_project_id() -> anyhow::Result<Option<Uuid>> {
     match env::var("TASK_TRACKER_PROJECT_ID") {
@@ -28,6 +30,8 @@ fn project_scoped_tool(name: &str) -> bool {
     matches!(
         name,
         "list_tasks"
+            | "get_queue_state"
+            | "list_task_goal_attempts"
             | "create_task"
             | "update_task"
             | "list_managed_agents"
@@ -45,16 +49,6 @@ fn project_scoped_tool(name: &str) -> bool {
             | "list_task_context_spaces"
             | "assign_task_context_space"
             | "cancel_task_context_space_assignment"
-            | "list_workflows"
-            | "get_workflow"
-            | "create_workflow"
-            | "revise_workflow"
-            | "delete_workflow"
-            | "start_workflow_run"
-            | "list_workflow_runs"
-            | "get_workflow_run"
-            | "control_workflow_run"
-            | "complete_workflow_node"
             | "list_connections"
             | "get_connection"
             | "create_connection"
@@ -170,11 +164,11 @@ fn tools() -> Vec<Value> {
             "prerequisite_ids": {
                 "type":"array","items":{"type":"string","format":"uuid"},
                 "maxItems":MAX_TASK_PREREQUISITES,"uniqueItems":true,"default":[],
-                "description":"Ordinary-task prerequisites in this project; omission creates [], null rejects. HTTP PATCH omission preserves, [] clears and a nonempty array replaces. Reject self, unknown/foreign/native IDs and cycles with 422. Only persisted Done (including explicit manual Done) satisfies a prerequisite; skipped/failed/running/Todo do not. Deleting a Done prerequisite removes its satisfied link, not its dependent task. Admission blockers reject with 409, without retroactively blocking Running or Done work. Independent of Connections and workflow edges; workflow task operations only accept []."
+                "description":"Ordinary-task prerequisites in this project; omission creates [], null rejects. HTTP PATCH omission preserves, [] clears and a nonempty array replaces. Reject self, unknown/foreign/native IDs and cycles with 422. Prerequisites must be Done without failed execution, and their latest goal disposition, if any, must be achieved. Manual Done cannot override an unachieved goal. Deleting a satisfied Done prerequisite removes its link, not its dependent task. Admission blockers reject with 409 without retroactively blocking Running or Done work. Independent of Connections."
             },
             "images": {
                 "type":"array","maxItems":MAX_TASK_IMAGES,"default":[],
-                "description":"Ordered OMP image attachments. Omission creates no images; null is invalid. Strict standard base64 with nonempty decoded content, at most 10 MiB per image and 32 MiB decoded total. Persisted and retained on duplicate/save/load and managed execution. Workflow task operations additionally fit the existing 1 MiB serialized whole-definition limit. HTTP PATCH omission preserves images and [] clears.",
+                "description":"Ordered OMP image attachments. Omission creates no images; null is invalid. Strict standard base64 with nonempty decoded content, at most 10 MiB per image and 32 MiB decoded total. Persisted and retained on duplicate/save/load and managed execution. HTTP PATCH omission preserves images and [] clears.",
                 "items":{
                     "type":"object","additionalProperties":false,"required":["type","data","mimeType"],
                     "properties":{
@@ -278,7 +272,7 @@ fn tools() -> Vec<Value> {
     });
     input["properties"]["trigger_mode"] = json!({
         "type":"string","enum":crate::types::TaskTriggerMode::ALL.map(crate::types::TaskTriggerMode::as_str),"default":"fifo",
-        "description":"Ordinary managed task entry/exit: fifo (default) enables FIFO entry and exit; fifo_entry_connection_only_exit keeps FIFO entry but requires a selected Connection to exit; connection_only_entry_fifo_exit requires a selected Connection to enter but keeps FIFO exit; connection_only requires a selected Connection for both. Entry without FIFO rejects manual Doing or FIFO retry. Selected entry still waits for prerequisites, Play, owner permission and capacity. Workflow tasks accept only fifo."
+        "description":"Ordinary managed task entry/exit: fifo (default) enables FIFO entry and exit; fifo_entry_connection_only_exit keeps FIFO entry but requires a selected Connection to exit; connection_only_entry_fifo_exit requires a selected Connection to enter but keeps FIFO exit; connection_only requires a selected Connection for both. Entry without FIFO rejects manual Doing or FIFO retry. Selected entry still waits for prerequisites, Play, owner permission and capacity."
     });
     let mut update = input.clone();
     update
@@ -298,7 +292,7 @@ fn tools() -> Vec<Value> {
         "Omission preserves assignment; null selects Shared model agent mode; an explicit UUID selects a managed roster identity in this project. Conflicting models and in-flight retargeting reject."
     );
     update["properties"]["prerequisite_ids"]["description"] = json!(
-        "Omission preserves saved prerequisites; [] clears; null rejects. At most 64 unique ordinary-task UUIDs from this project. Self, cycles, unknown/foreign/native references reject with 422. Only persisted Done satisfies prerequisites; blocked admission rejects with 409. Connections and workflow edges remain separate."
+        "Omission preserves saved prerequisites; [] clears; null rejects. At most 64 unique ordinary-task UUIDs from this project. Self, cycles, unknown/foreign/native references reject with 422. Only persisted Done satisfies prerequisites; blocked admission rejects with 409. Prerequisites remain independent of Connections."
     );
     update["properties"]["trigger_mode"]["description"] = json!(
         "Omission preserves the exact saved mode; null rejects. All four authoring values have the same entry/exit semantics as create. Changes while active reject. No edit grants admission."
@@ -491,7 +485,6 @@ fn tools() -> Vec<Value> {
             "afk_deletions":{"type":"array","items":afk_deletion}
         }
     });
-    let workflow = workflow_tools(input.clone());
     let image_import_input = json!({
         "type":"object","additionalProperties":false,"required":["paths"],
         "properties":{"paths":{"type":"array","minItems":1,"maxItems":MAX_TASK_IMAGES,
@@ -509,15 +502,22 @@ fn tools() -> Vec<Value> {
             "inputSchema":image_import_input,
             "outputSchema":image_import_output
         }),
-        json!({"name":"create_task","description":"Create a task and provision its assigned managed agent without starting execution. trigger_mode is fifo (default), fifo_entry_connection_only_exit, connection_only_entry_fifo_exit or connection_only; null rejects. Entry without FIFO requires a selected saved Connection each attempt, never manual Doing or FIFO retry. Named agent_id inherits the exact assigned owner's model unless explicitly supplied identically; omitted/null agent_id selects Shared model agent and omitted/null model uses the documented default if available. Human-only and Ask User cannot use named assignment. Explicit native child definitions never dispatch during authoring. Todo phases/items run sequentially and require stable authored UUIDs. Allow up to 120 seconds; inspect the board before retrying an uncertain create.","inputSchema":{"type":"object","additionalProperties":false,"required":["task"],"properties":{"task":input}},"outputSchema":task}),
-        json!({"name":"update_task","description":"Update a managed task in the configured project. Title is required; description omitted/null clears. trigger_mode uses all four serialized FIFO/Connection entry/exit combinations; omission preserves, null and active changes reject. An entry without FIFO requires a newly selected Connection each attempt. prerequisite_ids omission preserves, [] clears, null rejects. Accept at most 64 unique ordinary tasks from this project; self, cycles and native references reject. blocked_by is read-only; only Done satisfies prerequisites. Native observations reject. Omitted images and agent_id retain the current values; images [] or agent_id null explicitly clear those fields.","inputSchema":{"type":"object","additionalProperties":false,"required":["task_id","update"],"properties":{"task_id":{"type":"string","format":"uuid"},"update":update}},"outputSchema":task}),
-        json!({"name":"list_tasks","description":"UI task numbers start at 1 within each resolved agent's FIFO order across statuses, including native observations and connection-only tasks; ownerless tasks form a separate sequence. Numbers repeat across agents and are not identifiers. UUIDs and the complete persisted list remain authoritative for API identity and reorder requests. Confirmed terminal native error/abort/length ends the turn as done/failed, not succeeded; inspect execution_error. Read an atomic scoped snapshot in persisted mixed chronological order: managed tasks and read-only Herdr prompt/steering observations with native_source provenance. New ordinary native prompts follow completed/history observations and precede unfinished managed work, preserving older observed prompt order. Steering follows its observed or corroborated managed parent and earlier steering for that parent, never becoming managed queued work. Each source always emits steering:boolean and parent_prompt_id:string|null; legacy missing fields load as false/null without inferred classification. Steering is a persisted user-attributed message explicitly marked steering:true; its parent is the nearest preceding non-steering native prompt entry ID on the same branch, including a managed prompt, not a Task UUID. Each steering has its own observed Task with exact description/images and OMP Steering timestamp title, never a new TaskKind or executable task. Observations never execute or own agents. native_source.todo contains nullable exact-prompt journal checklist evidence, not native editing/publication authority. subagents carries exact-parent native child identity, assignment, observed status and result; it never grants roster or execution authority. Includes exact managed agent bindings, default_model (managed tasks only), ordering_version and sanitized afk_deletions.","inputSchema":{"type":"object","additionalProperties":false,"properties":{}},"outputSchema":task_list}),
+        json!({
+            "name":"list_task_goal_attempts",
+            "description":"Read one task's goal reports and dispositions, oldest first. Optional recoveries lists durable incidents for the recovery owner, not questions for the user. Inspect attempt identity, evidence, actions taken, uncertainty, reported capabilities and next safe readback. Timestamps are Unix milliseconds. This read does not acknowledge, stop, approve or retry work.",
+            "inputSchema":{"type":"object","additionalProperties":false,"required":["task_id"],"properties":{"task_id":{"type":"string","format":"uuid"}}},
+            "outputSchema":schemars::generate::SchemaSettings::draft2020_12()
+                .with(|settings| settings.contract = schemars::generate::Contract::Serialize)
+                .into_generator().into_root_schema_for::<crate::api::GoalAttemptList>()
+        }),
+        json!({"name":"create_task","description":"Create a task and provision its assigned managed agent without starting execution. trigger_mode is fifo (default), fifo_entry_connection_only_exit, connection_only_entry_fifo_exit or connection_only; null rejects. Entry without FIFO requires a selected saved Connection, never manual Doing or FIFO retry. A bounded goal retry requires the same still-valid decision, choice and revision. Named agent_id inherits the exact assigned owner's model unless explicitly supplied identically; omitted/null agent_id selects Shared model agent and omitted/null model uses the documented default if available. Human-only and Ask User cannot use named assignment. Explicit native child definitions never dispatch during authoring. Todo phases/items run sequentially and require stable authored UUIDs. Allow up to 120 seconds; inspect the board before retrying an uncertain create.","inputSchema":{"type":"object","additionalProperties":false,"required":["task"],"properties":{"task":input}},"outputSchema":task}),
+        json!({"name":"update_task","description":"Update a managed task in the configured project. Title is required; description omitted/null clears. trigger_mode uses all four serialized FIFO/Connection entry/exit combinations; omission preserves, null and active changes reject. Entry without FIFO requires a selected Connection. Edits to the prompt, owner, model, config, prerequisites, entry policy or context assignments invalidate a pending goal retry. prerequisite_ids omission preserves, [] clears, null rejects. Accept at most 64 unique ordinary tasks from this project; self, cycles and native references reject. blocked_by is read-only; each prerequisite needs nonfailed Done and, if reported, an achieved goal. Native observations reject. Omitted images and agent_id retain the current values; images [] or agent_id null explicitly clear those fields.","inputSchema":{"type":"object","additionalProperties":false,"required":["task_id","update"],"properties":{"task_id":{"type":"string","format":"uuid"},"update":update}},"outputSchema":task}),
+        json!({"name":"list_tasks","description":"For live Context, native_source.occupancy_id must be non-null and match the scoped hierarchy occupancy; an old or unverified observation cannot identify the selected occupant. UI task numbers start at 1 within each resolved agent's FIFO order across statuses, including native observations and connection-only tasks; ownerless tasks form a separate sequence. Numbers repeat across agents and are not identifiers. UUIDs and the complete persisted list remain authoritative for API identity and reorder requests. Confirmed terminal native error/abort/length ends the turn as done/failed, not succeeded; inspect execution_error. Read an atomic scoped snapshot in persisted mixed chronological order: managed tasks and read-only Herdr prompt/steering observations with native_source provenance. New ordinary native prompts follow completed/history observations and precede unfinished managed work, preserving older observed prompt order. Steering follows its observed or corroborated managed parent and earlier steering for that parent, never becoming managed queued work. Each source always emits steering:boolean and parent_prompt_id:string|null; legacy missing fields load as false/null without inferred classification. Steering is a persisted user-attributed message explicitly marked steering:true; its parent is the nearest preceding non-steering native prompt entry ID on the same branch, including a managed prompt, not a Task UUID. Each steering has its own observed Task with exact description/images and OMP Steering timestamp title, never a new TaskKind or executable task. Observations never execute or own agents. native_source.todo contains nullable exact-prompt journal checklist evidence, not native editing/publication authority. subagents carries exact-parent native child identity, assignment, observed status and result; it never grants roster or execution authority. Includes exact managed agent bindings, default_model (managed tasks only), ordering_version and sanitized afk_deletions.","inputSchema":{"type":"object","additionalProperties":false,"properties":{}},"outputSchema":task_list}),
         json!({"name":"duplicate_task","description":"Duplicate as fresh To-do and provision or reuse its exact-model workspace agent immediately, without starting playback. Managed tasks retain configuration/images/contexts, authored prerequisite_ids and trigger_mode, but not execution evidence, connections or connection admission grants. A duplicate with Connection-only entry requires its own selected traversal. blocked_by is recomputed. A native observation, including offline/archived saved prompts, creates an independent managed Standard fifo task from the exact persisted user-prompt description, images and model; no native_source, checklist/session state, execution history or authority over the original session is copied.","inputSchema":{"type":"object","additionalProperties":false,"required":["task_id"],"properties":{"task_id":{"type":"string","format":"uuid"}}},"outputSchema":task}),
-        json!({"name":"reorder_tasks","description":"Reorder managed IDs within the existing managed slots of the persisted mixed order without changing status or identity. Include every task ID exactly once and keep every native observation at its current absolute index. expected_version comes from the same list_tasks snapshot; stale order or native movement rejects with 409.","inputSchema":{"type":"object","additionalProperties":false,"required":["order"],"properties":{"order":{"type":"object","additionalProperties":false,"required":["expected_version","task_ids"],"properties":{"expected_version":{"type":"integer","minimum":0},"task_ids":{"type":"array","uniqueItems":true,"items":{"type":"string","format":"uuid"}}}}}},"outputSchema":task_list}),
-        json!({"name":"set_task_status","description":"Change a managed task using flat {task_id,status}. Connection-only entry rejects manual Doing (409): only a selected saved Connection authorizes an attempt. Explicit Todo/Doing requeue may authorize replacement of a deleted shared worker; Play cannot. Deleted named owners still require reassignment. Native observations reject before cancellation. New Doing rejects under maintenance. Otherwise Doing enables playback after safe preflight and cleanup. Limit 1 preserves legacy preemption; parallel mode preempts only same-owner conflicts, never unrelated owners. Capacity, barriers, paused targets, unmet prerequisites and quota/ownership conflicts reject before cleanup. Interrupted work returns to Todo/Idle next in line. Active human waits pause; AFK-eligible tasks return a deleted receipt. Already-active Doing is a no-op.","inputSchema":{"type":"object","additionalProperties":false,"required":["task_id","status"],"properties":{"task_id":{"type":"string","format":"uuid"},"status":{"type":"string","enum":["todo","doing","done"]}}},"outputSchema":task_status}),
-        json!({"name":"clean_up_completed_tasks","description":"Delete every Done task across owners in one explicitly named project, including local native observations, which are suppressed without touching their Herdr journals. Leaves unfinished tasks and playback alone. Deleted Done prerequisites are detached atomically from surviving tasks; their other prerequisites and status are preserved. Unresolved routing or uncertain runtime cleanup may still reject. Returns deleted_ids in board order; an empty list means no Done tasks. Never automatically replay an uncertain outcome.","inputSchema":{"type":"object","additionalProperties":false,"required":["project_id"],"properties":{"project_id":{"type":"string","format":"uuid"}}},"outputSchema":{"type":"object","additionalProperties":false,"required":["deleted_ids"],"properties":{"deleted_ids":{"type":"array","items":{"type":"string","format":"uuid"}}}}}),
+        json!({"name":"reorder_tasks","description":"Reorder managed IDs in the persisted mixed order. Include every task ID exactly once, keep native observations at their absolute indices, and take expected_version from the same list_tasks snapshot. Omit lane_move for pure ordering. A non-null lane_move atomically assigns and positions one inactive managed agent task; its expected_agent_id must match (explicit null for unassigned), agent_id must identify a different named project owner, and model must be that owner's exact credential-available selector. Other managed IDs retain their relative order. No content/status overwrite, runtime handoff or partial reorder.","inputSchema":{"type":"object","additionalProperties":false,"required":["order"],"properties":{"order":{"type":"object","additionalProperties":false,"required":["expected_version","task_ids"],"properties":{"expected_version":{"type":"integer","minimum":0},"task_ids":{"type":"array","uniqueItems":true,"items":{"type":"string","format":"uuid"}},"lane_move":{"type":"object","additionalProperties":false,"required":["task_id","expected_agent_id","agent_id","model"],"properties":{"task_id":{"type":"string","format":"uuid"},"expected_agent_id":{"type":["string","null"],"format":"uuid"},"agent_id":{"type":"string","format":"uuid"},"model":{"type":"string"}}}}}}},"outputSchema":task_list}),
+        json!({"name":"set_task_status","description":"Change a managed task using flat {task_id,status}. A held goal cannot be marked Done; an explicit per-task Doing can start a fresh cycle after waiting or escalation if entry rules permit. Connection-only entry rejects manual Doing (409): only a selected saved Connection authorizes an attempt. Explicit Todo/Doing requeue may authorize replacement of a deleted shared worker; Play cannot. Deleted named owners still require reassignment. Native observations reject before cancellation. New Doing rejects under maintenance. Otherwise Doing enables playback after safe preflight and cleanup. Limit 1 preserves legacy preemption; parallel mode preempts only same-owner conflicts, never unrelated owners. Capacity, barriers, paused targets, unmet prerequisites and quota/ownership conflicts reject before cleanup. Interrupted work returns to Todo/Idle next in line. Active human waits pause; AFK-eligible tasks return a deleted receipt. Already-active Doing is a no-op.","inputSchema":{"type":"object","additionalProperties":false,"required":["task_id","status"],"properties":{"task_id":{"type":"string","format":"uuid"},"status":{"type":"string","enum":["todo","doing","done"]}}},"outputSchema":task_status}),
+        json!({"name":"clean_up_completed_tasks","description":"Delete Done tasks across owners in one explicitly named project, including local native observations, which are suppressed without touching their Herdr journals. Leaves unfinished tasks and playback alone. Satisfied prerequisite links are detached atomically from surviving tasks; their other prerequisites and status are preserved. Reject if detaching a failed or unachieved prerequisite from a survivor, or on unresolved routing or uncertain runtime cleanup. Returns deleted_ids in board order; an empty list means no Done tasks. Never automatically replay an uncertain outcome.","inputSchema":{"type":"object","additionalProperties":false,"required":["project_id"],"properties":{"project_id":{"type":"string","format":"uuid"}}},"outputSchema":{"type":"object","additionalProperties":false,"required":["deleted_ids"],"properties":{"deleted_ids":{"type":"array","items":{"type":"string","format":"uuid"}}}}}),
     ];
-    tools.extend(workflow);
     tools.extend(managed_agent_tools());
     tools.extend(native_agent_tools());
     tools.extend(context_tools(
@@ -525,6 +525,12 @@ fn tools() -> Vec<Value> {
         context_reference,
         task.clone(),
     ));
+    if env::var_os(CONTEXT_GRANT_FILE).is_some() {
+        tools.push(inspection_tool());
+    }
+    if env::var_os(CONTEXT_DRAFT_GRANT_FILE).is_some() {
+        tools.extend(draft_tools());
+    }
     tools.extend(connection_tools());
     tools.extend(usage_tools());
     tools.extend(project_save_tools());
@@ -537,6 +543,10 @@ fn tools() -> Vec<Value> {
     tools.push(json!({"name":"set_user_presence","description":"Set durable global human availability. AFK deletes eligible ordinary Ask User and Prompt User to Complete Task tasks at execution after safe cleanup, without fabricated answers; other human gates defer and new Ask requests are suppressed. Active neither presses Play nor restores deleted tasks. No project selector.","inputSchema":{"type":"object","additionalProperties":false,"required":["presence"],"properties":{"presence":presence}},"outputSchema":presence}));
     let maintenance = json!({"type":"object","additionalProperties":false,"required":["operation_id"],"properties":{"operation_id":{"type":["string","null"],"format":"uuid"}}});
     let maintenance_request = json!({"type":"object","additionalProperties":false,"required":["operation_id"],"properties":{"operation_id":{"type":"string","format":"uuid"}}});
+    tools.push(json!({"name":"get_queue_state","description":"Read the project's actual queue, including desired Play, active attempts, admission diagnostics and idle_wait. An idle observation is not permission to dispatch.","inputSchema":{"type":"object","additionalProperties":false,"properties":{}},"outputSchema":{"type":"object","required":["playing","active_task_ids","maintenance","usage","user_presence","error"],"properties":{
+        "playing":{"type":"boolean"},"active_task_ids":{"type":"array","items":{"type":"string","format":"uuid"}},"maintenance":maintenance,"user_presence":presence,"usage":{"type":"object"},"error":{"type":["string","null"]},
+        "idle_wait":{"type":"object","additionalProperties":false,"required":["task_id","owner_id","stage","since_ms","next_readback"],"properties":{"task_id":{"type":"string","format":"uuid"},"owner_id":{"type":["string","null"],"format":"uuid"},"stage":{"type":"string"},"since_ms":{"type":"integer","minimum":0},"next_readback":{"type":"string"}}}
+    }}}));
     tools.push(json!({"name":"get_maintenance","description":"Read durable backend-wide admission-only maintenance ownership. Current work can finish; queued work waits. Play is desired intent, not a bypass. No project selector.","inputSchema":{"type":"object","additionalProperties":false,"properties":{}},"outputSchema":maintenance}));
     tools.push(json!({"name":"acquire_maintenance","description":"Persist and fence admission-only maintenance for the exact operation UUID before acknowledgement. Same-owner replay is safe; another owner conflicts. Does not pause active turns or change Play/Pause intent. No project selector.","inputSchema":maintenance_request,"outputSchema":maintenance}));
     tools.push(json!({"name":"release_maintenance","description":"Release only the exact operation UUID's maintenance hold; another owner conflicts, already-clear release is idempotent. Eligible dispatch wakes without fabricating Play or retrying failed tasks. No project selector.","inputSchema":maintenance_request,"outputSchema":maintenance}));
@@ -629,7 +639,7 @@ fn managed_agent_tools() -> Vec<Value> {
         json!({"name":"create_managed_agent","description":"Create an independent durable owner with exact available model, name and color (HTTP 201). A full project roster returns 409 managed_agent_conflict before model discovery. Herdr receives the configured name without prefix, suffix or word splitting. Installed Herdr rejects duplicate live names globally: surface the collision, never invent a suffix or adopt an existing agent. UUID ownership and retained metadata never merge by name. Native /exit or closing the exact owned Herdr agent retires that owner instead of restarting it. An unreachable server, changed source, or incomplete identity is not proof of deletion. Failures and unknown outcomes require readback.","inputSchema":{"type":"object","additionalProperties":false,"required":["agent"],"properties":{"agent":create,"project_id":scope}},"outputSchema":agent}),
         json!({"name":"update_managed_agent","description":"Replace required name, color and exact credential-available model (HTTP 200), including during active managed execution. A confirmed model switch applies to subsequent model boundaries while retaining current-call provenance, owner identity, pause state, existing native process/session/conversation/context and past execution evidence; no replacement agent or new session is created. Assigned ordinary work follows the owner's model; explicit specialist models remain separate. Task-reassignment safety remains unchanged. Backend/native confirmation precedes successful model-change acknowledgement; errors and unknown outcomes are not success.","inputSchema":{"type":"object","additionalProperties":false,"required":["id","agent"],"properties":{"id":id,"agent":edit,"project_id":scope}},"outputSchema":agent}),
         json!({"name":"control_managed_agent","description":"Set durable permission for one named agent (HTTP 200, paused = !playing). Agent Play still requires project Play and never clears project Pause or quota holds. Agent Pause prevents new admission and holds active managed turns at model/tool boundaries without cancellation. Default limit 1 waits behind a paused FIFO owner; limits 2..16 permit independent ready owners while same-owner work stays serial. Shared/native agents and operation-local Connection judges are unchanged. Stale/cross-project IDs reject with 404.","inputSchema":{"type":"object","additionalProperties":false,"required":["id","control"],"properties":{"id":id,"control":{"type":"object","additionalProperties":false,"required":["playing"],"properties":{"playing":{"type":"boolean"}}},"project_id":scope}},"outputSchema":agent}),
-        json!({"name":"delete_managed_agent","description":"Force-delete an exact roster owner (HTTP 204, null result), regardless of activity, Pause or task/workflow/history references. Cancel/drain its execution and clean exact owned native runtimes. Preserve tasks, results, workflows and conversations under a paused nonadmissible tombstone excluded from lists, capacity, new assignments and automatic reconciliation. Retained tasks require explicit reassignment and cannot restore/replay the deleted owner. Unrelated owners and panes are untouched. Unreachable/unknown cleanup is not success. Stale/cross-project IDs reject with 404.","inputSchema":by_id,"outputSchema":{"type":"null"}}),
+        json!({"name":"delete_managed_agent","description":"Force-delete an exact roster owner (HTTP 204, null result), regardless of activity, Pause or task/history references. Cancel/drain its execution and clean exact owned native runtimes. Preserve tasks, results and conversations under a paused nonadmissible tombstone excluded from lists, capacity, new assignments and automatic reconciliation. Retained tasks require explicit reassignment and cannot restore/replay the deleted owner. Unrelated owners and panes are untouched. Unreachable/unknown cleanup is not success. Stale/cross-project IDs reject with 404.","inputSchema":by_id,"outputSchema":{"type":"null"}}),
     ]
 }
 
@@ -697,6 +707,44 @@ async fn managed_agent_request(
         .map_err(transport_error)
 }
 
+fn native_scope_property() -> Value {
+    json!({"type":"string","format":"uuid","description":"Explicit project UUID, overriding the MCP process pin. Without either, reads use the historical primary; raw creates reject in coexistence."})
+}
+
+async fn native_source_request(
+    client: &reqwest::Client,
+    base: &str,
+    pinned: Option<Uuid>,
+    name: &str,
+    args: &serde_json::Map<String, Value>,
+) -> Result<reqwest::Response, String> {
+    let (path, body) = match name {
+        "get_hierarchy" => ("/api/hierarchy", None),
+        "list_workspaces" => ("/api/spaces", None),
+        "list_models" => ("/api/models", None),
+        "create_native_tab" => ("/api/hierarchy/tabs", Some("tab")),
+        "create_native_agent" => ("/api/hierarchy/agents", Some("agent")),
+        _ => return Err("Unknown native source tool".into()),
+    };
+    if args.keys().any(|key| key != "project_id" && Some(key.as_str()) != body) {
+        return Err("Unknown native source tool argument".into());
+    }
+    let project_id = match args.get("project_id") {
+        Some(value) => Some(Uuid::parse_str(value.as_str().ok_or("project_id must be UUID")?)
+            .map_err(|_| "project_id must be UUID")?),
+        None => pinned,
+    };
+    let url = format!("{base}{path}");
+    let mut request = match body {
+        Some(key) => client.post(url).json(args.get(key).ok_or_else(|| format!("Missing {key}"))?),
+        None => client.get(url),
+    };
+    if let Some(id) = project_id {
+        request = request.query(&[("project_id", id)]);
+    }
+    request.send().await.map_err(transport_error)
+}
+
 fn native_agent_tools() -> Vec<Value> {
     let mut input = json!({
         "type":"object","additionalProperties":false,
@@ -734,10 +782,12 @@ fn native_agent_tools() -> Vec<Value> {
         }
     });
     vec![
-        json!({"name":"get_hierarchy","description":"Read the live Herdr hierarchy and current focused_agent_id without moving focus.","inputSchema":{"type":"object","additionalProperties":false,"properties":{}},"outputSchema":hierarchy}),
+        json!({"name":"get_hierarchy","description":"Read the addressed native workspace hierarchy and focused_agent_id without moving focus. Without project scope reads the historical primary.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"project_id":native_scope_property()}},"outputSchema":hierarchy}),
+        json!({"name":"create_native_tab","description":"Create a no-focus tab in an exact verified workspace, inheriting its cwd. In coexistence supply project_id or pin the process to the owning project.","inputSchema":{"type":"object","additionalProperties":false,"required":["tab"],"properties":{"project_id":native_scope_property(),"tab":{"type":"object","additionalProperties":false,"required":["name","workspace_id"],"properties":{"name":string,"workspace_id":string}}}},"outputSchema":hierarchy}),
+        json!({"name":"create_native_agent","description":"Start a new native agent in the verified workspace pane using an exact credential-available model. In coexistence supply project_id or pin the process to the owning project. Does not migrate existing agents or grant edit access.","inputSchema":{"type":"object","additionalProperties":false,"required":["agent"],"properties":{"project_id":native_scope_property(),"agent":{"type":"object","additionalProperties":false,"required":["name","pane_id","model"],"properties":{"name":string,"pane_id":string,"model":string}}}},"outputSchema":hierarchy}),
         json!({"name":"focus_native_agent","description":"Focus the exact live agent pane in its guarded project workspace, including named managed and shared runtimes. Does not send input or change playback. Returns the confirmed annotated hierarchy. On an uncertain result, read get_hierarchy; do not retry automatically.","inputSchema":focus,"outputSchema":hierarchy}),
         json!({"name":"update_native_agent","description":"Rename a live native agent in place. Keep expected_occupancy_id from the originally selected row; Herdr rechecks it atomically with the name. Stale, historical, managed/shared and unverified occupancies reject. Preserves the process/session/conversation without managed adoption or model/color/playback edits. Unknown outcomes require hierarchy readback, never automatic retry.","inputSchema":input,"outputSchema":hierarchy}),
-        json!({"name":"delete_native_agent","description":"Force-delete the exact originally selected native occupancy INCLUDING ACTIVE WORK. Supply expected_occupancy_id for a live target; omission is only for authenticated historical absence and never closes a live pane. Queue-resolves exact managed/shared slots; preserves task/workflow/session history and prevents automatic replacement of deleted shared-worker tasks. An empty no-focus Terminal tab preserves the workspace before a final-pane close. Unreachable is not absent; unknown outcomes require readback, never automatic retry.","inputSchema":delete,"outputSchema":hierarchy}),
+        json!({"name":"delete_native_agent","description":"Force-delete the exact originally selected native occupancy INCLUDING ACTIVE WORK. Supply expected_occupancy_id for a live target; omission is only for authenticated historical absence and never closes a live pane. Queue-resolves exact managed/shared slots; preserves task and session history and prevents automatic replacement of deleted shared-worker tasks. An empty no-focus Terminal tab preserves the workspace before a final-pane close. Unreachable is not absent; unknown outcomes require readback, never automatic retry.","inputSchema":delete,"outputSchema":hierarchy}),
     ]
 }
 
@@ -845,14 +895,15 @@ fn project_binding_tools() -> Vec<Value> {
         "properties":{"name":{"type":"string","minLength":1,"maxLength":100},"expected_binding_revision":revision,"operation_id":uuid}});
     let listing = json!({"type":"object","required":["projects","selected_project_id"],"properties":{"projects":{"type":"array","items":project_schema()},"selected_project_id":{"type":["string","null"],"format":"uuid"}}});
     vec![
-        json!({"name":"list_workspaces","description":"Read live workspace identities and source metadata for diagnostics; the independently owned Trace Helper workspace is excluded. Creation derives its workspace configuration on the backend; discovery is not a prerequisite.","inputSchema":{"type":"object","additionalProperties":false,"properties":{}},"outputSchema":{"type":"object","required":["spaces"],"properties":{"spaces":{"type":"array","items":{"type":"object","required":["id","name","endpoint","server_incarnation"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"endpoint":{"type":"string"},"server_incarnation":{"type":"string"}}}}}}}),
+        json!({"name":"list_workspaces","description":"Read native workspace identities and source metadata, excluding Trace Helper. With project scope returns only that workspace; without scope reads the historical primary.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"project_id":native_scope_property()}},"outputSchema":{"type":"object","required":["spaces"],"properties":{"spaces":{"type":"array","items":{"type":"object","required":["id","name","endpoint","server_incarnation"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"endpoint":{"type":"string"},"server_incarnation":{"type":"string"}}}}}}}),
         json!({"name":"list_projects","description":"Read durable projects and their workspace state without focusing Herdr; an empty session has no selected project.","inputSchema":{"type":"object","additionalProperties":false,"properties":{}},"outputSchema":listing}),
-        json!({"name":"create_project","description":"Create a project and one matching no-focus Herdr workspace. Omitted/null name allocates Workspace N. No workspace identity or directory input is needed. Supply and retain operation_id with this exact request; explicit retries preserve both, never generate a fresh UUID for an unknown outcome.","inputSchema":{"type":"object","additionalProperties":false,"required":["project"],"properties":{"project":create}},"outputSchema":project_schema()}),
+        json!({"name":"create_project","description":"Create a new project and one no-focus workspace. Omitted/null name allocates Workspace N. Omit native_source for the historical primary; private_editor requires configured coexistence. Retain the exact operation_id, name and source choice; never retry on another source.","inputSchema":{"type":"object","additionalProperties":false,"required":["project"],"properties":{"project":create,"native_source":{"type":"string","enum":["legacy","private_editor"]}}},"outputSchema":project_schema()}),
+        json!({"name":"get_project_native_source","description":"Read a project's native source and editor capability. Not an edit grant: private editing requires fresh live owner attestation. No selected-project fallback.","inputSchema":{"type":"object","additionalProperties":false,"required":["project_id"],"properties":{"project_id":uuid}},"outputSchema":{"type":"object","additionalProperties":false,"required":["source","editor","private_creation_enabled"],"properties":{"source":{"type":"string","enum":["legacy","private_editor","single"]},"editor":{"type":"string","enum":["not_instrumented","requires_live_attestation"]},"private_creation_enabled":{"type":"boolean"}}}}),
         json!({"name":"rename_project","description":"Revision-checked no-focus project/workspace rename; never changes configured cwd or session ownership.","inputSchema":{"type":"object","additionalProperties":false,"required":["project_id","update"],"properties":{"project_id":uuid,"update":rename}},"outputSchema":project_schema()}),
-        json!({"name":"control_project_parallelism","description":"Set ordinary concurrency even while ordinary, workflow, routing, list or cleanup ownership is active: intentional default 1 is serial; 2..16 admits independent ready owners by persisted priority. Raising admits eligible work when same-owner, physical-agent, prerequisite and exclusive human/workflow/routing barriers permit. Lowering below active count holds only new admissions, never cancels or restarts running work. Never presses Play or clears Pause; named-agent Pause holds only that owner in parallel mode. Project identity, pending-write and unknown-outcome fences still apply. Explicit path id only, not configured project scope.","inputSchema":{"type":"object","additionalProperties":false,"required":["id","control"],"properties":{"id":uuid,"control":{"type":"object","additionalProperties":false,"required":["max_parallel_tasks"],"properties":{"max_parallel_tasks":{"type":"integer","minimum":1,"maximum":16}}}}},"outputSchema":project_schema()}),
+        json!({"name":"control_project_parallelism","description":"Set ordinary concurrency even while ordinary, routing, list or cleanup ownership is active: intentional default 1 is serial; 2..16 admits independent ready owners by persisted priority. Raising admits eligible work when same-owner, physical-agent, prerequisite and exclusive human/routing barriers permit. Lowering below active count holds only new admissions, never cancels or restarts running work. Never presses Play or clears Pause; named-agent Pause holds only that owner in parallel mode. Project identity, pending-write and unknown-outcome fences still apply. Explicit path id only, not configured project scope.","inputSchema":{"type":"object","additionalProperties":false,"required":["id","control"],"properties":{"id":uuid,"control":{"type":"object","additionalProperties":false,"required":["max_parallel_tasks"],"properties":{"max_parallel_tasks":{"type":"integer","minimum":1,"maximum":16}}}}},"outputSchema":project_schema()}),
         json!({"name":"control_project_agent_limit","description":"Set managed roster capacity, independent of task concurrency and playback. Project default 16; explicit integer limit required. Reductions below current roster and creation at capacity reject atomically with 409. Existing agents/tasks are preserved. Explicit path id only.","inputSchema":{"type":"object","additionalProperties":false,"required":["id","control"],"properties":{"id":uuid,"control":{"type":"object","additionalProperties":false,"required":["max_agents"],"properties":{"max_agents":{"type":"integer","minimum":1,"maximum":65535}}}}},"outputSchema":project_schema()}),
         json!({"name":"delete_project","description":"Delete this project and its matching native workspace after owned-work cleanup, retaining history. The last project may be deleted; returns remaining projects and nullable selection. After an unknown outcome, inspect membership before another request.","inputSchema":{"type":"object","additionalProperties":false,"required":["project_id"],"properties":{"project_id":uuid}},"outputSchema":listing}),
-        json!({"name":"reconcile_project","description":"Restore the exact configured workspace directory, then reconcile its durable identity. A safely closed queue can reopen paused; no workspace is recreated, no name match adopted, and no task is executed. Unknown outcomes remain quarantined.","inputSchema":{"type":"object","additionalProperties":false,"required":["project_id"],"properties":{"project_id":uuid}},"outputSchema":project_schema()}),
+        json!({"name":"reconcile_project","description":"After restoring the exact configured directory, reconcile its durable workspace identity. A safely closed queue can reopen paused. Exact Ready readback wakes an existing actor for guarded attempt reconciliation; the wake is not watchdog evidence and does not change Play/Pause intent or release holds. No workspace recreation, name-based adoption or retry authorization. Unknown outcomes remain quarantined.","inputSchema":{"type":"object","additionalProperties":false,"required":["project_id"],"properties":{"project_id":uuid}},"outputSchema":project_schema()}),
     ]
 }
 
@@ -863,15 +914,16 @@ async fn project_binding_request(
     args: &serde_json::Map<String, Value>,
 ) -> Result<reqwest::Response, String> {
     let allowed: &[&str] = match name {
-        "list_projects" | "list_workspaces" => &[],
-        "create_project" => &["project"],
+        "list_projects" => &[],
+        "create_project" => &["project", "native_source"],
         "rename_project" => &["project_id", "update"],
         "control_project_parallelism" | "control_project_agent_limit" => &["id", "control"],
-        "delete_project" | "reconcile_project" => &["project_id"],
+        "delete_project" | "reconcile_project" | "get_project_native_source" => &["project_id"],
         _ => return Err("Unknown project tool".into()),
     };
-    if args.len() != allowed.len() || args.keys().any(|key| !allowed.contains(&key.as_str())) {
-        return Err(format!("Required arguments: {}", allowed.join(", ")));
+    let required = if name == "create_project" { &["project"][..] } else { allowed };
+    if required.iter().any(|key| !args.contains_key(*key)) || args.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(format!("Allowed arguments: {}; required: {}", allowed.join(", "), required.join(", ")));
     }
     let id = if allowed.contains(&"project_id") {
         Some(
@@ -887,10 +939,17 @@ async fn project_binding_request(
     };
     let request = match name {
         "list_projects" => client.get(format!("{base}/api/projects")),
-        "list_workspaces" => client.get(format!("{base}/api/spaces")),
-        "create_project" => client
-            .post(format!("{base}/api/projects"))
-            .json(&args["project"]),
+        "get_project_native_source" => client.get(format!("{base}/api/project-native-source")).query(&[("project_id", id.unwrap())]),
+        "create_project" => {
+            let mut request = client.post(format!("{base}/api/projects")).json(&args["project"]);
+            if let Some(value) = args.get("native_source") {
+                let source = <crate::types::NativeSourceChoice as clap::ValueEnum>::from_str(
+                    value.as_str().ok_or("native_source must be a string")?, false,
+                )?;
+                request = request.query(&[("native_source", source)]);
+            }
+            request
+        }
         "rename_project" => client
             .patch(format!("{base}/api/projects/{}", id.unwrap()))
             .json(&args["update"]),
@@ -950,9 +1009,6 @@ fn question_tools() -> Vec<Value> {
             }},
             {"type":"object","additionalProperties":false,"required":["kind","choice"],"properties":{
                 "kind":{"const":"routing"},"choice":{"type":"string","description":"Literal normal or an exact stable UUID from Question.choices[].id, never a display label.","pattern":"^(normal|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"}
-            }},
-            {"type":"object","additionalProperties":false,"required":["kind","output"],"properties":{
-                "kind":{"const":"manual"},"output":{"description":"Required typed JSON value, including explicit null. Never stringify structured output."},"error":{"type":["string","null"]}
             }}
         ]
     });
@@ -964,11 +1020,11 @@ fn question_tools() -> Vec<Value> {
             {"type":"object","additionalProperties":false,"required":["kind","task_id","attempt_id"],"properties":{
                 "kind":{"const":"prompt_user_to_complete_task"},"task_id":uuid,"attempt_id":uuid
             }},
+            {"type":"object","additionalProperties":false,"required":["kind","task_id","attempt_id","operation_id"],"properties":{
+                "kind":{"const":"recovery"},"task_id":uuid,"attempt_id":uuid,"operation_id":uuid
+            }},
             {"type":"object","additionalProperties":false,"required":["kind","decision_id"],"properties":{
                 "kind":{"const":"routing"},"decision_id":uuid
-            }},
-            {"type":"object","additionalProperties":false,"required":["kind","run_id","attempt_id"],"properties":{
-                "kind":{"const":"manual"},"run_id":uuid,"attempt_id":uuid
             }}
         ]
     });
@@ -1006,7 +1062,7 @@ fn question_tools() -> Vec<Value> {
     vec![
         json!({
             "name":"list_questions",
-            "description":"List pending canonical questions from all OMP, prompt-user-to-complete-task, routing and manual sources. Global: no selected/default project scope; includes unassociated OMP sessions. Use get_question for terminal state. Returns literal original prompts, not model-generated reinterpretations.",
+            "description":"List pending canonical questions from OMP, recovery, prompt-user-to-complete-task and routing sources. Global, including unassociated OMP sessions. Use get_question for terminal state.",
             "inputSchema":{"type":"object","additionalProperties":false,"properties":{}},
             "outputSchema":{"type":"object","additionalProperties":false,"required":["questions"],"properties":{"questions":{"type":"array","items":question}}}
         }),
@@ -1018,7 +1074,7 @@ fn question_tools() -> Vec<Value> {
         }),
         json!({
             "name":"answer_question",
-            "description":"Submit a typed answer object to an exact canonical question UUID. Match kind to source: submit/chat for OMP, prompt_user_to_complete_task, routing or manual. Preserve original IDs, labels, multiline text and typed JSON. The authoritative broker validates the original prompt and exact waiting attempt. First committed answer wins; identical replay succeeds; conflicting/stale or cancelled answers fail with backend status/detail. No automatic retries: use get_question on the same ID after an uncertain transport outcome. Global, no project scope. Unknown fields and invalid input types are rejected; no implicit text-answer conversion.",
+            "description":"Submit a typed answer to an exact question UUID. Use submit/chat for OMP, submit for an offered recovery decision, prompt_user_to_complete_task for task completion or routing for a connection choice. Preserve original IDs, labels and text. Recovery consent is bound to the original task, attempt and operation; not a Play command. First committed answer wins; read the exact question after uncertain transport, without automatic retry.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["id","answer"],"properties":{"id":uuid,"answer":answer}},
             "outputSchema":question
         }),
@@ -1152,14 +1208,9 @@ fn todo_tools() -> Vec<Value> {
     });
     let list = json!({
         "type":"object","additionalProperties":false,
-        "required":["id","project_id","source_id","binding_id","task_id","workflow","session_id","source_instance_id","branch_id","generation_id","native_revision","source_sequence","current","present","synchronization","identity_ambiguous","phases"],
-        "anyOf":[{"properties":{"task_id":{"type":"null"}}},{"properties":{"workflow":{"type":"null"}}}],
+        "required":["id","project_id","source_id","binding_id","task_id","session_id","source_instance_id","branch_id","generation_id","native_revision","source_sequence","current","present","synchronization","identity_ambiguous","phases"],
         "properties":{
             "id":uuid,"project_id":uuid,"source_id":uuid,"binding_id":uuid,"task_id":nullable_uuid,
-            "workflow":{"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,
-                "required":["run_id","node_id","attempt_id"],
-                "properties":{"run_id":uuid,"node_id":{"type":"string"},"attempt_id":uuid}}],
-                "description":"Exact workflow attempt owner, or null. task_id and workflow are mutually exclusive; neither association grants authority."},
             "session_id":{"type":"string"},"source_instance_id":uuid,"branch_id":{"type":"string"},
             "generation_id":nullable_text,"native_revision":{"type":"string"},"source_sequence":counter,
             "current":{"type":"boolean"},"present":{"type":"boolean","description":"False denotes an absent-native-list init target, not an actual TODO/root. True with empty phases is distinct."},"synchronization":{"type":"string","enum":["live","stale","offline","pending"]},
@@ -1237,7 +1288,7 @@ fn todo_tools() -> Vec<Value> {
         }),
         json!({
             "name":"list_todo_lists",
-            "description":"Read current and historical native todo projections for explicit project_id in persisted creation order (oldest first). Ordinary graph projection selects the last exact task_id match with workflow null, including absent or historical lists; never infer ownership from title or shared agent. Live native evidence overrides authored preview without rewriting task_kind or adding queued tasks; grouped children mean containment/order, not parallel execution. Preserve present, current, synchronization, identity_ambiguous, full text and empty phases. Closed equals completed plus abandoned, never execution success. Historical or identity-ambiguous projections are not writable.",
+            "description":"Read current and historical native todo projections for explicit project_id in persisted creation order (oldest first). Ordinary graph projection selects the last exact task_id match, including absent or historical lists; never infer ownership from title or shared agent. Live native evidence overrides authored preview without rewriting task_kind or adding queued tasks; grouped children mean containment/order, not parallel execution. Preserve present, current, synchronization, identity_ambiguous, full text and empty phases. Closed equals completed plus abandoned, never execution success. Historical or identity-ambiguous projections are not writable.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["project_id"],"properties":{"project_id":uuid}},
             "outputSchema":{"type":"object","additionalProperties":false,"required":["lists"],"properties":{"lists":{"type":"array","items":list}}}
         }),
@@ -1385,7 +1436,7 @@ fn project_save_tools() -> Vec<Value> {
         }),
         json!({
             "name":"get_project_history",
-            "description":"Read imported historical evidence for one project. Optional project_id overrides TASK_TRACKER_PROJECT_ID; omitted scope follows configuration or selected project. Archives are read-only evidence, never live workflow attempts, execution owners, prompts or receipts.",
+            "description":"Read imported historical evidence for one project. Optional project_id overrides TASK_TRACKER_PROJECT_ID; omitted scope follows configuration or selected project. Archives are read-only evidence, never execution owners, prompts or receipts.",
             "inputSchema":scope,
             "outputSchema":{
                 "type":"object","additionalProperties":false,"required":["archives"],
@@ -1477,7 +1528,7 @@ fn usage_tools() -> Vec<Value> {
         "required":["policy","paused","checked_at_ms","next_check_at_ms","resume_at_ms","windows","error"],
         "properties":{
             "policy":policy,
-            "paused":{"type":"boolean","description":"Quota availability only; independent of manual queue/workflow intent"},
+            "paused":{"type":"boolean","description":"Quota availability only; independent of manual queue playback intent"},
             "checked_at_ms":{"type":["integer","null"],"minimum":0},
             "next_check_at_ms":{"type":["integer","null"],"minimum":0},
             "resume_at_ms":{"type":["integer","null"],"minimum":0},
@@ -1497,6 +1548,70 @@ fn usage_tools() -> Vec<Value> {
             "description":"Persist backend-wide usage guard enablement and inclusive 5-hour/weekly percentage thresholds (1-100). Defaults are enabled with both thresholds at 95. Change only on explicit user instruction, never to bypass a hold. Does not change manual playback intent or spend reset credits. No automatic retry after an uncertain mutation.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["policy"],"properties":{"policy":policy}},
             "outputSchema":status
+        }),
+    ]
+}
+
+fn inspection_tool() -> Value {
+    let uuid = json!({"type":"string","format":"uuid"});
+    let owner = json!({"oneOf":[
+        {"type":"object","additionalProperties":false,"required":["kind","agent_id"],
+            "properties":{"kind":{"const":"managed"},"agent_id":uuid}},
+        {"type":"object","additionalProperties":false,"required":["kind","agent_id","occupancy_id","prompt_id"],
+            "properties":{"kind":{"const":"native"},"agent_id":{"type":"string"},"occupancy_id":uuid,"prompt_id":{"type":"string"}}}
+    ]});
+    let count = json!({"type":["integer","null"],"minimum":0});
+    let text = json!({"type":["string","null"]});
+    json!({
+        "name":"read_task_context",
+        "description":"Read the operator-delegated context projection for this exact project, task and owner. No credential or file path arguments, mint, execution, retries or transcript fallback. Only active_runtime is a live estimate; null measurements are unknown.",
+        "inputSchema":{"type":"object","additionalProperties":false,"required":["project_id","task_id","owner"],
+            "properties":{"project_id":uuid,"task_id":uuid,"owner":owner}},
+        "outputSchema":{"type":"object","required":["basis","project_id","task_id","owner","categories","entries"],
+            "properties":{
+                "basis":{"enum":["active_runtime","task_snapshot","unavailable"]},"reason":text,
+                "project_id":uuid,"task_id":uuid,"owner":owner,"session_id":text,
+                "attempt":{"type":["string","null"],"format":"uuid"},"sampled_at_ms":count,
+                "window":{"type":["object","null"],"properties":{"capacity":count,"used":count,"threshold":count,"headroom":count,"reserve":count,"free":count}},
+                "categories":{"type":"array","items":{"type":"object","required":["id"],"properties":{"id":{"type":"string"},"estimate":count}}},
+                "entries":{"type":"array","items":{"type":"object","required":["category","label","truncated"],"properties":{
+                    "category":{"type":"string"},"label":{"type":"string"},"raw":text,"timestamp_ms":count,
+                    "estimate":count,"tool":text,"truncated":{"type":"boolean"}
+                }}}
+            }
+        }
+    })
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DraftOpenTarget {
+    project_id: Uuid,
+    task_id: Uuid,
+    owner: crate::inspection::ContextOwner,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DraftSaveTarget {
+    target: DraftOpenTarget,
+    change: crate::inspection::draft::DraftChange,
+}
+
+fn draft_tools() -> [Value; 2] {
+    use crate::inspection::draft::{ContextDraft, DraftSlot};
+    [
+        json!({
+            "name":"open_task_context_draft",
+            "description":"Reopen a private operator-delegated working copy for one exact selection; no creation, immutable source text, or grant arguments.",
+            "inputSchema":schemars::schema_for!(DraftOpenTarget),
+            "outputSchema":schemars::schema_for!(DraftSlot)
+        }),
+        json!({
+            "name":"save_task_context_draft",
+            "description":"Explicitly start or save a private operator-delegated working copy. Use the exact draft ID and revision for ordered edits. add_subcategory takes an existing parent_id; deleting a category promotes its children one level and moves its direct entries to uncategorized. No retry, original text, or prompt delivery.",
+            "inputSchema":schemars::schema_for!(DraftSaveTarget),
+            "outputSchema":schemars::schema_for!(ContextDraft)
         }),
     ]
 }
@@ -1566,68 +1681,6 @@ fn context_tools(context_space: Value, context_reference: Value, task: Value) ->
     ]
 }
 
-fn workflow_tools(mut task: Value) -> Vec<Value> {
-    task["properties"]["prerequisite_ids"]["maxItems"] = json!(0);
-    task["properties"]["prerequisite_ids"]["description"] = json!(
-        "Ordinary-task prerequisites are not workflow edges. Workflow task operations reject nonempty prerequisite_ids; omit or supply []. Author workflow dependencies using edges."
-    );
-    task["properties"]["trigger_mode"]["enum"] = json!(["fifo"]);
-    task["properties"]["trigger_mode"]["description"] = json!(
-        "Workflow task operations accept only fifo (default); graph edges authorize workflow execution, not ordinary Connection admission."
-    );
-    let definition = json!({
-        "type":"object","additionalProperties":false,
-        "required":["name","nodes","edges","loops","max_steps","time_limit_seconds","metadata"],
-        "properties":{
-            "name":{"type":"string"},
-            "nodes":{"type":"array","items":{
-                "type":"object","additionalProperties":false,"required":["id","title","operation","metadata"],
-                "properties":{
-                    "id":{"type":"string"},"title":{"type":"string"},"metadata":{},
-                    "operation":{"oneOf":[
-                        {"type":"object","additionalProperties":false,"required":["type","value"],"properties":{"type":{"const":"value"},"value":{}}},
-                        {"type":"object","additionalProperties":false,"required":["type","program","args","timeout_seconds"],"properties":{"type":{"const":"command"},"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"timeout_seconds":{"type":"integer","minimum":1}}},
-                        {"type":"object","additionalProperties":false,"required":["type","prompt"],"properties":{"type":{"const":"manual"},"prompt":{"type":"string"}}},
-                        {"type":"object","additionalProperties":false,"required":["type","task"],"properties":{"type":{"const":"task"},"task":task}},
-                        {"type":"object","additionalProperties":false,"required":["type","connection_id","revision","source_node"],"properties":{"type":{"const":"connection_gate"},"connection_id":{"type":"string","format":"uuid"},"revision":{"type":"integer","minimum":1},"source_node":{"type":"string"}}}
-                    ]}
-                }
-            }},
-            "edges":{"type":"array","description":"Each logical node allows at most five incoming and five outgoing authored arrows, counting every source-to-target branch and saved connection option. Hidden connection-gate entry/guard plumbing does not count.","items":{
-                "type":"object","additionalProperties":false,"required":["id","sources","target","join","condition","loop_back"],
-                "properties":{
-                    "id":{"type":"string"},"sources":{"type":"array","items":{"type":"string"}},
-                    "target":{"type":"string"},"join":{"enum":["all","any"]},"loop_back":{"type":"boolean"},
-                    "condition":{"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,"required":["node","pointer","equals"],"properties":{"node":{"type":"string"},"pointer":{"type":"string"},"equals":{}}}]}
-                }
-            }},
-            "loops":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","edge_id","nodes","max_iterations"],"properties":{"id":{"type":"string"},"edge_id":{"type":"string"},"nodes":{"type":"array","items":{"type":"string"}},"max_iterations":{"type":"integer","minimum":1}}}},
-            "max_steps":{"type":"integer","minimum":1},
-            "time_limit_seconds":{"type":"integer","minimum":1},"metadata":{}
-        }
-    });
-    let id = json!({"type":"string","format":"uuid"});
-    let empty = json!({"type":"object","additionalProperties":false,"properties":{}});
-    let by_id = json!({"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":id}});
-    let with_definition = json!({"type":"object","additionalProperties":false,"required":["definition"],"properties":{"definition":definition}});
-    let revision = json!({"type":"object","additionalProperties":false,"required":["id","change"],"properties":{"id":id,"change":{"type":"object","additionalProperties":false,"required":["expected_revision","definition"],"properties":{"expected_revision":{"type":"integer","minimum":1},"definition":definition}}}});
-    let start = json!({"type":"object","additionalProperties":false,"required":["id","inputs"],"properties":{"id":id,"inputs":{}}});
-    let control = json!({"type":"object","additionalProperties":false,"required":["id","control"],"properties":{"id":id,"control":{"type":"object","additionalProperties":false,"required":["action"],"properties":{"action":{"enum":["resume","pause","step","cancel","retry","invalidate","revise"]},"node_id":{"type":["string","null"]},"evidence":{"type":["string","null"]},"revision":{"type":["integer","null"],"minimum":1}}}}});
-    let completion = json!({"type":"object","additionalProperties":false,"required":["id","completion"],"properties":{"id":id,"completion":{"type":"object","additionalProperties":false,"required":["attempt_id","output","error"],"properties":{"attempt_id":id,"output":{},"error":{"type":["string","null"]}}}}});
-    [
-        ("list_workflows", "List versioned workflow definitions.", empty.clone()),
-        ("get_workflow", "Read a current workflow definition and revision.", by_id.clone()),
-        ("validate_workflow", "Validate graph, typed conditions, bounded loop regions and five incoming/five outgoing logical arrows per node without writing.", with_definition.clone()),
-        ("create_workflow", "Create a durable conditional workflow definition with at most five incoming and five outgoing authored arrows per node.", with_definition),
-        ("revise_workflow", "Publish an immutable definition revision using expected_revision. Existing runs remain pinned. Ordinary edges and compiled connection choices share the five-in/five-out limit; gate plumbing is excluded.", revision),
-        ("delete_workflow", "Delete the exact workflow definition UUID; retained runs protect its history.", by_id.clone()),
-        ("start_workflow_run", "Create a paused run with explicit inputs; resume or step to execute. New starts reject during admission-only maintenance.", start),
-        ("list_workflow_runs", "List durable workflow runs.", empty),
-        ("get_workflow_run", "Inspect pinned graph, current visits, attempts, outputs and transition history.", by_id),
-        ("control_workflow_run", "Resume, pause, step, cancel, reconcile retry, invalidate descendants or adopt a revision. New resume/step admission rejects during maintenance; already-active work can finish. Quota holds defer dispatch without consuming execution budgets; resumed runs continue automatically when usage clears, but manual pause still wins. No automatic write retries. On Linux the backend best-effort inhibits idle lock and sleep for nonterminal resumed/stepping workflows, including quota waits, OR-aggregated with ordinary QueueState.playing and active unpaused orchestration/routing work across all projects/workspaces. Active/AFK and dashboard visibility do not affect inhibition. Pause, cancel, terminal completion, failure or project closure releases handles only when no other project/scope requests playback; backend shutdown releases them too. Unavailable/denied D-Bus requests log diagnostics without changing playback. No system timeout changes or forced unlock; explicit user lock remains allowed.", control),
-        ("complete_workflow_node", "Submit typed JSON output to the exact waiting manual attempt through the canonical first-winner question broker. id is the workflow run UUID and completion.attempt_id is the immutable attempt UUID, not the canonical question UUID. Identical replay succeeds; stale/conflicting receipts fail. Alternatively use answer_question with the canonical UUID.", completion),
-    ].into_iter().map(|(name, description, schema)| json!({"name":name,"description":description,"inputSchema":schema})).collect()
-}
 
 fn connection_returns_schema() -> Value {
     json!({
@@ -1680,10 +1733,7 @@ fn connection_code_schema() -> Value {
 
 fn connection_configuration_schema() -> Value {
     let id = json!({"type":"string","format":"uuid"});
-    let reference = json!({"oneOf":[
-        {"type":"object","additionalProperties":false,"required":["kind","task_id"],"description":"Managed task, or a read-only native prompt to snapshot on Save with replay_native_tasks:true. Saved connection responses contain the resulting managed copy IDs; originals remain immutable. Generation may read native prompts without making copies.","properties":{"kind":{"const":"task"},"task_id":id}},
-        {"type":"object","additionalProperties":false,"required":["kind","workflow_id","node_id"],"properties":{"kind":{"const":"node"},"workflow_id":id,"node_id":{"type":"string","minLength":1}}}
-    ]});
+    let reference = json!({"type":"object","additionalProperties":false,"required":["kind","task_id"],"description":"Managed task, or a read-only native prompt to snapshot on Save with replay_native_tasks:true. Saved connection responses contain the resulting managed copy IDs; originals remain immutable. Generation may read native prompts without making copies.","properties":{"kind":{"const":"task"},"task_id":id}});
     let distinct_kinds = ["human", "linked_code", "pre_coded", "llm_judge"].map(|kind| json!({
         "contains":{"type":"object","required":["kind"],"properties":{"kind":{"const":kind}}},
         "minContains":0,"maxContains":1
@@ -1714,7 +1764,7 @@ fn connection_configuration_schema() -> Value {
             }}]
     });
     let options = json!(
-            {"type":"array","minItems":1,"maxItems":crate::routing::MAX_CONNECTIONS_PER_SIDE,"description":"One to five distinct destination references. Each destination branch counts against the existing per-side limit, including workflow edges but not gate plumbing or FIFO links. Revisions replace their old counts; disabled groups do not count. Save and generation reject over-cap requests without mutation.","items":{
+            {"type":"array","minItems":1,"maxItems":crate::routing::MAX_CONNECTIONS_PER_SIDE,"description":"One to five distinct destination references. Each destination branch counts against the existing per-side limit, excluding FIFO links. Revisions replace their old counts; disabled groups do not count. Save and generation reject over-cap requests without mutation.","items":{
                 "type":"object","additionalProperties":false,"required":["id","target","label"],
                 "properties":{"id":id,"target":reference,"label":{"type":"string","minLength":1,"maxLength":1000,"pattern":"\\S","description":"Required authored display label, preserved rather than replaced with endpoint names. Must be nonblank, NUL-free and at most 1000 UTF-8 bytes; the backend rejects blank labels. Select the route by its stable option UUID, not this label."},"condition":{"type":["string","null"],"description":"Nonblank natural-language routing condition required for pre_coded and llm_judge. Evaluated in destination order, first match wins, otherwise normal. Omit for human and linked_code."}}
             }}
@@ -1789,7 +1839,7 @@ fn connection_tools() -> Vec<Value> {
         }
     });
     [
-        ("list_models", "List credential-available model selectors from the backend's configured environment.", empty.clone()),
+        ("list_models", "List credential-available model selectors for the addressed project source; without scope uses the historical primary.", json!({"type":"object","additionalProperties":false,"properties":{"project_id":native_scope_property()}})),
         ("get_connection_defaults", "Read the managed absolute code_directory, max_traversals=300 and timeout_seconds=1000. Does not create files. Append a fresh draft UUID to the directory for new code; preserve existing paths and bounds on edits.", empty.clone()),
         ("list_connections", "List shared source routing decisions and their destinations.", empty.clone()),
         ("get_connection", "Read one connection group, revision and approved code provenance.", by_id.clone()),
@@ -1821,8 +1871,7 @@ async fn connection_request(
     arguments: &serde_json::Map<String, Value>,
 ) -> Result<reqwest::Response, String> {
     let fields: &[&str] = match name {
-        "list_models"
-        | "get_connection_defaults"
+        "get_connection_defaults"
         | "list_connections"
         | "list_connection_decisions"
         | "list_connection_generations" => &[],
@@ -1862,7 +1911,6 @@ async fn connection_request(
         None
     };
     let request = match name {
-        "list_models" => client.get(format!("{base_url}/api/models")),
         "get_connection_defaults" => client.get(format!("{base_url}/api/connection-defaults")),
         "list_connections" => client.get(format!("{base_url}/api/connections")),
         "list_connection_decisions" => client.get(format!("{base_url}/api/connection-decisions")),
@@ -1916,74 +1964,6 @@ async fn connection_request(
         .map_err(transport_error)
 }
 
-async fn workflow_request(
-    client: &reqwest::Client,
-    base_url: &str,
-    project_id: Option<Uuid>,
-    name: &str,
-    arguments: &serde_json::Map<String, Value>,
-) -> Result<reqwest::Response, String> {
-    let fields: &[&str] = match name {
-        "list_workflows" | "list_workflow_runs" => &[],
-        "get_workflow" | "get_workflow_run" | "delete_workflow" => &["id"],
-        "create_workflow" | "validate_workflow" => &["definition"],
-        "revise_workflow" => &["id", "change"],
-        "start_workflow_run" => &["id", "inputs"],
-        "control_workflow_run" => &["id", "control"],
-        "complete_workflow_node" => &["id", "completion"],
-        _ => return Err(format!("Unknown tool: {name}")),
-    };
-    if arguments.keys().any(|key| !fields.contains(&key.as_str()))
-        || fields.iter().any(|key| !arguments.contains_key(*key))
-    {
-        return Err(format!(
-            "Expected exactly these arguments: {}",
-            fields.join(", ")
-        ));
-    }
-    let id = if fields.contains(&"id") {
-        let text = arguments["id"].as_str().ok_or("id must be a UUID")?;
-        Some(Uuid::parse_str(text).map_err(|_| "id must be a UUID")?)
-    } else {
-        None
-    };
-    let request = match name {
-        "list_workflows" => client.get(format!("{base_url}/api/workflows")),
-        "list_workflow_runs" => client.get(format!("{base_url}/api/workflow-runs")),
-        "get_workflow" => client.get(format!("{base_url}/api/workflows/{}", id.unwrap())),
-        "get_workflow_run" => client.get(format!("{base_url}/api/workflow-runs/{}", id.unwrap())),
-        "delete_workflow" => client.delete(format!("{base_url}/api/workflows/{}", id.unwrap())),
-        "create_workflow" => client
-            .post(format!("{base_url}/api/workflows"))
-            .json(&arguments["definition"]),
-        "validate_workflow" => client
-            .post(format!("{base_url}/api/workflows/validate"))
-            .json(&arguments["definition"]),
-        "revise_workflow" => client
-            .put(format!("{base_url}/api/workflows/{}", id.unwrap()))
-            .json(&arguments["change"]),
-        "start_workflow_run" => client
-            .post(format!("{base_url}/api/workflows/{}/runs", id.unwrap()))
-            .json(&json!({"inputs":arguments["inputs"]})),
-        "control_workflow_run" => client
-            .post(format!(
-                "{base_url}/api/workflow-runs/{}/control",
-                id.unwrap()
-            ))
-            .json(&arguments["control"]),
-        "complete_workflow_node" => client
-            .post(format!(
-                "{base_url}/api/workflow-runs/{}/complete",
-                id.unwrap()
-            ))
-            .json(&arguments["completion"]),
-        _ => unreachable!(),
-    };
-    with_project_scope(request, name, project_id)
-        .send()
-        .await
-        .map_err(transport_error)
-}
 
 async fn context_request(
     client: &reqwest::Client,
@@ -2087,6 +2067,41 @@ async fn call_tool(
         Some(_) => return Err("Tool arguments must be an object".into()),
     };
     let result = match name {
+        "read_task_context" => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Target { project_id: Uuid, task_id: Uuid, owner: crate::inspection::ContextOwner }
+            let target: Target = serde_json::from_value(Value::Object(arguments))
+                .map_err(|_| "Expected only project_id, task_id and exact owner".to_owned())?;
+            if project_id.is_some_and(|pin| pin != target.project_id) {
+                return Err("Context target differs from configured project".into());
+            }
+            let path = env::var_os(CONTEXT_GRANT_FILE).ok_or("No private context delegation configured")?;
+            let grant = crate::context_client::PrivateGrant::load(std::path::Path::new(&path))
+                .map_err(|_| "No usable private context delegation".to_owned())?;
+            let report = grant.read_mcp(client, base_url, target.project_id, target.task_id, &target.owner)
+                .await.map_err(|error| error.to_string())?;
+            return Ok(tool_result(serde_json::to_value(report).map_err(|_| "Invalid context report")?));
+        }
+        "open_task_context_draft" | "save_task_context_draft" => {
+            let args = Value::Object(arguments);
+            let (target, change) = if name == "save_task_context_draft" {
+                let args: DraftSaveTarget = serde_json::from_value(args)
+                    .map_err(|_| "Invalid context draft save arguments")?;
+                (args.target, Some(args.change))
+            } else {
+                (serde_json::from_value(args).map_err(|_| "Invalid context draft open arguments")?, None)
+            };
+            if project_id.is_some_and(|pin| pin != target.project_id) {
+                return Err("Draft target differs from configured project".into());
+            }
+            let path = env::var_os(CONTEXT_DRAFT_GRANT_FILE).ok_or("No private context draft delegation configured")?;
+            let grant = crate::context_client::PrivateGrant::load(std::path::Path::new(&path))
+                .map_err(|_| "No usable private context draft delegation".to_owned())?;
+            let draft = grant.draft_mcp(client, base_url, target.project_id, target.task_id, &target.owner, change.as_ref())
+                .await.map_err(|error| error.to_string())?;
+            return Ok(tool_result(draft));
+        }
         "import_task_images" => {
             let request: crate::types::TaskImageImportRequest =
                 serde_json::from_value(Value::Object(arguments))
@@ -2109,17 +2124,14 @@ async fn call_tool(
         | "delete_managed_agent" => {
             Ok(managed_agent_request(client, base_url, project_id, name, &arguments).await?)
         }
-        "get_hierarchy" => {
-            if !arguments.is_empty() {
-                return Err("get_hierarchy takes no arguments".into());
-            }
-            client.get(format!("{base_url}/api/hierarchy")).send().await
+        "get_hierarchy" | "list_workspaces" | "list_models" | "create_native_tab" | "create_native_agent" => {
+            Ok(native_source_request(client, base_url, project_id, name, &arguments).await?)
         }
         "focus_native_agent" | "update_native_agent" | "delete_native_agent" => {
             Ok(native_agent_request(client, base_url, name, &arguments).await?)
         }
         "list_projects"
-        | "list_workspaces"
+        | "get_project_native_source"
         | "create_project"
         | "rename_project"
         | "delete_project"
@@ -2211,6 +2223,19 @@ async fn call_tool(
             client.delete(format!("{base_url}/api/tasks/completed")).query(&[("project_id", id)])
                 .send().await
         }
+        "list_task_goal_attempts" => {
+            if arguments.len() != 1 {
+                return Err("Expected exactly task_id".into());
+            }
+            let id = arguments.get("task_id").and_then(Value::as_str)
+                .and_then(|value| Uuid::parse_str(value).ok()).ok_or("task_id must be a UUID")?;
+            with_project_scope(client.get(format!("{base_url}/api/tasks/{id}/goal-attempts")), name, project_id)
+                .send().await
+        }
+        "get_queue_state" => {
+            if !arguments.is_empty() { return Err("get_queue_state does not accept arguments".into()); }
+            with_project_scope(client.get(format!("{base_url}/api/queue")), name, project_id).send().await
+        }
         "list_tasks" => {
             with_project_scope(
                 client.get(format!("{base_url}/api/tasks")),
@@ -2298,6 +2323,8 @@ async fn call_tool(
                 return Err("Unknown field in reorder_tasks".into());
             }
             let order = nested_input(arguments.get("order"), "order")?;
+            crate::types::validate_authoring_scope("ReorderTasks", &order)
+                .map_err(|error| format!("Invalid task order: {error}"))?;
             let input = serde_json::from_value::<crate::types::ReorderTasks>(order)
                 .map_err(|error| format!("Invalid task order: {error}"))?;
             with_project_scope(
@@ -2346,21 +2373,7 @@ async fn call_tool(
             Ok(context_request(client, base_url, project_id, name, &arguments).await?)
         }
 
-        "list_workflows"
-        | "get_workflow"
-        | "validate_workflow"
-        | "create_workflow"
-        | "revise_workflow"
-        | "delete_workflow"
-        | "start_workflow_run"
-        | "list_workflow_runs"
-        | "get_workflow_run"
-        | "control_workflow_run"
-        | "complete_workflow_node" => {
-            Ok(workflow_request(client, base_url, project_id, name, &arguments).await?)
-        }
-        "list_models"
-        | "get_connection_defaults"
+        "get_connection_defaults"
         | "list_connections"
         | "get_connection"
         | "create_connection"
@@ -2401,7 +2414,7 @@ fn local_api_url(value: &str) -> anyhow::Result<String> {
     let url = reqwest::Url::parse(value).context("Invalid TASK_TRACKER_API_URL")?;
     anyhow::ensure!(
         url.scheme() == "http"
-            && matches!(url.host_str(), Some("localhost" | "127.0.0.1"))
+            && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
             && url.username().is_empty()
             && url.password().is_none()
             && url.query().is_none()
@@ -2460,6 +2473,24 @@ async fn write_json(output: &mut tokio::io::Stdout, value: Value) -> anyhow::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn context_tool_rejects_credentials_and_paths_before_grant_lookup() {
+        let client = reqwest::Client::new();
+        let project = Uuid::new_v4();
+        let task = Uuid::new_v4();
+        let owner = json!({"kind":"managed","agent_id":Uuid::new_v4()});
+        let granted_fields = inspection_tool()["inputSchema"]["properties"].as_object().unwrap().clone();
+        assert_eq!(granted_fields.len(), 3);
+        for forbidden in ["grant", "grant_file", "api_url", "socket"] {
+            assert!(!granted_fields.contains_key(forbidden));
+            let mut args = json!({"project_id":project,"task_id":task,"owner":owner});
+            args[forbidden] = json!("must-not-be-echoed");
+            let error = call_tool(&client, "http://127.0.0.1:0", Some(project),
+                Some(&json!({"name":"read_task_context","arguments":args}))).await.unwrap_err();
+            assert_eq!(error, "Expected only project_id, task_id and exact owner");
+        }
+    }
 
     #[tokio::test]
     async fn project_parallelism_rejects_invalid_envelopes_before_transport() {
@@ -2957,6 +2988,17 @@ mod tests {
             .build()
             .unwrap();
         let cases = [
+            ("get_project_native_source", json!({})),
+            ("get_project_native_source", json!({"project_id":"../queue"})),
+            ("get_project_native_source", json!({"project_id":Uuid::new_v4(),"owner":"any"})),
+            ("create_project", json!({"project":{"operation_id":Uuid::new_v4()},"native_source":null})),
+            ("create_project", json!({"project":{"operation_id":Uuid::new_v4()},"native_source":{"legacy":null}})),
+            ("create_project", json!({"project":{"operation_id":Uuid::new_v4()},"native_source":"/tmp/untrusted"})),
+            ("get_hierarchy", json!({"project_id":null})),
+            ("list_models", json!({"project_id":"../models"})),
+            ("create_native_agent", json!({"agent":{},"endpoint":"/tmp/untrusted"})),
+            ("list_task_goal_attempts", json!({"task_id":"../tasks"})),
+            ("list_task_goal_attempts", json!({"task_id":"123e4567-e89b-42d3-a456-426614174000","project_id":"bad"})),
             ("save_project", json!({"project_id":"../queue"})),
             ("save_project", json!({"project_id":null})),
             ("get_project_history", json!({"project_id":7})),
@@ -2984,13 +3026,13 @@ mod tests {
                 json!({"order":{"expected_version":1,"task_ids":[],"status":"doing"}}),
             ),
             ("reorder_tasks", json!({"order":{"task_ids":[]}})),
+            ("reorder_tasks", json!({"order":{"expected_version":1,"task_ids":[],"lane_move":null}})),
+            ("reorder_tasks", json!({"order":{"expected_version":1,"task_ids":[],"lane_move":{
+                "task_id":Uuid::new_v4(),"agent_id":Uuid::new_v4(),"model":"provider/model"
+            }}})),
             (
                 "set_task_status",
                 json!({"change":{"task_id":"../../queue","status":"doing"}}),
-            ),
-            (
-                "control_workflow_run",
-                json!({"id":"../../queue","control":{"action":"cancel"}}),
             ),
             (
                 "control_connection_decision",

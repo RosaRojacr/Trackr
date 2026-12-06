@@ -1,4 +1,3 @@
-use std::sync::Arc;
 
 use ratatui::{Frame, layout::Rect, style::Style};
 use unicode_width::UnicodeWidthStr;
@@ -40,6 +39,10 @@ fn token_at(text: &str, offset: usize) -> Option<(usize, Piece<'_>)> {
             "Alt⇧X",
             "Alt⇧C",
             "Shift←/→",
+            "Shift+Tab",
+            "Shift+Enter",
+            "Shift+←",
+            "Shift+→",
             "</>",
             "Ctrl+E",
             "?",
@@ -59,6 +62,7 @@ fn token_at(text: &str, offset: usize) -> Option<(usize, Piece<'_>)> {
             "Ctrl-Insert",
             "Ctrl+Enter",
             "Ctrl+Tab",
+            "Ctrl+D",
             "Ctrl+R",
             "Ctrl-S",
             "Ctrl+S",
@@ -279,22 +283,14 @@ pub(super) fn draw_scene_key(
     scene.buttons.push(graphics::HeaderButton {
         rect,
         label,
-        pixel_offset_y: 0,
+        pixel_edges: [0; 4],
         center_contents: true,
         background,
         border: color,
         rounded_left: true,
         rounded_right: true,
     });
-    scene.menu_labels.push(graphics::MenuLabel {
-        rect: label,
-        pixel_offset_y: 0,
-        text: Arc::from(name),
-        color,
-        column_colors: None,
-        background,
-        scale_percent: 100,
-    });
+    scene.menu_labels.push(graphics::MenuLabel::regular(label, name, color, background));
 }
 
 /// Draws cell-aligned keycaps in a graphical scene, or the ANSI buffer when disabled.
@@ -329,15 +325,9 @@ pub(super) fn draw_scene_hint(
                     .unwrap_or(u16::MAX)
                     .min(rect.right().saturating_sub(x));
                 if visible_width > 0 {
-                    scene.menu_labels.push(graphics::MenuLabel {
-                        rect: Rect::new(x, y, visible_width, 1),
-                        pixel_offset_y: 0,
-                        text: Arc::from(value),
-                        color,
-                        column_colors: None,
-                        background: ratatui::style::Color::Reset,
-                        scale_percent: 100,
-                    });
+                    scene.menu_labels.push(graphics::MenuLabel::regular(
+                        Rect::new(x, y, visible_width, 1), value, color, ratatui::style::Color::Reset,
+                    ));
                 }
             }
             Piece::Key(name) => {
@@ -367,6 +357,19 @@ mod tests {
         let visible = (0..32).map(|x| buffer[(x, 0)].symbol()).collect::<String>();
         assert!(visible.contains("│I│"), "{visible}");
         assert!(visible.contains("│Esc│"), "{visible}");
+    }
+
+    #[test]
+    fn context_modifier_chords_wrap_as_one_keycap() {
+        for chord in ["Ctrl+D", "Shift+Tab", "Shift+Enter", "Shift+←", "Shift+→"] {
+            let width = keycap_width(chord) as u16;
+            let hint = format!("x {chord}");
+            let mut terminal = Terminal::new(TestBackend::new(width, 2)).unwrap();
+            terminal.draw(|frame| draw_hint(frame, frame.area(), &hint)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let row: String = (0..width).map(|x| buffer[(x, 1)].symbol()).collect();
+            assert_eq!(row, format!("│{chord}│"));
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use herdr_trackr::types::{Status, Task, TaskConfig, TaskKind, UserMode};
+use herdr_trackr::types::{NativeSourceChoice, Status, Task, TaskConfig, TaskKind, UserMode};
 use ratatui::{
     Frame,
     buffer::Buffer,
@@ -17,7 +17,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{
     App, DagCameraRequest, DashboardView, MenuHover, ProjectAction, ProjectActivity, ToolbarHover,
-    form::{FORM_TASK_KINDS, Field, Form},
+    form::{FORM_TASK_KINDS, Field, Form, FormStop},
     input::VisualLine,
     menu::ButtonState,
 };
@@ -111,7 +111,7 @@ pub(super) fn toolbar_button(
             scene.buttons.push(super::graphics::HeaderButton {
                 rect,
                 label: inner,
-                pixel_offset_y: 0,
+                pixel_edges: [0; 4],
                 center_contents: false,
                 background,
                 border: paint.fg.unwrap_or(MENU_BORDER),
@@ -236,7 +236,9 @@ pub(super) fn task_kind_base(kind: TaskKind) -> Color {
 }
 
 pub(super) fn task_title_style(task: &Task, accent: Color, style: Style) -> Style {
-    if task.task_kind == TaskKind::Standard {
+    if super::failed_terminal_task(task) {
+        style.fg(RED)
+    } else if task.task_kind == TaskKind::Standard {
         style.fg(accent)
     } else {
         style
@@ -926,7 +928,6 @@ pub(super) fn continuous_animation_active(app: &App) -> bool {
         || app.connections.animated_route_visible()
         || (app.form.is_none()
             && app.deleting.is_none()
-            && !app.workflow.active
             && app.dashboard_view == DashboardView::Kanban
             && app.geometry.hits.iter().any(|hit| {
                 hit.content.width > 0
@@ -934,20 +935,6 @@ pub(super) fn continuous_animation_active(app: &App) -> bool {
                     && app
                         .task_id_for_target(&hit.target)
                         .is_some_and(|id| app.selected_task().is_some_and(|task| task.id == id))
-            }))
-        || (app.workflow.active
-            && !app.workflow.modal()
-            && app.workflow.selected_ref().is_some_and(|reference| {
-                app.workflow.routing.anchors.iter().any(|anchor| {
-                    anchor.reference == reference
-                        && app
-                            .workflow
-                            .routing
-                            .viewport
-                            .clipped_rect(anchor.rect)
-                            .width
-                            > 0
-                })
             }))
     {
         return true;
@@ -1036,6 +1023,7 @@ pub(super) fn continuous_animation_active(app: &App) -> bool {
             app.menu_hovered,
             Some(
                 MenuHover::ProjectRename
+                    | MenuHover::ProjectSource(_)
                     | MenuHover::ProjectDelete
                     | MenuHover::ProjectConfirmDelete
                     | MenuHover::ProjectCancel
@@ -1087,6 +1075,7 @@ pub(super) fn continuous_animation_active(app: &App) -> bool {
 pub enum Target {
     Project(usize),
     ProjectCreate,
+    ProjectSource(NativeSourceChoice),
     ProjectPopup,
     ProjectRename,
     ProjectDelete,
@@ -1095,11 +1084,11 @@ pub enum Target {
     ProjectFile(usize),
     ProjectFileOpen,
     ProjectFileCancel,
-    ProjectHistoryScroll(bool),
+    ProjectFilePage(bool),
     Window(herdr_trackr::window_control::WindowAction),
     ProjectNameInput {
         lines: Vec<VisualLine>,
-        row: usize,
+        left: usize,
         content: Rect,
     },
     ProjectRenameSave,
@@ -1174,15 +1163,22 @@ impl Hit {
             target,
         }
     }
+
+    pub(super) fn segment(rect: Rect, target: Target) -> Self {
+        if rect.width >= 3 && rect.height >= 3 { Self::boxed(rect, target) }
+        else { Self::plain(rect, target) }
+    }
 }
 
 #[derive(Default)]
 pub struct Geometry {
     pub hits: Vec<Hit>,
+    pub(super) form_stops: Vec<(FormStop, Rect)>,
     pub fifo_drop_hits: Vec<(Rect, usize)>,
     pub routing: super::connection::RoutingGeometry,
     pub body: Rect,
     pub project_tabs: Rect,
+    pub(super) owner_control: Rect,
     pub details: Rect,
     pub body_height: u16,
     pub description_width: usize,
@@ -1197,6 +1193,7 @@ pub struct Geometry {
     pub dag_min_pan_y: i32,
     pub dag_max_pan_x: i32,
     pub dag_max_pan_y: i32,
+    dag_projection: Option<DagTransform>,
     pub dag_panning: bool,
     // Only ghost-free ordinary frames can donate layout-derived world metadata.
     // The suffix after this prefix contains live FIFO arrowheads, not layout data.
@@ -1205,6 +1202,29 @@ pub struct Geometry {
 }
 
 impl Geometry {
+    pub(super) fn move_form_focus(&self, form: &mut Form, key: KeyCode) {
+        let stops = &self.form_stops;
+        if stops.is_empty() {
+            return;
+        }
+        let focus = form.stop();
+        let current = stops.iter().position(|&(stop, _)| stop == focus);
+        let next = match key {
+            KeyCode::Tab => Some(current.map_or(0, |i| (i + 1) % stops.len())),
+            KeyCode::BackTab => Some(current.map_or(stops.len() - 1, |i| (i + stops.len() - 1) % stops.len())),
+            _ => directional_index(stops.iter().map(|&(_, rect)| rect), current, key),
+        };
+        if let Some(i) = next {
+            form.focus_stop(stops[i].0);
+        }
+    }
+
+    pub(super) fn dag_root_origin(&self, index: usize) -> Option<((f64, f64), f64)> {
+        let transform = self.dag_projection?;
+        let root = self.routing.anchors.get(index)?.rect;
+        Some((transform.precise_point(f64::from(root.x), f64::from(root.y)), transform.scale))
+    }
+
     pub fn dag_heading_at(&self, x: u16, y: u16) -> bool {
         self.dag_headings.iter().any(|(rect, _)| contains(*rect, x, y))
             && !self.hits.iter().any(|hit| {
@@ -1309,7 +1329,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let pixel_graphics = app.connections.scene.enabled;
     app.connections.scene.reset(pixel_graphics);
     app.connections.route_emphasis_visible = false;
-    app.workflow.scene.reset(pixel_graphics);
     app.dag_labels_scene.reset(pixel_graphics);
     app.task_drag_scene.reset(pixel_graphics);
     app.project_tabs_scene.reset(pixel_graphics);
@@ -1325,7 +1344,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         || (app.roster.active && !app.roster.renaming())
         || app.deleting.is_some()
         || app.connections.modal()
-        || app.workflow.modal()
         || app.todos.active
         || app.project_files.history_open()
     {
@@ -1336,7 +1354,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     let elapsed_ms = app.started.elapsed().as_millis();
     app.connections.scene.elapsed_ms = elapsed_ms;
-    app.workflow.scene.elapsed_ms = elapsed_ms;
     app.task_drag_scene.elapsed_ms = elapsed_ms;
     app.header_scene.elapsed_ms = elapsed_ms;
     app.form_scene.elapsed_ms = elapsed_ms;
@@ -1366,6 +1383,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 .find(|project| Some(project.id) == app.project_id)
                 .map_or(1, |project| project.max_parallel_tasks),
         );
+        app.roster.draw_context_dialog(frame, &mut app.popup_scene);
         if app.roster.header_close_visible() {
             let focused = app.roster.close_focused();
             window_control_icon(
@@ -1411,10 +1429,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         );
         return;
     }
-    if app.workflow.modal() {
-        app.workflow.draw_modal(frame);
-        return;
-    }
     let mut geometry = Geometry::default();
     let mut usage_tooltip = Rect::default();
     frame.render_widget(Block::default().style(normal()), frame.area());
@@ -1446,13 +1460,20 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             pixel_graphics,
             super::usage_display::now_ms(),
         );
+        if usage_tooltip.is_empty() && app.project_action.is_none()
+            && let Some(id) = app.project_id.filter(|_| app.confirmed_project_selected())
+            && let Some(hit) = geometry.hits.iter().find(|hit| {
+                matches!(hit.target, Target::Project(index) if app.projects[index].id == id
+                    && (app.menu_hovered == Some(MenuHover::Project(index))
+                        || app.toolbar_selected == Some(ToolbarHover::Header(super::HeaderControl::Project(id)))))
+            })
+        {
+            usage_tooltip = hover_box(frame, hover_anchor(hit.rect, pointer),
+                app.native_source_summary(), &mut 0, &mut app.usage_display.scene).0;
+        }
         if usage_tooltip.is_empty()
             && toolbar_target_is_hovered(app.menu_hovered.as_ref(), &Target::Play)
-            && let Some(reason) = app.playback_blocked_reason(if app.workflow.active {
-                !app.workflow.paused()
-            } else {
-                app.queue.playing
-            })
+            && let Some(reason) = app.playback_blocked_reason(app.queue.playing)
             && let Some(hit) = geometry
                 .hits
                 .iter()
@@ -1569,8 +1590,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     app.connections.scene.native_text = native_cover;
     app.connections.scene.tab_exclusion = popup;
     app.dag_labels_scene.tab_exclusion = popup;
-    app.workflow.scene.native_text = native_cover;
-    app.workflow.scene.tab_exclusion = popup;
     app.usage_display.scene.tab_exclusion = popup;
     app.geometry = geometry;
 }
@@ -1630,7 +1649,7 @@ pub(super) fn hover_box<'a>(
         scene.buttons.push(super::graphics::HeaderButton {
             rect,
             label: inner,
-            pixel_offset_y: 0,
+            pixel_edges: [0; 4],
             center_contents: false,
             background: Color::Reset,
             border: Color::DarkGray,
@@ -1982,7 +2001,7 @@ impl GraphPane {
     }
 }
 
-fn agent_lane_color(id: Option<&str>) -> Color {
+pub(super) fn agent_lane_color(id: Option<&str>) -> Color {
     const COLORS: [Color; 8] = [
         Color::Rgb(137, 180, 250),
         Color::Rgb(166, 227, 161),
@@ -2065,7 +2084,7 @@ fn kanban_agent_control(frame: &mut Frame, app: &mut App, geometry: &mut Geometr
     let previous = Rect::new(area.x, area.y, 3, 1);
     let next = Rect::new(area.right() - 3, area.y, 3, 1);
     let selected = matches!(app.toolbar_selected, Some(ToolbarHover::Owner(_)));
-    let actionable = app.toolbar_presented(ToolbarHover::Owner(0));
+    let actionable = !choices.is_empty() && app.confirmed_project_selected();
     let elapsed_ms = app.started.elapsed().as_millis();
     let part_state = |part| ButtonState::new(
         selected,
@@ -2089,15 +2108,13 @@ fn kanban_agent_control(frame: &mut Frame, app: &mut App, geometry: &mut Geometr
             choice.map_or("Agents", |choice| choice.label.as_str()),
             usize::from(area.width.saturating_sub(6)),
         ))
-        .style(part_state(0).style(actionable).fg(if selected {
-            MAUVE
-        } else {
-            choice.map_or(PLACEHOLDER, |choice| choice.color)
-        }))
+        // The fill conveys focus; the name always identifies its agent by color.
+        .style(part_state(0).style(actionable).fg(choice.map_or(PLACEHOLDER, |choice| choice.color)))
         .alignment(Alignment::Center),
         Rect::new(area.x + 3, area.y, area.width.saturating_sub(6), 1),
     );
-    if !choices.is_empty() && app.confirmed_project_selected() {
+    if actionable {
+        geometry.owner_control = area;
         geometry
             .hits
             .push(Hit::plain(previous, Target::KanbanAgentPrev));
@@ -2251,6 +2268,7 @@ fn paint_dag_lane_header(buffer: &mut Buffer, header: &super::graphics::GraphLan
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct DagLayout {
     nodes: Vec<DagNodePlacement>,
+    group_bounds: Vec<DagWorldRect>,
     children: Vec<DagTodoPlacement>,
     phases: Vec<DagPhasePlacement>,
     todo_routes: Vec<DagTodoRoute>,
@@ -2593,6 +2611,10 @@ impl DagLayout {
             }
             self.continuation_routes.push(DagTodoRoute::new(from.index, points, true));
         }
+        for (owner, bounds) in blocks.iter_mut().enumerate() {
+            shift_rect(bounds, owner);
+        }
+        self.group_bounds = blocks;
         self.continuation_routes.sort_unstable_by_key(|route| route.owner);
         let length = cursors
             .into_iter()
@@ -2648,13 +2670,45 @@ pub(super) struct TaskGraphCache {
     degree: usize,
     horizontal: bool,
     // Identity of a particular prepared layout, including across cache resets.
-    layout_stamp: Option<std::sync::Arc<()>>,
+    pub(super) layout_stamp: Option<std::sync::Arc<()>>,
     layout: DagLayout,
 }
 
 impl TaskGraphCache {
     pub(super) fn lane_keys(&self) -> Vec<super::KanbanAgent> {
         self.layout.agent_lanes.iter().map(|lane| lane.agent.clone()).collect()
+    }
+
+    pub(super) fn lane_slot(
+        &self, geometry: &Geometry, tasks: &[Task], agent: &herdr_trackr::types::ManagedAgent,
+        x: u16, y: u16,
+    ) -> Result<Option<(usize, bool)>, &'static str> {
+        let stale = "Destination layout changed; refresh before moving.";
+        let transform = geometry.dag_projection.ok_or(stale)?;
+        let lane = self.layout.agent_lanes.iter().position(|lane|
+            lane.agent == super::KanbanAgent::Managed(agent.id) && lane.model == agent.model
+        ).ok_or(stale)?;
+        if tasks.len() != geometry.routing.anchors.len() {
+            return Err(stale);
+        }
+        // Anchors include offscreen roots but not deletion ghosts. Native
+        // layout advances right in horizontal bands and down in verticals.
+        let horizontal = self.layout.horizontal;
+        let pointer = f64::from(if horizontal { x } else { y }) + 0.5;
+        let mut last = None;
+        for (index, anchor) in geometry.routing.anchors.iter().enumerate() {
+            if anchor.column != lane || tasks[index].native_source.is_some() { continue; }
+            let rect = anchor.rect;
+            let center = transform.precise_point(
+                f64::from(rect.x) + f64::from(rect.width) / 2.0,
+                f64::from(rect.y) + f64::from(rect.height) / 2.0,
+            );
+            if pointer < if horizontal { center.0 } else { center.1 } {
+                return Ok(Some((index, true)));
+            }
+            last = Some((index, false));
+        }
+        Ok(last)
     }
 
     fn prepare(
@@ -2706,7 +2760,7 @@ impl TaskGraphCache {
                         || *expanded != projection.expanded(entry.task)
                         || *loop_metrics != loop_card_limits(entry.task).is_some()
                         || *subagent_row != subagent_count(entry.task).is_some()
-                        || *failed != super::failed_native_observation(entry.task)
+                        || *failed != super::failed_terminal_task(entry.task)
                         || (agent.0, agent.1.as_str()) != recorded_graph_owner(entry.task)
                         || *owner != graph_owner_index(entry.task, display.project, roster)
                         || todo.as_ref()
@@ -2749,7 +2803,7 @@ impl TaskGraphCache {
                         projection.expanded(entry.task),
                         loop_card_limits(entry.task).is_some(),
                         subagent_count(entry.task).is_some(),
-                        super::failed_native_observation(entry.task),
+                        super::failed_terminal_task(entry.task),
                         {
                             let (managed, native) = recorded_graph_owner(entry.task);
                             (managed, native.to_owned())
@@ -2880,7 +2934,7 @@ fn native_steering(task: &Task) -> bool {
 }
 
 fn task_card_text(task: &Task) -> std::borrow::Cow<'_, str> {
-    let failed = super::failed_native_observation(task);
+    let failed = super::failed_terminal_task(task);
     if native_steering(task) {
         let message = task
             .description
@@ -3133,6 +3187,7 @@ fn dag_layout(task_count: usize, degree: usize) -> DagLayout {
         content_right: nodes.first().map_or(0, |node| node.rect.right()),
         columns: usize::from(task_count > 0),
         nodes,
+        group_bounds: Vec::new(),
         children: Vec::new(),
         phases: Vec::new(),
         todo_routes: Vec::new(),
@@ -3547,7 +3602,6 @@ fn dag_route_cells(points: &[(i32, i32)]) -> Vec<DagRouteCell> {
 pub(super) struct Segment<'a> {
     pub rect: Rect,
     pub label: &'a str,
-    pub target: Target,
     pub icon: Option<super::graphics::IconKind>,
     pub hovered: bool,
     pub state: ButtonState,
@@ -3561,12 +3615,37 @@ pub(super) fn segmented_button(
     scene: &mut super::graphics::Scene,
     elapsed_ms: u128,
     geometry: &mut Geometry,
+    target: Target,
     segment: Segment<'_>,
 ) {
+    let board_control = matches!(target, Target::DagZoom | Target::DagDirection | Target::CleanCompleted);
+    let animated_icon = matches!(target, Target::DagDirection | Target::CleanCompleted);
+    if !segment.rect.is_empty() && (segment.available || matches!(target, Target::CleanCompleted)) {
+        geometry.hits.push(Hit::segment(segment.rect, target));
+    }
+    let art = if board_control { SegmentArt::Board { animated_icon } } else { SegmentArt::Ordinary };
+    paint_segment(frame, scene, elapsed_ms, segment, art);
+}
+
+pub(super) fn preset_button(frame: &mut Frame, scene: &mut super::graphics::Scene, segment: Segment<'_>) {
+    // Same painter, artwork and native caption/hover treatment as dashboard Save/Load.
+    paint_segment(frame, scene, scene.elapsed_ms, segment, SegmentArt::Preset);
+}
+
+enum SegmentArt { Ordinary, Preset, Board { animated_icon: bool } }
+
+fn paint_segment(
+    frame: &mut Frame,
+    scene: &mut super::graphics::Scene,
+    elapsed_ms: u128,
+    segment: Segment<'_>,
+    art: SegmentArt,
+) {
+    let board_control = matches!(art, SegmentArt::Board { .. });
+    let animated_icon = matches!(art, SegmentArt::Board { animated_icon: true });
     let Segment {
         rect,
         label,
-        target,
         icon,
         hovered,
         state,
@@ -3593,8 +3672,6 @@ pub(super) fn segmented_button(
         .style(style.bg(Color::Reset))
         .border_style(style.bg(Color::Reset).fg(border));
     let boxed = rect.width >= 3 && rect.height >= 3;
-    let board_control = matches!(&target, Target::DagZoom | Target::DagDirection | Target::CleanCompleted);
-    let animated_icon = matches!(&target, Target::DagDirection | Target::CleanCompleted);
     let inner = if boxed { block.inner(rect) } else if board_control && scene.enabled {
         rect.inner(ratatui::layout::Margin::new(u16::from(rect.width >= 3), 0))
     } else { rect };
@@ -3602,7 +3679,7 @@ pub(super) fn segmented_button(
         if !board_control { frame.render_widget(Block::default().style(normal()), rect); }
         scene.buttons.push(super::graphics::HeaderButton {
             rect,
-            pixel_offset_y: 0,
+            pixel_edges: [0; 4],
             label: inner,
             background,
             border,
@@ -3618,8 +3695,8 @@ pub(super) fn segmented_button(
         frame.render_widget(Block::default().style(style), rect);
     }
     let icon = icon.filter(|_| {
-        scene.enabled && boxed && inner.width >= label.width() as u16 + 3
-            && (board_control || rect.width >= 11)
+        inner.width >= label.width() as u16 + 3 && (matches!(art, SegmentArt::Preset)
+            || scene.enabled && boxed && (board_control || rect.width >= 11))
     });
     let with_icon = icon.is_some();
     // Graph controls keep a real separator after the icon. Other segments
@@ -3635,22 +3712,19 @@ pub(super) fn segmented_button(
     };
     let group = centered_content_area(inner, label.width() + label_offset);
     let content = if let Some(kind) = icon {
-        scene.icons.push(super::graphics::Icon {
-            heading: false,
-            rect: Rect::new(group.x, group.y, 2, group.height),
-            kind,
-            color: if available { Color::White } else { PLACEHOLDER },
-            background,
-            gradient: (hovered && available && animated_icon).then(
-                || {
+        let rect = Rect::new(group.x, group.y, 2, group.height);
+        if !scene.enabled {
+            frame.render_widget(Paragraph::new(menu_icon_fallback(kind, false)).style(style), rect);
+        } else {
+            scene.icons.push(super::graphics::Icon {
+                heading: false, rect, kind, color: if available { Color::White } else { PLACEHOLDER },
+                background,
+                gradient: (hovered && available && animated_icon).then(|| {
                     let columns = label.chars().count() + label_offset;
-                    [
-                        standard_hover_color(0, columns, elapsed_ms),
-                        standard_hover_color(1, columns, elapsed_ms),
-                    ]
-                },
-            ),
-        });
+                    [standard_hover_color(0, columns, elapsed_ms), standard_hover_color(1, columns, elapsed_ms)]
+                }),
+            });
+        }
         Rect::new(
             group.x + label_offset as u16,
             group.y,
@@ -3693,19 +3767,79 @@ pub(super) fn segmented_button(
             column_colors,
             background,
             scale_percent: if boxed { 100 } else { 80 },
+            compact_heading: false,
         });
     } else {
         frame.render_widget(Paragraph::new(line).style(style), content);
     }
-    if available || matches!(target, Target::CleanCompleted) {
-        // Both segments retain equal geometry. Reverse hit testing gives the
-        // shared separator to the following segment, just like painting.
-        geometry.hits.push(if boxed {
-            Hit::boxed(rect, target)
-        } else {
-            Hit::plain(rect, target)
-        });
-    }
+}
+
+pub(super) struct FooterTab<'a> {
+    // Full, short and minimum-width labels, in order of preference.
+    pub labels: [&'a str; 3],
+    pub state: ButtonState,
+    pub available: bool,
+}
+
+/// Both the task dock and Context presentation strip use this layout and painter.
+/// Returned slots exclude dividers; callers bind hits only for available tabs.
+pub(super) fn footer_tabs<const N: usize>(
+    frame: &mut Frame, scene: &mut super::graphics::Scene, elapsed_ms: u128,
+    area: Rect, tabs: [FooterTab<'_>; N],
+    hovered: impl Fn(usize, Rect) -> bool,
+) -> [Rect; N] {
+    let boxed = area.height >= 3;
+    let preferred = if boxed { 4 } else { 2 };
+    let fits = |variant: usize| {
+        tabs.iter().map(|t| t.labels[variant].width() + preferred).sum::<usize>()
+            + N.saturating_sub(1) <= usize::from(area.width)
+    };
+    let variant = (0..3).find(|&variant| fits(variant)).unwrap_or(2);
+    let padding = if fits(variant) { preferred as u16 } else if boxed { 2 } else { 0 };
+    let mut x = area.x;
+    std::array::from_fn(|i| {
+        if i > 0 && x < area.right() {
+            frame.render_widget(Clear, Rect::new(x, area.y, 1, area.height));
+            frame.render_widget(
+                Paragraph::new("|").style(normal().fg(Color::DarkGray)).alignment(Alignment::Center),
+                Rect::new(x, area.y + area.height / 2, 1, u16::from(area.height > 0)),
+            );
+            x += 1;
+        }
+        let tab = &tabs[i];
+        let label = tab.labels[variant];
+        let rect = Rect::new(x, area.y, (label.width() as u16 + padding).min(area.right() - x), area.height);
+        paint_segment(frame, scene, elapsed_ms, Segment {
+            rect, label, icon: None, hovered: hovered(i, rect), state: tab.state,
+            available: tab.available, rounded_left: true, rounded_right: true,
+        }, SegmentArt::Ordinary);
+        x = rect.right();
+        rect
+    })
+}
+
+/// Adjacent boxed modes share a single border cell but never share a hit target.
+/// At compact heights their background bands meet without a separator column.
+pub(super) fn joined_footer_tabs<const N: usize>(
+    frame: &mut Frame, scene: &mut super::graphics::Scene, elapsed_ms: u128,
+    area: Rect, tabs: [FooterTab<'_>; N], hovered: impl Fn(usize, Rect) -> bool,
+) -> [Rect; N] {
+    let width = area.width;
+    std::array::from_fn(|i| {
+        let x = (usize::from(width) * i / N) as u16;
+        let end = (usize::from(width) * (i + 1) / N) as u16;
+        let hit = Rect::new(area.x + x, area.y, end - x, area.height);
+        let overlap = u16::from(i + 1 < N && area.height >= 3 && usize::from(width) >= 3 * N);
+        let rect = Rect { width: hit.width + overlap, ..hit };
+        let tab = &tabs[i];
+        let space = rect.width.saturating_sub(if rect.width >= 3 && rect.height >= 3 { 2 } else { 0 });
+        let label = tab.labels.into_iter().find(|s| s.width() <= usize::from(space)).unwrap_or("");
+        paint_segment(frame, scene, elapsed_ms, Segment { rect, label, icon: None,
+            hovered: hovered(i, hit), state: tab.state, available: tab.available,
+            rounded_left: i == 0, rounded_right: i + 1 == N,
+        }, SegmentArt::Ordinary);
+        hit
+    })
 }
 
 fn render_dashboard_tabs(frame: &mut Frame, app: &mut App, geometry: &mut Geometry, area: Rect) {
@@ -3817,10 +3951,10 @@ fn render_dashboard_tabs(frame: &mut Frame, app: &mut App, geometry: &mut Geomet
             &mut app.header_scene,
             app.started.elapsed().as_millis(),
             geometry,
+            target,
             Segment {
                 rect,
                 label,
-                target,
                 icon: Some(icon),
                 hovered,
                 state: ButtonState::new(focused, selected || pressed),
@@ -3852,7 +3986,8 @@ fn render_window_controls(frame: &mut Frame, app: &mut App, geometry: &mut Geome
     {
         let rect = Rect::new(area.x + index as u16 * slot, area.y, slot - 1, 3);
         let hovered = app.menu_hovered == Some(MenuHover::Window(action));
-        window_control_icon(frame, &mut app.header_scene, rect, icon, fallback, hovered, ButtonState::Idle);
+        let focused = app.toolbar_selected == Some(ToolbarHover::Header(super::HeaderControl::Window(action)));
+        window_control_icon(frame, &mut app.header_scene, rect, icon, fallback, hovered, ButtonState::from(focused));
         geometry.hits.push(Hit::plain(rect, Target::Window(action)));
     }
 }
@@ -3942,9 +4077,12 @@ fn project_tab(
     inset: u16,
     clip: Rect,
     active: bool,
-    border: Color,
+    focused: bool,
 ) -> Rect {
-    let background = if active {
+    let border = button_border(active || focused);
+    let background = if focused {
+        ButtonState::from(true).style(true).bg.unwrap_or(PROJECT_TAB_ACTIVE_BACKGROUND)
+    } else if active {
         PROJECT_TAB_ACTIVE_BACKGROUND
     } else {
         PROJECT_TAB_BACKGROUND
@@ -4146,7 +4284,7 @@ fn render_project_tabs(frame: &mut Frame, app: &mut App, geometry: &mut Geometry
                     span.style = span.style.add_modifier(Modifier::BOLD);
                 }
             }
-            let border = button_border(active);
+            let focused = app.toolbar_selected == Some(ToolbarHover::Header(super::HeaderControl::Project(project.id)));
             let inner = project_tab(
                 frame,
                 scene,
@@ -4157,7 +4295,7 @@ fn render_project_tabs(frame: &mut Frame, app: &mut App, geometry: &mut Geometry
                 inset,
                 tab_clip,
                 active,
-                border,
+                focused,
             );
             let tab = scene.tabs.last_mut().unwrap();
             tab.fade_left = presented > 0.0;
@@ -4183,7 +4321,7 @@ fn render_project_tabs(frame: &mut Frame, app: &mut App, geometry: &mut Geometry
         4,
         full_clip,
         false,
-        button_border(false),
+        app.toolbar_selected == Some(ToolbarHover::Header(super::HeaderControl::CreateProject)),
     );
     geometry.hits.push(Hit {
         rect: plus_rect,
@@ -4218,7 +4356,7 @@ pub(super) fn popup_panel(
     let inner = block.inner(panel);
     if scene.enabled {
         scene.buttons.push(super::graphics::HeaderButton {
-            rect: panel, label: inner, pixel_offset_y: 0, center_contents: false,
+            rect: panel, label: inner, pixel_edges: [0; 4], center_contents: false,
             background: Color::Reset, border: MENU_BORDER,
             rounded_left: true, rounded_right: true,
         });
@@ -4230,32 +4368,183 @@ pub(super) fn popup_panel(
     inner
 }
 
+const MENU_TITLE_SCALE: u16 = 168;
+
+fn raster_menu_title(scene: &mut super::graphics::Scene, rect: Rect, text: &str) {
+    scene.extend_clip(rect);
+    scene.menu_labels.push(super::graphics::MenuLabel {
+        rect,
+        pixel_offset_y: 0,
+        text: text.into(),
+        color: Color::Reset,
+        column_colors: None,
+        background: Color::Reset,
+        scale_percent: MENU_TITLE_SCALE,
+        compact_heading: false,
+    });
+}
+
+/// Measure the compact popup before anchoring it. Reserve room for the controls
+/// first; in a short terminal the heading falls back to one native text row.
+pub(super) struct CompactTitle {
+    text: &'static str,
+    wrapped: Vec<&'static str>,
+    raster_rows: u16,
+}
+
+impl CompactTitle {
+    pub(super) fn new(text: &'static str, width: u16, graphics: bool) -> Self {
+        let columns = usize::from(width.saturating_sub(4)) * 100 / usize::from(MENU_TITLE_SCALE);
+        let raster = graphics && columns > 0;
+        let wrapped = if raster && text.width() > columns {
+            menu_title_lines(text, columns)
+        } else { Vec::new() };
+        let raster_rows = if raster { 3 * wrapped.len().max(1) as u16 } else { 0 };
+        Self { text, wrapped, raster_rows }
+    }
+
+    pub(super) fn panel_height(&self, body_rows: u16) -> u16 {
+        // Frame, title and divider. Keep the existing fallback geometry.
+        body_rows.saturating_add(3 + self.raster_rows.max(1))
+    }
+}
+
 pub(super) fn compact_dialog_header(
     frame: &mut Frame,
     scene: &mut super::graphics::Scene,
     panel: Rect,
-    title: &'static str,
+    title: &CompactTitle,
     icon: super::graphics::IconKind,
     minimum_body_rows: u16,
 ) -> Rect {
     let inner = popup_panel(frame, scene, panel);
-    let header_rows = if inner.height >= minimum_body_rows.saturating_add(2) { 2 }
-        else { inner.height.min(1) };
+    let raster = title.raster_rows > 0
+        && inner.height >= minimum_body_rows.saturating_add(title.raster_rows + 1);
+    let title_rows = if raster { title.raster_rows } else { 1 };
+    let header_rows = if inner.height >= minimum_body_rows.saturating_add(title_rows + 1) {
+        title_rows + 1
+    } else { inner.height.min(1) };
     if inner.is_empty() { return inner; }
-    // Even in a short window, native glyphs stay inside the raster perimeter.
-    let y = inner.y;
     let icon_width = 2.min(inner.width);
-    menu_icon(frame, scene, Rect::new(inner.x, y, icon_width, 1), icon, false,
-        menu_icon_fallback(icon, false));
-    frame.render_widget(Paragraph::new(title).style(normal()),
-        Rect::new(inner.x + icon_width, y, inner.width.saturating_sub(icon_width), 1));
-    if header_rows == 2 {
+    menu_icon(frame, scene, Rect::new(inner.x, inner.y + (title_rows - 1) / 2, icon_width, 1),
+        icon, false, menu_icon_fallback(icon, false));
+    let mut label = Rect::new(inner.x + icon_width, inner.y, inner.width - icon_width, 1);
+    if raster {
+        label.height = 3;
+        let lines = if title.wrapped.is_empty() { std::slice::from_ref(&title.text) } else { &title.wrapped };
+        for line in lines {
+            raster_menu_title(scene, label, line);
+            label.y += 3;
+        }
+    } else {
+        frame.render_widget(Paragraph::new(title.text).style(normal().fg(Color::Reset)), label);
+    }
+    if header_rows > title_rows {
         frame.render_widget(Block::default().borders(Borders::TOP)
             .border_style(normal().fg(MENU_DIVIDER)),
-            Rect::new(inner.x, inner.y + 1, inner.width, 1));
+            Rect::new(inner.x, inner.y + title_rows, inner.width, 1));
     }
     Rect::new(inner.x, inner.y + header_rows, inner.width,
         inner.height.saturating_sub(header_rows))
+}
+
+/// The three workspace dialogs share the task editor's title, text and controls.
+struct WorkspaceDialog {
+    panel: Rect,
+    body: Rect,
+    buttons: [Rect; 2],
+}
+
+impl WorkspaceDialog {
+    fn draw(frame: &mut Frame, scene: &mut super::graphics::Scene, title: &str,
+        icon: super::graphics::IconKind, labels: [&str; 2], body_rows: impl FnOnce(u16) -> u16) -> Self {
+        let area = frame.area();
+        let width = area.width.min(56);
+        let pad = if width >= 44 { 2 } else { 0 };
+        let columns = width.saturating_sub(2 + 2 * pad);
+        let wanted = body_rows(columns.max(1));
+        let graphical = scene.enabled && area.height >= 10
+            && usize::from(columns.saturating_sub(7)) * 100 >= title.width() * usize::from(MENU_TITLE_SCALE);
+        let header_h = if graphical { 3 } else { 1 };
+        let buttons_h = if area.height >= 7 { 3 } else { 1 };
+        let base = (2 + header_h + buttons_h + 1u16).saturating_add(wanted);
+        // Drop optional breathing room before shrinking the input or buttons.
+        let gap = u16::from(area.height >= base.saturating_add(2));
+        let height = base.saturating_add(2 * gap).min(area.height);
+        let panel = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2,
+            width, height);
+        let inner = popup_panel(frame, scene, panel).inner(ratatui::layout::Margin::new(pad, 0));
+        let icon_cols = if graphical { 6 } else { 2 }.min(inner.width);
+        let label_dx = (icon_cols + u16::from(graphical)).min(inner.width);
+        let heading = Rect::new(inner.x, inner.y, inner.width, header_h.min(inner.height));
+        menu_icon(frame, scene, Rect::new(heading.x, heading.y, icon_cols, heading.height),
+            icon, graphical, menu_icon_fallback(icon, false));
+        let label = Rect::new(heading.x + label_dx, heading.y, heading.width - label_dx, heading.height);
+        if graphical {
+            raster_menu_title(scene, label, title);
+        } else {
+            frame.render_widget(Paragraph::new(title).style(normal()), label);
+        }
+        let bh = buttons_h.min(inner.height.saturating_sub(heading.height));
+        let y = inner.bottom() - bh;
+        let rule = u16::from(y > heading.bottom() + 1);
+        if rule != 0 {
+            menu_divider_at(frame, scene, inner, u32::from(heading.bottom()) * 2 + 1);
+        }
+        let top = (heading.bottom() + rule + gap).min(y);
+        let body = Rect::new(inner.x, top, inner.width, y.saturating_sub(top + gap));
+        let between = u16::from(inner.width > 20);
+        let slot = 12.min(inner.width.saturating_sub(between) / 2);
+        // Native captions sit on whole cells. Match each button's width parity
+        // to its caption so Center never has to round away half a cell.
+        let [first, second] = labels.map(|label| {
+            let cells = label.width() as u16;
+            slot - u16::from(slot > cells && (slot - cells) % 2 != 0)
+        });
+        let buttons = [Rect::new(inner.x, y, first, bh),
+            Rect::new(inner.x + first + between, y, second, bh)];
+        Self { panel, body, buttons }
+    }
+
+    fn actions(&self, frame: &mut Frame, scene: &mut super::graphics::Scene,
+        labels: [&str; 2], state: impl Fn(usize, Rect) -> (bool, bool, bool)) {
+        for (index, rect) in self.buttons.into_iter().enumerate() {
+            if rect.is_empty() { continue; }
+            let (focused, hovered, enabled) = state(index, rect);
+            let compact = rect.height < MENU_CONTROL_HEIGHT;
+            // Hover and keyboard focus change the chrome, not the white caption.
+            task_footer_button(frame, scene, rect, labels[index], Color::Rgb(255, 255, 255),
+                None, scene.elapsed_ms, focused || hovered, enabled, compact);
+        }
+    }
+}
+
+pub(super) fn decision_dialog(
+    frame: &mut Frame, scene: &mut super::graphics::Scene,
+    heading: &'static str, icon: super::graphics::IconKind, question: &str, labels: [&str; 2],
+    state: impl Fn(usize, Rect) -> (bool, bool, bool),
+) -> (Rect, [Rect; 2]) {
+    let message = Paragraph::new(question).style(form_label_style()).wrap(Wrap { trim: false });
+    let dialog = WorkspaceDialog::draw(frame, scene, heading, icon, labels, |cols|
+        message.line_count(cols).clamp(1, usize::from(u16::MAX)) as u16);
+    frame.render_widget(message, dialog.body);
+    dialog.actions(frame, scene, labels, state);
+    (dialog.panel, dialog.buttons)
+}
+
+/// Shared destructive confirmation shell. Each caller owns the action/keyboard dispatch.
+pub(super) fn deletion_dialog(frame: &mut Frame, scene: &mut super::graphics::Scene, panel: Rect,
+    title: &CompactTitle, question: &str, question_height: u16) -> [Rect; 2] {
+    let inner = compact_dialog_header(frame, scene, panel, title, super::graphics::IconKind::Delete,
+        question_height.saturating_add(3));
+    let action_height = if inner.height >= 4 { 3 } else { 1.min(inner.height) };
+    frame.render_widget(Paragraph::new(question).style(normal().fg(MUTED)).wrap(Wrap { trim: false }),
+        Rect::new(inner.x, inner.y, inner.width, question_height.min(inner.height.saturating_sub(action_height))));
+    let gap = u16::from(inner.width >= 21);
+    let width = 10.min(inner.width.saturating_sub(gap) / 2);
+    let confirm = Rect::new(inner.x, inner.bottom().saturating_sub(action_height), width, action_height);
+    let x = confirm.right() + gap;
+    [confirm, Rect::new(x, confirm.y, 10.min(inner.right().saturating_sub(x)), action_height)]
 }
 
 /// Name fields share the border/content inset used by native editor inputs.
@@ -4294,6 +4583,16 @@ pub(super) fn rename_controls(inner: Rect, status_rows: u16) -> [Rect; 4] {
     [field, feedback, save, cancel]
 }
 
+pub(super) fn compact_dialog_button(frame: &mut Frame, scene: &mut super::graphics::Scene,
+    rect: Rect, label: &str, ink: Color, focused: bool, hovered: bool, enabled: bool) {
+    let content = if hovered && enabled {
+        standard_hover_line(label, scene.elapsed_ms)
+    } else {
+        Line::from(Span::styled(label, normal().fg(if enabled { ink } else { PLACEHOLDER })))
+    };
+    super::menu::scene_button(frame, scene, content, rect, focused, enabled, false);
+}
+
 pub(super) fn context_menu(
     frame: &mut Frame,
     geometry: &mut Geometry,
@@ -4303,22 +4602,114 @@ pub(super) fn context_menu(
     hovered: Option<usize>,
     elapsed_ms: u128,
 ) -> (Rect, [Rect; 2]) {
-    let panel = project_popup_rect(anchor, 28, 4, frame.area());
-    geometry.hits.push(Hit::plain(panel, Target::ProjectPopup));
+    let result = context_action_rows(frame, scene, anchor, selected, hovered, elapsed_ms,
+        [("Rename", true, FOCUS), ("Delete", true, RED)]);
+    geometry.hits.push(Hit::plain(result.0, Target::ProjectPopup));
+    result
+}
+
+pub(super) fn context_action_rows<const N: usize>(frame: &mut Frame, scene: &mut super::graphics::Scene,
+    anchor: Rect, selected: usize, hovered: Option<usize>, elapsed_ms: u128,
+    actions: [(&str, bool, Color); N]) -> (Rect, [Rect; N]) {
+    let panel = project_popup_rect(anchor, 28, N as u16 + 2, frame.area());
     let inner = popup_panel(frame, scene, panel);
-    let mut rows = [Rect::default(); 2];
-    for (index, label) in ["Rename", "Delete"].into_iter().enumerate() {
+    let mut rows = [Rect::default(); N];
+    for (index, (label, enabled, accent)) in actions.into_iter().enumerate() {
         if index >= usize::from(inner.height) { break; }
         let rect = Rect::new(inner.x + 1, inner.y + index as u16, inner.width.saturating_sub(2), 1);
         rows[index] = rect;
         let text = format!("{} {label}", if selected == index { "›" } else { " " });
-        let color = if selected != index { MUTED } else if index == 0 { FOCUS } else { RED };
-        let line = if hovered == Some(index) { standard_hover_line(&text, elapsed_ms) }
+        let color = if !enabled { PLACEHOLDER } else if selected == index { accent } else { MUTED };
+        let line = if enabled && hovered == Some(index) { standard_hover_line(&text, elapsed_ms) }
             else { Line::styled(text, normal().fg(color)) };
         super::menu::buffer_button(frame.buffer_mut(), line, rect, selected == index,
-            true, true, normal().fg(MENU_BORDER));
+            enabled, true, normal().fg(MENU_BORDER));
     }
     (panel, rows)
+}
+
+/// Resolve dialog keys from the same visible, enabled hit boxes used by the mouse.
+pub(super) fn dialog_destination<T: Copy + Eq>(
+    stops: impl Iterator<Item = (T, Rect)> + Clone,
+    focus: T,
+    key: KeyCode,
+) -> Option<T> {
+    let mut stops = stops.filter(|(_, rect)| !rect.is_empty());
+    let current = stops.clone().position(|(id, _)| id == focus);
+    let index = match key {
+        KeyCode::Home => 0,
+        KeyCode::End => stops.clone().count().checked_sub(1)?,
+        KeyCode::Enter => current?,
+        _ => directional_index(stops.clone().map(|(_, rect)| rect), current, key)?,
+    };
+    stops.nth(index).map(|(id, _)| id)
+}
+
+pub(super) enum NameAction { None, Save, Cancel }
+
+pub(super) fn name_key(key: KeyEvent, hits: &[Hit], focus: &mut usize,
+    name: &mut super::input::Input, editable: bool) -> NameAction {
+    let stops = hits.iter().filter_map(|hit| Some((match hit.target {
+        Target::ProjectNameInput { .. } if editable => 0, Target::ProjectRenameSave => 1,
+        Target::ProjectCancel => 2, _ => return None,
+    }, hit.rect)));
+    if key.modifiers.is_empty() && matches!(key.code, KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down)
+        && !(editable && *focus == 0 && name.keeps_arrow(key, 100, false)) {
+        if let Some(next) = dialog_destination(stops, *focus, key.code) { *focus = next; }
+    } else if key.code == KeyCode::Enter {
+        if let Some(index) = dialog_destination(stops, *focus, key.code) {
+            return if index == 2 { NameAction::Cancel } else { NameAction::Save };
+        }
+    } else if editable && *focus == 0 {
+        name.key(key, 100, false);
+    }
+    NameAction::None
+}
+
+/// Rename Workspace and Save Context Preset deliberately share the same field,
+/// cursor projection, focus stops, spacing and buttons.
+pub(super) fn name_dialog(
+    frame: &mut Frame, scene: &mut super::graphics::Scene, hits: &mut Vec<Hit>,
+    title: &str, icon: super::graphics::IconKind, placeholder: &str, name: &super::input::Input,
+    status: &str, focus: &mut usize, editable: bool, busy: bool, hovered: impl Fn(usize, Rect) -> bool,
+    elapsed: u128,
+) -> Rect {
+    let labels = ["Save", "Cancel"];
+    let dialog = WorkspaceDialog::draw(frame, scene, title, icon, labels, |cols| {
+        if status.is_empty() { 3 } else {
+            3u16.saturating_add(Paragraph::new(status).wrap(Wrap { trim: false })
+                .line_count(cols).min(u16::MAX as usize) as u16)
+        }
+    });
+    hits.push(Hit::plain(dialog.panel, Target::ProjectPopup));
+    let [save, cancel] = dialog.buttons;
+    let body = dialog.body;
+    let field_h = if body.height >= 3 { 3 } else { body.height.min(1) };
+    let field_row = Rect::new(body.x, body.y, body.width, field_h);
+    let feedback = Rect::new(body.x, field_row.bottom(), body.width, body.height - field_h);
+    let enabled = [editable && field_row.width >= 3 && field_row.height > 0,
+        !busy && !save.is_empty(), !busy && !cancel.is_empty()];
+    if !enabled.get(*focus).copied().unwrap_or(false)
+        && let Some(first) = enabled.iter().position(|available| *available) {
+        *focus = first;
+    }
+    let name_w = 6.min(field_row.width.saturating_sub(3));
+    let label = Rect::new(field_row.x, field_row.y + field_h.saturating_sub(1) / 2, name_w, field_h.min(1));
+    frame.render_widget(Paragraph::new("Name:").style(form_label_style()), label);
+    let control = Rect::new(field_row.x + name_w, field_row.y, field_row.width - name_w, field_h);
+    let focused = editable && *focus == 0;
+    let (field, lines, left, cursor) = single_line_editor(frame.buffer_mut(), scene, name,
+        control, focused, placeholder, elapsed, button_border(focused));
+    if editable && !field.is_empty() {
+        hits.push(Hit { rect: control, content: field, target: Target::ProjectNameInput { lines, left, content: field } });
+    }
+    if let Some(cursor) = cursor { frame.set_cursor_position(cursor); }
+    dialog.actions(frame, scene, labels, |i, rect| (!busy && *focus == i + 1, hovered(i, rect), !busy));
+    for (rect, target) in [(save, Target::ProjectRenameSave), (cancel, Target::ProjectCancel)] {
+        if !rect.is_empty() && !busy { hits.push(Hit::boxed(rect, target)); }
+    }
+    frame.render_widget(Paragraph::new(status).wrap(Wrap { trim: false }).style(normal().fg(MUTED)), feedback);
+    dialog.panel
 }
 
 fn render_project_action(
@@ -4331,6 +4722,30 @@ fn render_project_action(
         return;
     };
     let id = match action {
+        ProjectAction::New => {
+            let labels = ["Legacy", "Private"];
+            let private = app.offers_private_create();
+            if !private { app.menu_focus = 0; }
+            let message = Paragraph::new(if private {
+                "Choose a native source. Legacy uses the primary Herdr. Private uses the private editor source, if configured; editing still requires live owner attestation. Esc cancels."
+            } else {
+                "Legacy uses the primary Herdr. Private editor creation is not enabled on this server. Esc cancels."
+            })
+                .style(form_label_style()).wrap(Wrap { trim: false });
+            let dialog = WorkspaceDialog::draw(frame, &mut app.popup_scene, "New Workspace",
+                super::graphics::IconKind::New, labels, |cols| message.line_count(cols) as u16);
+            frame.render_widget(message, dialog.body);
+            geometry.hits.push(Hit::plain(dialog.panel, Target::ProjectPopup));
+            for (i, source) in [NativeSourceChoice::Legacy, NativeSourceChoice::PrivateEditor].into_iter().enumerate() {
+                let rect = dialog.buttons[i];
+                if rect.is_empty() { continue; }
+                let enabled = !app.busy && (i == 0 || private);
+                compact_dialog_button(frame, &mut app.popup_scene, rect, labels[i], Color::White,
+                    enabled && app.menu_focus == i, app.menu_hovered == Some(MenuHover::ProjectSource(source)), enabled);
+                if enabled { geometry.hits.push(Hit::boxed(rect, Target::ProjectSource(source))); }
+            }
+            return;
+        }
         ProjectAction::Menu { id, .. }
         | ProjectAction::Rename { id }
         | ProjectAction::Delete { id } => id,
@@ -4347,191 +4762,57 @@ fn render_project_action(
         Rect::new(tab.x, tab.bottom(), 0, 0)
     }, |(x, y)| Rect::new(x, y, 0, 0));
     match action {
+        ProjectAction::New => unreachable!("new workspaces need no selected project"),
         ProjectAction::Menu { selected, .. } => {
             let hovered = match app.menu_hovered {
                 Some(MenuHover::ProjectRename) => Some(0),
                 Some(MenuHover::ProjectDelete) => Some(1),
                 _ => None,
             };
-            let (_, [rename, delete]) = context_menu(frame, geometry, &mut app.popup_scene,
-                anchor, selected, hovered, elapsed_ms);
-            geometry.hits.push(Hit::plain(rename, Target::ProjectRename));
-            geometry.hits.push(Hit::plain(delete, Target::ProjectDelete));
+            let delete_enabled = !app.busy && app.project_creation.is_none();
+            // The bordered popup needs four rows to show its second action.
+            let selected = if delete_enabled && area.height >= 4 { selected } else { 0 };
+            app.project_action = Some(ProjectAction::Menu { id, selected });
+            let (panel, [rename, delete]) = context_action_rows(frame, &mut app.popup_scene,
+                anchor, selected, hovered, elapsed_ms,
+                [("Rename", !app.busy, FOCUS), ("Delete", delete_enabled, RED)]);
+            geometry.hits.push(Hit::plain(panel, Target::ProjectPopup));
+            if !app.busy {
+                geometry.hits.push(Hit::plain(rename, Target::ProjectRename));
+            }
+            if delete_enabled {
+                geometry.hits.push(Hit::plain(delete, Target::ProjectDelete));
+            }
         }
         ProjectAction::Rename { .. } => {
             let status = if app.project_draft.uncertain {
                 "Outcome unknown. Name locked; Save retries the same request."
             } else { app.message.as_str() };
-            let status_rows = if status.is_empty() { 0 } else {
-                Paragraph::new(status).wrap(Wrap { trim: false })
-                    .line_count(36.min(area.width.saturating_sub(2)).max(1))
-                    .min(u16::MAX as usize) as u16
-            };
-            let panel = project_popup_rect(anchor, 38, 10u16.saturating_add(status_rows), area);
-            if panel.width == 0 || panel.height == 0 {
-                return;
-            }
-            geometry.hits.push(Hit::plain(panel, Target::ProjectPopup));
-            let inner = compact_dialog_header(frame, &mut app.popup_scene, panel,
-                "Rename Workspace", super::graphics::IconKind::Edit, 6u16.saturating_add(status_rows));
-            if inner.height == 0 || inner.width == 0 {
-                return;
-            }
-            let [field_row, feedback, save, cancel] = rename_controls(inner, status_rows);
-            let (control, field) = rename_field(frame, field_row,
-                !app.busy && app.menu_focus == 0 && app.project_draft.submitted.is_none());
-            let lines = app
-                .project_draft
-                .name
-                .lines(usize::from(field.width.max(1)));
-            let (row, column) = app.project_draft.name.cursor_position(&lines);
-            if let Some(line) = lines.get(row) {
-                frame.render_widget(
-                    Paragraph::new(input_line(
-                        &app.project_draft.name.text,
-                        line,
-                        app.project_draft.name.selection(),
-                        elapsed_ms,
-                    )),
-                    field,
-                );
-            }
-            geometry.hits.push(Hit {
-                rect: control,
-                content: field,
-                target: Target::ProjectNameInput { lines, row, content: field },
-            });
-            if !app.busy
-                && app.menu_focus == 0
-                && app.project_draft.submitted.is_none()
-                && !field.is_empty()
-            {
-                frame.set_cursor_position((
-                    field.x + column.min(usize::from(field.width.saturating_sub(1))) as u16,
-                    field.y,
-                ));
-            }
-            if !save.is_empty() && !cancel.is_empty() {
-                let save_hovered = matches!(app.menu_hovered, Some(MenuHover::ProjectRename));
-                let cancel_hovered = matches!(app.menu_hovered, Some(MenuHover::ProjectCancel));
-                let save_content = if save_hovered {
-                    standard_hover_line("Save", elapsed_ms)
-                } else {
-                    Line::from(Span::styled("Save", normal().fg(MAUVE)))
-                };
-                let cancel_content = if cancel_hovered {
-                    standard_hover_line("Cancel", elapsed_ms)
-                } else {
-                    Line::from(Span::styled("Cancel", normal().fg(MUTED)))
-                };
-                super::menu::scene_button(
-                    frame,
-                    &mut app.popup_scene,
-                    save_content,
-                    save,
-                    app.menu_focus == 1,
-                    true,
-                    false,
-                );
-                super::menu::scene_button(
-                    frame,
-                    &mut app.popup_scene,
-                    cancel_content,
-                    cancel,
-                    app.menu_focus == 2,
-                    true,
-                    false,
-                );
-                geometry
-                    .hits
-                    .push(Hit::boxed(save, Target::ProjectRenameSave));
-                geometry
-                    .hits
-                    .push(Hit::boxed(cancel, Target::ProjectCancel));
-            }
-            frame.render_widget(Paragraph::new(status).wrap(Wrap { trim: false })
-                .style(normal().fg(MUTED)), feedback);
+            let editable = !app.busy && app.project_draft.submitted.is_none();
+            name_dialog(frame, &mut app.popup_scene, &mut geometry.hits, "Rename Workspace",
+                super::graphics::IconKind::Edit, "Workspace name", &app.project_draft.name, status,
+                &mut app.menu_focus, editable, app.busy, |i, _| {
+                    let hover = if i == 0 { MenuHover::ProjectRename } else { MenuHover::ProjectCancel };
+                    app.menu_hovered.as_ref() == Some(&hover)
+                }, elapsed_ms);
         }
         ProjectAction::Delete { .. } => {
-            let panel_width = 54.min(area.width);
+            let labels = ["Delete", "Cancel"];
             let question = format!(
                 "Delete \"{}\"? This will permanently remove the workspace from both Herdr and Trackr.",
                 app.projects[index].name
             );
-            let question_width = panel_width.saturating_sub(2).max(1);
-            let question_height = Paragraph::new(question.as_str())
-                .wrap(Wrap { trim: false })
-                .line_count(question_width)
-                .max(1).min(u16::MAX as usize) as u16;
-            let panel = project_popup_rect(
-                anchor,
-                panel_width,
-                question_height.saturating_add(7),
-                area,
-            );
-            if panel.width == 0 || panel.height == 0 {
-                return;
-            }
+            let allowed = !app.busy && app.project_creation.is_none();
+            if !app.busy && !allowed { app.menu_focus = 1; }
+            let (panel, [confirm, cancel]) = decision_dialog(frame, &mut app.popup_scene,
+                "Delete Workspace?", super::graphics::IconKind::Delete, &question, labels, |i, _| {
+                    let enabled = if i == 0 { allowed } else { !app.busy };
+                    let hover = if i == 0 { MenuHover::ProjectConfirmDelete } else { MenuHover::ProjectCancel };
+                    (enabled && app.menu_focus == i, app.menu_hovered.as_ref() == Some(&hover), enabled)
+                });
             geometry.hits.push(Hit::plain(panel, Target::ProjectPopup));
-            let panel_style = normal();
-            let inner = compact_dialog_header(frame, &mut app.popup_scene, panel,
-                "Delete Workspace?", super::graphics::IconKind::Delete,
-                question_height.saturating_add(3));
-            let action_height = if inner.height >= 4 { 3 } else { 1.min(inner.height) };
-            let question_height = question_height.min(inner.height.saturating_sub(action_height));
-            frame.render_widget(
-                Paragraph::new(question)
-                    .style(panel_style.fg(MUTED))
-                    .wrap(Wrap { trim: false }),
-                Rect::new(inner.x, inner.y, inner.width, question_height),
-            );
-            let y = inner.bottom().saturating_sub(action_height);
-            let gap = u16::from(inner.width >= 21);
-            let width = 10.min(inner.width.saturating_sub(gap) / 2);
-            let confirm = Rect::new(inner.x, y, width, action_height);
-            let cancel_x = confirm.right() + gap;
-            let cancel = Rect::new(
-                cancel_x,
-                y,
-                10.min(inner.right().saturating_sub(cancel_x)),
-                action_height,
-            );
-            let confirm_hovered = matches!(app.menu_hovered, Some(MenuHover::ProjectConfirmDelete));
-            let cancel_hovered = matches!(app.menu_hovered, Some(MenuHover::ProjectCancel));
-            let confirm_content = if confirm_hovered {
-                standard_hover_line("Delete", elapsed_ms)
-            } else {
-                Line::from(Span::styled("Delete", panel_style.fg(RED)))
-            };
-            let cancel_content = if cancel_hovered {
-                standard_hover_line("Cancel", elapsed_ms)
-            } else {
-                Line::from(Span::styled("Cancel", panel_style.fg(MUTED)))
-            };
-            super::menu::scene_button(
-                frame,
-                &mut app.popup_scene,
-                confirm_content,
-                confirm,
-                app.menu_focus == 0,
-                true,
-                false,
-            );
-            super::menu::scene_button(
-                frame,
-                &mut app.popup_scene,
-                cancel_content,
-                cancel,
-                app.menu_focus == 1,
-                true,
-                false,
-            );
-            geometry
-                .hits
-                .push(Hit::boxed(confirm, Target::ProjectConfirmDelete));
-            geometry
-                .hits
-                .push(Hit::boxed(cancel, Target::ProjectCancel));
+            if allowed && !confirm.is_empty() { geometry.hits.push(Hit::boxed(confirm, Target::ProjectConfirmDelete)); }
+            if !app.busy { geometry.hits.push(Hit::boxed(cancel, Target::ProjectCancel)); }
         }
     }
 }
@@ -4893,14 +5174,14 @@ fn dag_node_buffer(
     }
     let checkbox_x = inner.right().saturating_sub(3);
     buffer[(checkbox_x, content_y)]
-        .set_symbol(if super::failed_native_observation(task) {
+        .set_symbol(if super::failed_terminal_task(task) {
             "×"
         } else if task.status == Status::Done {
             "☑"
         } else {
             "☐"
         })
-        .set_style(normal().fg(DAG_NEUTRAL).bg(DAG_CARD));
+        .set_style(normal().fg(if super::failed_terminal_task(task) { RED } else { DAG_NEUTRAL }).bg(DAG_CARD));
     if let Some(symbol) = symbol {
         Paragraph::new(symbol).style(style).render(
             Rect::new(
@@ -4944,10 +5225,20 @@ fn blit_dag_node(
     world_rect: DagWorldRect,
     transform: DagTransform,
 ) {
+    blit_dag_layer::<false>(target, source, world_rect, transform);
+}
+
+fn blit_dag_layer<const SPARSE: bool>(
+    target: &mut Buffer, source: &Buffer, world_rect: DagWorldRect, transform: DagTransform,
+) {
     let source_width = u16::try_from(world_rect.width).unwrap_or(0);
     for local_y in 0..u16::try_from(world_rect.height).unwrap_or(0) {
         let mut local_x = 0;
         while local_x < source_width {
+            if SPARSE && source[(local_x, local_y)].bg == Color::Reset && source[(local_x, local_y)].symbol() == " " {
+                local_x += 1;
+                continue;
+            }
             let symbol_width = u16::try_from(source[(local_x, local_y)].symbol().width())
                 .unwrap_or(u16::MAX)
                 .max(1)
@@ -4974,45 +5265,87 @@ fn blit_dag_node(
     }
 }
 
+/// Only the visible canonical slice of a dragged group is materialized. Its
+/// graph transform retains the fractional grab offset across camera zooms.
+struct DragGroup {
+    owner: usize,
+    buffer: Buffer,
+    drawing: DagTransform,
+    projection: super::graphics::GraphTransform,
+}
+
+impl DragGroup {
+    fn new(
+        node: DagNodePlacement, bounds: DagWorldRect, drag: &super::TaskDrag, viewport: Rect,
+        scale: f64, scene: &mut super::graphics::Scene,
+    ) -> Self {
+        let axis = |root: i32, grab: f64, pointer: u16, start: u16, end: u16, lo: i32, hi: i32| {
+            let offset = f64::from(pointer) - (grab + f64::from(root)) * scale;
+            let first = lo.max(((f64::from(start) - offset) / scale).floor() as i32);
+            let last = hi.min(((f64::from(end) - offset) / scale).ceil() as i32);
+            (first, last.saturating_sub(first).clamp(0, i32::from(u16::MAX)) as u16,
+             offset + f64::from(first) * scale - f64::from(start))
+        };
+        let (pan_x, width, offset_x) = axis(node.rect.x, drag.grab.0, drag.pointer.0,
+            viewport.x, viewport.right(), bounds.x, bounds.right());
+        let (pan_y, height, offset_y) = axis(node.rect.y, drag.grab.1, drag.pointer.1,
+            viewport.y, viewport.bottom(), bounds.y, bounds.bottom());
+        let clip = Rect::new(0, 0, width, height);
+        let mut buffer = scene.take_graph_buffer();
+        buffer.reset();
+        buffer.resize(clip);
+        scene.clip = clip;
+        scene.overlay = true;
+        scene.graph_grid = true;
+        Self {
+            owner: node.index, buffer,
+            drawing: DagTransform { viewport: clip, pan_x, pan_y, offset_x: 0.0, offset_y: 0.0, scale: 1.0 },
+            projection: super::graphics::GraphTransform { viewport, scale, offset_x, offset_y },
+        }
+    }
+
+    fn local_rect(&self, root: DagWorldRect, local: Rect) -> Option<Rect> {
+        let rect = self.drawing.clipped_rect(DagWorldRect {
+            x: root.x + i32::from(local.x), y: root.y + i32::from(local.y),
+            width: i32::from(local.width), height: i32::from(local.height),
+        })?;
+        (rect.width == local.width && rect.height == local.height).then_some(rect)
+    }
+}
+
+fn attachment_surface<'a>(
+    group: &'a mut Option<DragGroup>, owner: usize, ghost: &'a mut super::graphics::Scene,
+    target: &'a mut Buffer, scene: &'a mut super::graphics::Scene, drawing: DagTransform,
+) -> (&'a mut Buffer, &'a mut super::graphics::Scene, DagTransform) {
+    if let Some(group) = group.as_mut().filter(|group| group.owner == owner) {
+        (&mut group.buffer, ghost, group.drawing)
+    } else {
+        (target, scene, drawing)
+    }
+}
+
 /// A visual-only scene: no task reference, hit target, or connector is copied.
-fn set_task_ghost(
+fn set_kanban_ghost(
     scene: &mut super::graphics::Scene,
     mut buffer: Buffer,
     viewport: Rect,
     origin: (f64, f64),
-    scale: f64,
-    border: Option<Color>,
 ) {
     scene.clip = buffer.area;
     scene.overlay = true;
     scene.opaque_background(&mut buffer);
-    if let Some(color) = border {
-        let rect = buffer.area;
-        scene.border(
-            &mut buffer,
-            super::connection::WorldRect::new(
-                i32::from(rect.x),
-                i32::from(rect.y),
-                i32::from(rect.width),
-                i32::from(rect.height),
-            ),
-            rect,
-            color,
-        );
-    }
-    scene.clear_glyphs(&mut buffer);
     scene.set_graph(
         buffer,
         super::graphics::GraphTransform {
             viewport,
-            scale,
+            scale: 1.0,
             offset_x: origin.0 - f64::from(viewport.x),
             offset_y: origin.1 - f64::from(viewport.y),
         },
     );
 }
 
-fn render_text_task_ghost(frame: &mut Frame, scene: &mut super::graphics::Scene) {
+fn render_text_task_ghost(target: &mut Buffer, scene: &mut super::graphics::Scene) {
     if scene.enabled {
         return;
     }
@@ -5020,24 +5353,20 @@ fn render_text_task_ghost(frame: &mut Frame, scene: &mut super::graphics::Scene)
         return;
     };
     let buffer = scene.take_graph_buffer();
-    blit_dag_node(
-        frame.buffer_mut(),
-        &buffer,
-        DagWorldRect {
-            x: (f64::from(transform.viewport.x) + transform.offset_x).round() as i32,
-            y: (f64::from(transform.viewport.y) + transform.offset_y).round() as i32,
-            width: i32::from(buffer.area.width),
-            height: i32::from(buffer.area.height),
-        },
-        DagTransform {
-            viewport: transform.viewport,
-            pan_x: 0,
-            pan_y: 0,
-            offset_x: -f64::from(transform.viewport.x),
-            offset_y: -f64::from(transform.viewport.y),
-            scale: 1.0,
-        },
-    );
+    let world = DagWorldRect {
+        x: (f64::from(transform.viewport.x) + transform.offset_x).round() as i32,
+        y: (f64::from(transform.viewport.y) + transform.offset_y).round() as i32,
+        width: i32::from(buffer.area.width), height: i32::from(buffer.area.height),
+    };
+    let projection = DagTransform {
+        viewport: transform.viewport, pan_x: 0, pan_y: 0,
+        offset_x: -f64::from(transform.viewport.x), offset_y: -f64::from(transform.viewport.y), scale: 1.0,
+    };
+    if scene.graph_grid {
+        blit_dag_layer::<true>(target, &buffer, world, projection);
+    } else {
+        blit_dag_node(target, &buffer, world, projection);
+    }
     scene.set_graph(buffer, transform);
 }
 
@@ -5254,7 +5583,11 @@ fn todo_status_color(status: &str) -> Color {
     }
 }
 
-fn paint_dag_phase(target: &mut Buffer, rect: DagWorldRect, transform: DagTransform, color: Color) {
+fn graph_control_fill(selected: Option<ToolbarHover>, control: ToolbarHover) -> Color {
+    if selected == Some(control) { super::menu::FOCUSED_FILL } else { DAG_CARD }
+}
+
+fn paint_dag_phase(target: &mut Buffer, rect: DagWorldRect, transform: DagTransform, color: Color, background: Color) {
     let Some(visible) = transform.clipped_rect(rect) else {
         return;
     };
@@ -5276,7 +5609,7 @@ fn paint_dag_phase(target: &mut Buffer, rect: DagWorldRect, transform: DagTransf
             };
             target[(x, y)]
                 .set_symbol(symbol)
-                .set_style(normal().fg(color).bg(DAG_CARD));
+                .set_style(normal().fg(color).bg(background));
         }
     }
 }
@@ -5287,6 +5620,7 @@ fn paint_todo_card(
     transform: DagTransform,
     phase: super::todos::ChecklistPhase<'_>,
     color: Color,
+    background: Color,
     text_only: bool,
 ) {
     let rect = placement.rect;
@@ -5306,7 +5640,7 @@ fn paint_todo_card(
         Paragraph::new(label)
             .wrap(Wrap { trim: false })
             .scroll((first_row as u16, 0))
-            .style(normal().fg(color).bg(DAG_CARD))
+            .style(normal().fg(color).bg(background))
             .render(buffer.area, &mut buffer);
         blit_dag_node(
             target,
@@ -5320,13 +5654,13 @@ fn paint_todo_card(
         );
         return;
     }
-    buffer.set_style(buffer.area, normal().fg(DAG_NEUTRAL).bg(DAG_CARD));
+    buffer.set_style(buffer.area, normal().fg(DAG_NEUTRAL).bg(background));
     let mut source_row = 1;
     let mut paint = |text: &str, indent: u16, color: Color| {
         let width = rect.width as u16 - indent - 2;
         let paragraph = Paragraph::new(text)
             .wrap(Wrap { trim: false })
-            .style(normal().fg(color).bg(DAG_CARD));
+            .style(normal().fg(color).bg(background));
         let height = paragraph.line_count(width).max(1) as i32;
         let start = source_row.max(first_row);
         let end = (source_row + height).min(first_row + rows);
@@ -5385,7 +5719,7 @@ fn paint_todo_card(
             };
             buffer[(x as u16, local_y as u16)]
                 .set_symbol(symbol)
-                .set_style(normal().fg(color).bg(DAG_CARD));
+                .set_style(normal().fg(color).bg(background));
         }
     }
     if text_only {
@@ -5437,6 +5771,7 @@ fn paint_dag_loop(
     placement: &DagLoopPlacement,
     task: &Task,
     hovered: bool,
+    background: Color,
     elapsed_ms: u128,
 ) {
     for points in &placement.routes {
@@ -5449,13 +5784,13 @@ fn paint_dag_loop(
         if scene.enabled {
             scene.graph_boxes.push(super::graphics::GraphBox {
                 bounds: condition.graph_bounds(drawing),
-                background: DAG_CARD,
+                background,
                 behind_edges: false,
             });
         }
         let block = rounded()
-            .style(normal().bg(DAG_CARD))
-            .border_style(normal().fg(DAG_LOOP).bg(DAG_CARD));
+            .style(normal().bg(background))
+            .border_style(normal().fg(DAG_LOOP).bg(background));
         let inner = block.inner(local);
         block.render(local, &mut buffer);
         let lines = dag_title_lines(
@@ -5483,7 +5818,7 @@ fn paint_dag_loop(
                 line.spans.push(Span::styled(expression, normal()));
             }
             Paragraph::new(line)
-                .style(normal().bg(DAG_CARD))
+                .style(normal().bg(background))
                 .alignment(Alignment::Center)
                 .render(
                     Rect::new(inner.x + 1, first_y + row as u16, inner.width - 2, 1),
@@ -5502,13 +5837,13 @@ fn paint_dag_loop(
         if scene.enabled {
             scene.graph_boxes.push(super::graphics::GraphBox {
                 bounds: rect.graph_bounds(drawing),
-                background: DAG_CARD,
+                background,
                 behind_edges: false,
             });
         }
         let local = Rect::new(0, 0, rect.width as u16, rect.height as u16);
         let mut buffer = Buffer::empty(local);
-        let style = normal().fg(DAG_LOOP).bg(DAG_CARD);
+        let style = normal().fg(DAG_LOOP).bg(background);
         let line = if hovered {
             task_kind_hover_line(label, TaskKind::AgenticLoop, elapsed_ms)
         } else {
@@ -5603,8 +5938,8 @@ fn draw_cleanup(frame: &mut Frame, app: &mut App, geometry: &mut Geometry, rect:
         });
         return;
     }
-    segmented_button(frame, &mut app.header_scene, elapsed_ms, geometry, Segment {
-        rect, label, target: Target::CleanCompleted, icon: Some(super::graphics::IconKind::Broom),
+    segmented_button(frame, &mut app.header_scene, elapsed_ms, geometry, Target::CleanCompleted, Segment {
+        rect, label, icon: Some(super::graphics::IconKind::Broom),
         hovered: app.menu_hovered == Some(MenuHover::CleanCompleted),
         state: ButtonState::new(app.toolbar_selected == Some(ToolbarHover::Cleanup), app.pressed_button == Some(MenuHover::CleanCompleted)),
         available, rounded_left: true, rounded_right: true,
@@ -5780,6 +6115,7 @@ fn render_dag(
     geometry.dag_max_pan_y = bounds.max_y;
     geometry.dag_panning = app.dag_drag.is_some_and(|drag| drag.panning);
     let transform = DagTransform::new(viewport, &layout, app.dag_pan_x, app.dag_pan_y, scale);
+    geometry.dag_projection = Some(transform);
     // Only rasterize the canonical cells intersecting the physical viewport.
     // Integer source origin plus fractional translation avoids per-component snapping.
     let source_x = ((f64::from(app.dag_pan_x) - transform.offset_x) / scale).floor() as i32 - 1;
@@ -5930,17 +6266,25 @@ fn render_dag(
             }
         }
     }
+    let mut ghost = app.task_drag.as_ref().filter(|drag| drag.moved).and_then(|drag| {
+        let node = layout.nodes.iter().find(|node| display.get(node.index).task.id == drag.source)?;
+        Some(DragGroup::new(*node, layout.group_bounds[node.index], drag, viewport, scale, &mut app.task_drag_scene))
+    });
     for phase in &layout.phases {
-        if display.get(phase.owner).index.is_none() {
-            continue;
+        let entry = display.get(phase.owner);
+        let Some(task_index) = entry.index else { continue };
+        if let Some(rect) = transform.clipped_rect(phase.rect) {
+            geometry.hits.push(Hit::plain(rect, Target::TodoChild { task: task_index, phase: phase.phase, item: None }));
         }
+        let color = task_owner_accent(app, entry.task);
+        let background = graph_control_fill(app.toolbar_selected, ToolbarHover::Todo(entry.task.id, phase.phase, None));
+        let (target, scene, drawing) = attachment_surface(&mut ghost, phase.owner, &mut app.task_drag_scene,
+            target, &mut app.connections.scene, drawing);
         if pixel_graph && drawing.clipped_rect(phase.rect).is_some() {
-            app.connections
-                .scene
-                .graph_boxes
+            scene.graph_boxes
                 .push(super::graphics::GraphBox {
                     bounds: phase.rect.graph_bounds(drawing),
-                    background: DAG_CARD,
+                    background,
                     behind_edges: true,
                 });
         }
@@ -5948,14 +6292,17 @@ fn render_dag(
             target,
             phase.rect,
             drawing,
-            task_owner_accent(app, display.get(phase.owner).task),
+            color,
+            background,
         );
     }
     for route in &layout.todo_routes {
         if display.get(route.owner).index.is_some() {
+            let (target, scene, drawing) = attachment_surface(&mut ghost, route.owner, &mut app.task_drag_scene,
+                target, &mut app.connections.scene, drawing);
             dag_paint_path(
                 target,
-                &mut app.connections.scene,
+                scene,
                 drawing,
                 &route.points,
                 DAG_EDGE,
@@ -5968,13 +6315,17 @@ fn render_dag(
         let Some(task_index) = entry.index else {
             continue;
         };
+        let background = graph_control_fill(app.toolbar_selected, ToolbarHover::Condition(entry.task.id));
+        let (target, scene, drawing) = attachment_surface(&mut ghost, condition.owner, &mut app.task_drag_scene,
+            target, &mut app.connections.scene, drawing);
         paint_dag_loop(
             target,
-            &mut app.connections.scene,
+            scene,
             drawing,
             condition,
             entry.task,
             app.hovered_task_id == Some(entry.task.id),
+            background,
             elapsed_ms,
         );
         for rect in [
@@ -5995,13 +6346,21 @@ fn render_dag(
             continue;
         };
         if let Some(clipped) = transform.clipped_rect(child.rect) {
+            geometry.hits.push(Hit::plain(clipped, Target::TodoChild {
+                task: task_index, phase: child.phase, item: child.item,
+            }));
+        }
+        let projection = ghost.as_ref().filter(|group| group.owner == child.owner).map_or(drawing, |group| group.drawing);
+        if projection.clipped_rect(child.rect).is_some() {
+            let color = task_owner_accent(app, entry.task);
+            let background = graph_control_fill(app.toolbar_selected, ToolbarHover::Todo(entry.task.id, child.phase, child.item));
+            let (target, scene, drawing) = attachment_surface(&mut ghost, child.owner, &mut app.task_drag_scene,
+                target, &mut app.connections.scene, drawing);
             if pixel_graph && child.item.is_some() {
-                app.connections
-                    .scene
-                    .graph_boxes
+                scene.graph_boxes
                     .push(super::graphics::GraphBox {
                         bounds: child.rect.graph_bounds(drawing),
-                        background: DAG_CARD,
+                        background,
                         behind_edges: false,
                     });
             }
@@ -6011,17 +6370,10 @@ fn render_dag(
                 *child,
                 drawing,
                 checklist.phase(child.phase),
-                task_owner_accent(app, entry.task),
+                color,
+                background,
                 !pixel_graph,
             );
-            geometry.hits.push(Hit::plain(
-                clipped,
-                Target::TodoChild {
-                    task: task_index,
-                    phase: child.phase,
-                    item: child.item,
-                },
-            ));
         }
     }
 
@@ -6092,7 +6444,8 @@ fn render_dag(
                 .find(|&y| node[(inner.x, y)].symbol() == checklist_chevron(expanded))
                 .unwrap_or(inner.y);
             let hovered = matches!(app.menu_hovered, Some(MenuHover::Checklist(index)) if index == task_index);
-            let color = if hovered && task.task_kind == TaskKind::Standard {
+            let focused = app.toolbar_selected == Some(ToolbarHover::Checklist(task.id));
+            let color = if focused { button_border(true) } else if hovered && task.task_kind == TaskKind::Standard {
                 owner_accent_stop(color, STANDARD_HOVER_PALETTE.len() - 1)
             } else {
                 color
@@ -6104,6 +6457,7 @@ fn render_dag(
                 color,
                 hovered,
             );
+            if focused { node[(source.x, source.y)].set_bg(super::menu::FOCUSED_FILL); }
             if pixel_graph {
                 node[(source.x, source.y)].set_symbol(" ");
             }
@@ -6185,37 +6539,25 @@ fn render_dag(
                 }
             }
         }
-        if let Some(drag) = drag {
-            set_task_ghost(
-                &mut app.task_drag_scene,
-                node,
-                viewport,
-                (
-                    f64::from(drag.pointer.0) - drag.grab.0 * scale,
-                    f64::from(drag.pointer.1) - drag.grab.1 * scale,
-                ),
-                scale,
-                None,
-            );
-            app.task_drag_scene.graph_grid = true;
-            if let Some(icon) = loop_timer {
+        if let Some(group) = ghost.as_mut().filter(|group| group.owner == placement.index)
+            && group.drawing.clipped_rect(placement.rect).is_some()
+        {
+            blit_dag_node(&mut group.buffer, &node, placement.rect, group.drawing);
+            if let Some(mut icon) = loop_timer
+                && let Some(rect) = group.local_rect(placement.rect, icon.rect)
+            {
+                icon.rect = rect;
                 app.task_drag_scene.icons.push(icon);
             }
-            if pixel_graph && let Some(disclosure) = disclosure {
+            if pixel_graph && let Some(mut disclosure) = disclosure
+                && let Some(rect) = group.local_rect(placement.rect, disclosure.source)
+            {
+                disclosure.source = rect;
                 app.task_drag_scene.graph_disclosures.push(disclosure);
             }
-            app.task_drag_scene
-                .graph_boxes
-                .push(super::graphics::GraphBox {
-                    bounds: super::graphics::GraphBounds {
-                        x: 0,
-                        y: 0,
-                        width: placement.rect.width,
-                        height: placement.rect.height,
-                    },
-                    background: DAG_CARD,
-                    behind_edges: false,
-                });
+            app.task_drag_scene.graph_boxes.push(super::graphics::GraphBox {
+                bounds: placement.rect.graph_bounds(group.drawing), background: DAG_CARD, behind_edges: false,
+            });
         }
     }
     for &(from, to) in &layout.sequence {
@@ -6286,8 +6628,13 @@ fn render_dag(
         }
     }
     app.connections.draw_projected_arrows(
-        target, &geometry.routing, true, &[], elapsed_ms, pixel_graph.then_some(raster_transform),
+        target, &geometry.routing, true, elapsed_ms, pixel_graph.then_some(raster_transform),
     );
+    if let Some(mut group) = ghost {
+        app.task_drag_scene.clear_glyphs(&mut group.buffer);
+        app.task_drag_scene.set_graph(group.buffer, group.projection);
+        render_text_task_ghost(target, &mut app.task_drag_scene);
+    }
     // Identity is viewport chrome, never an obstacle or a second moving label.
     // The same projected lane boundaries partition both the strip and its band.
     app.dag_labels_scene.reset(pixel_graph);
@@ -6364,10 +6711,10 @@ fn render_dag(
         &mut app.header_scene,
         elapsed_ms,
         geometry,
+        Target::DagZoom,
         Segment {
             rect: zoom_rect,
             label: &zoom_label,
-            target: Target::DagZoom,
             icon: Some(super::graphics::IconKind::Search),
             hovered: false,
             state: ButtonState::Idle,
@@ -6388,10 +6735,10 @@ fn render_dag(
         &mut app.header_scene,
         elapsed_ms,
         geometry,
+        Target::DagDirection,
         Segment {
             rect: direction_rect,
             label: direction_label,
-            target: Target::DagDirection,
             icon: Some(if app.dag_horizontal {
                 super::graphics::IconKind::RotateClockwise
             } else {
@@ -6747,11 +7094,6 @@ fn board(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) -> Rect {
             format!(" Workspace {}", App::project_binding_status(project)),
             normal().fg(RED),
         ))
-    } else if app.workflow.active {
-        Line::from(Span::styled(
-            format!(" {}", app.workflow.label()),
-            normal().fg(CYAN),
-        ))
     } else {
         let counts = [Status::Todo, Status::Doing, Status::Done].map(|status| {
             app.tasks
@@ -6822,21 +7164,13 @@ fn board(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) -> Rect {
         let right_padding = if top.width >= 100 { 2 } else { 0 };
         let usage_right = top.right().saturating_sub(right_padding);
         let usage_available = usage_right.saturating_sub(top.x);
-        let agent_choices = if app.workflow.active { Vec::new() } else { kanban_agent_choices(app) };
-        let requested_selector = if app.workflow.active {
-            0
-        } else {
-            agent_choices.iter().find(|choice| choice.agent == app.kanban_agent)
-                .map_or(20, |choice| u16::try_from(choice.label.width()).unwrap_or(u16::MAX).saturating_add(6))
-                .max(20)
-                .min(if top.width < 100 { (top.width / 5).max(5) } else { (top.width / 3).clamp(5, 40) })
-        };
-        let reserved_summary = if app.workflow.active {
-            0
-        } else {
-            u16::try_from(summary.width()).unwrap_or(u16::MAX)
-        }
-        .saturating_add(requested_selector);
+        let agent_choices = kanban_agent_choices(app);
+        let requested_selector = agent_choices.iter().find(|choice| choice.agent == app.kanban_agent)
+            .map_or(20, |choice| u16::try_from(choice.label.width()).unwrap_or(u16::MAX).saturating_add(6))
+            .max(20)
+            .min(if top.width < 100 { (top.width / 5).max(5) } else { (top.width / 3).clamp(5, 40) });
+        let reserved_summary = u16::try_from(summary.width()).unwrap_or(u16::MAX)
+            .saturating_add(requested_selector);
         let usage_width = super::usage_display::width(
             &app.queue.usage,
             usage_available
@@ -7071,11 +7405,7 @@ fn board(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) -> Rect {
             geometry.hits.push(Hit::boxed(agents, Target::Agents));
         }
     }
-    let playing = if app.workflow.active {
-        !app.workflow.paused()
-    } else {
-        app.queue.playing
-    };
+    let playing = app.queue.playing;
     let playback_full_label = if playing { "Ⅱ Pause" } else { "▶ Play" };
     let playback_label = if usize::from(controls[9].width) >= playback_full_label.width() + 4 {
         playback_full_label
@@ -7117,56 +7447,6 @@ fn board(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) -> Rect {
     if !app.connections.picking {
         geometry.hits.push(Hit::boxed(controls[9], Target::Play));
     }
-    if app.workflow.active {
-        app.workflow.selection_hidden = app.selection_hidden || app.connections.selected.is_some();
-        app.connections
-            .set_run_scope(app.workflow.selected_run_id());
-        let pinned = app.workflow.presentation_connections();
-        app.workflow.authored_edges = app.connections.world_edges(&pinned);
-        app.workflow.draw_board(
-            frame,
-            regions[1],
-            regions[2],
-            app.dashboard_view == DashboardView::Dag,
-            app.connections.picking,
-            elapsed_ms,
-        );
-        geometry.details = regions[2];
-        if let Some(transform) = app.workflow.scene.graph_transform() {
-            let mut buffer = app.workflow.scene.take_graph_buffer();
-            app.connections.draw_projected_arrows(
-                &mut buffer,
-                &app.workflow.routing,
-                true,
-                &pinned,
-                elapsed_ms,
-                Some(transform),
-            );
-            app.connections.scene.clear_glyphs(&mut buffer);
-            app.connections.transform_arrow_hits(transform);
-            app.connections.scene.set_transform(transform);
-            app.workflow.scene.set_graph(buffer, transform);
-        } else {
-            app.connections.draw_arrows(
-                frame.buffer_mut(),
-                &app.workflow.routing,
-                app.dashboard_view == DashboardView::Dag,
-                &pinned,
-                elapsed_ms,
-            );
-        }
-        let source = app.board_reference();
-        app.connections.draw_inspector(
-            frame,
-            regions[2],
-            source.as_ref(),
-            app.detail_scroll,
-            &pinned,
-        );
-        super::inspector::footer(frame, app, regions[3], geometry);
-        return project_tabs;
-    }
-    app.connections.set_run_scope(None);
     let mut kanban_areas = [Rect::default(); 3];
     let mut cleanup = Rect::default();
     if matches!(&app.dashboard_view, DashboardView::Kanban) {
@@ -7175,7 +7455,7 @@ fn board(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) -> Rect {
             .constraints([Constraint::Ratio(1, 3); 3])
             .split(regions[1]);
         cleanup = kanban_cleanup_rect(columns[2], controls[9]);
-        let edges = app.connections.world_edges(&[]);
+        let edges = app.connections.world_edges();
         let mut lane_counts = [[0u16; 2]; 3];
         if !edges.is_empty() {
             let task_columns: std::collections::HashMap<_, _> = app
@@ -7401,13 +7681,16 @@ fn board(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) -> Rect {
                     Rect::new(inner.x, y, text_width, 1),
                 );
                 let disclosure_rect = checklist_expanded.map(|expanded| {
-                    paint_checklist_chevron(
+                    let focused = app.toolbar_selected == Some(ToolbarHover::Checklist(task.id));
+                    let rect = paint_checklist_chevron(
                         frame.buffer_mut(),
                         Rect::new(inner.x, y, text_width, 1),
                         expanded,
-                        accent,
+                        if focused { button_border(true) } else { accent },
                         matches!(app.menu_hovered, Some(MenuHover::Checklist(index)) if index == task_index),
-                    )
+                    );
+                    if focused { frame.buffer_mut().set_style(rect, Style::default().bg(super::menu::FOCUSED_FILL)); }
+                    rect
                 });
                 let rendered_content_width = u16::try_from(left_text.width())
                     .unwrap_or(u16::MAX)
@@ -7569,7 +7852,7 @@ fn board(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) -> Rect {
                     } else {
                         app.connections.scene.fade_cells(frame.buffer_mut(), rect);
                     }
-                    set_task_ghost(
+                    set_kanban_ghost(
                         &mut app.task_drag_scene,
                         ghost,
                         regions[1],
@@ -7577,8 +7860,6 @@ fn board(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) -> Rect {
                             f64::from(rect.x) + f64::from(drag.pointer.0) - f64::from(drag.start.0),
                             f64::from(rect.y) + f64::from(drag.pointer.1) - f64::from(drag.start.1),
                         ),
-                        1.0,
-                        None,
                     );
                     if let Some(mut icon) = loop_timer {
                         icon.rect.x = icon.rect.x.saturating_sub(rect.x);
@@ -7724,12 +8005,11 @@ fn board(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) -> Rect {
             frame.buffer_mut(),
             &geometry.routing,
             false,
-            &[],
             elapsed_ms,
         );
     }
-    render_text_task_ghost(frame, &mut app.task_drag_scene);
     if app.dashboard_view == DashboardView::Kanban {
+        render_text_task_ghost(frame.buffer_mut(), &mut app.task_drag_scene);
         draw_cleanup(frame, app, geometry, cleanup, elapsed_ms);
     }
     super::inspector::draw(frame, app, regions[2], geometry);
@@ -7764,6 +8044,43 @@ impl Body {
     }
 }
 
+fn form_label_style() -> Style { normal().fg(MUTED) }
+
+/// New Task's Title control. Return the same visual line and horizontal offset
+/// used to paint the field so a click after scrolling lands on the visible text.
+fn single_line_editor(
+    buffer: &mut Buffer, scene: &mut super::graphics::Scene, input: &super::input::Input,
+    control: Rect, focused: bool, placeholder: &str, elapsed: u128, border: Color,
+) -> (Rect, Vec<VisualLine>, usize, Option<(u16, u16)>) {
+    let boxed = control.height >= MENU_CONTROL_HEIGHT;
+    let block = rounded().borders(if boxed { Borders::ALL } else { Borders::LEFT | Borders::RIGHT })
+        .border_style(normal().fg(border));
+    let inner = block.inner(control);
+    if boxed && scene.enabled {
+        scene.extend_clip(control);
+        scene.buttons.push(super::graphics::HeaderButton {
+            rect: control, label: inner, pixel_edges: [0; 4], center_contents: false,
+            background: Color::Reset, border, rounded_left: true, rounded_right: true,
+        });
+        Block::default().style(normal()).render(control, buffer);
+    } else {
+        block.render(control, buffer);
+    }
+    let lines = vec![VisualLine { text: input.text.clone(), start: 0, end: input.text.chars().count() }];
+    let (_, col) = input.cursor_position(&lines);
+    let left = if focused { col.saturating_sub(usize::from(inner.width.saturating_sub(1))) } else { 0 };
+    if input.text.is_empty() {
+        Paragraph::new(placeholder).style(normal().fg(PLACEHOLDER)).render(inner, buffer);
+    } else {
+        let selection = focused.then(|| input.selection()).flatten();
+        Paragraph::new(input_line(&input.text, &lines[0], selection, elapsed)).style(normal())
+            .scroll((0, left.min(usize::from(u16::MAX)) as u16)).render(inner, buffer);
+    }
+    let cursor = (focused && !input.resize_focused() && !inner.is_empty()).then(||
+        (inner.x + (col - left) as u16, inner.y));
+    (inner, lines, left, cursor)
+}
+
 /// Shared New/Edit Task and Connection editor input: wrapping, selection, cursor and hit geometry.
 pub(super) fn editor_input(
     body: &mut Body,
@@ -7792,26 +8109,21 @@ pub(super) fn editor_input_with_border(
     expansion_handle: bool,
     border: Color,
 ) {
+    if !multiline {
+        let (inner, lines, left, cursor) = single_line_editor(&mut body.buffer, &mut body.scene,
+            input, control, focused, placeholder, elapsed, border);
+        if focused { body.cursor = cursor; }
+        body.hits.push(Hit::boxed(control, Target::Field(field)));
+        body.hits.push(Hit::plain(inner, Target::Input { field, lines, first_row: 0, left }));
+        return;
+    }
     let block = rounded().border_style(normal().fg(border));
     let inner = block.inner(control);
     block.render(control, &mut body.buffer);
-    let lines = if multiline {
-        input.lines(inner.width.max(1) as usize)
-    } else {
-        vec![VisualLine {
-            text: input.text.clone(),
-            start: 0,
-            end: input.text.chars().count(),
-        }]
-    };
+    let lines = input.lines(inner.width.max(1) as usize);
     let (row, col) = input.cursor_position(&lines);
     let mut first = if focused {
         row.saturating_sub(inner.height.saturating_sub(1) as usize)
-    } else {
-        0
-    };
-    let left = if focused && !multiline {
-        col.saturating_sub(inner.width.saturating_sub(1) as usize)
     } else {
         0
     };
@@ -7820,7 +8132,7 @@ pub(super) fn editor_input_with_border(
             .style(normal().fg(PLACEHOLDER))
             .wrap(Wrap { trim: false })
             .render(inner, &mut body.buffer);
-    } else if multiline {
+    } else {
         if let Some(cursor) = super::menu::input_lines(
             &mut body.buffer,
             input,
@@ -7834,25 +8146,10 @@ pub(super) fn editor_input_with_border(
         ) {
             body.cursor = Some(cursor);
         }
-    } else {
-        let selection = focused.then(|| input.selection()).flatten();
-        let rendered = lines
-            .iter()
-            .skip(first)
-            .take(inner.height as usize)
-            .map(|line| input_line(&input.text, line, selection, elapsed))
-            .collect::<Vec<_>>();
-        Paragraph::new(rendered)
-            .style(normal())
-            .scroll((0, left.min(u16::MAX as usize) as u16))
-            .render(inner, &mut body.buffer);
     }
     if focused && inner.width > 0 && inner.height > 0 {
         body.cursor = Some((
-            inner.x
-                + col
-                    .saturating_sub(left)
-                    .min(inner.width.saturating_sub(1) as usize) as u16,
+            inner.x + col.min(inner.width.saturating_sub(1) as usize) as u16,
             inner.y
                 + row
                     .saturating_sub(first)
@@ -7869,10 +8166,10 @@ pub(super) fn editor_input_with_border(
             field,
             lines,
             first_row: first,
-            left,
+            left: 0,
         },
     ));
-    if multiline && expansion_handle {
+    if expansion_handle {
         let handle = super::menu::input_affordance(&mut body.buffer, input, control, true, focused);
         body.hits
             .push(Hit::plain(handle, Target::ResizeInput(field)));
@@ -8058,48 +8355,72 @@ pub(super) fn editor_close(area: Rect) -> Rect {
     )
 }
 
-/// Choose the nearest control in the requested half-plane, preferring its row/column.
+/// Pick a visible neighbor by distance between hit boxes, not declaration order.
 pub(super) fn directional_index(
     rects: impl Iterator<Item = Rect> + Clone,
     current: Option<usize>,
     key: KeyCode,
 ) -> Option<usize> {
-    let Some((current, origin)) =
-        current.and_then(|index| rects.clone().nth(index).map(|rect| (index, rect)))
+    if !matches!(key, KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down) {
+        return None;
+    }
+    let Some((current, origin)) = current
+        .and_then(|index| rects.clone().nth(index).map(|rect| (index, rect)))
+        .filter(|(_, rect)| !rect.is_empty())
     else {
-        return rects.clone().next().map(|_| 0);
+        return rects.clone().position(|rect| !rect.is_empty());
     };
     let horizontal = matches!(key, KeyCode::Left | KeyCode::Right);
     let positive = matches!(key, KeyCode::Right | KeyCode::Down);
-    let center = |rect: Rect| {
-        (
-            i32::from(rect.x) * 2 + i32::from(rect.width),
-            i32::from(rect.y) * 2 + i32::from(rect.height),
-        )
+    let widths = |rect: Rect| {
+        let x = (i64::from(rect.x), i64::from(rect.right()));
+        let y = (i64::from(rect.y), i64::from(rect.bottom()));
+        if horizontal { (x, y) } else { (y, x) }
     };
-    let (ox, oy) = center(origin);
+    let ((a, b), (c, d)) = widths(origin);
     rects
         .enumerate()
         .filter(|(index, rect)| *index != current && !rect.is_empty())
         .filter_map(|(index, rect)| {
-            let (x, y) = center(rect);
-            let (primary, secondary) = if horizontal {
-                (x - ox, (y - oy).abs())
-            } else {
-                (y - oy, (x - ox).abs())
-            };
+            let ((e, f), (g, h)) = widths(rect);
+            let primary = (e + f) - (a + b);
             if primary == 0 || (primary > 0) != positive {
                 return None;
             }
-            let overlaps = if horizontal {
-                rect.y < origin.bottom() && origin.y < rect.bottom()
-            } else {
-                rect.x < origin.right() && origin.x < rect.right()
-            };
-            Some(((u8::from(!overlaps), primary.abs(), secondary), index))
+            let cross_overlap = c < h && g < d;
+            if !cross_overlap && a < f && e < b {
+                return None; // Beside the origin, not above/below it (or vice versa).
+            }
+            let gap = (e - b).max(a - f).max(0);
+            let cross_gap = (g - d).max(c - h).max(0);
+            let secondary = (g + h) - (c + d);
+            Some(((gap * gap + cross_gap * cross_gap, !cross_overlap,
+                   primary * primary + secondary * secondary), index))
         })
         .min_by_key(|(distance, _)| *distance)
         .map(|(_, index)| index)
+}
+
+#[cfg(test)]
+mod spatial_navigation_tests {
+    use super::*;
+
+    #[test]
+    fn arrows_pick_near_hitboxes_not_list_order_or_far_aligned_controls() {
+        let controls = [
+            Rect::default(),
+            Rect::new(20, 10, 10, 3), // current
+            Rect::new(20, 50, 10, 3), // aligned but far below
+            Rect::new(31, 14, 10, 3), // close diagonally
+            Rect::new(31, 11, 10, 3), // to the right despite its lower center
+        ];
+        let step = |current, key| directional_index(controls.iter().copied(), current, key);
+        assert_eq!(step(None, KeyCode::Down), Some(1));
+        assert_eq!(step(Some(1), KeyCode::Down), Some(3));
+        assert_eq!(step(Some(1), KeyCode::Right), Some(4));
+        assert_eq!(step(Some(1), KeyCode::Up), None);
+        assert_eq!(step(Some(1), KeyCode::Enter), None);
+    }
 }
 
 /// The approved AGENTS title treatment, shared by full-screen editors and popups.
@@ -8191,25 +8512,28 @@ pub(super) fn menu_header_at(
     };
     let text = full_text.trim();
     let overview = icon == Some(super::graphics::IconKind::BotCompact) && close.is_none();
-    let scale_percent: u16 = 168;
     let label_offset: u16 = 7;
     let side_width = inner
         .width
         .saturating_sub(label_offset + if !overview { 3 } else { 0 });
     let stacked = text
         .split_whitespace()
-        .any(|word| word.width() * usize::from(scale_percent) > usize::from(side_width) * 100);
+        .any(|word| word.width() * usize::from(MENU_TITLE_SCALE) > usize::from(side_width) * 100);
     let label_width = if stacked {
         inner.width.saturating_sub(3)
     } else {
         side_width
     };
-    let columns = (usize::from(label_width) * 100 / usize::from(scale_percent)).max(1);
-    let lines = menu_title_lines(text, columns);
+    let columns = usize::from(label_width) * 100 / usize::from(MENU_TITLE_SCALE);
+    let wrapped = if scene.enabled && columns > 0 && text.width() > columns {
+        menu_title_lines(text, columns)
+    } else { Vec::new() };
+    let lines = if wrapped.is_empty() { std::slice::from_ref(&text) } else { &wrapped };
     let title_rows = (lines.len().max(1).min(usize::from(u16::MAX / 3)) as u16) * 3;
     let icon_rows = if stacked { 3 } else { 0 };
     let group_rows = title_rows.saturating_add(icon_rows);
     let graphical = scene.enabled
+        && columns > 0 && inner.width >= 6
         && lines.iter().all(|line| line.width() <= columns)
         && inner.height >= group_rows.saturating_add(minimum_body_rows);
     let header_rows;
@@ -8223,26 +8547,15 @@ pub(super) fn menu_header_at(
             menu_icon(frame, scene, icon_rect, kind, true, "");
         }
         for (row, line) in lines.iter().enumerate() {
-            let width = (line.width().min(usize::from(u16::MAX)) as u16)
-                .saturating_mul(scale_percent)
-                .div_ceil(100)
-                .min(label_width);
+            let width = (line.width() * usize::from(MENU_TITLE_SCALE)).div_ceil(100)
+                .min(usize::from(label_width)) as u16;
             let x = if stacked {
                 inner.x + label_width.saturating_sub(width) / 2
             } else {
                 inner.x + label_offset
             };
             let rect = Rect::new(x, inner.y + icon_rows + row as u16 * 3, width, 3);
-            scene.extend_clip(rect);
-            scene.menu_labels.push(super::graphics::MenuLabel {
-                rect,
-                pixel_offset_y: 0,
-                text: std::sync::Arc::from(*line),
-                color: Color::Reset,
-                column_colors: None,
-                background: Color::Reset,
-                scale_percent,
-            });
+            raster_menu_title(scene, rect, line);
         }
         header_rows = group_rows + 1;
     } else if inner.width >= (text.width().min(usize::from(u16::MAX)) as u16).saturating_add(6) {
@@ -8333,13 +8646,21 @@ pub(super) fn menu_header_at(
 }
 
 pub(super) fn editor_scrollbar(frame: &mut Frame, rect: Rect, maximum: u16, position: u16) {
-    let mut scrollbar = ScrollbarState::new(maximum as usize + 1)
-        .position(position as usize)
-        .viewport_content_length(rect.height as usize);
+    editor_axis_scrollbar(frame, rect, ScrollbarOrientation::VerticalRight, rect.height, maximum.into(), position.into());
+}
+
+pub(super) fn editor_axis_scrollbar(
+    frame: &mut Frame, rect: Rect, orientation: ScrollbarOrientation,
+    page: u16, maximum: usize, position: usize,
+) {
+    let mut scrollbar = ScrollbarState::new(maximum.saturating_add(1))
+        .position(position)
+        .viewport_content_length(page.into());
+    let (begin, end) = if orientation.is_vertical() { ("▲", "▼") } else { ("◀", "▶") };
     frame.render_stateful_widget(
-        Scrollbar::new(ScrollbarOrientation::VerticalRight)
-            .begin_symbol(Some("▲"))
-            .end_symbol(Some("▼"))
+        Scrollbar::new(orientation)
+            .begin_symbol(Some(begin))
+            .end_symbol(Some(end))
             .thumb_style(normal().fg(MAUVE))
             .track_style(normal().fg(MUTED)),
         rect,
@@ -8868,7 +9189,7 @@ fn body(
         let label_height = u16::from(!title.is_empty());
         if label_height > 0 {
             Paragraph::new(title)
-                .style(normal().fg(MUTED))
+                .style(form_label_style())
                 .render(Rect::new(0, y, width, label_height), &mut body.buffer);
         }
         let selector = (form.input(field).is_none() && !Form::is_action(field)).then(|| {
@@ -8972,12 +9293,15 @@ fn body(
                 input,
                 field,
                 control,
-                focused,
+                focused && !input.resize_focused(),
                 multiline,
                 placeholder,
                 elapsed_ms,
                 true,
             );
+            if focused && !form.editing {
+                body.cursor = None;
+            }
             if field == Field::Description {
                 super::composer::draw_band(
                     &mut body.buffer,
@@ -9021,7 +9345,7 @@ fn body(
                 control.width,
                 MENU_CONTROL_HEIGHT,
             ));
-            let selector_enabled = !busy && !(field == Field::Model && form.assignment().is_some());
+            let selector_enabled = !busy && form.enabled(field);
             let middle_target = Target::Field(field);
             let left_target = Target::Arrow(field, false);
             let right_target = Target::Arrow(field, true);
@@ -9048,8 +9372,8 @@ fn body(
                     false,
                 );
             }
-            body.hits.push(Hit::boxed(middle, Target::Field(field)));
             if selector_enabled {
+                body.hits.push(Hit::boxed(middle, Target::Field(field)));
                 body.hits.push(Hit::boxed(left, left_target));
                 body.hits.push(Hit::boxed(right, right_target));
             }
@@ -9083,12 +9407,12 @@ fn body(
                 menu_control_line(
                     &text,
                     Color::Reset,
-                    field_animation(hovered, &middle_target, !busy && !focused),
+                    field_animation(hovered, &middle_target, selector_enabled && !focused),
                     elapsed_ms,
                 ),
                 middle,
-                focused,
-                !busy,
+                focused && selector_enabled,
+                selector_enabled,
                 false,
                 normal().fg(MENU_BORDER),
                 false,
@@ -9232,16 +9556,26 @@ fn trigger_diagram(
 fn form_view(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
     let elapsed_ms = app.started.elapsed().as_millis();
     let hovered = app.menu_hovered.as_ref();
+    geometry.form_stops = std::mem::take(&mut app.geometry.form_stops);
+    geometry.form_stops.clear();
     let form = app.form.as_mut().expect("form exists");
     let orchestrate = form.task_id.is_none() && form.is_list_maker();
-    let blocked = form.validation().is_some() || form.uncertain;
+    let validation = form.validation();
+    let blocked = form.uncertain || validation.is_some();
+    if !app.busy && !form.header_close {
+        if form.focus == Field::Save && blocked {
+            form.enter_field(Field::Cancel);
+        } else if form.focus == Field::Model && !form.enabled(Field::Model) {
+            form.enter_field(Field::ManagedAgent);
+        }
+    }
     let title_text = if form.is_list_maker() {
-        " ORCHESTRATE "
+        "Orchestrate"
     } else {
         if form.task_id.is_some() {
-            " EDIT TASK "
+            "Edit Task"
         } else {
-            " NEW TASK "
+            "New Task"
         }
     };
     // Titles retain the artwork of their opening action, never button animation.
@@ -9259,6 +9593,13 @@ fn form_view(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
         Some(title_icon),
         Some(!app.busy),
     );
+    let close = editor_close(frame.area());
+    if !app.busy && !close.is_empty() {
+        geometry.form_stops.push((FormStop::Close, close));
+        if inner.height < 5 || inner.width < 18 {
+            form.focus_stop(FormStop::Close);
+        }
+    }
     if inner.height == 0 || inner.width == 0 {
         return;
     }
@@ -9274,7 +9615,7 @@ fn form_view(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
     let error = if !form.error.is_empty() {
         form.error.as_str()
     } else {
-        form.validation().unwrap_or("")
+        validation.unwrap_or("")
     };
     let pending = if app.busy && form.is_list_maker() {
         "Orchestrating… planning and validating To-do items"
@@ -9285,8 +9626,11 @@ fn form_view(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
     } else {
         ""
     };
+    let focus = form.stop();
     let hint = if app.busy {
         "Esc Cancel"
+    } else if matches!(focus, FormStop::Resize(_)) && form.editing {
+        "↑/↓ Resize · Enter Finish Resizing · Ctrl+E Maximize · Ctrl+S Save · Esc Cancel"
     } else {
         "Arrows Focus · Shift←/→ Adjust · Enter Activate · Ctrl+S Save · Esc Cancel · Ctrl+E Maximize · Alt+↑/↓ Resize"
     };
@@ -9334,6 +9678,44 @@ fn form_view(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
         app.busy,
         app.form_scene.enabled,
     );
+    // Use the same uncut control boxes that feed the mouse hit map. Put the
+    // fixed footer below the full sheet so arrows can reveal offscreen rows.
+    if !app.busy {
+        if !body_rect.is_empty() {
+            for hit in &body.hits {
+                let mut rect = hit.rect;
+                let stop = match hit.target {
+                    Target::TaskKind(kind) => FormStop::Kind(kind),
+                    Target::Field(field) => {
+                        // Arrow/value/arrow is one full-width keyboard control.
+                        rect.x = 0;
+                        rect.width = body_rect.width;
+                        FormStop::Field(field)
+                    }
+                    Target::ResizeInput(field) => {
+                        if form.follow_focus && focus == FormStop::Resize(field) {
+                            form.scroll = form.scroll.min(rect.y)
+                                .max(rect.bottom().saturating_sub(body_rect.height));
+                            form.follow_focus = false;
+                        }
+                        FormStop::Resize(field)
+                    }
+                    _ => continue,
+                };
+                rect.x = rect.x.saturating_add(body_rect.x);
+                rect.y = rect.y.saturating_add(body_rect.y);
+                if !rect.is_empty() {
+                    geometry.form_stops.push((stop, rect));
+                }
+            }
+        }
+        for (field, mut rect) in [(Field::Save, footer_layout.save), (Field::Cancel, footer_layout.cancel)] {
+            if !rect.is_empty() && !(field == Field::Save && blocked) {
+                rect.y = rect.y.saturating_add(body.height.saturating_sub(body_rect.height));
+                geometry.form_stops.push((FormStop::Field(field), rect));
+            }
+        }
+    }
     let trigger_y = body
         .fields
         .iter()
@@ -9446,34 +9828,23 @@ fn form_view(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
         };
         let animation = form_save_animation(hovered, app.busy, blocked, compact, orchestrate)
             .map(|animation| task_action_kind.map_or(animation, MenuTextAnimation::TaskKind));
-        super::menu::scene_button(
-            frame,
-            &mut app.header_scene,
-            menu_control_line(save_label, color, animation, elapsed_ms),
-            save,
-            save_focused,
-            !app.busy && !blocked,
-            compact,
-        );
+        task_footer_button(frame, &mut app.header_scene, save, save_label, color, animation,
+            elapsed_ms, save_focused, !app.busy && !blocked, compact);
     }
     let cancel_target = Target::Cancel;
     let cancel_focused = !form.header_close && form.focus == Field::Cancel;
-    super::menu::scene_button(
-        frame,
-        &mut app.header_scene,
-        menu_control_line(
-            "Cancel",
-            cancel_colors(false).0,
-            form_menu_animation(hovered, &cancel_target, app.busy, false, compact),
-            elapsed_ms,
-        ),
-        cancel,
-        cancel_focused,
-        true,
-        compact,
-    );
+    task_footer_button(frame, &mut app.header_scene, cancel, "Cancel", cancel_colors(false).0,
+        form_menu_animation(hovered, &cancel_target, app.busy, false, compact),
+        elapsed_ms, cancel_focused, !app.busy, compact);
     geometry.hits.push(Hit::boxed(save, save_target));
     geometry.hits.push(Hit::boxed(cancel, cancel_target));
+}
+
+fn task_footer_button(frame: &mut Frame, scene: &mut super::graphics::Scene, rect: Rect,
+    label: &str, color: Color, animation: Option<MenuTextAnimation>, elapsed_ms: u128,
+    focused: bool, enabled: bool, compact: bool) {
+    super::menu::scene_button(frame, scene, menu_control_line(label, color, animation, elapsed_ms),
+        rect, focused, enabled, compact);
 }
 
 fn busy_orchestrate_line(text: &str, elapsed_ms: u128, compact: bool) -> Line<'_> {
@@ -9489,7 +9860,7 @@ fn deletion(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
     let inner = super::menu::editor_header(
         frame,
         &mut app.header_scene,
-        Line::raw("DELETE TASK"),
+        Line::raw("Delete Task"),
         Some(super::graphics::IconKind::Delete),
         None,
     );
@@ -9544,6 +9915,7 @@ fn deletion(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
         layout.actions.width.saturating_sub(delete.width),
         layout.actions.height,
     );
+    if delete.is_empty() && !cancel.is_empty() { app.menu_focus = 1; }
     let delete_target = Target::ConfirmDelete;
     let delete_label = if app.busy { "Deleting…" } else { "Delete" };
     super::menu::scene_button(
@@ -9575,8 +9947,10 @@ fn deletion(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
         !app.busy,
         false,
     );
-    geometry.hits.push(Hit::boxed(delete, delete_target));
-    geometry.hits.push(Hit::boxed(cancel, cancel_target));
+    if !app.busy {
+        geometry.hits.push(Hit::boxed(delete, delete_target));
+        geometry.hits.push(Hit::boxed(cancel, cancel_target));
+    }
     geometry.dynamic_text_visible = buffer_rect_contains_magic(frame.buffer_mut(), message);
 }
 
@@ -9831,17 +10205,20 @@ fn usage_track(index: usize, total: usize) -> String {
 }
 
 pub(super) fn clipped_text(text: &str, width: usize) -> String {
-    let mut result = String::new();
+    text_prefix(text, width).to_owned()
+}
+
+pub(super) fn text_prefix(text: &str, width: usize) -> &str {
+    if text.len() <= width { return text; }
     let mut used = 0_usize;
-    for grapheme in UnicodeSegmentation::graphemes(text, true) {
+    for (start, grapheme) in UnicodeSegmentation::grapheme_indices(text, true) {
         let size = grapheme.width();
         if used.saturating_add(size) > width {
-            break;
+            return &text[..start];
         }
-        result.push_str(grapheme);
         used = used.saturating_add(size);
     }
-    result
+    text
 }
 
 pub(super) fn ellipsis(text: &str, width: usize) -> String {
@@ -9918,7 +10295,7 @@ mod tests {
             assert_eq!(app.toolbar_selected, Some(ToolbarHover::Edit));
             assert_eq!(app.connections.scene.native_text, tip.label);
             for scene in [&app.project_tabs_scene, &app.header_scene, &app.inspector.scene,
-                &app.dag_labels_scene, &app.connections.scene, &app.workflow.scene] {
+                &app.dag_labels_scene, &app.connections.scene] {
                 assert!(scene.tab_exclusion.is_empty(), "would erase the graphic beneath the arc");
             }
             for (mode, description) in [
@@ -9997,7 +10374,7 @@ mod tests {
             seen_afk_deletions: std::collections::HashMap::new(),
             ordering_version: 0,
             duplicate_selection: None,
-            status_selection: None,
+            drop_selection: None,
             drag_snapshot_stale: false,
             task_drag: None,
             task_drag_scene: super::super::graphics::Scene::default(),
@@ -10015,7 +10392,6 @@ mod tests {
             models: Vec::new(),
             models_loading: false,
             model_error: String::new(),
-            workflow: super::super::workflow::State::default(),
             todos: super::super::todos::State::default(),
             native_todos: super::super::todos::Projection::default(),
             task_graph: TaskGraphCache::default(),
@@ -10049,13 +10425,14 @@ mod tests {
             project_loading: false,
             project_activity: std::collections::HashMap::new(),
             project_navigation: std::collections::HashMap::new(),
-            project_workflows: std::collections::HashMap::new(),
             project_connections: std::collections::HashMap::new(),
             project_action: None,
             project_context_origin: None,
             project_draft: Default::default(),
             project_drafts: std::collections::HashMap::new(),
             project_creation: None,
+            project_source: None,
+            catalog_request: 0,
             project_watch_revision: None,
             project_watch_error: None,
             project_forms: std::collections::HashMap::new(),
@@ -10559,6 +10936,15 @@ mod tests {
                     .any(|button| button.rect.intersects(hit.rect))
             );
         }
+        app.focus_toolbar(ToolbarHover::Owner(0));
+        for raster in [false, true] {
+            app.connections.scene.enabled = raster;
+            let surface = render_app(&mut app, 180, 60);
+            let area = matching_hit(&app, |t| matches!(t, Target::KanbanAgentFocus)).rect;
+            assert!(label_cells_in_area(&surface, area, "Owner 41 (provider/model)").iter().all(|c|
+                c.fg == Color::Rgb(166, 227, 161) && c.bg == super::super::menu::FOCUSED_FILL
+            ), "focused owner label loses identity (raster={raster})");
+        }
         let agents = matching_hit(&app, |target| matches!(target, Target::Agents));
         let orchestrate = matching_hit(&app, |target| matches!(target, Target::ListMaker));
         assert_eq!(agents.rect.right(), orchestrate.rect.x);
@@ -10934,7 +11320,7 @@ mod tests {
                 let area = frame.area();
                 render_dag(frame, &mut app, &mut geometry, area, 0);
                 app.connections
-                    .draw_arrows(frame.buffer_mut(), &geometry.routing, true, &[], 0);
+                    .draw_arrows(frame.buffer_mut(), &geometry.routing, true, 0);
             })
             .unwrap();
         assert!(
@@ -12820,7 +13206,12 @@ mod tests {
         let details = super::super::inspector::native_details(&task).unwrap();
         assert!(details.contains("Activity: offline\n"));
         assert!(details.contains("Outcome: Done · Failed\nError: steering aborted"));
-        app.tasks = vec![task];
+        let mut managed=task.clone();
+        managed.native_source=None;
+        managed.title="Unachieved goal".into();
+        assert_eq!(task_title_style(&managed,DAG_NEUTRAL,normal()).fg,Some(RED));
+        for terminal in [task,managed] {
+        app.tasks = vec![terminal];
         for dashboard in [DashboardView::Kanban, DashboardView::Dag] {
             app.set_dashboard_view(dashboard);
             app.select_task_in_view(app.tasks[0].id, dashboard);
@@ -12832,6 +13223,7 @@ mod tests {
                 .collect();
             assert!(text.contains("Failed"), "{dashboard:?}: {text}");
             assert!(!text.contains(['☑', '✓']), "{dashboard:?}: {text}");
+        }
         }
     }
 
@@ -13048,6 +13440,7 @@ mod tests {
                 group,
                 &app.tasks[0],
                 false,
+                DAG_CARD,
                 0,
             );
             let x = group.false_badge.x + group.false_badge.width / 2;
@@ -13329,7 +13722,7 @@ mod tests {
             "present":true,"id":uuid::Uuid::from_u128(50),"project_id":app.tasks[0].project_id,
             "source_id":uuid::Uuid::from_u128(51),"binding_id":uuid::Uuid::from_u128(52),
             "task_id":app.tasks[0].id,"session_id":"session","source_instance_id":uuid::Uuid::from_u128(53),
-            "workflow":null,"branch_id":"branch","generation_id":"generation","native_revision":"r1",
+            "branch_id":"branch","generation_id":"generation","native_revision":"r1",
             "source_sequence":1,"current":true,"synchronization":"live","identity_ambiguous":false,
             "phases":([0,2,0,1,0].iter().enumerate().map(|(phase, &count)| json!({
                 "id":uuid::Uuid::from_u128(100 + phase as u128),"title":format!("Phase {phase}"),
@@ -13497,6 +13890,78 @@ mod tests {
                 .collect(),
         });
         app
+    }
+
+    #[test]
+    fn graph_drag_group_preserves_parent_phase_item_and_connector_offsets() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let mouse = |app: &mut App, kind, x, y| app.mouse(MouseEvent {
+            kind, column: x, row: y, modifiers: KeyModifiers::NONE,
+        });
+        for horizontal in [false, true] {
+            for (pixels, zoom) in [(false, DAG_DEFAULT_ZOOM), (true, 1), (true, DAG_DEFAULT_ZOOM + 1)] {
+                for grabbed in [None, Some(None), Some(Some(0))] {
+                    let mut app = ordered_todo_app(&[1, 1]);
+                    app.tasks.truncate(1);
+                    app.dag_horizontal = horizontal;
+                    app.connections.scene.enabled = pixels;
+                    app.dag_zoom = zoom;
+                    render_app(&mut app, 220, 140);
+                    let project = app.geometry.dag_projection.unwrap();
+                    let layout = &app.task_graph.layout;
+                    let root = layout.nodes[0].rect;
+                    let grabbed_rect = grabbed.map_or(root, |item| layout.children.iter()
+                        .find(|child| child.phase == 1 && child.item == item).unwrap().rect);
+                    let rect = project.clipped_rect(grabbed_rect).unwrap();
+                    let point = (rect.x + rect.width / 2, rect.y + rect.height / 2);
+                    assert!(match (grabbed, app.geometry.target(point.0, point.1)) {
+                        (None, Some((Target::DagTask(0), _))) => true,
+                        (Some(item), Some((Target::TodoChild { task: 0, phase: 1, item: found }, _))) => item == found,
+                        _ => false,
+                    });
+                    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), point.0, point.1);
+                    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), point.0 + 7, point.1 + 2);
+                    let frame = render_app(&mut app, 220, 140);
+                    assert!(app.task_drag.as_ref().unwrap().moved);
+                    assert_eq!(app.native_todos.focus, None);
+                    let scene = &mut app.task_drag_scene;
+                    let ghost = scene.graph_transform().unwrap();
+                    let buffer = scene.take_graph_buffer();
+                    let ink = buffer.content.iter().map(|cell| cell.symbol()).collect::<String>();
+                    for text in ["Ordered", "Phase 0", "Phase 1", "Item 0.0", "Item 1.0"] {
+                        assert!(ink.contains(text), "missing {text} on drag surface");
+                    }
+                    let layout = &app.task_graph.layout;
+                    let shifted = |x: i32, y: i32| {
+                        let (x, y) = project.precise_point(f64::from(x), f64::from(y));
+                        (x + 7.0, y + 2.0)
+                    };
+                    if pixels {
+                        for bounds in std::iter::once(root)
+                            .chain(layout.phases.iter().map(|p| p.rect))
+                            .chain(layout.children.iter().filter(|c| c.item.is_some()).map(|c| c.rect))
+                        {
+                            let (x, y) = shifted(bounds.x, bounds.y);
+                            assert!(scene.graph_boxes.iter().any(|b| {
+                                let (px, py) = ghost.point(f64::from(b.bounds.x), f64::from(b.bounds.y));
+                                (px - x).abs() < 0.0001 && (py - y).abs() < 0.0001
+                                    && b.bounds.width == bounds.width && b.bounds.height == bounds.height
+                            }), "missing translated graph box for {bounds:?}");
+                        }
+                    } else {
+                        for child in layout.children.iter().filter(|child| child.item.is_some()) {
+                            let (x, y) = shifted(child.rect.x, child.rect.y);
+                            assert_eq!(frame[(x as u16, y as u16)].symbol(), "╭");
+                        }
+                        assert!(layout.todo_routes.iter().flat_map(|route| route.points.iter()).any(|&(x, y)| {
+                            let (x, y) = shifted(x, y);
+                            matches!(frame[(x as u16, y as u16)].symbol(), "▼" | "▶" | "◀" | "▲" | "╶" | "╷")
+                        }), "the moving group must paint its internal paths");
+                    }
+                    assert_eq!(app.tasks[0].title, "Ordered plan");
+                }
+            }
+        }
     }
 
     #[test]
@@ -14826,7 +15291,7 @@ mod tests {
             "present":true,"id":uuid::Uuid::from_u128(50),"project_id":app.tasks[0].project_id,
             "source_id":uuid::Uuid::from_u128(51),"binding_id":uuid::Uuid::from_u128(52),
             "task_id":app.tasks[0].id,"session_id":"session","source_instance_id":uuid::Uuid::from_u128(53),
-            "workflow":null,"branch_id":"branch","generation_id":"one","native_revision":"r1",
+            "branch_id":"branch","generation_id":"one","native_revision":"r1",
             "source_sequence":1,"current":true,"synchronization":"live","identity_ambiguous":false,
             "phases":[{"id":uuid::Uuid::from_u128(54),"title":"Work","closed":0,
                 "completed":0,"abandoned":0,"total":1,"items":[{
@@ -14890,7 +15355,7 @@ mod tests {
             "present":true,"id":uuid::Uuid::from_u128(50),"project_id":app.tasks[0].project_id,
             "source_id":uuid::Uuid::from_u128(51),"binding_id":uuid::Uuid::from_u128(52),
             "task_id":app.tasks[0].id,"session_id":"session","source_instance_id":uuid::Uuid::from_u128(53),
-            "workflow":null,"branch_id":"branch","generation_id":"generation","native_revision":"r1",
+            "branch_id":"branch","generation_id":"generation","native_revision":"r1",
             "source_sequence":1,"current":true,"synchronization":"live","identity_ambiguous":false,
             "phases":[
                 {"id":uuid::Uuid::from_u128(55),"title":"Empty native phase","closed":0,
@@ -15527,6 +15992,7 @@ mod tests {
             group,
             &app.tasks[0],
             false,
+            DAG_CARD,
             0,
         );
         let rendered = (0..area.height)
@@ -15628,7 +16094,6 @@ mod tests {
                         frame.buffer_mut(),
                         &geometry.routing,
                         true,
-                        &[],
                         0,
                     );
                 })
@@ -16657,15 +17122,10 @@ mod tests {
                     row: 1,
                     modifiers: KeyModifiers::NONE,
                 });
-                requests.try_iter().for_each(drop);
-                assert_eq!(app.project_action, None);
-                let provisional = app.project_id.unwrap();
-                assert_ne!(provisional, app.projects[selected].id);
-                assert!(app.projects.iter().any(|project| project.id == provisional));
-                assert!(!app.busy);
-                app.projects.retain(|project| project.id != provisional);
-                app.project_creation = None;
-                app.project_id = Some(app.projects[selected].id);
+                assert_eq!(app.project_action.take(), Some(ProjectAction::New));
+                assert_eq!(app.project_id, Some(app.projects[selected].id));
+                assert!(app.project_creation.is_none());
+                assert!(requests.try_iter().next().is_none());
             }
         }
     }
@@ -16754,15 +17214,10 @@ mod tests {
                 row: plus_content.y,
                 modifiers: KeyModifiers::NONE,
             });
-            requests.try_iter().for_each(drop);
-            assert_eq!(app.project_action, None);
-            let provisional = app.project_id.unwrap();
-            assert_ne!(provisional, app.projects[2].id);
-            assert!(app.projects.iter().any(|project| project.id == provisional));
-            assert!(!app.busy);
-            app.projects.retain(|project| project.id != provisional);
-            app.project_creation = None;
-            app.project_id = Some(app.projects[2].id);
+            assert_eq!(app.project_action.take(), Some(ProjectAction::New));
+            assert_eq!(app.project_id, Some(app.projects[2].id));
+            assert!(app.project_creation.is_none());
+            assert!(requests.try_iter().next().is_none());
         }
     }
 
@@ -16787,6 +17242,23 @@ mod tests {
         let settled = render_app(&mut app, 80, 24);
         assert!(text(&settled).contains(diagnostic));
     }
+    #[test]
+    fn new_task_header_uses_context_typography_without_changing_the_action_icon() {
+        let mut app = animation_app();
+        app.form = Some(Form::new(TaskKind::Standard, None, None, Default::default(), &[]));
+        for graphics in [false, true] {
+            app.connections.scene.enabled = graphics;
+            let buffer = render_app(&mut app, 100, 30);
+            if graphics {
+                let heading = app.header_scene.menu_labels.iter().find(|label| &*label.text == "New Task").unwrap();
+                assert_eq!((heading.scale_percent, heading.compact_heading, heading.color), (168, false, Color::Reset));
+                assert!(app.header_scene.icons.iter().any(|icon| icon.heading && icon.kind == super::super::graphics::IconKind::New));
+            } else {
+                label_cells_in_area(&buffer, buffer.area, "New Task");
+            }
+        }
+    }
+
     #[test]
     fn project_rename_keeps_the_cursor_tail_visible() {
         let mut app = animation_app();
@@ -16845,7 +17317,15 @@ mod tests {
             assert_eq!(app.connections.scene.tab_exclusion,
                 if pixel_graphics { rounded().inner(panel) } else { panel });
             assert!(!app.popup_scene.native_overlay && app.popup_scene.overlay);
-            assert!(app.popup_scene.menu_labels.is_empty());
+            if pixel_graphics {
+                let [title] = &app.popup_scene.menu_labels[..] else { panic!("expected one title") };
+                assert_eq!((&*title.text, title.scale_percent, title.compact_heading),
+                    ("Rename Agent", 168, false));
+                assert_eq!(title.color, Color::Reset);
+                assert_eq!(title.rect.intersection(panel), title.rect);
+            } else {
+                label_cells_in_area(&after, panel, "Rename Agent");
+            }
             assert!(app.popup_scene.icons.iter().all(|icon| icon.rect.height == 1));
             for y in 0..40 {
                 for x in 0..120 {
@@ -16878,8 +17358,17 @@ mod tests {
                     let panel = app.geometry.hits.iter()
                         .find(|hit| matches!(hit.target, Target::ProjectPopup)).unwrap().rect;
                     assert_eq!(app.popup_scene.clip, panel);
-                    assert!(app.popup_scene.menu_labels.is_empty());
-                    assert!(app.popup_scene.icons.iter().all(|icon| icon.rect.height == 1));
+                    let title = if deleting { "Delete Workspace?" } else { "Rename Workspace" };
+                    if pixel_graphics && size.1 > 8 {
+                        let [label] = &app.popup_scene.menu_labels[..] else { panic!("expected one title") };
+                        assert_eq!(&*label.text, title);
+                        assert_eq!(label.rect.intersection(rounded().inner(panel)), label.rect);
+                    } else {
+                        let visible = title.len().min(usize::from(panel.width.saturating_sub(4)));
+                        label_cells_in_area(terminal.backend().buffer(), panel, &title[..visible]);
+                        assert!(app.popup_scene.menu_labels.is_empty());
+                    }
+                    assert!(app.popup_scene.icons.iter().all(|icon| icon.rect.intersection(panel) == icon.rect));
                     let buttons = app.geometry.hits.iter().filter(|hit|
                         matches!(hit.target, Target::ProjectRenameSave |
                             Target::ProjectConfirmDelete | Target::ProjectCancel)).collect::<Vec<_>>();
@@ -16901,12 +17390,16 @@ mod tests {
                         assert_eq!(hit.rect.height, if size.1 <= 8 { 1 } else { 3 });
                         let field = hit.content;
                         assert!(field.contains(terminal.get_cursor_position().unwrap()));
-                        assert_eq!(terminal.backend().buffer()[(hit.rect.x, field.y)].symbol(), "│");
+                        if pixel_graphics && hit.rect.height >= MENU_CONTROL_HEIGHT {
+                            assert!(app.popup_scene.buttons.iter().any(|b| b.rect == hit.rect));
+                        } else {
+                            assert_eq!(terminal.backend().buffer()[(hit.rect.x, field.y)].symbol(), "│");
+                        }
                         assert_eq!(terminal.backend().buffer()[(hit.rect.x - 6, field.y)].symbol(), "N");
-                        let Target::ProjectNameInput { lines, row, .. } = hit.target.clone() else { unreachable!() };
+                        let Target::ProjectNameInput { lines, left, .. } = hit.target.clone() else { unreachable!() };
                         app.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left),
                             column: field.x + 1, row: field.y, modifiers: KeyModifiers::NONE });
-                        assert_eq!(app.project_draft.name.cursor_position(&lines), (row, 1));
+                        assert_eq!(app.project_draft.name.cursor_position(&lines), (0, left + 1));
                     }
                 }
             }

@@ -298,7 +298,7 @@ Thresholds are deliberately falsifiable. A miss triggers investigation and a doc
 
 A stable cache bound is stronger evidence than RSS alone. Report allocator high-water retention separately from live retained resources. For timing, a confidence interval straddling a gate is inconclusive; obtain more trials rather than claiming a pass. Correctness failures veto a candidate regardless of aggregate improvements.
 
-A settled ordinary Graph can consume equal task/queue, hierarchy, Todo, workflow/connection listing and activity readbacks without presenting. The comparison uses full ordered values, not row counts. Polling and request settlement continue; scope/focus transitions, errors, real changes and visible animation still draw. An offscreen selected or hovered route retains its identity without scheduling recurring frames.
+A settled ordinary Graph can consume equal task/queue, hierarchy, Todo, connection listing and activity readbacks without presenting. The comparison uses full ordered values, not row counts. Polling and request settlement continue; scope/focus transitions, errors, real changes and visible animation still draw. An offscreen selected or hovered route retains its identity without scheduling recurring frames.
 
 ## 9. Testing whether the implementation is the best measured tradeoff
 
@@ -378,7 +378,7 @@ These sources motivate mechanisms; none establishes a Trackr speed multiplier. U
 
 ### Retained changes and rejected work
 
-- **Idle actors:** remove unconditional per-project 100 ms presence/deadline database polling. Observe presence through acknowledged actor notifications, dispatch notifications to every owner before awaiting slow cleanup, and load the earliest persisted deadline through a partial index after relevant mutations. Existing deadlines retain bounded 100 ms wall-clock observation; active native/routing usage waits retain their necessary clock checks. Empty actors have no periodic project timer. This is not support for out-of-band database mutation.
+- **Idle actors:** remove unconditional per-project 100 ms presence polling. Actor notifications propagate presence to every project before waiting on slow cleanup. Empty actors have no periodic project timer. This is not support for out-of-band database mutation.
 - **Graph degree calculation:** count borrowed task-edge endpoint identities instead of cloning all world edges and serializing endpoints on every frame. Preserve endpoint value equality and separate source/target directions. No new cache or invalidation protocol. Isolated stage profiling reduced median degree work from 6.676 ms to 2.173 ms.
 - **Tab-wheel presentation:** retain immediate semantic event processing and one dirty presentation state. Pace only compatible repeated tab-wheel events at the existing 16 ms frame-start interval. Reversal, pointer/modifier changes, buttons, resize, other input and accepted network updates remain presentation barriers. Do not apply this policy to DAG zoom/pan: integer zoom anchoring depends on draw boundaries.
 - **Rejected:** scanning each raster source row for transparency before fractional projection helped some low zooms but regressed common scales and aggregate zoom timing. No production rasterizer change was retained.
@@ -414,7 +414,7 @@ These are application-side CPU-only PTY measurements, not input-to-photon latenc
 
 ### Correctness and acceptance boundary
 
-Both Rust crates passed locked/offline all-target checks and tests: 552 application tests and 20 agent-tool tests. Retained regressions cover earlier paused-deadline rearming, deadline expiry without actor-read wakeups, presence propagation despite blocked cleanup, tab credit/presentation barriers, and endpoint identity/direction. A real HTTP/SQLite smoke expired a short paused workflow without queue reads, preserved its completed output, did not dispatch its successor, left the later deadline intact until cancellation, and acknowledged AFK/Active presence across 100 projects.
+Both Rust crates passed locked/offline all-target checks and tests: 552 application tests and 20 agent-tool tests. Retained regressions cover presence propagation despite blocked cleanup, tab credit/presentation barriers, and endpoint identity/direction. A real HTTP/SQLite smoke acknowledged AFK/Active presence across 100 projects.
 
 The 100-empty-project idle CPU gate passes for the exercised states. Matched-run peak RSS shows no material regression. The 30-minute endurance run completed 100 pan/zoom/reset cycles with application state preserved. First/last post-warm thirds had median RSS of 122,432/123,064 KiB: 0.52% growth, below the proposed 5% investigation threshold; peak RSS was 123,116 KiB. This supports the exercised camera workload, not every proposed label/project-churn workload or an unlimited-duration leak-free claim.
 
@@ -1935,8 +1935,6 @@ glyph, AA shape, legacy halo and tab/control painters use those sinks.
 An optional bounded row slice records each accepted physical pixel or
 replicated span there. `SourceRow` now belongs to the shared Canvas module;
 every existing Canvas literal explicitly supplies tracking or `None`.
-The similarly named workflow Canvas is a different type and is unchanged.
-
 Bounds conservatively include every write, including zero overwrites.
 They need not shrink when ink is erased: extra transparent samples resolve
 to no ink and do not allocate palette colors. Projection still samples

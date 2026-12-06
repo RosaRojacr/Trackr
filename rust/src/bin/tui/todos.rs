@@ -4,6 +4,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use herdr_trackr::types::Project;
 use ratatui::{
     Frame,
+    layout::Rect,
     text::Line,
     widgets::{Block, Paragraph, Wrap},
 };
@@ -57,6 +58,64 @@ enum Pane {
     Outcomes,
 }
 
+impl Pane {
+    const ALL: [Self; 6] = [
+        Self::Sources, Self::Lists, Self::Inspect, Self::Draft, Self::History, Self::Outcomes,
+    ];
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Control {
+    #[default]
+    Pane,
+    Pick,
+    Editor,
+    Resize,
+    Observe,
+    GrantEdit,
+    Unbind,
+    Edit,
+    History,
+    Next,
+    Revision,
+    Submit,
+    Retry,
+    Expand,
+    Refresh,
+    Close,
+}
+
+impl Control {
+    // Editor and Resize are registered by the input renderer, not the action bar.
+    const BAR: [Self; 14] = [
+        Self::Pane, Self::Pick, Self::Observe, Self::GrantEdit, Self::Unbind,
+        Self::Edit, Self::History, Self::Next, Self::Revision, Self::Submit,
+        Self::Retry, Self::Expand, Self::Refresh, Self::Close,
+    ];
+
+    fn label(self, pane: Pane) -> &'static str {
+        match self {
+            Self::Pane => "< Pane >",
+            Self::Pick if pane == Pane::Sources => "< Source >",
+            Self::Pick => "< List >",
+            Self::Observe => "O Observe",
+            Self::GrantEdit => "E Grant edit",
+            Self::Unbind => "U Unbind",
+            Self::Edit => "E Edit",
+            Self::History => "H History",
+            Self::Next => "N Next",
+            Self::Revision => "F5 Accept revision",
+            Self::Submit => "Ctrl+S Submit",
+            Self::Retry if pane == Pane::Draft => "Ctrl+Y Retry",
+            Self::Retry => "Y Retry",
+            Self::Expand => "Ctrl+E Size",
+            Self::Refresh => "F2 Refresh",
+            Self::Close => "Esc Close",
+            Self::Editor | Self::Resize => unreachable!("input controls are not bar actions"),
+        }
+    }
+}
+
 struct Draft {
     operation: Input,
     guards: Value,
@@ -90,6 +149,9 @@ pub struct State {
     selected_list: Option<String>,
     task_context: Option<Uuid>,
     pane: Pane,
+    focus: Control,
+    editing: bool,
+    controls: Vec<(Control, Rect)>,
     drafts: HashMap<String, Draft>,
     histories: HashMap<String, Value>,
     transitions: HashMap<String, Value>,
@@ -161,7 +223,7 @@ impl Projection {
                 // Persisted creation order is oldest first. An absent latest
                 // generation intentionally shadows the prior present generation.
                 for list in response.lists {
-                    if let Some(task) = list.task_id.filter(|_| list.workflow.is_none()) {
+                    if let Some(task) = list.task_id {
                         latest.insert(task, list);
                     }
                 }
@@ -267,7 +329,7 @@ impl Projection {
 
     fn finished(task: &herdr_trackr::types::Task, checklist: Checklist<'_>) -> bool {
         if (task.status == herdr_trackr::types::Status::Done
-            && !super::failed_native_observation(task))
+            && !super::failed_terminal_task(task))
             || task.execution_state == herdr_trackr::types::ExecutionState::Succeeded
         {
             return true;
@@ -646,6 +708,10 @@ impl State {
                 self.inactive_requests.insert(project, previous);
             }
         }
+        self.focus = Control::Pane;
+        self.editing = false;
+        self.cancel_input_resize();
+        self.controls.clear();
         self.project = Some(project.id);
         self.project_name = project.name.clone();
         self.workspace_revision = project.workspace_binding.revision;
@@ -666,7 +732,7 @@ impl State {
         };
         let task = task.to_string();
         let index = self.lists.iter().rposition(|list| {
-            list["task_id"].as_str() == Some(task.as_str()) && list["workflow"].is_null()
+            list["task_id"].as_str() == Some(task.as_str())
         });
         self.selected_list = index.map(|index| text(&self.lists[index], "id").to_owned());
         if let Some(index) = index {
@@ -832,6 +898,9 @@ impl State {
             needs_rebase: false,
         });
         self.pane = Pane::Draft;
+        self.focus = Control::Editor;
+        self.editing = self.editor_enabled();
+        self.controls.clear();
         self.scroll = 0;
         self.dirty = true;
     }
@@ -878,14 +947,7 @@ impl State {
             );
             return;
         }
-        let editable = list["current"] == true
-            && list["identity_ambiguous"] == false
-            && list["synchronization"] == "live"
-            && self.bindings.iter().any(|binding| {
-                binding["id"] == list["binding_id"]
-                    && binding["active"] == true
-                    && binding["capability"] == "edit"
-            });
+        let editable = self.list_editable(list);
         if !editable {
             self.requests.feedback = "Requires current, unambiguous live list and active edit binding. Backend additionally checks committed durability and workspace witnesses.".into();
             return;
@@ -1109,13 +1171,128 @@ impl State {
         }
         let path = format!("{}?{}", url.path(), url.query().unwrap_or_default());
         self.request(work, Purpose::History(id), Method::GET, path, None);
-        self.pane = Pane::History;
+        self.switch_pane(Pane::History);
+    }
+
+    fn list_editable(&self, list: &Value) -> bool {
+        list["current"] == true
+            && list["identity_ambiguous"] == false
+            && list["synchronization"] == "live"
+            && self.bindings.iter().any(|binding| {
+                binding["id"] == list["binding_id"]
+                    && binding["active"] == true
+                    && binding["capability"] == "edit"
+            })
+    }
+
+    fn editor_enabled(&self) -> bool {
+        self.pane == Pane::Draft && !self.requests.writing && !self.requests.uncertain
+            && self.draft().is_some_and(|draft| draft.submitted.is_none())
+    }
+
+    fn enabled(&self, control: Control) -> bool {
+        let ready = !self.requests.writing && !self.requests.uncertain;
+        match control {
+            Control::Pane | Control::Close => true,
+            Control::Pick => match self.pane {
+                Pane::Sources => !self.sources.is_empty(),
+                Pane::Lists => !self.lists.is_empty(),
+                _ => false,
+            },
+            Control::Editor | Control::Resize | Control::Expand => self.editor_enabled(),
+            Control::Observe | Control::GrantEdit => self.pane == Pane::Sources && ready
+                && self.sources.iter().any(|s| Some(text(s, "id")) == self.accepted_source.as_deref()),
+            Control::Unbind => self.pane == Pane::Sources && ready && self.bindings.iter().any(|b| {
+                b["active"] == true && Some(text(b, "source_id")) == self.accepted_source.as_deref()
+            }),
+            Control::Edit => self.pane != Pane::Sources && self.list().is_some()
+                && (self.pane != Pane::Draft || self.draft().is_none()),
+            Control::History => self.selected_list.is_some(),
+            Control::Next => self.pane == Pane::History && self.selected_list.as_ref()
+                .and_then(|id| self.histories.get(id)).is_some_and(|h| !h["next_cursor"].is_null()),
+            Control::Revision => ready && self.list().is_some()
+                && self.draft().is_some_and(|d| !d.uncertain && !d.unresolved),
+            Control::Submit => ready && self.draft().is_some_and(|draft| {
+                !draft.needs_rebase && self.list().is_some_and(|list| {
+                    (draft.unresolved && draft.submitted.is_some()) || self.list_editable(list)
+                })
+            }),
+            Control::Retry => !self.requests.writing && if self.requests.uncertain {
+                self.requests.mutation.is_some()
+            } else {
+                self.draft().is_some_and(|d| (d.uncertain || d.unresolved) && d.submitted.is_some())
+            },
+            Control::Refresh => self.project.is_some() && self.requests.pending == 0,
+        }
+    }
+
+    fn switch_pane(&mut self, pane: Pane) {
+        self.pane = pane;
+        self.focus = Control::Pane;
+        self.editing = false;
+        self.cancel_input_resize();
+        self.controls.clear();
         self.scroll = 0;
         self.dirty = true;
     }
 
+    fn adjust_pane(&mut self, forward: bool) {
+        let all = Pane::ALL;
+        let i = all.iter().position(|p| *p == self.pane).unwrap();
+        self.switch_pane(all[(i + if forward { 1 } else { all.len() - 1 }) % all.len()]);
+    }
+
+    fn adjust_pick(&mut self, forward: bool) {
+        let (cursor, len) = match self.pane {
+            Pane::Sources => (&mut self.source_cursor, self.sources.len()),
+            Pane::Lists => (&mut self.list_cursor, self.lists.len()),
+            _ => return,
+        };
+        if len != 0 {
+            *cursor = (*cursor + if forward { 1 } else { len - 1 }) % len;
+            self.scroll = 0;
+            self.dirty = true;
+        }
+    }
+
+    fn activate(&mut self, control: Control, work: &Sender<Work>) {
+        if !self.enabled(control) {
+            return;
+        }
+        match control {
+            Control::Pane => self.adjust_pane(true),
+            Control::Pick if self.pane == Pane::Sources => {
+                self.accepted_source = self.sources.get(self.source_cursor)
+                    .map(|source| text(source, "id").to_owned());
+                self.requests.feedback = format!(
+                    "Selected source {}. O grants observe; E grants edit. Neither grants managed execution.",
+                    self.accepted_source.as_deref().unwrap_or("none")
+                );
+                self.dirty = true;
+            }
+            Control::Pick => {
+                self.selected_list = self.lists.get(self.list_cursor).map(|list| text(list, "id").to_owned());
+                self.switch_pane(Pane::Inspect);
+                self.refresh(work);
+            }
+            Control::Editor => self.editing = true,
+            Control::Resize => self.draft_mut().unwrap().operation.focus_resize(),
+            Control::Observe => self.bind("observe", work),
+            Control::GrantEdit => self.bind("edit", work),
+            Control::Unbind => self.unbind(work),
+            Control::Edit => self.edit(),
+            Control::History | Control::Next => self.history(work, control == Control::Next),
+            Control::Revision => self.accept_revision(),
+            Control::Submit => self.submit(work),
+            Control::Retry => self.retry(work),
+            Control::Expand => self.draft_mut().unwrap().operation.toggle_expanded(),
+            Control::Refresh => self.refresh(work),
+            Control::Close => self.active = false,
+        }
+    }
+
     pub fn paste(&mut self, text: &str) {
-        if self.pane != Pane::Draft || self.requests.writing || self.requests.uncertain {
+        if !self.editing || !self.editor_enabled() {
             return;
         }
         if let Some(draft) = self.draft_mut() {
@@ -1132,14 +1309,29 @@ impl State {
                     "Draft exceeds visible 1 MiB limit; paste rejected without truncation.".into();
                 return;
             }
-            if draft.submitted.is_some() {
-                self.requests.feedback =
-                    "F5 accepts current revision before changing an already submitted draft."
-                        .into();
-                return;
-            }
             draft.operation.insert(text, usize::MAX, true);
         }
+    }
+
+    fn retry(&mut self, work: &Sender<Work>) {
+        if self.requests.uncertain {
+            if let Some((path, method, body)) = self.requests.mutation.clone() {
+                self.requests.uncertain = false;
+                self.mutate(work, path, method, body);
+            }
+        } else if let (Some(project), Some(id), Some(body)) = (
+            self.project,
+            self.selected_list.clone(),
+            self.draft().and_then(|draft| draft.submitted.clone()),
+        ) {
+            self.mutate(
+                work,
+                format!("/api/projects/{project}/todo-lists/{id}/transitions"),
+                Method::POST,
+                body,
+            );
+        }
+        self.dirty = true;
     }
 
     pub fn key(
@@ -1149,9 +1341,13 @@ impl State {
         work: &Sender<Work>,
         clipboard: &mut Clipboard,
     ) {
-        if self.pane == Pane::Draft && !self.requests.writing && !self.requests.uncertain
-            && self.draft_mut().filter(|draft| draft.submitted.is_none())
-                .is_some_and(|draft| draft.operation.resize_key(key))
+        let resizing = self.focus == Control::Resize
+            && self.draft().is_some_and(|draft| draft.operation.resize_focused());
+        if resizing && matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
+            self.cancel_input_resize();
+            return;
+        }
+        if self.editor_enabled() && self.draft_mut().is_some_and(|draft| draft.operation.resize_key(key))
         {
             return;
         }
@@ -1160,7 +1356,11 @@ impl State {
             self.workspace_revision = project.workspace_binding.revision;
         }
         if key.code == KeyCode::Esc {
-            self.active = false;
+            if self.editing {
+                self.editing = false;
+            } else {
+                self.active = false;
+            }
             return;
         }
         if key.code == KeyCode::F(5) {
@@ -1178,87 +1378,22 @@ impl State {
             return;
         }
         if Input::expansion_key(key) {
-            if self.pane == Pane::Draft && !self.requests.writing && !self.requests.uncertain {
-                if let Some(draft) = self.draft_mut().filter(|draft| draft.submitted.is_none()) {
-                    draft.operation.toggle_expanded();
-                }
-            }
+            self.activate(Control::Expand, work);
             return;
         }
-        let arrow_exit = key.modifiers.is_empty()
-            && matches!(
-                key.code,
-                KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down
-            )
-            && if self.pane == Pane::Draft {
-                self.draft().is_none_or(|draft| {
-                    !draft
-                        .operation
-                        .keeps_arrow(key, self.editor_width.max(1), true)
-                })
-            } else {
-                matches!(key.code, KeyCode::Left | KeyCode::Right)
-            };
-        if key.code == KeyCode::Tab || key.code == KeyCode::BackTab || arrow_exit {
-            let panes = [
-                Pane::Sources,
-                Pane::Lists,
-                Pane::Inspect,
-                Pane::Draft,
-                Pane::History,
-                Pane::Outcomes,
-            ];
-            let index = panes
-                .iter()
-                .position(|pane| *pane == self.pane)
-                .unwrap_or(0);
-            self.pane = panes[(index
-                + if matches!(key.code, KeyCode::Tab | KeyCode::Right | KeyCode::Down) {
-                    1
-                } else {
-                    5
-                })
-                % panes.len()];
-            if self.pane == Pane::Draft {
-                self.edit();
-            }
-            self.scroll = 0;
-            self.dirty = true;
+        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+            self.adjust_pane(key.code == KeyCode::Tab && !key.modifiers.contains(KeyModifiers::SHIFT));
             return;
         }
-        if (self.requests.uncertain
-            || self
-                .draft()
-                .is_some_and(|draft| draft.uncertain || draft.unresolved))
-            && !self.requests.writing
+        if self.enabled(Control::Retry)
             && matches!(key.code, KeyCode::Char('y' | 'Y'))
             && (self.pane != Pane::Draft || key.modifiers.contains(KeyModifiers::CONTROL))
         {
-            if self.requests.uncertain {
-                if let Some((path, method, body)) = self.requests.mutation.clone() {
-                    self.requests.uncertain = false;
-                    self.mutate(work, path, method, body);
-                }
-            } else if let (Some(project), Some(id), Some(body)) = (
-                self.project,
-                self.selected_list.clone(),
-                self.draft().and_then(|draft| draft.submitted.clone()),
-            ) {
-                self.mutate(
-                    work,
-                    format!("/api/projects/{project}/todo-lists/{id}/transitions"),
-                    Method::POST,
-                    body,
-                );
-            }
-            self.dirty = true;
+            self.retry(work);
             return;
         }
-        if self.pane == Pane::Draft {
+        if self.editing && self.editor_enabled() {
             let width = self.editor_width.max(1);
-            if self.requests.writing || self.requests.uncertain {
-                return;
-            }
             if key.modifiers.contains(KeyModifiers::CONTROL)
                 && matches!(key.code, KeyCode::Char('v' | 'V'))
             {
@@ -1267,10 +1402,6 @@ impl State {
                     Err(error) => self.requests.feedback = error,
                 }
             } else if let Some(draft) = self.draft_mut() {
-                if draft.submitted.is_some() {
-                    self.requests.feedback = "Submitted draft is frozen. Review outcome; F5 explicitly accepts the latest revision to edit again.".into();
-                    return;
-                }
                 let adding = match key.code {
                     KeyCode::Char(character)
                         if !key
@@ -1308,7 +1439,24 @@ impl State {
             }
             return;
         }
-        let selection = (self.pane, self.source_cursor, self.list_cursor);
+        let current = self.controls.iter().position(|&(id, _)| id == self.focus && self.enabled(id));
+        if key.modifiers.is_empty() && matches!(key.code, KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down) {
+            let rects = self.controls.iter().map(|&(id, rect)| if self.enabled(id) { rect } else { Rect::default() });
+            if let Some(index) = view::directional_index(rects, current, key.code) {
+                self.focus = self.controls[index].0;
+            }
+            return;
+        }
+        if let Some(forward) = view::selector_adjustment(key) {
+            if current.is_some() {
+                match self.focus {
+                    Control::Pane => self.adjust_pane(forward),
+                    Control::Pick => self.adjust_pick(forward),
+                    _ => {}
+                }
+            }
+            return;
+        }
         match key.code {
             KeyCode::Char('r' | 'R') => self.refresh(work),
             KeyCode::Char('o' | 'O') if self.pane == Pane::Sources => self.bind("observe", work),
@@ -1317,55 +1465,16 @@ impl State {
             KeyCode::Char('e' | 'E') => self.edit(),
             KeyCode::Char('h' | 'H') => self.history(work, false),
             KeyCode::Char('n' | 'N') if self.pane == Pane::History => self.history(work, true),
-            KeyCode::Enter if self.pane == Pane::Sources => {
-                self.accepted_source = self
-                    .sources
-                    .get(self.source_cursor)
-                    .map(|source| text(source, "id").to_owned());
-                self.requests.feedback = format!(
-                    "Selected source {}. O grants observe; E grants edit. Neither grants managed execution.",
-                    self.accepted_source.as_deref().unwrap_or("none")
-                );
-                self.dirty = true;
-            }
-            KeyCode::Enter if self.pane == Pane::Lists => {
-                self.selected_list = self
-                    .lists
-                    .get(self.list_cursor)
-                    .map(|list| text(list, "id").to_owned());
-                self.pane = Pane::Inspect;
-                self.scroll = 0;
-                self.refresh(work);
-            }
-            KeyCode::Up if self.pane == Pane::Sources => {
-                self.source_cursor = self.source_cursor.saturating_sub(1);
-                self.scroll = 0;
-            }
-            KeyCode::Down if self.pane == Pane::Sources => {
-                self.source_cursor =
-                    (self.source_cursor + 1).min(self.sources.len().saturating_sub(1));
-                self.scroll = 0;
-            }
-            KeyCode::Up if self.pane == Pane::Lists => {
-                self.list_cursor = self.list_cursor.saturating_sub(1);
-                self.scroll = 0;
-            }
-            KeyCode::Down if self.pane == Pane::Lists => {
-                self.list_cursor = (self.list_cursor + 1).min(self.lists.len().saturating_sub(1));
-                self.scroll = 0;
-            }
-            KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
-            KeyCode::Down => self.scroll = self.scroll.saturating_add(1),
+            KeyCode::Enter if current.is_some() => self.activate(self.focus, work),
             KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(10),
             KeyCode::PageDown => self.scroll = self.scroll.saturating_add(10),
             KeyCode::Home => self.scroll = 0,
             KeyCode::End => self.scroll = usize::MAX,
             _ => {}
         }
-        self.dirty |= selection != (self.pane, self.source_cursor, self.list_cursor);
     }
 
-    pub fn mouse(&mut self, mouse: MouseEvent) {
+    pub fn mouse(&mut self, mouse: MouseEvent, work: &Sender<Work>) {
         if self.pane == Pane::Draft && !self.requests.writing && !self.requests.uncertain
             && self.draft_mut().filter(|draft| draft.submitted.is_none())
                 .is_some_and(|draft| draft.operation.resize_mouse(mouse))
@@ -1374,13 +1483,26 @@ impl State {
         }
         if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
             self.cancel_input_resize();
+            self.editing = false;
+            if let Some(&(id, rect)) = self.controls.iter().find(|&&(id, rect)| {
+                !matches!(id, Control::Editor | Control::Resize) && view::contains(rect, mouse.column, mouse.row)
+            }) {
+                if self.enabled(id) {
+                    self.focus = id;
+                    let left = mouse.column == rect.x;
+                    let arrow = left || mouse.column == rect.right().saturating_sub(1);
+                    match id {
+                        Control::Pane if arrow => self.adjust_pane(!left),
+                        Control::Pick if arrow => self.adjust_pick(!left),
+                        _ => self.activate(id, work),
+                    }
+                }
+                return;
+            }
         }
-        if self.pane == Pane::Draft
-            && mouse.kind == MouseEventKind::Down(MouseButton::Left)
-            && !self.requests.writing
-            && !self.requests.uncertain
-        {
+        if self.editor_enabled() && mouse.kind == MouseEventKind::Down(MouseButton::Left) {
             if mouse.modifiers.is_empty() && view::contains(self.resize_hit, mouse.column, mouse.row) {
+                self.focus = Control::Resize;
                 if let Some(draft) = self.draft_mut().filter(|draft| draft.submitted.is_none()) {
                     draft.operation.begin_resize(mouse.row);
                 }
@@ -1389,6 +1511,8 @@ impl State {
             let area = self.editor_area;
             let first = self.editor_first;
             if view::contains(area, mouse.column, mouse.row) {
+                self.focus = Control::Editor;
+                self.editing = true;
                 if let Some(draft) = self.draft_mut().filter(|draft| draft.submitted.is_none()) {
                     let lines = draft.operation.lines(usize::from(area.width.max(1)));
                     draft.operation.place_cursor_selecting(
@@ -1411,7 +1535,7 @@ impl State {
     fn content(&self) -> String {
         match self.pane {
             Pane::Sources => {
-                let mut lines = vec!["Read-only source discovery. Arrows inspect; Enter explicitly selects; O observe / E edit / U unbind. Binding never authorizes managed execution.".to_owned()];
+                let mut lines = vec!["Read-only source discovery. On Source, Shift+Left/Right inspects; Enter selects. O observe / E edit / U unbind act on the explicitly selected source. Binding never authorizes managed execution.".to_owned()];
                 if self.sources.is_empty() {
                     lines.push("No public native sources are available. The owning OMP runtime must support ctx.todos.snapshot/apply; unsupported legacy runtimes cannot supply canonical todos. There is no memory-only set_todos fallback and no automatic native installation.".into());
                 }
@@ -1433,7 +1557,7 @@ impl State {
                 lines.join("\n")
             }
             Pane::Lists => {
-                let mut lines = vec![format!("All project lists, including observed sources and historical generations. Task context: {} (no inferred association). Arrows inspect; Enter selects.", self.task_context.map(|id| id.to_string()).unwrap_or_else(|| "none".into()))];
+                let mut lines = vec![format!("All project lists, including observed sources and historical generations. Task context: {} (no inferred association). On List, Shift+Left/Right inspects; Enter selects.", self.task_context.map(|id| id.to_string()).unwrap_or_else(|| "none".into()))];
                 if let Some(list) = self.lists.get(self.list_cursor) {
                     lines.push(format!("Inspected projection {}/{}: {} · {} · {} · revision {}\n", self.list_cursor + 1, self.lists.len(), text(list,"id"), if list["present"] == true { "Native list present" } else { "ABSENT; init target only" }, text(list,"synchronization"), text(list,"native_revision")));
                 }
@@ -1445,9 +1569,6 @@ impl State {
             Pane::Inspect => self.list().map(|list| {
                 let mut lines = vec![format!("List {} · {} · {}\nSource {}\nSession {} · instance {}\nBranch {} · generation {}\nNative revision {} · source sequence {}\nBinding {} · task {} · ambiguous {}\nCLOSED = completed + abandoned; checklist status never completes execution.", text(list,"id"), if list["synchronization"] == "pending" { "PENDING ACK" } else if list["current"] == true {"CURRENT"} else {"HISTORICAL"}, text(list,"synchronization"), text(list,"source_id"), text(list,"session_id"), text(list,"source_instance_id"), text(list,"branch_id"), list["generation_id"], text(list,"native_revision"), list["source_sequence"], text(list,"binding_id"), list["task_id"], list["identity_ambiguous"])];
                 lines.push(if list["present"] == true { "Native list present (including an explicitly empty list)." } else { "No native TODO root/list is present. This projection is only a guarded init target." }.into());
-                if !list["workflow"].is_null() {
-                    lines.push(format!("Workflow owner (run / scoped node / attempt): {}", pretty(&list["workflow"])));
-                }
                 lines.push("Configured Todo runs initialize this native list, then execute every item sequentially. The owning OMP performs unassigned items itself; explicit assignments dispatch the selected specialist/model. An execution link is not proof of completion.".into());
                 if let Some(binding) = self.bindings.iter().find(|binding| binding["id"] == list["binding_id"]) {
                     lines.push(format!("Capability {} · binding revision {} · active {}", text(binding,"capability"), binding["revision"], binding["active"]));
@@ -1484,6 +1605,30 @@ impl State {
         }
     }
 
+    /// Measure complete button rows once. The footer allocator may clip rows
+    /// on a small terminal; only mounted buttons enter the navigation map.
+    fn measure_bar(&mut self, width: u16) -> u16 {
+        self.controls.clear();
+        if width == 0 {
+            return 0;
+        }
+        let (mut x, mut row) = (0u16, 0u16);
+        for id in Control::BAR {
+            if !self.enabled(id) {
+                continue;
+            }
+            // All compact bar labels are ASCII.
+            let w = (id.label(self.pane).len() as u16).min(width);
+            if x != 0 && x.saturating_add(w) > width {
+                x = 0;
+                row += 1;
+            }
+            self.controls.push((id, Rect::new(x, row, w, 1)));
+            x = x.saturating_add(w + 1);
+        }
+        row + 1
+    }
+
     pub fn draw(&mut self, frame: &mut Frame, scene: &mut Scene) {
         self.resize_hit = ratatui::layout::Rect::default();
         self.editor_area = ratatui::layout::Rect::default();
@@ -1493,9 +1638,9 @@ impl State {
             Pane::Sources => "Sources",
             Pane::Lists => "Lists",
             Pane::Inspect => "Inspector",
-            Pane::Draft => "Native operation draft",
+            Pane::Draft => "Native Operation Draft",
             Pane::History => "History",
-            Pane::Outcomes => "Acknowledged outcomes",
+            Pane::Outcomes => "Acknowledged Outcomes",
         };
         let content = menu::editor_header(
             frame,
@@ -1505,13 +1650,18 @@ impl State {
             (self.pane == Pane::Draft).then_some(super::graphics::IconKind::Edit),
             None,
         );
-        let hint = if self.requests.writing || self.requests.uncertain {
-            "Tab/Shift+Tab pane · Esc close · F2/R refresh · H history · E edit · F5 accept revision · Ctrl+S submit · Y retry unchanged"
+        let enabled_editor = self.editor_enabled();
+        self.editing &= enabled_editor;
+        let hint = if self.editing {
+            "Editing JSON · Esc returns to controls · Alt+↑/↓ resize"
+        } else if enabled_editor && self.draft().is_some_and(|draft| draft.operation.resize_focused()) {
+            "Resizing editor · Up/Down resize · Esc returns to controls"
         } else {
-            "Tab pane · Esc close · F2 refresh · H history · E edit · F5 revision · Ctrl+S submit · Ctrl+E Maximize · Alt+↑/↓ Resize"
+            "Arrows focus · Enter activates · Shift+Left/Right adjusts · Tab pane · PgUp/PgDn scroll"
         };
+        let bar_rows = self.measure_bar(content.width);
+        let hint_rows = bar_rows.saturating_add(keycaps::hint_rows(hint, content.width));
         let feedback = self.requests.feedback.as_str();
-        let hint_rows = keycaps::hint_rows(hint, content.width);
         let feedback_rows = if feedback.is_empty() {
             0
         } else {
@@ -1523,8 +1673,17 @@ impl State {
         let minimum_body_rows = if self.pane == Pane::Draft { 4 } else { 1 };
         let footer_layout =
             menu_layout::shortcut_bar(content, feedback_rows, hint_rows, minimum_body_rows);
+        let bar = footer_layout.hints;
+        self.controls.retain_mut(|(_, r)| {
+            if r.y >= bar.height {
+                return false;
+            }
+            r.x += bar.x;
+            r.y += bar.y;
+            true
+        });
         let body = footer_layout.body;
-        let pane_body = if self.pane == Pane::Draft {
+        let pane_body = if self.pane == Pane::Draft && self.draft().is_some() {
             let bytes = self.draft().map_or(0, |draft| draft.operation.text.len());
             let label = view::menu_label(
                 "Native operation draft",
@@ -1547,15 +1706,20 @@ impl State {
                 }),
             );
             let block = view::rounded().border_style(view::normal().fg(view::button_border(
-                !self.requests.writing && !self.requests.uncertain,
+                enabled_editor && self.focus == Control::Editor,
             )));
             let inner = block.inner(control);
             frame.render_widget(block, control);
             if let Some(draft) = self.draft() {
-                let enabled =
-                    !self.requests.writing && !self.requests.uncertain && draft.submitted.is_none();
-                self.resize_hit =
-                    menu::input_affordance(frame.buffer_mut(), &draft.operation, control, enabled, enabled);
+                self.resize_hit = menu::input_affordance(
+                    frame.buffer_mut(), &draft.operation, control, enabled_editor, self.focus == Control::Resize,
+                );
+                if !self.resize_hit.is_empty() {
+                    self.controls.push((Control::Resize, self.resize_hit));
+                    if self.focus == Control::Resize {
+                        frame.buffer_mut().set_style(self.resize_hit, menu::ButtonState::Focused.style(true));
+                    }
+                }
             }
             inner
         } else {
@@ -1592,15 +1756,13 @@ impl State {
                     pane_body.height.saturating_sub(hint_rows),
                 );
                 let lines = draft.operation.lines(editor.width.max(1) as usize);
-                let enabled =
-                    !self.requests.writing && !self.requests.uncertain && draft.submitted.is_none();
                 let mut first = self.editor_first;
                 let cursor = menu::input_lines(
                     frame.buffer_mut(),
                     &draft.operation,
                     &lines,
                     editor,
-                    enabled,
+                    self.editing && enabled_editor,
                     &mut first,
                     true,
                     0,
@@ -1611,6 +1773,9 @@ impl State {
                 }
                 self.editor_area = editor;
                 self.editor_first = first;
+                if enabled_editor && !editor.is_empty() {
+                    self.controls.push((Control::Editor, editor));
+                }
             } else {
                 frame.render_widget(
                     Paragraph::new("Select a list, then E to create a guarded draft."),
@@ -1653,7 +1818,23 @@ impl State {
                 footer_layout.feedback,
             );
         }
-        keycaps::draw_hint(frame, footer_layout.hints, hint);
+        if !self.controls.iter().any(|(id, _)| *id == self.focus) {
+            if self.focus == Control::Resize {
+                self.cancel_input_resize();
+            }
+            self.focus = self.controls.first().map_or(Control::Pane, |&(id, _)| id);
+            self.editing = false;
+        }
+        for &(id, rect) in &self.controls {
+            if !matches!(id, Control::Editor | Control::Resize) {
+                menu::buffer_button(
+                    frame.buffer_mut(), Line::raw(id.label(self.pane)), rect,
+                    self.focus == id, true, true, view::normal(),
+                );
+            }
+        }
+        let legend_y = bar.y.saturating_add(bar_rows.min(bar.height));
+        keycaps::draw_hint(frame, Rect::new(bar.x, legend_y, bar.width, bar.bottom() - legend_y), hint);
     }
 }
 
@@ -1687,6 +1868,144 @@ mod tests {
             Work::Todo(request) => request,
             _ => panic!("expected todo request"),
         }
+    }
+
+    fn render(state: &mut State, width: u16, height: u16) -> Terminal<TestBackend> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| state.draw(f, &mut Scene::default())).unwrap();
+        terminal
+    }
+
+    #[test]
+    fn chapter_title_preserves_the_project_name_in_both_renderers() {
+        let mut state = State {
+            pane: Pane::Outcomes, project_name: "iOS-QA".into(), ..State::default()
+        };
+        let expected = "Todos · iOS-QA · Acknowledged Outcomes";
+        let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+        for graphics in [false, true] {
+            let mut scene = Scene::default();
+            scene.enabled = graphics;
+            terminal.draw(|f| state.draw(f, &mut scene)).unwrap();
+            if graphics {
+                let label = scene.menu_labels.iter().find(|label| &*label.text == expected).unwrap();
+                assert_eq!((label.scale_percent, label.compact_heading), (168, false));
+            } else {
+                let rendered: String = terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect();
+                assert!(rendered.contains(expected));
+            }
+        }
+    }
+
+    fn press(state: &mut State, work: &Sender<Work>, code: KeyCode, modifiers: KeyModifiers) {
+        state.key(KeyEvent::new(code, modifiers), None, work, &mut Clipboard::Memory(String::new()));
+    }
+
+    #[test]
+    fn source_picker_and_guarded_actions_have_distinct_rendered_focus() {
+        let (work, requests) = mpsc::channel();
+        let mut state = State {
+            active: true, project: Some(Uuid::nil()), dirty: true,
+            sources: vec![json!({"id":"a","sequence":1}), json!({"id":"b","sequence":2})],
+            ..State::default()
+        };
+        render(&mut state, 96, 28);
+        assert!(!state.controls.iter().any(|&(c, _)| c == Control::Observe));
+        press(&mut state, &work, KeyCode::Right, KeyModifiers::NONE);
+        assert_eq!(state.focus, Control::Pick);
+        assert_eq!(state.source_cursor, 0);
+        press(&mut state, &work, KeyCode::Right, KeyModifiers::SHIFT);
+        assert_eq!(state.source_cursor, 1);
+        assert!(state.accepted_source.is_none());
+        let terminal = render(&mut state, 96, 28);
+        let rect = state.controls.iter().find(|(c, _)| *c == Control::Pick).unwrap().1;
+        assert_eq!(terminal.backend().buffer()[(rect.x, rect.y)].bg, menu::FOCUSED_FILL);
+        press(&mut state, &work, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(state.accepted_source.as_deref(), Some("b"));
+        render(&mut state, 96, 28);
+        press(&mut state, &work, KeyCode::Right, KeyModifiers::NONE);
+        assert_eq!(state.focus, Control::Observe);
+        assert!(requests.try_recv().is_err());
+        press(&mut state, &work, KeyCode::Enter, KeyModifiers::NONE);
+        let body = next_request(&requests).body.unwrap();
+        assert_eq!(body["source_id"], "b");
+        assert_eq!(body["capability"], "observe");
+        render(&mut state, 96, 28);
+        assert!(!state.controls.iter().any(|&(c, _)| c == Control::Observe));
+    }
+
+    #[test]
+    fn draft_navigation_preserves_selection_and_only_edit_mode_changes_json() {
+        let (work, requests) = mpsc::channel();
+        let mut state = editable();
+        state.active = true;
+        state.edit();
+        state.paste("ab");
+        render(&mut state, 80, 30);
+        press(&mut state, &work, KeyCode::Left, KeyModifiers::SHIFT);
+        assert_eq!(state.draft().unwrap().operation.selected_text().as_deref(), Some("b"));
+        press(&mut state, &work, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(state.active && !state.editing);
+        let position = state.draft().unwrap().operation.text_position();
+        press(&mut state, &work, KeyCode::Down, KeyModifiers::NONE);
+        assert_ne!(state.focus, Control::Editor);
+        state.paste("not JSON");
+        assert_eq!(state.draft().unwrap().operation.text, "ab");
+        assert_eq!(state.draft().unwrap().operation.text_position(), position);
+        press(&mut state, &work, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(state.focus, Control::Editor);
+        press(&mut state, &work, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(state.editing);
+        assert_eq!(state.draft().unwrap().operation.text_position(), position);
+        press(&mut state, &work, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(state.draft().unwrap().operation.text, "a\n");
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn history_pagination_uses_only_the_displayed_response_cursor() {
+        let (work, requests) = mpsc::channel();
+        let mut state = editable();
+        let list = state.selected_list.clone().unwrap();
+        state.switch_pane(Pane::History);
+        render(&mut state, 80, 24);
+        assert!(!state.controls.iter().any(|&(c, _)| c == Control::Next));
+        state.histories.insert(list.clone(), json!({"next_cursor":"opaque + page"}));
+        render(&mut state, 80, 24);
+        let (_, next) = *state.controls.iter().find(|(c, _)| *c == Control::Next).unwrap();
+        state.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left), column: next.x, row: next.y,
+            modifiers: KeyModifiers::NONE,
+        }, &work);
+        let request = next_request(&requests);
+        assert!(matches!(request.purpose, Purpose::History(id) if id == list));
+        assert!(request.path.ends_with("history?limit=100&cursor=opaque+%2B+page"));
+        render(&mut state, 80, 24);
+        state.histories.insert(list, json!({"next_cursor":null}));
+        // Even before the next frame, a cached hit cannot activate a disabled action.
+        state.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left), column: next.x, row: next.y,
+            modifiers: KeyModifiers::NONE,
+        }, &work);
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn pane_adjustment_and_clipping_never_activate_hidden_draft_actions() {
+        let (work, requests) = mpsc::channel();
+        let mut state = editable();
+        state.switch_pane(Pane::Inspect);
+        render(&mut state, 48, 18);
+        press(&mut state, &work, KeyCode::Right, KeyModifiers::SHIFT);
+        assert!(state.pane == Pane::Draft);
+        assert!(state.draft().is_none());
+        render(&mut state, 48, 18);
+        assert!(!state.controls.iter().any(|&(c, _)| c == Control::Editor));
+        render(&mut state, 1, 1);
+        assert!(state.controls.is_empty());
+        press(&mut state, &work, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(state.pane == Pane::Draft && state.draft().is_none());
+        assert!(requests.try_recv().is_err());
     }
 
     #[test]
@@ -1934,7 +2253,7 @@ mod tests {
             serde_json::from_value(json!({
                 "present":true,"id":Uuid::from_u128(id),"project_id":Uuid::from_u128(1),
                 "source_id":Uuid::from_u128(2),"binding_id":Uuid::from_u128(3),"task_id":task,
-                "session_id":"shared-session","source_instance_id":Uuid::from_u128(4),"workflow":null,
+                "session_id":"shared-session","source_instance_id":Uuid::from_u128(4),
                 "branch_id":"shared-branch","generation_id":id.to_string(),"native_revision":id.to_string(),
                 "source_sequence":id as u64,"current":current,"synchronization":"live",
                 "identity_ambiguous":false,"phases":[]
@@ -1943,15 +2262,9 @@ mod tests {
         let old = make(20, first, false);
         let own_history = make(21, first, false);
         let current = make(22, second, true);
-        let mut workflow = make(23, first, true);
-        workflow.workflow = Some(herdr_trackr::todos::TodoWorkflowOwner {
-            run_id: Uuid::from_u128(90),
-            node_id: "node".into(),
-            attempt_id: Uuid::from_u128(91),
-        });
         let mut projection = Projection::default();
         projection.receive(Ok(TodoLists {
-            lists: vec![old, own_history.clone(), current.clone(), workflow],
+            lists: vec![old, own_history.clone(), current.clone()],
         }));
         assert_eq!(projection.list(first).unwrap().id, own_history.id);
         assert_eq!(projection.list(second).unwrap().id, current.id);

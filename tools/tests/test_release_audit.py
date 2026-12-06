@@ -75,24 +75,32 @@ class PublicationAuditTests(PublicationAuditFixture):
 
     def test_private_runtime_captures_and_inactive_sources_are_not_inputs(self):
         token = "ghp_" + "A" * 36
-        for relative in [
+        excluded = [
             ".local/capture.txt",
             "verification/result.json",
             "saves/project.json",
             "rust/saves/project.json",
             "task_tracker/old.py",
             "tests/__pycache__/private.py",
-        ]:
+            "tools/.local/private.py",
+            "rust/assets/.recovery-work/inactive.ts",
+            "rust/src/verification/local.rs",
+            "native/omp-context-18.22.1.patch",
+        ]
+        for relative in excluded:
             self.put(relative, token)
         report = audit(self.root)
         self.assertTrue(report["audit_passed"], report["findings"])
         self.assertNotIn(token, json.dumps(report))
-        self.assertFalse(
-            any(
-                "capture" in entry["path"] or "project.json" in entry["path"]
-                for entry in report["files"]
-            )
-        )
+        self.assertTrue({entry["path"] for entry in report["files"]}.isdisjoint(excluded))
+
+    def test_absent_optional_tree_is_valid_but_unsafe_optional_tree_still_blocks(self):
+        path = self.root / "rust/examples"
+        path.rmdir()
+        self.assertTrue(audit(self.root)["audit_passed"])
+        path.symlink_to(self.root / "rust/src", target_is_directory=True)
+        self.assertIn({"code": "unsafe-or-unreadable-input", "path": "rust/examples"},
+                      audit(self.root)["findings"])
 
     def test_sensitive_matches_report_locations_never_matched_content(self):
         token = "github_pat_" + "A" * 60

@@ -20,17 +20,16 @@ use crate::{
     store,
     todos_archive::{self, TodoArchive, TodoIds},
     types::{
-        CreateManagedAgent, CreateTask, ExecutionState, MAX_CONTEXT_TEXT_BYTES, ManagedAgent,
+        CreateManagedAgent, CreateTask, ExecutionState, GoalAttempt, GoalOutcome, MAX_CONTEXT_TEXT_BYTES, ManagedAgent,
         Project, Status, Task, TaskConfig,
     },
-    workflow::{Edge, LoopRegion, Node, Operation, WorkflowDefinition, WorkflowRun},
 };
 
 /// Includes history and captured context text, not just the visible board.
 pub const MAX_SAVE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_ROWS: usize = 200_000;
 const FORMAT: &str = "herdr-trackr-project";
-const VERSION: u32 = 12;
+const VERSION: u32 = 14;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SaveError {
@@ -119,12 +118,12 @@ pub struct ArchivedProjectHistory {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Snapshot {
+struct Snapshot<A = Archive> {
     format: String,
     version: u32,
     saved_at_ms: i64,
     data: ProjectData,
-    archives: Vec<Archive>,
+    archives: Vec<A>,
 }
 /// An archive is deliberately not a Snapshot: it cannot recursively contain archives.
 #[derive(Clone, Serialize, Deserialize)]
@@ -152,8 +151,6 @@ struct ProjectData {
     tasks: Vec<TaskRow>,
     contexts: Vec<ContextRow>,
     assignments: Vec<Assignment>,
-    workflows: Vec<WorkflowRow>,
-    runs: Vec<RunRow>,
     connections: Vec<ConnectionRow>,
     revisions: Vec<RevisionRow>,
     generations: Vec<GenerationRow>,
@@ -162,9 +159,19 @@ struct ProjectData {
     task_history: Vec<TaskHistoryRow>,
     queue_skips: Vec<QueueSkipRow>,
     task_attempts: Vec<TaskAttemptRow>,
+    /// Historical goal evidence only; never export the scoped one-shot grant.
+    #[serde(default)]
+    goal_attempts: Vec<GoalHistoryRow>,
     dialog_bindings: Vec<Uuid>,
     #[serde(default)]
     todos: TodoArchive,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GoalHistoryRow {
+    task_id: Uuid,
+    attempt: GoalAttempt,
+    execution_output: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -188,23 +195,6 @@ struct ContextRow {
 struct Assignment {
     task_id: Uuid,
     context_space_id: Uuid,
-}
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WorkflowRow {
-    id: Uuid,
-    revision: u64,
-    definition: WorkflowDefinition,
-}
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RunRow {
-    id: Uuid,
-    workflow_id: Uuid,
-    revision: u64,
-    status: String,
-    deadline_ms: Option<i64>,
-    snapshot: WorkflowRun,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -234,8 +224,6 @@ struct DecisionRow {
     id: Uuid,
     connection_id: Uuid,
     status: String,
-    run_id: Option<Uuid>,
-    gate_attempt: Option<Uuid>,
     snapshot: Decision,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -342,7 +330,8 @@ pub(crate) fn archive_deleted_db(db: &Connection, project_id: Uuid) -> Result<()
             .try_into()
             .map_err(|_| SaveError::Internal("system timestamp overflow".into()))?,
         data: read_data(db, project_id)?,
-        archives: read_archives(db, project_id)?,
+        // Retirement is evidence capture, not import. Preserve even mixed legacy history.
+        archives: archive_rows(db, project_id, Ok)?,
     };
     let mut bytes = Vec::new();
     serde_json::to_writer(
@@ -391,19 +380,6 @@ fn sql_id(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Uuid> {
         )
     })
 }
-fn sql_optional_id(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Option<Uuid>> {
-    let text: Option<String> = row.get(column)?;
-    text.map(|text| {
-        Uuid::parse_str(&text).map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(
-                column,
-                rusqlite::types::Type::Text,
-                Box::new(error),
-            )
-        })
-    })
-    .transpose()
-}
 fn rows<T>(
     db: &Connection,
     sql: &str,
@@ -429,13 +405,86 @@ pub(crate) fn committed_imports(database: &Path) -> Result<BTreeSet<Uuid>> {
         .map_err(Into::into)
 }
 
+fn archive_rows<T>(
+    db: &Connection,
+    project: Uuid,
+    mut decode: impl FnMut(Value) -> Result<T>,
+) -> Result<Vec<T>> {
+    db.prepare("SELECT snapshot FROM project_import_archives WHERE project_id=?1 ORDER BY sequence")?
+        .query_map([project.to_string()], |row| sql_json(row, 0))?
+        .map(|value| decode(value?))
+        .collect()
+}
+
 fn read_archives(db: &Connection, project: Uuid) -> Result<Vec<Archive>> {
-    rows(
-        db,
-        "SELECT snapshot FROM project_import_archives WHERE project_id=?1 ORDER BY sequence",
-        project,
-        |row| sql_json(row, 0),
-    )
+    archive_rows(db, project, |mut archive| {
+        if let Some(data) = archive.get_mut("data") {
+            normalize_retired_fields(data)?;
+        }
+        Ok(serde_json::from_value(archive)?)
+    })
+}
+
+/// Older archives wrote empty sections and null owner fields even on ordinary boards.
+/// Only those placeholders may be removed. A mixed save (including nested history)
+/// is rejected as a whole, never converted to task edges or partially imported.
+/// Inspect only schema-owned fields: captured task output and user data are opaque.
+fn normalize_retired_fields(data: &mut Value) -> Result<()> {
+    fn entries<'a>(value: &'a mut Value, key: &str) -> impl Iterator<Item = &'a mut Value> {
+        value.get_mut(key).and_then(Value::as_array_mut).into_iter().flatten()
+    }
+    fn remove_if(value: &mut Value, key: &str, empty: fn(&Value) -> bool) -> Result<()> {
+        if let Some(field) = value.as_object_mut().and_then(|fields| fields.remove(key))
+            && !empty(&field)
+        {
+            return Err(invalid(format!(
+                "cannot import retired Workflow data in '{key}'; the original archive is unchanged"
+            )));
+        }
+        Ok(())
+    }
+    for key in ["workflows", "runs"] {
+        remove_if(data, key, |field| field.as_array().is_some_and(Vec::is_empty))?;
+    }
+    for row in entries(data, "revisions") {
+        if let Some(snapshot) = row.get_mut("snapshot") {
+            remove_if(snapshot, "workflow_revision", Value::is_null)?;
+        }
+    }
+    for section in ["decisions", "decision_events"] {
+        for row in entries(data, section) {
+            if section == "decisions" {
+                remove_if(row, "run_id", Value::is_null)?;
+                remove_if(row, "gate_attempt", Value::is_null)?;
+            }
+            if let Some(snapshot) = row.get_mut("snapshot") {
+                remove_if(snapshot, "run_id", Value::is_null)?;
+                let context = &snapshot["context"];
+                if ["workflow_id", "run_id", "node_id", "targets", "outputs"]
+                    .iter()
+                    .any(|key| context.get(*key).is_some())
+                    || context["source"].get("operation").is_some()
+                    || context["source"]["kind"] == "node"
+                    || context["options"].as_array().is_some_and(|options| {
+                        options.iter().any(|option| option["target"]["kind"] == "node")
+                    })
+                {
+                    return Err(invalid("cannot import retired Workflow decision context"));
+                }
+            }
+        }
+    }
+    if let Some(todos) = data.get_mut("todos") {
+        for list in entries(todos, "lists") {
+            remove_if(list, "workflow", Value::is_null)?;
+        }
+        for event in entries(todos, "history") {
+            if let Some(list) = event.get_mut("projection") {
+                remove_if(list, "workflow", Value::is_null)?;
+            }
+        }
+    }
+    Ok(())
 }
 fn read_data(db: &Connection, project_id: Uuid) -> Result<ProjectData> {
     let ordering_version = db
@@ -471,33 +520,6 @@ fn read_data(db: &Connection, project_id: Uuid) -> Result<ProjectData> {
             Ok(Assignment {
                 task_id: sql_id(r, 0)?,
                 context_space_id: sql_id(r, 1)?,
-            })
-        },
-    )?;
-    let workflows = rows(
-        db,
-        "SELECT id,revision,definition FROM workflow_definitions WHERE project_id=?1 ORDER BY rowid",
-        project_id,
-        |r| {
-            Ok(WorkflowRow {
-                id: sql_id(r, 0)?,
-                revision: r.get(1)?,
-                definition: sql_json(r, 2)?,
-            })
-        },
-    )?;
-    let runs = rows(
-        db,
-        "SELECT id,workflow_id,revision,status,deadline_ms,snapshot FROM workflow_runs WHERE project_id=?1 ORDER BY rowid",
-        project_id,
-        |r| {
-            Ok(RunRow {
-                id: sql_id(r, 0)?,
-                workflow_id: sql_id(r, 1)?,
-                revision: r.get(2)?,
-                status: r.get(3)?,
-                deadline_ms: r.get(4)?,
-                snapshot: sql_json(r, 5)?,
             })
         },
     )?;
@@ -540,16 +562,14 @@ fn read_data(db: &Connection, project_id: Uuid) -> Result<ProjectData> {
     )?;
     let decisions = rows(
         db,
-        "SELECT d.id,d.connection_id,d.status,d.run_id,d.gate_attempt,d.snapshot FROM connection_decisions d JOIN connections c ON c.id=d.connection_id WHERE c.project_id=?1 ORDER BY d.rowid",
+        "SELECT d.id,d.connection_id,d.status,d.snapshot FROM connection_decisions d JOIN connections c ON c.id=d.connection_id WHERE c.project_id=?1 ORDER BY d.rowid",
         project_id,
         |r| {
             Ok(DecisionRow {
                 id: sql_id(r, 0)?,
                 connection_id: sql_id(r, 1)?,
                 status: r.get(2)?,
-                run_id: sql_optional_id(r, 3)?,
-                gate_attempt: sql_optional_id(r, 4)?,
-                snapshot: sql_json(r, 5)?,
+                snapshot: sql_json(r, 3)?,
             })
         },
     )?;
@@ -634,8 +654,6 @@ fn read_data(db: &Connection, project_id: Uuid) -> Result<ProjectData> {
         tasks,
         contexts: Vec::new(),
         assignments,
-        workflows,
-        runs,
         connections,
         revisions,
         generations,
@@ -644,6 +662,19 @@ fn read_data(db: &Connection, project_id: Uuid) -> Result<ProjectData> {
         task_history,
         queue_skips,
         task_attempts,
+        goal_attempts: rows(
+            db,
+            "SELECT g.task_id,g.attempt_id,g.report_json,g.disposition,g.execution_output,g.execution_succeeded,g.execution_error
+             FROM task_goal_attempts g JOIN tasks t ON t.id=g.task_id
+             WHERE t.project_id=?1 ORDER BY g.sequence",
+            project_id,
+            |r| Ok(GoalHistoryRow {
+                task_id: sql_id(r, 0)?,
+                attempt: GoalAttempt { attempt_id: sql_id(r, 1)?, report: sql_json(r, 2)?, disposition: r.get(3)?,
+                    execution_succeeded: r.get(5)?, execution_error: r.get(6)? },
+                execution_output: r.get(4)?,
+            }),
+        )?,
         dialog_bindings,
         todos: todos_archive::export_db(db, project_id)
             .map_err(|error| SaveError::Internal(error.to_string()))?,
@@ -761,6 +792,10 @@ fn read_snapshot(directory: &Directory, filename: &str) -> Result<Snapshot> {
     {
         return Err(invalid("expected project data and an array of archive data objects"));
     }
+    normalize_retired_fields(&mut persisted["data"])?;
+    for archive in persisted["archives"].as_array_mut().expect("checked array") {
+        normalize_retired_fields(&mut archive["data"])?;
+    }
     crate::interaction_migration::saved_project(&mut persisted);
     crate::project_binding::upgrade_saved(&mut persisted);
     crate::todo_migration::saved_project(&mut persisted)?;
@@ -813,7 +848,7 @@ fn read_snapshot(directory: &Directory, filename: &str) -> Result<Snapshot> {
         }
         persisted["version"] = json!(11);
     }
-    if persisted.get("version").and_then(Value::as_u64) == Some(11) {
+    if matches!(persisted["version"].as_u64(), Some(11..=13)) {
         persisted["version"] = json!(VERSION);
     }
     if persisted["version"] == json!(VERSION) {
@@ -1012,10 +1047,8 @@ pub fn history(database: &Path, project_id: Uuid) -> Result<ArchivedProjectHisto
     if !exists {
         return Err(SaveError::NotFound("Project not found".into()));
     }
-    let archives = read_archives(&transaction, project_id)?
-        .into_iter()
-        .map(serde_json::to_value)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+    // History is inspectable evidence, not a request to import legacy records.
+    let archives = archive_rows(&transaction, project_id, Ok)?;
     transaction.commit()?;
     Ok(ArchivedProjectHistory { archives })
 }
@@ -1052,63 +1085,6 @@ fn validate_agent_assignment(
     agents
         .get(&id)
         .ok_or_else(|| invalid("unknown or cross-project managed agent assignment"))?;
-    Ok(())
-}
-
-fn validate_node_agent(node: &Node, agents: &BTreeMap<Uuid, &ManagedAgent>) -> Result<()> {
-    if let Operation::Task { task } = &node.operation {
-        if task.trigger_mode != crate::types::TaskTriggerMode::Fifo {
-            return Err(invalid("workflow tasks require trigger_mode fifo"));
-        }
-        if !task.prerequisite_ids.is_empty() {
-            return Err(invalid(
-                "workflow tasks must use workflow edges, not prerequisites",
-            ));
-        }
-        validate_agent_assignment(
-            task.agent_id,
-            !matches!(
-                task.task_kind,
-                crate::types::TaskKind::AskUser | crate::types::TaskKind::PromptUserToCompleteTask
-            ),
-            agents,
-        )?;
-    }
-    Ok(())
-}
-
-fn validate_definition_agents(
-    definition: &WorkflowDefinition,
-    agents: &BTreeMap<Uuid, &ManagedAgent>,
-) -> Result<()> {
-    for node in &definition.nodes {
-        validate_node_agent(node, agents)?;
-    }
-    Ok(())
-}
-
-fn decision_nodes(decision: &Decision) -> Result<Vec<Node>> {
-    let mut nodes = Vec::new();
-    if let Some(source) = decision
-        .context
-        .get("source")
-        .filter(|source| source.get("operation").is_some())
-    {
-        nodes.push(serde_json::from_value(source.clone())?);
-    }
-    if let Some(targets) = decision.context.get("targets") {
-        nodes.extend(serde_json::from_value::<Vec<Node>>(targets.clone())?);
-    }
-    Ok(nodes)
-}
-
-fn validate_decision_agents(
-    decision: &Decision,
-    agents: &BTreeMap<Uuid, &ManagedAgent>,
-) -> Result<()> {
-    for node in decision_nodes(decision)? {
-        validate_node_agent(&node, agents)?;
-    }
     Ok(())
 }
 
@@ -1231,7 +1207,7 @@ fn validate_prerequisite_graph(tasks: &BTreeMap<Uuid, &TaskRow>) -> Result<()> {
 fn validate_code(code: Option<&str>, digest: Option<&str>) -> Result<()> {
     match (code, digest) {
         (Some(code), Some(digest))
-            if code.len() <= crate::workflow::MAX_JSON_BYTES
+            if code.len() <= crate::execution_support::MAX_JSON_BYTES
                 && routing::code_digest(code) == digest =>
         {
             Ok(())
@@ -1255,7 +1231,6 @@ fn validate_configuration(
             configuration: config.clone(),
             code: code.map(str::to_owned),
             code_sha256: digest.map(str::to_owned),
-            workflow_revision: None,
             traversals: 0,
         };
         for part in routing::condition_connections(&connection)
@@ -1313,8 +1288,6 @@ fn record_count(data: &ProjectData) -> Result<usize> {
         data.deleted_native_task_ids.len(),
         data.contexts.len(),
         data.assignments.len(),
-        data.workflows.len(),
-        data.runs.len(),
         data.connections.len(),
         data.revisions.len(),
         data.generations.len(),
@@ -1323,18 +1296,12 @@ fn record_count(data: &ProjectData) -> Result<usize> {
         data.task_history.len(),
         data.queue_skips.len(),
         data.task_attempts.len(),
+        data.goal_attempts.len(),
         data.dialog_bindings.len(),
         data.todos.record_count(),
     ];
     counts
         .into_iter()
-        .chain(data.runs.iter().flat_map(|row| {
-            [
-                row.snapshot.nodes.len(),
-                row.snapshot.attempts.len(),
-                row.snapshot.events.len(),
-            ]
-        }))
         .try_fold(0usize, |total, count| {
             total
                 .checked_add(count)
@@ -1531,24 +1498,6 @@ fn validate_data(data: &ProjectData) -> Result<()> {
             return Err(invalid("task context references disagree with assignments"));
         }
     }
-    let workflows = indexed(
-        data.workflows
-            .iter()
-            .map(|row| ((row.id, row.revision), row)),
-        "workflow revision",
-    )?;
-    let mut latest_workflows: BTreeMap<Uuid, &WorkflowRow> = BTreeMap::new();
-    for row in &data.workflows {
-        positive(row.revision, "workflow revision")?;
-        checked(row.definition.validate())?;
-        validate_definition_agents(&row.definition, &agents)?;
-        if latest_workflows
-            .get(&row.id)
-            .is_none_or(|old| old.revision < row.revision)
-        {
-            latest_workflows.insert(row.id, row);
-        }
-    }
     let connections = indexed(
         data.connections.iter().map(|row| (row.id, row)),
         "connection ID",
@@ -1576,23 +1525,11 @@ fn validate_data(data: &ProjectData) -> Result<()> {
         )?;
     }
     let live_ref = |reference: &BoardRef| -> Result<()> {
-        let valid = match reference {
-            BoardRef::Task { task_id } => tasks
-                .get(task_id)
-                .is_some_and(|row| row.task.native_source.is_none()),
-            BoardRef::Node {
-                workflow_id,
-                node_id,
-            } => latest_workflows
-                .get(workflow_id)
-                .is_some_and(|w| w.definition.nodes.iter().any(|n| &n.id == node_id)),
-        };
-        if valid {
+        let BoardRef::Task { task_id } = reference;
+        if tasks.get(task_id).is_some_and(|row| row.task.native_source.is_none()) {
             Ok(())
         } else {
-            Err(invalid(
-                "enabled connection references a missing task/workflow node",
-            ))
+            Err(invalid("enabled connection references a missing or non-executable task"))
         }
     };
     for row in &data.connections {
@@ -1614,114 +1551,6 @@ fn validate_data(data: &ProjectData) -> Result<()> {
             for choice in &revision.snapshot.configuration.options {
                 live_ref(&choice.target)?;
             }
-        }
-    }
-    for row in &data.workflows {
-        for node in &row.definition.nodes {
-            if let Operation::ConnectionGate {
-                connection_id,
-                revision,
-                ..
-            } = &node.operation
-            {
-                let retained = revisions
-                    .get(&(*connection_id, *revision))
-                    .ok_or_else(|| invalid("workflow gate revision missing"))?;
-                let embedded: routing::Connection =
-                    serde_json::from_value(node.metadata["connection"].clone())?;
-                if embedded != retained.snapshot
-                    || !matches!(&embedded.configuration.source,BoardRef::Node { workflow_id,.. } if *workflow_id == row.id)
-                {
-                    return Err(invalid(
-                        "workflow gate differs from its owned retained connection revision",
-                    ));
-                }
-            }
-        }
-    }
-    let runs = indexed(data.runs.iter().map(|row| (row.id, row)), "workflow run ID")?;
-    for row in &data.runs {
-        if row.id != row.snapshot.id
-            || row.workflow_id != row.snapshot.workflow_id
-            || row.revision != row.snapshot.revision
-            || row.status != row.snapshot.status
-            || !workflows.contains_key(&(row.workflow_id, row.revision))
-        {
-            return Err(invalid(
-                "workflow run columns disagree with snapshot/revision",
-            ));
-        }
-        checked(row.snapshot.definition.validate())?;
-        validate_definition_agents(&row.snapshot.definition, &agents)?;
-        let attempts = indexed(
-            row.snapshot
-                .attempts
-                .iter()
-                .map(|attempt| (attempt.id, attempt)),
-            "run attempt ID",
-        )?;
-        unique(
-            row.snapshot.events.iter().map(|e| e.sequence),
-            "run event sequence",
-        )?;
-        let run = &row.snapshot;
-        if !matches!(
-            run.status.as_str(),
-            "paused" | "running" | "waiting" | "interrupted" | "failed" | "succeeded" | "cancelled"
-        ) {
-            return Err(invalid("invalid workflow run status"));
-        }
-        let node_ids = unique(run.nodes.iter().map(|n| &n.id), "run node ID")?;
-        if node_ids != run.definition.nodes.iter().map(|n| &n.id).collect() {
-            return Err(invalid("run states do not match its pinned nodes"));
-        }
-        for node in &run.nodes {
-            if node.visit == 0
-                || !matches!(
-                    node.status.as_str(),
-                    "pending"
-                        | "ready"
-                        | "running"
-                        | "waiting"
-                        | "interrupted"
-                        | "failed"
-                        | "succeeded"
-                        | "skipped"
-                )
-                || node
-                    .attempt_id
-                    .is_some_and(|id| attempts.get(&id).is_none_or(|a| a.node_id != node.id))
-            {
-                return Err(invalid("invalid workflow node state/attempt"));
-            }
-        }
-        for attempt in &run.attempts {
-            if attempt.visit == 0
-                || !matches!(
-                    attempt.status.as_str(),
-                    "running" | "waiting" | "interrupted" | "failed" | "succeeded"
-                )
-                || attempt
-                    .completion
-                    .as_ref()
-                    .is_some_and(|c| c.attempt_id != attempt.id)
-                || workflows
-                    .get(&(row.workflow_id, attempt.revision))
-                    .is_none_or(|w| !w.definition.nodes.iter().any(|n| n.id == attempt.node_id))
-            {
-                return Err(invalid("invalid workflow historical attempt"));
-            }
-        }
-        if run.events.iter().any(|e| e.sequence == 0)
-            || run
-                .events
-                .windows(2)
-                .any(|events| events[0].sequence >= events[1].sequence)
-        {
-            return Err(invalid("invalid workflow event order"));
-        }
-        if crate::types::serialized_json_size(&row.snapshot)? > crate::workflow::MAX_HISTORY_BYTES {
-            return Err(invalid("workflow run exceeds history limit"));
         }
     }
     let generations = indexed(
@@ -1781,9 +1610,7 @@ fn validate_data(data: &ProjectData) -> Result<()> {
         if row.id != row.snapshot.id
             || row.connection_id != row.snapshot.connection_id
             || row.status != row.snapshot.status
-            || row.run_id != row.snapshot.run_id
             || !revisions.contains_key(&(row.connection_id, row.snapshot.revision))
-            || row.run_id.is_some_and(|id| !runs.contains_key(&id))
         {
             return Err(invalid("decision columns disagree with retained snapshot"));
         }
@@ -1815,7 +1642,6 @@ fn validate_data(data: &ProjectData) -> Result<()> {
         .map(|r| &r.snapshot)
         .chain(data.decision_events.iter().map(|r| &r.snapshot))
     {
-        validate_decision_agents(decision, &agents)?;
         if !matches!(
             decision.status.as_str(),
             "evaluating" | "waiting" | "interrupted" | "failed" | "resolved" | "cancelled"
@@ -1862,6 +1688,22 @@ fn validate_data(data: &ProjectData) -> Result<()> {
             return Err(invalid("invalid task attempt ownership"));
         }
     }
+    unique(data.goal_attempts.iter().map(|row| row.attempt.attempt_id), "goal attempt")?;
+    for row in &data.goal_attempts {
+        let report = &row.attempt.report;
+        checked(report.validate())?;
+        if !tasks.get(&row.task_id).is_some_and(|row| row.task.native_source.is_none())
+            || !match row.attempt.disposition.as_str() {
+                "achieved" => row.attempt.execution_succeeded && report.outcome == GoalOutcome::Succeeded,
+                "retry_scheduled" => row.attempt.execution_succeeded && report.replay_safe && matches!(report.outcome, GoalOutcome::Partial | GoalOutcome::Failed),
+                "escalated" => row.attempt.execution_succeeded && matches!(report.outcome, GoalOutcome::Partial | GoalOutcome::Failed),
+                "waiting" => true, // an otherwise successful report may contradict native evidence
+                _ => false,
+            }
+        {
+            return Err(invalid("invalid goal attempt ownership or disposition"));
+        }
+    }
     unique(data.dialog_bindings.iter().copied(), "dialog binding")?;
     for id in &data.dialog_bindings {
         if tasks
@@ -1872,81 +1714,6 @@ fn validate_data(data: &ProjectData) -> Result<()> {
         }
     }
     checked(todos_archive::validate(&data.todos, data.project.id))?;
-    for list in data
-        .todos
-        .lists
-        .iter()
-        .chain(data.todos.history.iter().map(|event| &event.projection))
-    {
-        if let Some(owner) = &list.workflow {
-            if let Some(row) = runs.get(&owner.run_id) {
-                let attempt = row
-                    .snapshot
-                    .attempts
-                    .iter()
-                    .find(|attempt| attempt.id == owner.attempt_id)
-                    .ok_or_else(|| {
-                        invalid("todo workflow owner references a missing run attempt")
-                    })?;
-                if attempt.node_id != owner.node_id {
-                    return Err(invalid(
-                        "todo workflow owner disagrees with its run attempt node",
-                    ));
-                }
-                let definition = if attempt.revision == row.snapshot.revision {
-                    &row.snapshot.definition
-                } else {
-                    &workflows
-                        .get(&(row.workflow_id, attempt.revision))
-                        .ok_or_else(|| {
-                            invalid("todo workflow owner references a missing revision")
-                        })?
-                        .definition
-                };
-                let task = definition
-                    .nodes
-                    .iter()
-                    .find_map(|node| {
-                        if node.id != owner.node_id {
-                            return None;
-                        }
-                        match &node.operation {
-                            Operation::Task { task } => Some(task),
-                            _ => None,
-                        }
-                    })
-                    .ok_or_else(|| invalid("todo workflow owner is not a task node"))?;
-                for item in list.phases.iter().flat_map(|phase| &phase.items) {
-                    if let Some(link) = &item.execution {
-                        let authored = match &task.task_config {
-                            Some(TaskConfig::TodoList { phases }) => phases
-                                .iter()
-                                .flat_map(|phase| &phase.items)
-                                .find(|item| item.id == link.definition_item_id),
-                            _ => None,
-                        }
-                        .ok_or_else(|| {
-                            invalid("todo execution link is not in its pinned workflow definition")
-                        })?;
-                        if authored.content != item.content
-                            || authored.execution.as_ref() != Some(&link.assignment)
-                        {
-                            return Err(invalid(
-                                "todo execution assignment differs from its pinned definition",
-                            ));
-                        }
-                    }
-                }
-            } else if data.runs.iter().any(|row| {
-                row.snapshot
-                    .attempts
-                    .iter()
-                    .any(|attempt| attempt.id == owner.attempt_id)
-            }) {
-                return Err(invalid("todo workflow attempt belongs to a different run"));
-            }
-        }
-    }
     Ok(())
 }
 
@@ -1956,17 +1723,13 @@ struct Ids {
     tasks: BTreeMap<Uuid, Uuid>,
     agents: BTreeMap<Uuid, Uuid>,
     contexts: BTreeMap<Uuid, Uuid>,
-    workflows: BTreeMap<Uuid, Uuid>,
     connections: BTreeMap<Uuid, Uuid>,
     choices: BTreeMap<Uuid, Uuid>,
     generations: BTreeMap<Uuid, Uuid>,
-    runs: BTreeMap<Uuid, Uuid>,
     attempts: BTreeMap<Uuid, Uuid>,
     decisions: BTreeMap<Uuid, Uuid>,
     todo_phases: BTreeMap<Uuid, Uuid>,
     todo_items: BTreeMap<Uuid, Uuid>,
-    gates: BTreeMap<(Uuid, u64), BTreeSet<String>>,
-    workflow_gates: BTreeMap<Uuid, BTreeSet<String>>,
     todos: TodoIds,
 }
 fn mapped(map: &mut BTreeMap<Uuid, Uuid>, old: Uuid) -> Uuid {
@@ -1985,106 +1748,24 @@ fn json_id(map: &mut BTreeMap<Uuid, Uuid>, value: &mut Value) -> Result<()> {
     *value = json!(mapped(map, id));
     Ok(())
 }
-fn gate_nodes(definition: &WorkflowDefinition) -> BTreeSet<String> {
-    definition
-        .nodes
-        .iter()
-        .filter(|node| matches!(node.operation, Operation::ConnectionGate { .. }))
-        .map(|node| node.id.clone())
-        .collect()
-}
 impl Ids {
-    fn prepare(&mut self, data: &ProjectData) -> Result<()> {
-        for agent in &data.managed_agents {
-            mapped(&mut self.agents, agent.id);
-        }
+    fn prepare_todo_links(&mut self, data: &ProjectData) {
         // A native list may outlive its deleted execution task. Keep the task-domain
         // identity as historical evidence without reconstructing a runnable task.
         for id in data.todos.task_ids() {
             mapped(&mut self.tasks, id);
         }
-        // Projections can outlive their definitions or run. Retain historical identity,
-        // never recreate a deleted task/run or any execution authority.
+        // A historical projection can likewise outlive its authored item.
         for list in data
             .todos
             .lists
             .iter()
             .chain(data.todos.history.iter().map(|event| &event.projection))
         {
-            if let Some(owner) = &list.workflow {
-                mapped(&mut self.runs, owner.run_id);
-                mapped(&mut self.attempts, owner.attempt_id);
-            }
             for item in list.phases.iter().flat_map(|phase| &phase.items) {
                 if let Some(execution) = &item.execution {
                     mapped(&mut self.todo_items, execution.definition_item_id);
                 }
-            }
-        }
-        for row in &data.connections {
-            mapped(&mut self.connections, row.id);
-        }
-        for row in &data.revisions {
-            mapped(&mut self.connections, row.id);
-            for choice in &row.snapshot.configuration.options {
-                mapped(&mut self.choices, choice.id);
-            }
-        }
-        for row in &data.generations {
-            for choice in &row.snapshot.configuration.options {
-                mapped(&mut self.choices, choice.id);
-            }
-        }
-        for (workflow, revision, definition) in data
-            .workflows
-            .iter()
-            .map(|w| (w.id, w.revision, &w.definition))
-            .chain(
-                data.runs
-                    .iter()
-                    .map(|r| (r.workflow_id, r.revision, &r.snapshot.definition)),
-            )
-        {
-            let gates = gate_nodes(definition);
-            self.workflow_gates
-                .entry(workflow)
-                .or_default()
-                .extend(gates.iter().cloned());
-            self.gates.insert((workflow, revision), gates);
-            for node in &definition.nodes {
-                if let Operation::ConnectionGate { connection_id, .. } = &node.operation {
-                    mapped(&mut self.connections, *connection_id);
-                    let connection: routing::Connection =
-                        serde_json::from_value(node.metadata["connection"].clone())?;
-                    for choice in &connection.configuration.options {
-                        mapped(&mut self.choices, choice.id);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-    fn is_gate(&self, workflow: Uuid, revision: u64, node: &str) -> bool {
-        self.gates
-            .get(&(workflow, revision))
-            .is_some_and(|gates| gates.contains(node))
-    }
-    fn generated(&mut self, value: &mut String) {
-        if let Some(id) = value.strip_prefix("connection-") {
-            let (id, suffix) = id
-                .strip_suffix("-enter")
-                .map_or((id, ""), |id| (id, "-enter"));
-            if let Ok(id) = Uuid::parse_str(id) {
-                if let Some(mapped) = self.connections.get(&id) {
-                    *value = format!("connection-{mapped}{suffix}");
-                }
-            }
-        } else if let Some(id) = value
-            .strip_prefix("choice-")
-            .and_then(|id| Uuid::parse_str(id).ok())
-        {
-            if let Some(mapped) = self.choices.get(&id) {
-                *value = format!("choice-{mapped}");
             }
         }
     }
@@ -2100,22 +1781,8 @@ impl Ids {
         Ok(())
     }
     fn board(&mut self, value: &mut BoardRef) {
-        match value {
-            BoardRef::Task { task_id } => *task_id = mapped(&mut self.tasks, *task_id),
-            BoardRef::Node {
-                workflow_id,
-                node_id,
-            } => {
-                if self
-                    .workflow_gates
-                    .get(workflow_id)
-                    .is_some_and(|gates| gates.contains(node_id))
-                {
-                    self.generated(node_id);
-                }
-                *workflow_id = mapped(&mut self.workflows, *workflow_id);
-            }
-        }
+        let BoardRef::Task { task_id } = value;
+        *task_id = mapped(&mut self.tasks, *task_id);
     }
     fn option(&mut self, value: &mut Choice) {
         value.id = mapped(&mut self.choices, value.id);
@@ -2160,107 +1827,6 @@ impl Ids {
         value.id = mapped(&mut self.connections, value.id);
         self.config(&mut value.configuration)
     }
-    fn edge(&mut self, edge: &mut Edge, gates: &BTreeSet<String>) -> Result<()> {
-        self.generated(&mut edge.id);
-        for source in &mut edge.sources {
-            if gates.contains(source) {
-                self.generated(source);
-            }
-        }
-        if gates.contains(&edge.target) {
-            self.generated(&mut edge.target);
-        }
-        if let Some(condition) = &mut edge.condition {
-            let is_gate = gates.contains(&condition.node);
-            let gate_choice = is_gate && condition.pointer == "/choice";
-            if is_gate {
-                self.generated(&mut condition.node);
-                if let Some(id) = condition.pointer.strip_prefix("/selected/") {
-                    let id = Uuid::parse_str(id)
-                        .map_err(|_| invalid("invalid selected option pointer"))?;
-                    condition.pointer = format!("/selected/{}", mapped(&mut self.choices, id));
-                }
-            }
-            if gate_choice {
-                let mut choice: String = serde_json::from_value(condition.equals.clone())?;
-                self.choice(&mut choice)?;
-                condition.equals = json!(choice);
-            }
-        }
-        Ok(())
-    }
-    fn region(&mut self, region: &mut LoopRegion, gates: &BTreeSet<String>) {
-        self.generated(&mut region.id);
-        self.generated(&mut region.edge_id);
-        for node in &mut region.nodes {
-            if gates.contains(node) {
-                self.generated(node);
-            }
-        }
-    }
-    fn node(&mut self, node: &mut Node, gates: &BTreeSet<String>) -> Result<()> {
-        if let Operation::Task { task } = &mut node.operation {
-            optional_id(&mut self.agents, &mut task.agent_id);
-            self.task_config(&mut task.task_config);
-        }
-        if let Operation::ConnectionGate {
-            connection_id,
-            source_node,
-            ..
-        } = &mut node.operation
-        {
-            self.generated(&mut node.id);
-            *connection_id = mapped(&mut self.connections, *connection_id);
-            if gates.contains(source_node) {
-                self.generated(source_node);
-            }
-            if let Some(value) = node.metadata.get_mut("connection") {
-                let mut connection: routing::Connection = serde_json::from_value(value.clone())?;
-                self.connection(&mut connection)?;
-                *value = serde_json::to_value(connection)?;
-            }
-            if let Some(value) = node.metadata.get_mut("logical_source") {
-                let mut source: BoardRef = serde_json::from_value(value.clone())?;
-                self.board(&mut source);
-                *value = serde_json::to_value(source)?;
-            }
-            if let Some(value) = node.metadata.get_mut("normal_edges") {
-                let mut edges: Vec<String> = serde_json::from_value(value.clone())?;
-                for edge in &mut edges {
-                    self.generated(edge);
-                }
-                *value = json!(edges);
-            }
-            if let Some(value) = node.metadata.get_mut("original_edges") {
-                let mut edges: Vec<Edge> = serde_json::from_value(value.clone())?;
-                for edge in &mut edges {
-                    self.edge(edge, gates)?;
-                }
-                *value = serde_json::to_value(edges)?;
-            }
-            if let Some(value) = node.metadata.get_mut("original_loops") {
-                let mut regions: Vec<LoopRegion> = serde_json::from_value(value.clone())?;
-                for region in &mut regions {
-                    self.region(region, gates);
-                }
-                *value = serde_json::to_value(regions)?;
-            }
-        }
-        Ok(())
-    }
-    fn definition(&mut self, definition: &mut WorkflowDefinition) -> Result<()> {
-        let gates = gate_nodes(definition);
-        for node in &mut definition.nodes {
-            self.node(node, &gates)?;
-        }
-        for edge in &mut definition.edges {
-            self.edge(edge, &gates)?;
-        }
-        for region in &mut definition.loops {
-            self.region(region, &gates);
-        }
-        Ok(())
-    }
     fn task_config(&mut self, config: &mut Option<TaskConfig>) {
         if let Some(TaskConfig::TodoList { phases }) = config {
             for phase in phases {
@@ -2300,138 +1866,10 @@ impl Ids {
             context.id = mapped(&mut self.contexts, context.id);
         }
     }
-    fn receipt(&mut self, value: &mut Value) -> Result<()> {
-        if let Some(choice) = value.get_mut("choice") {
-            let mut text: String = serde_json::from_value(choice.clone())?;
-            self.choice(&mut text)?;
-            *choice = json!(text);
-        }
-        if let Some(Value::Object(selected)) = value.get_mut("selected") {
-            let old = std::mem::take(selected);
-            for (id, enabled) in old {
-                let id = Uuid::parse_str(&id).map_err(|_| invalid("invalid selected option ID"))?;
-                selected.insert(mapped(&mut self.choices, id).to_string(), enabled);
-            }
-        }
-        for key in ["decision_id", "connection_decision_id"] {
-            if let Some(id) = value.get_mut(key) {
-                json_id(&mut self.decisions, id)?;
-            }
-        }
-        Ok(())
-    }
-    fn run(&mut self, run: &mut WorkflowRun) -> Result<()> {
-        let workflow_id = run.workflow_id;
-        let gates = gate_nodes(&run.definition);
-        run.id = mapped(&mut self.runs, run.id);
-        run.workflow_id = mapped(&mut self.workflows, run.workflow_id);
-        for node in &mut run.nodes {
-            if gates.contains(&node.id) {
-                if let Some(output) = &mut node.output {
-                    self.receipt(output)?;
-                }
-                self.generated(&mut node.id);
-            }
-            optional_id(&mut self.attempts, &mut node.attempt_id);
-        }
-        for attempt in &mut run.attempts {
-            let gate = self.is_gate(workflow_id, attempt.revision, &attempt.node_id);
-            attempt.id = mapped(&mut self.attempts, attempt.id);
-            if gate {
-                self.generated(&mut attempt.node_id);
-                if let Some(output) = &mut attempt.output {
-                    self.receipt(output)?;
-                }
-            }
-            if let Some(completion) = &mut attempt.completion {
-                completion.attempt_id = mapped(&mut self.attempts, completion.attempt_id);
-                if gate {
-                    self.receipt(&mut completion.output)?;
-                }
-            }
-        }
-        let mut event_revision = run
-            .events
-            .first()
-            .and_then(|event| event.detail.get("revision"))
-            .and_then(Value::as_u64)
-            .unwrap_or(run.revision);
-        for event in &mut run.events {
-            if event.kind == "revision_adopted" {
-                event_revision = event
-                    .detail
-                    .get("revision")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(event_revision);
-            }
-            if let Some(id) = &mut event.node_id {
-                if self.is_gate(workflow_id, event_revision, id) {
-                    self.generated(id);
-                }
-            }
-            match event.kind.as_str() {
-                "claimed" | "completed" => {
-                    if let Some(id) = event.detail.get_mut("attempt_id") {
-                        json_id(&mut self.attempts, id)?;
-                    }
-                }
-                "edge_selected" | "edge_disabled" | "loop_back" | "control"
-                | "loop_invalidated" | "invalidated" => {
-                    for key in ["node_id", "edge_id", "loop_id"] {
-                        if let Some(Value::String(id)) = event.detail.get_mut(key) {
-                            if key != "node_id" || self.is_gate(workflow_id, event_revision, id) {
-                                self.generated(id);
-                            }
-                        }
-                    }
-                    if let Some(Value::Array(nodes)) = event.detail.get_mut("nodes") {
-                        for node in nodes {
-                            if let Value::String(id) = node {
-                                if self.is_gate(workflow_id, event_revision, id) {
-                                    self.generated(id);
-                                }
-                            }
-                        }
-                    }
-                    if let Some(Value::Array(sources)) = event.detail.get_mut("sources") {
-                        for source in sources {
-                            if let Some(Value::String(id)) = source.get_mut("node_id") {
-                                if self.is_gate(workflow_id, event_revision, id) {
-                                    self.generated(id);
-                                }
-                            }
-                            if let Some(id) = source.get_mut("attempt_id") {
-                                json_id(&mut self.attempts, id)?;
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        let loops = std::mem::take(&mut run.loop_iterations);
-        for (mut id, count) in loops {
-            self.generated(&mut id);
-            run.loop_iterations.insert(id, count);
-        }
-        self.definition(&mut run.definition)
-    }
     fn decision(&mut self, decision: &mut Decision, project: Uuid) -> Result<()> {
-        let workflow_id = decision
-            .context
-            .get("workflow_id")
-            .map(|value| serde_json::from_value::<Uuid>(value.clone()))
-            .transpose()?;
-        let revision = decision.context.get("revision").and_then(Value::as_u64);
-        let gates = workflow_id
-            .zip(revision)
-            .and_then(|scope| self.gates.get(&scope))
-            .cloned()
-            .unwrap_or_default();
         decision.id = mapped(&mut self.decisions, decision.id);
         decision.connection_id = mapped(&mut self.connections, decision.connection_id);
         self.board(&mut decision.source);
-        optional_id(&mut self.runs, &mut decision.run_id);
         optional_id(&mut self.attempts, &mut decision.source_attempt_id);
         if let Some(choice) = &mut decision.choice {
             self.choice(choice)?;
@@ -2463,10 +1901,6 @@ impl Ids {
                 let mut task: Task = serde_json::from_value(source.clone())?;
                 self.task(&mut task, project);
                 *source = serde_json::to_value(task)?;
-            } else if source.get("operation").is_some() {
-                let mut node: Node = serde_json::from_value(source.clone())?;
-                self.node(&mut node, &gates)?;
-                *source = serde_json::to_value(node)?;
             } else if source.get("kind").is_some() {
                 let mut board: BoardRef = serde_json::from_value(source.clone())?;
                 self.board(&mut board);
@@ -2487,56 +1921,18 @@ impl Ids {
             }
             *value = serde_json::to_value(options)?;
         }
-        if let Some(value) = context.get_mut("targets") {
-            let mut nodes: Vec<Node> = serde_json::from_value(value.clone())?;
-            for node in &mut nodes {
-                self.node(node, &gates)?;
-            }
-            *value = serde_json::to_value(nodes)?;
-        }
         if let Some(Value::Array(ids)) = context.get_mut("skipped_task_ids") {
             for id in ids {
                 json_id(&mut self.tasks, id)?;
             }
         }
-        if let Some(value) = context.get_mut("run_id") {
-            json_id(&mut self.runs, value)?;
-        }
-        if let Some(value) = context.get_mut("workflow_id") {
-            json_id(&mut self.workflows, value)?;
-        }
         if let Some(value) = context.get_mut("attempt_id") {
             json_id(&mut self.attempts, value)?;
-        }
-        if let Some(Value::String(id)) = context.get_mut("node_id") {
-            if gates.contains(id) {
-                self.generated(id);
-            }
-        }
-        if let Some(Value::Object(outputs)) = context.get_mut("outputs") {
-            let old = std::mem::take(outputs);
-            for (mut node, mut output) in old {
-                if let Some(value) = output.get_mut("run_id") {
-                    json_id(&mut self.runs, value)?;
-                }
-                if let Some(value) = output.get_mut("attempt_id") {
-                    json_id(&mut self.attempts, value)?;
-                }
-                let gate = workflow_id
-                    .zip(output.get("revision").and_then(Value::as_u64))
-                    .is_some_and(|(workflow, revision)| self.is_gate(workflow, revision, &node));
-                if gate {
-                    if let Some(value) = output.get_mut("output") {
-                        self.receipt(value)?;
-                    }
-                    self.generated(&mut node);
-                }
-                outputs.insert(node, output);
-            }
         }
         Ok(())
     }
     fn data(&mut self, data: &mut ProjectData, project: Uuid) -> Result<()> {
+        self.prepare_todo_links(data);
         data.project.id = project;
         for agent in &mut data.managed_agents {
             agent.id = mapped(&mut self.agents, agent.id);
@@ -2558,15 +1954,6 @@ impl Ids {
             row.task_id = mapped(&mut self.tasks, row.task_id);
             row.context_space_id = mapped(&mut self.contexts, row.context_space_id);
         }
-        for row in &mut data.workflows {
-            row.id = mapped(&mut self.workflows, row.id);
-            self.definition(&mut row.definition)?;
-        }
-        for row in &mut data.runs {
-            row.id = mapped(&mut self.runs, row.id);
-            row.workflow_id = mapped(&mut self.workflows, row.workflow_id);
-            self.run(&mut row.snapshot)?;
-        }
         for row in &mut data.connections {
             row.id = mapped(&mut self.connections, row.id);
             self.board(&mut row.source);
@@ -2583,8 +1970,6 @@ impl Ids {
         for row in &mut data.decisions {
             row.id = mapped(&mut self.decisions, row.id);
             row.connection_id = mapped(&mut self.connections, row.connection_id);
-            optional_id(&mut self.runs, &mut row.run_id);
-            optional_id(&mut self.attempts, &mut row.gate_attempt);
             self.decision(&mut row.snapshot, project)?;
         }
         for row in &mut data.decision_events {
@@ -2604,6 +1989,10 @@ impl Ids {
             row.task_id = mapped(&mut self.tasks, row.task_id);
             row.attempt_id = mapped(&mut self.attempts, row.attempt_id);
         }
+        for row in &mut data.goal_attempts {
+            row.task_id = mapped(&mut self.tasks, row.task_id);
+            row.attempt.attempt_id = mapped(&mut self.attempts, row.attempt.attempt_id);
+        }
         for id in &mut data.dialog_bindings {
             *id = mapped(&mut self.tasks, *id);
         }
@@ -2611,8 +2000,6 @@ impl Ids {
             &mut data.todos,
             project,
             &self.tasks,
-            &self.runs,
-            &self.attempts,
             &self.todo_items,
         ))?;
         Ok(())
@@ -2737,52 +2124,6 @@ fn materialize_code(connection: &mut routing::Connection, assets: &Path) -> Resu
     }
     Ok(())
 }
-fn update_gate_files(
-    definition: &mut WorkflowDefinition,
-    revisions: &BTreeMap<(Uuid, u64), routing::Connection>,
-) -> Result<()> {
-    for node in &mut definition.nodes {
-        if let Operation::ConnectionGate {
-            connection_id,
-            revision,
-            ..
-        } = &node.operation
-        {
-            if let Value::Object(metadata) = &mut node.metadata {
-                if let Some(connection) = revisions.get(&(*connection_id, *revision)) {
-                    // Only owned file bindings change here; historical traversal/config snapshots remain exact.
-                    if let Some(value) = metadata.get_mut("connection") {
-                        let mut saved: routing::Connection = serde_json::from_value(value.clone())?;
-                        if let (Some(saved), Some(current)) = (
-                            &mut saved.configuration.code,
-                            &connection.configuration.code,
-                        ) {
-                            saved.directory = current.directory.clone();
-                            saved.file = current.file.clone();
-                        }
-                        if let (Some(saved), Some(current)) = (
-                            &mut saved.configuration.composition,
-                            &connection.configuration.composition,
-                        ) {
-                            for (saved, current) in
-                                saved.conditions.iter_mut().zip(&current.conditions)
-                            {
-                                if let (Some(saved), Some(current)) =
-                                    (&mut saved.code, &current.code)
-                                {
-                                    saved.directory = current.directory.clone();
-                                    saved.file = current.file.clone();
-                                }
-                            }
-                        }
-                        *value = serde_json::to_value(saved)?;
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
 // File bindings are UTF-8 strings. Never commit a lossy spelling of a Unix path.
 fn stored_asset_path(path: PathBuf) -> Result<String> {
     path.into_os_string().into_string().map_err(|_| {
@@ -2855,10 +2196,6 @@ pub(crate) fn prepare_import(directory: &Path, filename: &str) -> Result<Prepare
     let source_project_id = snapshot.data.project.id;
     let project_id = Uuid::new_v4();
     let mut ids = Ids::default();
-    ids.prepare(&snapshot.data)?;
-    for archive in &snapshot.archives {
-        ids.prepare(&archive.data)?;
-    }
     ids.data(&mut snapshot.data, project_id)?;
     for archive in &mut snapshot.archives {
         ids.data(&mut archive.data, project_id)?;
@@ -2950,6 +2287,7 @@ pub(crate) fn import_prepared(database: &Path, prepared: PreparedImport) -> Resu
             params![context.id.to_string(),ordinal,context.name,context.file_path,context.text,context.file_sha256,context.revision])?;
     }
     let mut rebound = 0;
+    let held_goals: BTreeSet<_> = data.goal_attempts.iter().map(|row| row.task_id).collect();
     for row in &mut data.tasks {
         let task = &mut row.task;
         // Preserve saved blockers only in the archive. Live reads derive readiness
@@ -2960,11 +2298,17 @@ pub(crate) fn import_prepared(database: &Path, prepared: PreparedImport) -> Resu
         if task.native_source.is_none()
             && task.status != Status::Done
             && !data.deleted_native_task_ids.contains(&task.id)
+            && !held_goals.contains(&task.id)
         {
             task.execution_state = ExecutionState::Idle;
             task.execution_error = None;
             task.execution_output = None;
             task.subtasks.clear();
+        }
+        if task.status != Status::Done && held_goals.contains(&task.id) {
+            task.status = Status::Todo;
+            task.execution_state = ExecutionState::Failed;
+            task.execution_error = Some("Imported goal history; inspect and explicitly start this task to run again.".into());
         }
         transaction.execute("INSERT INTO tasks(id,title,description,model,space_id,space_name,task_kind,task_config_json,subtasks_json,status,execution_state,execution_error,execution_output,project_id,ordering_position,native_source_json,images_json,loop_progress_json,agent_id,prerequisite_ids_json,trigger_mode,subagents_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
             params![task.id.to_string(),task.title,task.description,task.model,task.space_id,task.space_name,task.task_kind.as_str(),
@@ -2981,6 +2325,15 @@ pub(crate) fn import_prepared(database: &Path, prepared: PreparedImport) -> Resu
             rebound += 1;
         }
     }
+    for row in &data.goal_attempts {
+        transaction.execute(
+            "INSERT INTO task_goal_attempts(task_id,attempt_id,report_json,execution_output,disposition,execution_succeeded,execution_error,imported)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,1)",
+            params![row.task_id.to_string(), row.attempt.attempt_id.to_string(),
+                serde_json::to_string(&row.attempt.report)?, row.execution_output, row.attempt.disposition,
+                row.attempt.execution_succeeded, row.attempt.execution_error],
+        )?;
+    }
     for id in &data.deleted_native_task_ids {
         transaction.execute(
             "INSERT INTO native_runtime_task_deletions(task_id) VALUES(?1)",
@@ -2995,16 +2348,6 @@ pub(crate) fn import_prepared(database: &Path, prepared: PreparedImport) -> Resu
                 assignment.context_space_id.to_string()
             ],
         )?;
-    }
-    let revisions: BTreeMap<_, _> = data
-        .revisions
-        .iter()
-        .map(|r| ((r.id, r.revision), r.snapshot.clone()))
-        .collect();
-    for row in &mut data.workflows {
-        update_gate_files(&mut row.definition, &revisions)?;
-        transaction.execute("INSERT INTO workflow_definitions(id,revision,definition,project_id) VALUES (?1,?2,?3,?4)",
-            params![row.id.to_string(),row.revision,serde_json::to_string(&row.definition)?,project_id.to_string()])?;
     }
     for row in &data.connections {
         transaction.execute("INSERT INTO connections(id,source,revision,enabled,traversals,project_id) VALUES (?1,?2,?3,?4,?5,?6)",
@@ -3036,7 +2379,7 @@ pub(crate) fn import_prepared(database: &Path, prepared: PreparedImport) -> Resu
     }
     todos_archive::import_db(&transaction, &data.todos)
         .map_err(|error| SaveError::Internal(error.to_string()))?;
-    // Runs, decisions, attempts, receipts and queue skips exist only in the inspectable archives.
+    // Decisions, attempts, receipts and queue skips exist only in the inspectable archives.
     for (sequence, text) in archive_json.iter().enumerate() {
         transaction.execute(
             "INSERT INTO project_import_archives(project_id,sequence,snapshot) VALUES (?1,?2,?3)",
@@ -3054,7 +2397,7 @@ pub(crate) fn import_prepared(database: &Path, prepared: PreparedImport) -> Resu
     if let Some(assets) = assets {
         let _ = assets.files.keep();
     }
-    let mut warnings = vec!["Loaded as a new paused project. A fresh Herdr workspace is provisioned automatically; earlier runs, attempts, decisions and outputs remain read-only history.".into(),
+    let mut warnings = vec!["Loaded as a new paused project. A fresh Herdr workspace is provisioned automatically; earlier attempts, decisions and outputs remain read-only history.".into(),
         "Saved workspace/session references are historical evidence, not execution authority. Commands and agents inherit the new workspace's directory. Imported AskUser conversations require explicit tab/agent configuration. Code/context files were cloned; tools, credentials and neighboring source files were not copied.".into()];
     if rebound > 0 {
         warnings.push(format!("{rebound} imported AskUser task(s) require explicit external tab/agent configuration save before execution."));
@@ -3070,10 +2413,7 @@ pub(crate) fn load(database: &Path, directory: &Path, filename: &str) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        types::{AssignContextSpace, CreateContextSpace, DEFAULT_PROJECT_ID, TaskKind},
-        workflow::{self, Join, StartInput},
-    };
+    use crate::types::{AssignContextSpace, CreateContextSpace, DEFAULT_PROJECT_ID, TaskKind};
 
     fn task(database: &Path, title: &str) -> Task {
         store::create_in(
@@ -3120,6 +2460,75 @@ mod tests {
             assert!(!root.path().join(".project-imports").exists());
         }
         assert_eq!(fs::read(saved).unwrap(), original);
+    }
+
+    #[test]
+    fn mixed_legacy_history_is_inspectable_but_never_partially_imported() {
+        let root = tempfile::tempdir().unwrap();
+        let database = root.path().join("tasks.db");
+        let saves = root.path().join("saves");
+        store::test_initialize(&database).unwrap();
+        let source = task(&database, "Keep source");
+        let target = task(&database, "Keep target");
+        save_connection(&database, human(
+            BoardRef::Task { task_id: source.id },
+            BoardRef::Task { task_id: target.id },
+        ));
+        let before = store::projects(&database).unwrap();
+        let saved = save(&database, &saves, DEFAULT_PROJECT_ID).unwrap();
+        let mut envelope: Value =
+            serde_json::from_slice(&fs::read(saves.join(saved.filename)).unwrap()).unwrap();
+        let data = &mut envelope["data"];
+        assert!(data.get("workflows").is_none() && data.get("runs").is_none());
+        data["workflows"] = json!([]);
+        data["runs"] = json!([]);
+        data["revisions"][0]["snapshot"]["workflow_revision"] = Value::Null;
+        let mut archive = json!({
+            "source_project_id":DEFAULT_PROJECT_ID, "saved_at_ms":0, "data":data,
+        });
+        envelope["version"] = json!(12);
+        envelope["archives"] = json!([archive]);
+        let path = saves.join("legacy.json");
+        fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+        assert_eq!(prepare_import(&saves, "legacy.json").unwrap().archive_json.len(), 2);
+
+        let db = connect(&database).unwrap();
+        db.execute(
+            "INSERT INTO project_import_archives(project_id,sequence,snapshot) VALUES(?1,0,?2)",
+            params![DEFAULT_PROJECT_ID.to_string(), archive.to_string()],
+        ).unwrap();
+        let portable = save(&database, &saves, DEFAULT_PROJECT_ID).unwrap();
+        let exported: Value =
+            serde_json::from_slice(&fs::read(saves.join(portable.filename)).unwrap()).unwrap();
+        assert_eq!(exported["version"], VERSION);
+        assert!(exported["archives"][0]["data"].get("workflows").is_none());
+        assert!(exported["archives"][0]["data"].get("runs").is_none());
+
+        let node = json!({"kind":"node","workflow_id":Uuid::new_v4(),"node_id":"old-target"});
+        for (pointer, value) in [
+            ("/workflows", json!([{"id":Uuid::new_v4()}])),
+            ("/runs", json!([{"id":Uuid::new_v4()}])),
+            ("/revisions/0/snapshot/workflow_revision", json!(1)),
+            ("/revisions/0/snapshot/configuration/options/0/target", node),
+            ("/todos/lists", json!([{"workflow":{"run_id":Uuid::new_v4()}}])),
+        ] {
+            let mut mixed = envelope.clone();
+            *mixed["archives"][0]["data"].pointer_mut(pointer).unwrap() = value;
+            let bytes = serde_json::to_vec(&mixed).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            assert!(matches!(load(&database, &saves, "legacy.json"), Err(SaveError::Invalid(_))));
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert_eq!(store::projects(&database).unwrap(), before);
+        }
+        archive["data"]["runs"] = json!([{"id":Uuid::new_v4(), "retained":"original"}]);
+        db.execute(
+            "UPDATE project_import_archives SET snapshot=?1 WHERE project_id=?2",
+            params![archive.to_string(), DEFAULT_PROJECT_ID.to_string()],
+        ).unwrap();
+        assert!(matches!(save(&database, &saves, DEFAULT_PROJECT_ID), Err(SaveError::Invalid(_))));
+        assert_eq!(history(&database, DEFAULT_PROJECT_ID).unwrap().archives, [archive.clone()]);
+        archive_deleted_db(&db, DEFAULT_PROJECT_ID).unwrap();
+        assert_eq!(history(&database, DEFAULT_PROJECT_ID).unwrap().archives[0]["archives"][0], archive);
     }
 
     #[test]
@@ -3495,7 +2904,7 @@ mod tests {
     }
 
     #[test]
-    fn roster_roundtrip_remaps_tasks_workflows_runs_and_ignores_stale_projection_authority() {
+    fn roster_roundtrip_remaps_tasks_and_ignores_stale_projection_authority() {
         let root = tempfile::tempdir().unwrap();
         let database = root.path().join("roster.db");
         let saves = root.path().join("saves");
@@ -3554,33 +2963,6 @@ mod tests {
                 json!({"title":original.title,"prerequisite_ids":[prerequisite.id]}),
             )
             .unwrap(),
-        )
-        .unwrap();
-        let definition = WorkflowDefinition {
-            name: "Assigned workflow".into(),
-            nodes: vec![Node {
-                id: "named".into(),
-                title: "Named".into(),
-                operation: Operation::Task {
-                    task: serde_json::from_value(json!({
-                        "title":"Workflow task","agent_id":second.id
-                    }))
-                    .unwrap(),
-                },
-                metadata: json!({"opaque_agent_id":first.id}),
-            }],
-            edges: vec![],
-            loops: vec![],
-            max_steps: 10,
-            time_limit_seconds: 100,
-            metadata: json!({}),
-        };
-        let flow = workflow::create_in(&database, DEFAULT_PROJECT_ID, definition).unwrap();
-        workflow::start_in(
-            &database,
-            DEFAULT_PROJECT_ID,
-            flow.id,
-            StartInput { inputs: json!({}) },
         )
         .unwrap();
         let saved = save(&database, &saves, DEFAULT_PROJECT_ID).unwrap();
@@ -3645,16 +3027,6 @@ mod tests {
         );
         let db = connect(&database).unwrap();
         let imported = read_data(&db, loaded.project.id).unwrap();
-        let Operation::Task { task: node_task } =
-            &imported.workflows[0].definition.nodes[0].operation
-        else {
-            panic!()
-        };
-        assert_eq!(node_task.agent_id, Some(mapped_second.id));
-        assert_eq!(
-            imported.workflows[0].definition.nodes[0].metadata["opaque_agent_id"],
-            json!(first.id)
-        );
         let archives = read_archives(&db, loaded.project.id).unwrap();
         let archived = &archives.last().unwrap().data;
         assert_eq!(archived.tasks[0].task.agent_id, Some(mapped_first.id));
@@ -3668,7 +3040,7 @@ mod tests {
             archived.tasks[0].task.execution_state,
             ExecutionState::Running
         );
-        assert!(imported.runs.is_empty() && imported.task_attempts.is_empty());
+        assert!(imported.task_attempts.is_empty());
         assert!(
             archived
                 .managed_agents
@@ -3677,12 +3049,6 @@ mod tests {
                 .unwrap()
                 .paused
         );
-        let Operation::Task { task: historical } =
-            &archived.runs[0].snapshot.definition.nodes[0].operation
-        else {
-            panic!()
-        };
-        assert_eq!(historical.agent_id, Some(mapped_second.id));
         let live_runtimes: u64 = db
             .query_row(
                 "SELECT COUNT(*) FROM project_managed_runtimes WHERE project_id=?1",
@@ -3934,6 +3300,35 @@ mod tests {
     }
 
     #[test]
+    fn imported_pending_goal_replay_is_history_not_an_admission() {
+        let root = tempfile::tempdir().unwrap();
+        let database = root.path().join("goal-save.db");
+        let saves = root.path().join("saves");
+        store::test_initialize(&database).unwrap();
+        let task = store::create(&database, serde_json::from_value(json!({"title":"Goal"})).unwrap()).unwrap();
+        let admitted = store::claim_task(&database, false).unwrap().unwrap();
+        let report = crate::types::GoalReport { outcome: GoalOutcome::Partial, reason: "One condition unmet".into(),
+            evidence: "Observed A; B still missing".into(), replay_safe: true };
+        store::finish_queue_execution_in(&database, task.project_id, task.id, admitted.execution_attempt.unwrap(),
+            true, "exact output", None, &[], false, false, Some(&report)).unwrap().unwrap();
+        let saved = save(&database, &saves, task.project_id).unwrap();
+        let loaded = load(&database, &saves, &saved.filename).unwrap();
+        let copied = store::list_in(&database, loaded.project.id).unwrap().remove(0);
+        assert_eq!(copied.execution_output.as_deref(), Some("exact output"));
+        assert_eq!(copied.execution_state, ExecutionState::Failed);
+        let history = store::goal_attempts_in(&database, loaded.project.id, copied.id).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].report, report);
+        assert_eq!(history[0].disposition, "retry_scheduled");
+        assert_ne!(history[0].attempt_id, admitted.execution_attempt.unwrap());
+        crate::project_binding::test_authorize(&database, loaded.project.id).unwrap();
+        assert!(store::claim_task_in(&database, loaded.project.id, true).unwrap().is_none());
+        let source_retry = store::claim_task(&database, false).unwrap().unwrap();
+        assert_eq!(source_retry.id, task.id);
+        assert!(store::goal_retry_summary(&database, &source_retry).unwrap().is_some());
+    }
+
+    #[test]
     fn imported_loop_progress_remains_historical_until_a_fresh_claim() {
         let root = tempfile::tempdir().unwrap();
         let database = root.path().join("loop-save.db");
@@ -4060,7 +3455,7 @@ mod tests {
         retired["archives"] = json!([archive]);
         for _ in 0..2 {
             store::initialize(&path).unwrap();
-            assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0)).unwrap(), 1);
+            assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0)).unwrap(), 2);
             for (table, expected) in [
                 ("project_import_archives", &archive),
                 ("retired_project_history", &retired),
@@ -4135,7 +3530,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        store::mark_native_observations_offline(&database, &[], "Disconnected", &[]).unwrap();
+        store::mark_native_observations_offline(&database, None, &[], "Disconnected", &[]).unwrap();
         assert_eq!(
             store::get_in(&database, loaded.project.id, archived.id).unwrap(),
             archived
@@ -4186,7 +3581,7 @@ mod tests {
     }
 
     #[test]
-    fn remapped_gates_and_archived_receipts_never_become_execution_owners() {
+    fn remapped_connections_and_archived_receipts_never_become_execution_owners() {
         let root = tempfile::tempdir().unwrap();
         let database = root.path().join("tasks.db");
         let saves = root.path().join("saves");
@@ -4319,85 +3714,34 @@ mod tests {
         .unwrap();
         store::delete_in(&database, DEFAULT_PROJECT_ID, prerequisite.id).unwrap();
 
-        let definition = WorkflowDefinition {
-            name: "Routing graph".into(),
-            nodes: ["a", "b", "c"]
-                .into_iter()
-                .map(|id| Node {
-                    id: id.into(),
-                    title: id.into(),
-                    operation: Operation::Value {
-                        value: json!(done.id),
-                    },
-                    metadata: json!({"opaque_user_uuid":done.id}),
-                })
-                .collect(),
-            edges: vec![
-                Edge {
-                    id: "a-b".into(),
-                    sources: vec!["a".into()],
-                    target: "b".into(),
-                    join: Join::All,
-                    condition: None,
-                    loop_back: false,
-                },
-                Edge {
-                    id: "b-c".into(),
-                    sources: vec!["b".into()],
-                    target: "c".into(),
-                    join: Join::All,
-                    condition: None,
-                    loop_back: false,
-                },
-            ],
-            loops: Vec::new(),
-            max_steps: 20,
-            time_limit_seconds: 1000,
-            metadata: json!({"opaque_user_uuid":done.id}),
-        };
-        let workflow = workflow::create_in(&database, DEFAULT_PROJECT_ID, definition).unwrap();
-        let gate_connection = save_connection(
-            &database,
-            human(
-                BoardRef::Node {
-                    workflow_id: workflow.id,
-                    node_id: "a".into(),
-                },
-                BoardRef::Node {
-                    workflow_id: workflow.id,
-                    node_id: "c".into(),
-                },
-            ),
-        );
-        let mut run = workflow::start_in(
-            &database,
-            DEFAULT_PROJECT_ID,
-            workflow.id,
-            StartInput {
-                inputs: json!({"opaque_user_uuid":done.id}),
-            },
-        )
-        .unwrap();
-        let (attempt, _) = run.claim(true).unwrap().unwrap();
-        run.finish(attempt, Some(json!({"opaque_user_uuid":done.id})), None)
-            .unwrap();
-        let claim = run.claim(true).unwrap();
-        routing::save_run_with_gate_in(&database, DEFAULT_PROJECT_ID, &run, &claim)
-            .unwrap()
-            .unwrap();
         let db = connect(&database).unwrap();
         let source_before =
             serde_json::to_value(read_data(&db, DEFAULT_PROJECT_ID).unwrap()).unwrap();
         let saved = save(&database, &saves, DEFAULT_PROJECT_ID).unwrap();
-        let loaded = load(&database, &saves, &saved.filename).unwrap();
+        // Version 12 emitted null owner metadata on ordinary decision snapshots.
+        let mut legacy: Value =
+            serde_json::from_slice(&fs::read(saves.join(&saved.filename)).unwrap()).unwrap();
+        legacy["version"] = json!(12);
+        legacy["data"]["workflows"] = json!([]);
+        legacy["data"]["runs"] = json!([]);
+        for row in legacy["data"]["decisions"].as_array_mut().unwrap() {
+            assert!(row.get("run_id").is_none() && row.get("gate_attempt").is_none());
+            row["run_id"] = Value::Null;
+            row["gate_attempt"] = Value::Null;
+            row["snapshot"]["run_id"] = Value::Null;
+        }
+        for row in legacy["data"]["decision_events"].as_array_mut().unwrap() {
+            row["snapshot"]["run_id"] = Value::Null;
+        }
+        fs::write(saves.join("legacy.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let loaded = load(&database, &saves, "legacy.json").unwrap();
         let imported = read_data(&db, loaded.project.id).unwrap();
         assert_eq!(
             serde_json::to_value(read_data(&db, DEFAULT_PROJECT_ID).unwrap()).unwrap(),
             source_before
         );
         assert!(
-            imported.runs.is_empty()
-                && imported.decisions.is_empty()
+            imported.decisions.is_empty()
                 && imported.task_attempts.is_empty()
                 && imported.queue_skips.is_empty()
         );
@@ -4416,10 +3760,7 @@ mod tests {
         let imported_plain = imported
             .revisions
             .iter()
-            .find(|r| {
-                r.snapshot.configuration.kind == routing::Kind::Human
-                    && matches!(r.snapshot.configuration.source, BoardRef::Task { .. })
-            })
+            .find(|r| r.snapshot.configuration.kind == routing::Kind::Human)
             .unwrap();
         assert_ne!(imported_plain.id, connection.id);
         assert_eq!(
@@ -4453,43 +3794,6 @@ mod tests {
             matches!(imported.generations[0].snapshot.configuration.code.as_ref().unwrap().repair_from,
             Some(RepairRef::Connection { id,.. }) if id == imported_code.id)
         );
-        let imported_flow = imported
-            .workflows
-            .iter()
-            .max_by_key(|w| w.revision)
-            .unwrap();
-        assert_eq!(
-            imported_flow.definition.metadata["opaque_user_uuid"],
-            json!(done.id)
-        );
-        let gate = imported_flow
-            .definition
-            .nodes
-            .iter()
-            .find(|n| matches!(n.operation, Operation::ConnectionGate { .. }))
-            .unwrap();
-        let Operation::ConnectionGate {
-            connection_id,
-            revision,
-            ..
-        } = gate.operation
-        else {
-            unreachable!()
-        };
-        assert_ne!(connection_id, gate_connection.id);
-        assert_eq!(gate.id, format!("connection-{connection_id}"));
-        let retained = imported
-            .revisions
-            .iter()
-            .find(|r| r.id == connection_id && r.revision == revision)
-            .unwrap();
-        let choice = retained.snapshot.configuration.options[0].id;
-        assert!(imported_flow.definition.edges.iter().any(|e| {
-            e.id == format!("choice-{choice}")
-                && e.condition
-                    .as_ref()
-                    .is_some_and(|c| c.equals == json!(choice))
-        }));
         let archived: Archive = serde_json::from_value(
             history(&database, loaded.project.id)
                 .unwrap()
@@ -4497,7 +3801,6 @@ mod tests {
                 .remove(0),
         )
         .unwrap();
-        assert_eq!(archived.data.runs.len(), 1);
         let historical_task = archived
             .data
             .task_history
@@ -4565,27 +3868,6 @@ mod tests {
             }
         }
         assert!(captured_blockers > 0);
-        let archived_run = &archived.data.runs[0].snapshot;
-        assert_ne!(archived_run.id, run.id);
-        assert_ne!(archived_run.attempts[0].id, attempt);
-        assert_eq!(archived_run.inputs, json!({"opaque_user_uuid":done.id}));
-        let gate_decision = archived
-            .data
-            .decisions
-            .iter()
-            .find(|d| d.run_id.is_some())
-            .unwrap();
-        assert_eq!(gate_decision.run_id, Some(archived_run.id));
-        assert_eq!(
-            gate_decision.gate_attempt,
-            archived_run
-                .nodes
-                .iter()
-                .find(|n| n.id == gate.id)
-                .unwrap()
-                .attempt_id
-        );
-        assert_eq!(gate_decision.snapshot.connection_id, connection_id);
         assert!(!routing::has_pending_db_in(&db, loaded.project.id).unwrap());
 
         let second_file = save(&database, &saves, loaded.project.id).unwrap();
@@ -4999,200 +4281,6 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_prefixed_nodes_preserve_choice_values_in_graph_and_history() {
-        let root = tempfile::tempdir().unwrap();
-        let database = root.path().join("tasks.db");
-        let saves = root.path().join("saves");
-        store::test_initialize(&database).unwrap();
-        let source = task(&database, "Plain source");
-        let target = task(&database, "Plain target");
-        let plain = save_connection(
-            &database,
-            human(
-                BoardRef::Task { task_id: source.id },
-                BoardRef::Task { task_id: target.id },
-            ),
-        );
-        let opaque = json!(plain.configuration.options[0].id);
-        let prefixed = format!("connection-{}", plain.id);
-        let definition = WorkflowDefinition {
-            name: "Ordinary choice data".into(),
-            nodes: vec![
-                Node {
-                    id: "connection-result".into(),
-                    title: "Boolean".into(),
-                    operation: Operation::Value {
-                        value: json!({"choice":true}),
-                    },
-                    metadata: json!({}),
-                },
-                Node {
-                    id: prefixed.clone(),
-                    title: "Opaque UUID".into(),
-                    operation: Operation::Value {
-                        value: json!({"choice":opaque}),
-                    },
-                    metadata: json!({}),
-                },
-                Node {
-                    id: "routing".into(),
-                    title: "Routing source".into(),
-                    operation: Operation::Value { value: json!(0) },
-                    metadata: json!({}),
-                },
-                Node {
-                    id: "end".into(),
-                    title: "End".into(),
-                    operation: Operation::Value { value: json!(0) },
-                    metadata: json!({}),
-                },
-            ],
-            edges: vec![
-                Edge {
-                    id: "boolean-edge".into(),
-                    sources: vec!["connection-result".into()],
-                    target: prefixed.clone(),
-                    join: Join::All,
-                    condition: Some(workflow::Condition {
-                        node: "connection-result".into(),
-                        pointer: "/choice".into(),
-                        equals: json!(true),
-                    }),
-                    loop_back: false,
-                },
-                Edge {
-                    id: "opaque-edge".into(),
-                    sources: vec![prefixed.clone()],
-                    target: "routing".into(),
-                    join: Join::All,
-                    condition: Some(workflow::Condition {
-                        node: prefixed.clone(),
-                        pointer: "/choice".into(),
-                        equals: opaque.clone(),
-                    }),
-                    loop_back: false,
-                },
-                Edge {
-                    id: "routing-end".into(),
-                    sources: vec!["routing".into()],
-                    target: "end".into(),
-                    join: Join::All,
-                    condition: None,
-                    loop_back: false,
-                },
-            ],
-            loops: Vec::new(),
-            max_steps: 20,
-            time_limit_seconds: 1000,
-            metadata: json!({}),
-        };
-        let flow = workflow::create_in(&database, DEFAULT_PROJECT_ID, definition).unwrap();
-        save_connection(
-            &database,
-            human(
-                BoardRef::Node {
-                    workflow_id: flow.id,
-                    node_id: "routing".into(),
-                },
-                BoardRef::Node {
-                    workflow_id: flow.id,
-                    node_id: "end".into(),
-                },
-            ),
-        );
-        let mut run = workflow::start_in(
-            &database,
-            DEFAULT_PROJECT_ID,
-            flow.id,
-            StartInput { inputs: json!({}) },
-        )
-        .unwrap();
-        for output in [json!({"choice":true}), json!({"choice":opaque}), json!(0)] {
-            let (attempt, _) = run.claim(true).unwrap().unwrap();
-            run.finish(attempt, Some(output), None).unwrap();
-        }
-        let gate = run.claim(true).unwrap();
-        routing::save_run_with_gate_in(&database, DEFAULT_PROJECT_ID, &run, &gate)
-            .unwrap()
-            .unwrap();
-        let saved = save(&database, &saves, DEFAULT_PROJECT_ID).unwrap();
-        let loaded = load(&database, &saves, &saved.filename).unwrap();
-        let imported = read_data(&connect(&database).unwrap(), loaded.project.id).unwrap();
-        let latest = imported
-            .workflows
-            .iter()
-            .max_by_key(|row| row.revision)
-            .unwrap();
-        let conditions = |edges: &[Edge]| {
-            edges
-                .iter()
-                .filter_map(|edge| edge.condition.as_ref())
-                .filter(|condition| {
-                    condition.node == "connection-result" || condition.node == prefixed
-                })
-                .map(|condition| condition.equals.clone())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            conditions(&latest.definition.edges),
-            [json!(true), opaque.clone()]
-        );
-        let gate = latest
-            .definition
-            .nodes
-            .iter()
-            .find(|node| matches!(node.operation, Operation::ConnectionGate { .. }))
-            .unwrap();
-        let original_edges: Vec<Edge> =
-            serde_json::from_value(gate.metadata["original_edges"].clone()).unwrap();
-        assert_eq!(conditions(&original_edges), [json!(true), opaque.clone()]);
-        let archived: Archive = serde_json::from_value(
-            history(&database, loaded.project.id)
-                .unwrap()
-                .archives
-                .remove(0),
-        )
-        .unwrap();
-        let run = &archived.data.runs[0].snapshot;
-        assert_eq!(
-            run.nodes
-                .iter()
-                .find(|node| node.id == prefixed)
-                .unwrap()
-                .output,
-            Some(json!({"choice":opaque}))
-        );
-        assert_eq!(
-            run.attempts
-                .iter()
-                .find(|attempt| attempt.node_id == prefixed)
-                .unwrap()
-                .output,
-            Some(json!({"choice":opaque}))
-        );
-        assert!(
-            run.events
-                .iter()
-                .any(|event| event.node_id.as_deref() == Some(prefixed.as_str()))
-        );
-        let decision = &archived
-            .data
-            .decisions
-            .iter()
-            .find(|row| row.run_id.is_some())
-            .unwrap()
-            .snapshot;
-        assert_eq!(
-            decision.context["outputs"][&prefixed]["output"],
-            json!({"choice":opaque})
-        );
-        assert_eq!(
-            decision.context["outputs"]["connection-result"]["output"],
-            json!({"choice":true})
-        );
-    }
-
-    #[test]
     fn legacy_save_ingress_quarantines_and_freshens_corresponding_authored_copies() {
         let root = tempfile::tempdir().unwrap();
         let database = root.path().join("tasks.db");
@@ -5281,7 +4369,7 @@ mod tests {
     }
 
     #[test]
-    fn imported_native_links_follow_shared_authored_and_workflow_identity_maps() {
+    fn imported_native_links_follow_shared_authored_task_identities() {
         use crate::todos::*;
         let root = tempfile::tempdir().unwrap();
         let database = root.path().join("tasks.db");
@@ -5293,33 +4381,9 @@ mod tests {
                 }]}]
             }
         })).unwrap();
-        let flow = workflow::create(
-            &database,
-            WorkflowDefinition {
-                name: "Todo workflow".into(),
-                nodes: vec![Node {
-                    id: "scoped-node/文字".into(),
-                    title: "Assigned work".into(),
-                    operation: Operation::Task { task: request },
-                    metadata: json!({"type":"meta_task","steps":[]}),
-                }],
-                edges: vec![],
-                loops: vec![],
-                max_steps: 10,
-                time_limit_seconds: 60,
-                metadata: json!({}),
-            },
-        )
-        .unwrap();
-        let mut run =
-            workflow::start(&database, flow.id, StartInput { inputs: json!({}) }).unwrap();
-        let (attempt, _) = run.claim(true).unwrap().unwrap();
-        workflow::save_run(&database, &run).unwrap();
+        let original = store::create(&database, request).unwrap();
         let mut data = read_data(&connect(&database).unwrap(), DEFAULT_PROJECT_ID).unwrap();
-        let Operation::Task { task } = &data.workflows[0].definition.nodes[0].operation else {
-            panic!()
-        };
-        let Some(TaskConfig::TodoList { phases }) = &task.task_config else {
+        let Some(TaskConfig::TodoList { phases }) = &original.task_config else {
             panic!()
         };
         let authored = phases[0].items[0].clone();
@@ -5345,12 +4409,7 @@ mod tests {
                 project_id: DEFAULT_PROJECT_ID,
                 source_id: binding.source_id,
                 binding_id: binding.id,
-                task_id: None,
-                workflow: Some(TodoWorkflowOwner {
-                    run_id: run.id,
-                    node_id: "scoped-node/文字".into(),
-                    attempt_id: attempt,
-                }),
+                task_id: Some(original.id),
                 session_id: "native-session".into(),
                 source_instance_id: Uuid::new_v4(),
                 branch_id: "native-branch".into(),
@@ -5383,42 +4442,24 @@ mod tests {
             transitions: vec![],
         };
         validate_data(&data).unwrap();
-        let mut bad = data.clone();
-        bad.todos.lists[0].workflow.as_mut().unwrap().attempt_id = Uuid::new_v4();
-        assert!(validate_data(&bad).is_err());
-        bad = data.clone();
-        bad.todos.lists[0].workflow.as_mut().unwrap().node_id = "wrong-node".into();
-        assert!(validate_data(&bad).is_err());
-        bad = data.clone();
-        bad.todos.lists[0].phases[0].items[0]
-            .execution
-            .as_mut()
-            .unwrap()
-            .definition_item_id = Uuid::new_v4();
-        assert!(validate_data(&bad).is_err());
+        let mut legacy = serde_json::to_value(&data).unwrap();
+        legacy["todos"]["lists"][0]["workflow"] = Value::Null;
+        normalize_retired_fields(&mut legacy).unwrap();
+        assert_eq!(legacy, serde_json::to_value(&data).unwrap());
         let mut archive = data.clone();
         let original_list = data.todos.lists[0].clone();
         let project = Uuid::new_v4();
         let mut ids = Ids::default();
-        ids.prepare(&data).unwrap();
-        ids.prepare(&archive).unwrap();
         ids.data(&mut data, project).unwrap();
         ids.data(&mut archive, project).unwrap();
         validate_data(&data).unwrap();
         validate_data(&archive).unwrap();
-        let Operation::Task { task } = &data.workflows[0].definition.nodes[0].operation else {
-            panic!()
-        };
-        let Some(TaskConfig::TodoList { phases }) = &task.task_config else {
+        let Some(TaskConfig::TodoList { phases }) = &data.tasks[0].task.task_config else {
             panic!()
         };
         let list = &data.todos.lists[0];
-        let owner = list.workflow.as_ref().unwrap();
-        assert_eq!(owner.run_id, data.runs[0].id);
-        assert_eq!(owner.attempt_id, data.runs[0].snapshot.attempts[0].id);
-        assert_eq!(owner.node_id, "scoped-node/文字");
-        assert_ne!(owner.run_id, run.id);
-        assert_ne!(owner.attempt_id, attempt);
+        assert_eq!(list.task_id, Some(data.tasks[0].task.id));
+        assert_ne!(data.tasks[0].task.id, original.id);
         let item = &list.phases[0].items[0];
         assert_eq!(
             item.execution.as_ref().unwrap().definition_item_id,
@@ -5427,10 +4468,7 @@ mod tests {
         assert_ne!(item.id, phases[0].items[0].id);
         assert_ne!(phases[0].items[0].id, authored.id);
         assert_eq!(archive.todos.lists, data.todos.lists);
-        assert_eq!(
-            archive.workflows[0].definition,
-            data.workflows[0].definition
-        );
+        assert_eq!(archive.tasks[0].task.task_config, data.tasks[0].task.task_config);
         assert_eq!(list.source_instance_id, original_list.source_instance_id);
         assert_eq!(list.session_id, original_list.session_id);
         assert_eq!(list.generation_id, original_list.generation_id);

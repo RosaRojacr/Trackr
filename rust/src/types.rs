@@ -94,6 +94,116 @@ pub enum TaskExecutionActivity {
     Waiting,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalOutcome {
+    Succeeded,
+    Partial,
+    Failed,
+    NeedsInput,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalReport {
+    pub outcome: GoalOutcome,
+    #[serde(deserialize_with = "goal_reason")]
+    #[schemars(with = "String")]
+    pub reason: String,
+    #[serde(deserialize_with = "goal_evidence")]
+    #[schemars(with = "String")]
+    pub evidence: String,
+    pub replay_safe: bool,
+}
+
+fn goal_text(value: &str, limit: usize, name: &str) -> Result<(), ValidationError> {
+    if value.trim().is_empty() || value.len() > limit {
+        return Err(ValidationError::new(format!(
+            "goal {name} must be nonblank and at most {limit} UTF-8 bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn goal_field<'de, D: Deserializer<'de>>(de: D, limit: usize, name: &str) -> Result<String, D::Error> {
+    let value = String::deserialize(de)?;
+    goal_text(&value, limit, name).map_err(serde::de::Error::custom)?;
+    let trimmed = value.trim();
+    Ok(if trimmed.len() == value.len() { value } else { trimmed.to_owned() })
+}
+
+fn goal_reason<'de, D: Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    goal_field(de, 500, "reason")
+}
+
+fn goal_evidence<'de, D: Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    goal_field(de, 5_000, "evidence")
+}
+
+impl GoalReport {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        goal_text(&self.reason, 500, "reason")?;
+        goal_text(&self.evidence, 5_000, "evidence")
+    }
+
+    pub(crate) fn missing(detail: &str) -> Self {
+        let evidence = detail.trim();
+        let evidence = if evidence.is_empty() { "No authenticated evidence was available." } else { evidence };
+        Self {
+            outcome: GoalOutcome::NeedsInput,
+            reason: "No valid goal report.".into(),
+            evidence: evidence[..evidence.floor_char_boundary(5_000)].into(),
+            replay_safe: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalAttempt {
+    pub attempt_id: Uuid,
+    /// Native execution/verification result, not the reported domain outcome.
+    /// False includes preparation, verification, or interruption errors.
+    pub execution_succeeded: bool,
+    pub execution_error: Option<String>,
+    pub report: GoalReport,
+    /// achieved, retry_scheduled, escalated, or waiting.
+    pub disposition: String,
+}
+
+/// Read-only evidence; an incident never grants a task admission.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
+pub struct WorkerRecovery {
+    pub attempt_id: Uuid,
+    pub first_ms: u64,
+    pub last_ms: u64,
+    pub deadline_ms: u64,
+    pub first_failure: String,
+    pub observation: String,
+    pub detail: String,
+    pub runtime_id: Option<Uuid>,
+    pub cleanup_phase: Option<String>,
+    pub progress: String,
+    pub play_generation: u64,
+    pub retry_spent: bool,
+    pub escalated_ms: Option<u64>,
+    pub resolved_ms: Option<u64>,
+    pub disposition: Option<String>,
+    #[serde(default)]
+    pub run_id: Option<Uuid>,
+    /// Observed interval, not inferred tool execution time.
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub recent_actions: Vec<String>,
+    #[serde(default)]
+    pub stop_state: Option<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub next_readback: String,
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "openapi", derive(schemars::JsonSchema))]
@@ -106,6 +216,10 @@ pub enum TaskKind {
 }
 
 impl TaskKind {
+    pub(crate) const fn owns_agent(self) -> bool {
+        matches!(self, Self::Standard | Self::AgenticLoop)
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Standard => "standard",
@@ -1286,6 +1400,10 @@ pub struct NativeTaskTodo {
 pub struct NativeTaskSource {
     pub endpoint: String,
     pub workspace_durable_id: Uuid,
+    /// Pane and agent occupancy witnessed together with this observation's session.
+    /// Null for legacy or unverified observations; never use pane identity alone for Context.
+    #[cfg_attr(feature = "openapi", schemars(extend("readOnly" = true)))]
+    pub occupancy_id: Option<Uuid>,
     pub session_id: String,
     pub prompt_id: String,
     pub session_file: String,
@@ -1454,8 +1572,8 @@ pub struct Task {
     /// Generic reads, API payloads, saves and synthetic operations never grant it.
     #[serde(skip)]
     pub execution_attempt: Option<Uuid>,
-    /// Internal Connection model operations use an operation-local agent rather
-    /// than borrowing the source task's model slot. Never supplied by API/save data.
+    /// Connection operations and explicitly separate recovery follow-ups use a
+    /// task-local conversation. Named assignment still governs the physical child.
     #[serde(skip)]
     pub isolated_agent: bool,
     #[serde(default)]
@@ -1464,18 +1582,19 @@ pub struct Task {
 }
 
 impl Task {
+    pub(crate) fn supports_goal_report(&self) -> bool {
+        self.native_source.is_none() && self.task_kind == TaskKind::Standard
+            && matches!(self.task_config, None | Some(TaskConfig::Subagents { .. }))
+    }
+
     pub(crate) fn owns_agent(&self) -> bool {
-        self.native_source.is_none()
-            && !matches!(
-                self.task_kind,
-                TaskKind::AskUser | TaskKind::PromptUserToCompleteTask
-            )
+        self.native_source.is_none() && self.task_kind.owns_agent()
     }
 
     /// Full selectors and task-local context IDs are encoded without lossy shortening.
     pub(crate) fn agent_slot(&self) -> String {
         Self::slot_key(
-            self.agent_id.filter(|_| !self.isolated_agent),
+            self.agent_id,
             self.model.as_deref(),
             (self.isolated_agent || !self.context_spaces.is_empty()).then_some(self.id),
         )
@@ -1548,7 +1667,48 @@ pub struct ReorderTasks {
     pub expected_version: u64,
     /// Every Task ID exactly once. Native observations retain their current absolute indices;
     /// managed IDs may reorder only within the remaining managed slots.
+    #[cfg_attr(feature = "openapi", schemars(extend("uniqueItems" = true)))]
     pub task_ids: Vec<Uuid>,
+    /// Omit for a pure reorder. Otherwise change only this inactive managed task's owner,
+    /// exact model and position; all other managed IDs must retain their relative order.
+    #[serde(default, deserialize_with = "deserialize_lane_move", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schemars(with = "TaskLaneMove"))]
+    pub lane_move: Option<TaskLaneMove>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(schemars::JsonSchema))]
+pub struct TaskLaneMove {
+    pub task_id: Uuid,
+    /// Source owner from the dragged task snapshot. Explicit null means unassigned.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[cfg_attr(feature = "openapi", schemars(required, extend("type" = ["string", "null"])))]
+    pub expected_agent_id: Option<Uuid>,
+    /// A different named managed agent in the same project.
+    pub agent_id: Uuid,
+    /// Exact credential-available selector of the destination agent.
+    pub model: String,
+}
+
+fn deserialize_lane_move<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<TaskLaneMove>, D::Error> {
+    // Serde's derived struct visitor also accepts positional arrays. This
+    // is an explicitly keyed compare-and-set, never positional input.
+    struct Object;
+    impl<'de> serde::de::Visitor<'de> for Object {
+        type Value = Option<TaskLaneMove>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a lane_move object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            TaskLaneMove::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Some)
+        }
+    }
+    deserializer.deserialize_map(Object)
 }
 
 pub const MAX_CONTEXT_TEXT_BYTES: usize = 262_144;
@@ -1761,6 +1921,16 @@ pub struct UserPresence {
     pub mode: UserMode,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(schemars::JsonSchema))]
+pub struct QueueIdleWait {
+    pub task_id: Uuid,
+    pub owner_id: Option<Uuid>,
+    pub stage: String,
+    pub since_ms: u64,
+    pub next_readback: String,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(schemars::JsonSchema))]
 pub struct QueueState {
@@ -1772,6 +1942,9 @@ pub struct QueueState {
     /// Queue diagnostic. An outstanding completion takes precedence over a
     /// recovered persistence error; recovery does not resume playback.
     pub error: Option<String>,
+    /// Observed ordinary admission wait; omitted when paused, working, or empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_wait: Option<QueueIdleWait>,
     #[serde(default)]
     pub ask_user_prompt: Option<AskUserPrompt>,
     /// Observed conversation for the active interaction, never optimistic local echoes.
@@ -1797,26 +1970,9 @@ pub fn validate_authoring_scope(
         }
         Ok(())
     }
-    fn workflow(value: &serde_json::Value) -> Result<(), ValidationError> {
-        if let Some(nodes) = value.get("nodes").and_then(serde_json::Value::as_array) {
-            for node in nodes {
-                let operation = &node["operation"];
-                if operation["type"] == "task" {
-                    task(&operation["task"])?;
-                }
-                if operation["type"] == "command" && operation.get("cwd").is_some() {
-                    return Err(ValidationError::new(
-                        "Command cwd is inherited from the project and is not writable",
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
     match type_name.rsplit("::").next().unwrap_or(type_name) {
+        "ReorderTasks" if !value.is_object() => Err(ValidationError::new("order must be an object")),
         "CreateTask" | "UpdateTask" | "CreateTaskList" => task(value),
-        "WorkflowDefinition" => workflow(value),
-        "RevisionInput" => workflow(&value["definition"]),
         "Configuration" => {
             if value.get("space_id").is_some() {
                 Err(ValidationError::new(
@@ -1915,6 +2071,68 @@ pub struct ProjectChanges {
 #[cfg_attr(feature = "openapi", derive(schemars::JsonSchema))]
 pub struct ProjectChangesQuery {
     pub after: Option<Uuid>,
+}
+
+/// Logical source of a *new* workspace; never an endpoint or authority over existing owners.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+#[value(rename_all = "snake_case")]
+#[cfg_attr(feature = "openapi", derive(schemars::JsonSchema))]
+pub enum NativeSourceChoice {
+    Legacy,
+    PrivateEditor,
+}
+
+impl NativeSourceChoice {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::PrivateEditor => "private_editor",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(schemars::JsonSchema))]
+pub struct CreateProjectQuery {
+    /// Omit to retain the historical primary. Private creation requires source coexistence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_source: Option<NativeSourceChoice>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(schemars::JsonSchema))]
+pub struct ProjectNativeSourceQuery {
+    pub project_id: Uuid,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "openapi", derive(schemars::JsonSchema))]
+pub enum ProjectSourceKind {
+    Legacy,
+    PrivateEditor,
+    Single,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "openapi", derive(schemars::JsonSchema))]
+pub enum ProjectEditorCapability {
+    NotInstrumented,
+    RequiresLiveAttestation,
+}
+
+/// Display information only; access always requires live owner/terminal attestation.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(schemars::JsonSchema))]
+pub struct ProjectNativeSource {
+    pub source: ProjectSourceKind,
+    pub editor: ProjectEditorCapability,
+    pub private_creation_enabled: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -2202,7 +2420,7 @@ fn normalized_context_text(value: String) -> Result<String, ValidationError> {
     Ok(value)
 }
 
-fn validate_model(model: &str) -> Result<(), ValidationError> {
+pub(crate) fn validate_model(model: &str) -> Result<(), ValidationError> {
     let valid_parts = model
         .split_once('/')
         .is_some_and(|(provider, model_id)| !provider.is_empty() && !model_id.is_empty());
@@ -2256,6 +2474,55 @@ fn trimmed(mut value: String) -> String {
 mod tests {
     use super::*;
     use base64::Engine;
+
+    #[test]
+    fn goal_report_requires_explicit_safety_and_bounded_nonblank_utf8_evidence() {
+        let mut value = serde_json::json!({
+            "outcome": "needs_input", "reason": "  missing choice ", "evidence": "checked choices",
+            "replay_safe": false
+        });
+        let report: GoalReport = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(report.reason, "missing choice");
+        assert_eq!(report.outcome, GoalOutcome::NeedsInput);
+        for (field, invalid) in [
+            ("outcome", serde_json::json!("complete")), ("reason", serde_json::json!("  ")),
+            ("evidence", serde_json::json!("é".repeat(2501))), ("reason", serde_json::json!("é".repeat(251))),
+            ("replay_safe", serde_json::json!("false")), ("additional", serde_json::json!(true)),
+        ] {
+            let mut malformed = value.clone();
+            malformed[field] = invalid;
+            assert!(serde_json::from_value::<GoalReport>(malformed).is_err());
+        }
+        value.as_object_mut().unwrap().remove("replay_safe");
+        assert!(serde_json::from_value::<GoalReport>(value).is_err());
+    }
+
+    #[test]
+    fn lane_move_distinguishes_an_omitted_move_from_an_explicit_unassigned_source() {
+        let id = Uuid::new_v4();
+        let order = serde_json::json!({"expected_version":5,"task_ids":[id]});
+        let plain: ReorderTasks = serde_json::from_value(order.clone()).unwrap();
+        assert!(plain.lane_move.is_none());
+        assert_eq!(serde_json::to_value(plain).unwrap(), order);
+        let mut request = order;
+        request["lane_move"] = serde_json::json!({
+            "task_id":id, "expected_agent_id":null, "agent_id":Uuid::new_v4(), "model":"provider/model"
+        });
+        let moved: ReorderTasks = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(moved.lane_move.as_ref().unwrap().expected_agent_id, None);
+        assert_eq!(serde_json::to_value(moved).unwrap(), request);
+        for key in ["task_id", "expected_agent_id", "agent_id", "model"] {
+            let mut missing = request.clone();
+            missing["lane_move"].as_object_mut().unwrap().remove(key);
+            assert!(serde_json::from_value::<ReorderTasks>(missing).is_err());
+        }
+        request["lane_move"]["title"] = "No content edits".into();
+        assert!(serde_json::from_value::<ReorderTasks>(request.clone()).is_err());
+        request["lane_move"] = serde_json::json!([id,null,Uuid::new_v4(),"provider/model"]);
+        assert!(serde_json::from_value::<ReorderTasks>(request.clone()).is_err());
+        request["lane_move"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<ReorderTasks>(request).is_err());
+    }
 
     #[test]
     fn project_parallelism_requires_a_bounded_explicit_integer() {

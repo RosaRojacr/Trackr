@@ -1,14 +1,18 @@
 pub mod api;
 mod api_routes;
+pub mod context_client;
+pub mod execution_support;
 pub mod executor;
 pub mod herdr;
 pub mod idle_inhibit;
+pub mod inspection;
 pub mod install;
 mod interaction_migration;
 pub mod launcher;
 pub mod maintenance;
 pub mod mcp;
 pub mod model_catalog;
+mod native_sources;
 mod native_tasks;
 #[cfg(feature = "openapi")]
 pub mod openapi;
@@ -36,10 +40,10 @@ pub mod trace_evidence;
 pub mod trace_runtime;
 pub mod types;
 pub mod usage;
+pub mod watchdog;
 pub mod window_control;
-pub mod workflow;
 mod workspace_receipt;
 
 pub use process::set_process_name;
-pub use process::{handle_workflow_guard, retain_workflow_database_lock};
+pub use process::{handle_command_guard, retain_command_database_lock};
 pub use types::{UserMode, UserPresence};

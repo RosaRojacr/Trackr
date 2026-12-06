@@ -102,7 +102,7 @@ pub struct Request {
 }
 pub struct Response {
     pub purpose: Purpose,
-    pub result: Result<Value, super::workflow::WorkflowFailure>,
+    pub result: Result<Value, super::network::Failure>,
 }
 
 #[derive(Clone, Debug)]
@@ -208,7 +208,6 @@ pub struct WorldEdge {
     pub target: Value,
     pub id: String,
     pub key: String,
-    pub loop_back: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -217,7 +216,6 @@ struct RoutePlan {
     target_offset: i32,
     exit_lane: usize,
     entry_lane: usize,
-    outer: bool,
     exit_y: i32,
     entry_y: i32,
     crossing_y: Option<i32>,
@@ -247,10 +245,6 @@ pub fn port_height(degree: usize) -> i32 {
         2 | 3 => 5,
         _ => 7,
     }
-}
-
-pub fn max_degree<'a>(edges: impl Iterator<Item = &'a WorldEdge>) -> usize {
-    max_degree_refs(edges.map(|edge| (&edge.source, &edge.target)))
 }
 
 fn max_degree_refs<'a>(edges: impl Iterator<Item = (&'a Value, &'a Value)>) -> usize {
@@ -396,20 +390,6 @@ fn plan_routes(
 ) -> Vec<RoutePlan> {
     let anchors = &geometry.anchors;
     let mut plans = vec![RoutePlan::default(); edges.len()];
-    // Workflow containment retains its established outer-port convention.
-    // Ordinary multi-agent Graph chooses local rails below instead.
-    let containment = if dag && !geometry.ordinary_graph {
-        geometry
-            .protected
-            .iter()
-            .filter(|rect| rect.width > 1 && rect.height > 1)
-            .map(|rect| (rect.x, rect.right()))
-            .reduce(|(left, right), (next_left, next_right)| {
-                (left.min(next_left), right.max(next_right))
-            })
-    } else {
-        None
-    };
     for (node, anchor) in anchors.iter().enumerate() {
         for outgoing in [true, false] {
             let attached = if outgoing {
@@ -497,7 +477,6 @@ fn plan_routes(
             plans[index].entry_lane = lane;
             continue;
         }
-        plans[index].outer = edges[index].loop_back;
         let portals = if !dag && source_anchor.column != target_anchor.column {
             geometry
                 .columns
@@ -507,22 +486,12 @@ fn plan_routes(
         } else {
             None
         };
-        let exit = containment.map_or(prepared.corridors[source_index][0], |(_, right)| {
-            (
-                (right + 1).max(source.right() + 1),
-                MAX_CONNECTIONS_PER_SIDE,
-            )
-        });
-        let entry = containment.map_or(prepared.corridors[target_index][1], |(left, _)| {
-            (
-                (left - MAX_CONNECTIONS_PER_SIDE as i32 - 1).min(target.x - 2),
-                MAX_CONNECTIONS_PER_SIDE,
-            )
-        });
+        let exit = prepared.corridors[source_index][0];
+        let entry = prepared.corridors[target_index][1];
         plans[index].exit_corridor = Some(exit);
         plans[index].entry_corridor = Some(entry);
         for outgoing in [true, false] {
-            if portals.is_none() && !plans[index].outer && !outgoing && exit.0 == entry.0 {
+            if portals.is_none() && !outgoing && exit.0 == entry.0 {
                 plans[index].entry_lane = plans[index].exit_lane;
                 continue;
             }
@@ -587,21 +556,11 @@ fn plan_routes(
                 let rect = anchor.rect;
                 ty >= rect.y && ty < rect.bottom() && left < rect.right() && right >= rect.x
             });
-            if plans[index].outer || crosses_column {
+            if crosses_column {
                 let across = |rect: WorldRect| {
                     rect.x <= exit_x.max(entry_x) && rect.right() > exit_x.min(entry_x)
                 };
-                let (low, high) = if plans[index].outer {
-                    (
-                        anchors
-                            .iter()
-                            .map(|anchor| anchor.rect.bottom())
-                            .max()
-                            .unwrap_or(source.bottom())
-                            + 1,
-                        geometry.bounds.bottom() - 2,
-                    )
-                } else if target.y + target.height / 2 < source.y + source.height / 2 {
+                let (low, high) = if target.y + target.height / 2 < source.y + source.height / 2 {
                     let previous = anchors
                         .iter()
                         .map(|anchor| anchor.rect)
@@ -636,8 +595,6 @@ fn plan_routes(
 pub struct RoutingGeometry {
     pub anchors: Vec<Anchor>,
     pub columns: Vec<WorldRect>,
-    /// Logical workflow edges, planned together with saved groups and previews.
-    pub edges: Vec<WorldEdge>,
     pub bounds: WorldRect,
     pub viewport: RouteViewport,
     /// Independent Kanban scrolling is applied only after whole-world planning.
@@ -671,7 +628,6 @@ impl EdgeSpec<'_> {
                 }
                 None => format!("preview:{}:{}", self.source, self.target),
             },
-            loop_back: false,
         }
     }
 }
@@ -809,7 +765,6 @@ struct WorldRoutes {
     bounds: WorldRect,
     dag: bool,
     ordinary_graph: bool,
-    native_count: usize,
     edges: Box<[WorldEdge]>,
     option_ids: Box<[Option<String>]>,
     routes: Box<[CachedRoute]>,
@@ -824,7 +779,6 @@ impl WorldRoutes {
         state: &State,
         geometry: &RoutingGeometry,
         dag: bool,
-        pinned: &[Value],
     ) -> bool {
         if self.dag != dag
             || self.ordinary_graph != geometry.ordinary_graph
@@ -834,17 +788,15 @@ impl WorldRoutes {
             || self.graph_rows != geometry.graph_rows
             || self.graph_dividers.as_ref() != geometry.graph_dividers
             || self.protected.as_ref() != geometry.protected
-            || self.native_count != geometry.edges.len()
-            || self.edges[..self.native_count] != geometry.edges
         {
             return false;
         }
-        self.matches_authored(state, pinned)
+        self.matches_authored(state)
     }
 
-    fn matches_authored(&self, state: &State, pinned: &[Value]) -> bool {
-        let mut authored = state.edge_specs(pinned);
-        for (edge, option) in self.edges[self.native_count..]
+    fn matches_authored(&self, state: &State) -> bool {
+        let mut authored = state.edge_specs();
+        for (edge, option) in self.edges
             .iter()
             .zip(self.option_ids.iter())
         {
@@ -933,17 +885,18 @@ impl WorldRoutes {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Field(usize),
     Kind(usize),
     Combine(bool),
     Save,
     Cancel,
+    Close,
     Add,
     Remove(usize),
     Select(String),
-    Decision(String),
+    Decision(String, bool),
     Resolve(String),
     Retry(String),
     CancelDecision(String),
@@ -994,6 +947,7 @@ struct Draft {
     save_after_generation: bool,
     cancel_requested: bool,
     focus: usize,
+    editing: bool,
     component: i8,
     header_close: bool,
     scroll: usize,
@@ -1086,8 +1040,6 @@ pub struct State {
     project: Option<Project>,
     receipt: Option<Receipt>,
     pub candidates: Vec<Candidate>,
-    /// Latest saved workflow edges, never a run's pinned presentation.
-    pub capacity_edges: Vec<WorldEdge>,
     pending: usize,
     writing: bool,
     uncertain: bool,
@@ -1095,6 +1047,9 @@ pub struct State {
     dragging: bool,
     code_directory: Option<String>,
     hits: Vec<(Rect, Action)>,
+    focus_stops: Vec<(Rect, Action)>,
+    tab_order: Vec<Action>,
+    receipt_editing: bool,
     receipt_focus: Option<Action>,
     receipt_scroll: u16,
     receipt_follow: bool,
@@ -1108,9 +1063,7 @@ pub struct State {
     pub arrow_hits: Vec<(Rect, String)>,
     decision_id: Option<String>,
     history: bool,
-    pub inspect_node: bool,
-    run_scope: Option<String>,
-    visible_inspector: bool,
+    pub inspect_task: bool,
     world_routes: Option<WorldRoutes>,
 }
 fn text<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -1139,54 +1092,39 @@ fn upsert(values: &mut Vec<Value>, value: Value) {
 pub fn task_ref(id: uuid::Uuid) -> Value {
     json!({"kind":"task","task_id":id})
 }
-pub fn node_ref(workflow_id: &str, node_id: &str) -> Value {
-    json!({"kind":"node","workflow_id":workflow_id,"node_id":node_id})
-}
 
 fn known_degree(
     reference: &Value,
     outgoing: bool,
     excluded: Option<&str>,
     records: &[Value],
-    edges: &[WorldEdge],
 ) -> usize {
-    let native = edges
+    records
         .iter()
-        .filter(|edge| {
+        .filter(|record| record["enabled"] != false && Some(text(record, "id")) != excluded)
+        .map(|record| {
+            let config = &record["configuration"];
             if outgoing {
-                &edge.source == reference
+                if &config["source"] == reference {
+                    items(config, "options").len()
+                } else {
+                    0
+                }
             } else {
-                &edge.target == reference
+                items(config, "options")
+                    .iter()
+                    .filter(|option| &option["target"] == reference)
+                    .count()
             }
         })
-        .count();
-    native
-        + records
-            .iter()
-            .filter(|record| record["enabled"] != false && Some(text(record, "id")) != excluded)
-            .map(|record| {
-                let config = &record["configuration"];
-                if outgoing {
-                    if &config["source"] == reference {
-                        items(config, "options").len()
-                    } else {
-                        0
-                    }
-                } else {
-                    items(config, "options")
-                        .iter()
-                        .filter(|option| &option["target"] == reference)
-                        .count()
-                }
-            })
-            .sum::<usize>()
+        .sum::<usize>()
 }
 
-fn capacity_error(draft: &Draft, records: &[Value], edges: &[WorldEdge]) -> Option<String> {
-    if draft.options.len() + known_degree(&draft.source, true, draft.id.as_deref(), records, edges)
+fn capacity_error(draft: &Draft, records: &[Value]) -> Option<String> {
+    if draft.options.len() + known_degree(&draft.source, true, draft.id.as_deref(), records)
         > MAX_CONNECTIONS_PER_SIDE
     {
-        return Some("Five outgoing authored arrows maximum per task/node, including workflow edges. Remove choices to repair this draft; existing records/history are retained. FIFO links do not count.".into());
+        return Some("Five outgoing authored arrows maximum per task. Remove choices to repair this draft; existing records/history are retained. FIFO links do not count.".into());
     }
     for option in &draft.options {
         let proposed = draft
@@ -1194,7 +1132,7 @@ fn capacity_error(draft: &Draft, records: &[Value], edges: &[WorldEdge]) -> Opti
             .iter()
             .filter(|other| other.target == option.target)
             .count();
-        if proposed + known_degree(&option.target, false, draft.id.as_deref(), records, edges)
+        if proposed + known_degree(&option.target, false, draft.id.as_deref(), records)
             > MAX_CONNECTIONS_PER_SIDE
         {
             return Some("This destination exceeds five incoming authored arrows. Choose another destination or remove an arrow; existing records/history are retained. FIFO links do not count.".into());
@@ -1204,6 +1142,42 @@ fn capacity_error(draft: &Draft, records: &[Value], edges: &[WorldEdge]) -> Opti
 }
 
 impl Draft {
+    fn focused_action(&self) -> Action {
+        if self.header_close { return Action::Close; }
+        if self.focus == usize::MAX { return Action::Kind(self.kind); }
+        match self.field(self.focus) {
+            Some(EditorField::Destination(i)) if self.component == 2 => Action::Remove(i),
+            Some(EditorField::Combine) => Action::Combine(self.component == 0),
+            Some(EditorField::Add) => Action::Add,
+            Some(EditorField::Save) => Action::Save,
+            Some(EditorField::Cancel) => Action::Cancel,
+            _ => Action::Field(self.focus),
+        }
+    }
+
+    /// Set presentation state only. Dispatch (including Remove/Save) is separate.
+    fn focus_action(&mut self, action: &Action) {
+        let field = match action {
+            Action::Close => { self.header_close = true; self.editing = false; return; }
+            Action::Kind(kind) => { self.kind = *kind; usize::MAX }
+            Action::Combine(_) => 0,
+            Action::Field(index) => *index,
+            Action::Add => self.fields() - 3,
+            Action::Save => self.fields() - 2,
+            Action::Cancel => self.fields() - 1,
+            Action::Remove(option) => {
+                let Some(index) = self.field_iter().position(|f| f == EditorField::Destination(*option)) else { return };
+                index
+            }
+            _ => return,
+        };
+        self.header_close = false;
+        self.editing = false;
+        self.focus = field;
+        self.component = match action { Action::Combine(false) => 1, Action::Remove(_) => 2, _ => 0 };
+        self.follow_focus = true;
+    }
+
     fn toggle(&mut self, kind: usize) {
         self.enabled[kind] = !self.enabled[kind];
         self.kind = kind;
@@ -1404,48 +1378,37 @@ impl Draft {
         }))
     }
 
+    fn field_iter(&self) -> impl Iterator<Item = EditorField> + '_ {
+        use EditorField::*;
+        let conditions = (0..KIND_WIRE.len())
+            .filter(move |&kind| self.enabled.get(kind).copied().unwrap_or_else(|| self.condition_count() == 0))
+            .flat_map(move |kind| [
+                (kind == 0).then_some(HumanMode),
+                Some(Description(kind)),
+                self.uses_model(kind).then_some(Model(kind)),
+                match kind { 1 => Some(File(kind)), 2 => Some(Directory(kind)), _ => None },
+                matches!(kind, 1 | 2).then_some(Language(kind)),
+            ].into_iter().flatten());
+        let options = (0..self.options.len()).flat_map(move |index| [
+            Some(Destination(index)),
+            Some(Label(index)),
+            self.enabled[1].then_some(ReturnValue(index)),
+            self.enabled[2].then_some(Condition(2, index)),
+            self.enabled[3].then_some(Condition(3, index)),
+        ].into_iter().flatten());
+        std::iter::once(Combine).chain(conditions).chain([NormalLabel]).chain(options).chain([Add, Save, Cancel])
+    }
+
     fn editor_fields(&self) -> Vec<EditorField> {
-        let mut fields = vec![EditorField::Combine];
-        for kind in 0..KIND_WIRE.len() {
-            if !(kind < 4 && self.enabled[kind] || kind == 4 && self.condition_count() == 0) {
-                continue;
-            }
-            if kind == 0 {
-                fields.push(EditorField::HumanMode);
-            }
-            fields.push(EditorField::Description(kind));
-            if self.uses_model(kind) {
-                fields.push(EditorField::Model(kind));
-            }
-            match kind {
-                1 => fields.extend([EditorField::File(kind), EditorField::Language(kind)]),
-                2 => fields.extend([EditorField::Directory(kind), EditorField::Language(kind)]),
-                _ => {}
-            }
-        }
-        fields.push(EditorField::NormalLabel);
-        for index in 0..self.options.len() {
-            fields.extend([EditorField::Destination(index), EditorField::Label(index)]);
-            for kind in 1..4 {
-                if self.enabled[kind] {
-                    fields.push(if kind == 1 {
-                        EditorField::ReturnValue(index)
-                    } else {
-                        EditorField::Condition(kind, index)
-                    });
-                }
-            }
-        }
-        fields.extend([EditorField::Add, EditorField::Save, EditorField::Cancel]);
-        fields
+        self.field_iter().collect()
     }
 
     fn fields(&self) -> usize {
-        self.editor_fields().len()
+        self.field_iter().count()
     }
 
     fn field(&self, index: usize) -> Option<EditorField> {
-        self.editor_fields().get(index).copied()
+        self.field_iter().nth(index)
     }
 
     fn input_at(&self, index: usize) -> Option<&Input> {
@@ -1705,7 +1668,6 @@ impl State {
                     true,
                     excluded,
                     &self.connections,
-                    &self.capacity_edges,
                 )
                 >= MAX_CONNECTIONS_PER_SIDE
                 || known_degree(
@@ -1713,7 +1675,6 @@ impl State {
                     false,
                     excluded,
                     &self.connections,
-                    &self.capacity_edges,
                 ) >= MAX_CONNECTIONS_PER_SIDE
         });
         // Connect may append to a saved route; keep its opener rather than infer from id.
@@ -1846,6 +1807,7 @@ impl State {
             save_after_generation: false,
             cancel_requested: false,
             focus: 0,
+            editing: false,
             component: 0,
             header_close: false,
             scroll: 0,
@@ -2092,7 +2054,7 @@ impl State {
         if draft.running() {
             return;
         }
-        if let Some(error) = capacity_error(draft, &self.connections, &self.capacity_edges) {
+        if let Some(error) = capacity_error(draft, &self.connections) {
             self.message = error;
             return;
         }
@@ -2239,7 +2201,6 @@ impl State {
                                 false,
                                 draft.id.as_deref(),
                                 &self.connections,
-                                &self.capacity_edges,
                             ) < MAX_CONNECTIONS_PER_SIDE
                     })
                     .collect();
@@ -2295,6 +2256,8 @@ impl State {
         self.receipt_follow = true;
         self.input_area = Rect::default();
         self.editor_hits.clear();
+        self.focus_stops.clear();
+        self.tab_order.clear();
     }
 
     pub fn paste(&mut self, value: &str) {
@@ -2303,18 +2266,46 @@ impl State {
         }
         if self.receipt_focus.is_none() && let Some(r) = &mut self.receipt {
             r.evidence.insert(value, 10_000, true);
+            self.receipt_editing = true;
         }
         if let Some(d) = &mut self.draft && !d.header_close {
             let (maximum, multiline) = d.input_options();
             if let Some(input) = d.input() {
                 input.insert(value, maximum, multiline);
+                d.editing = true;
                 d.invalidate();
             }
         }
     }
     pub fn close_focused(&self) -> bool {
         self.draft.as_ref().is_some_and(|draft| draft.header_close)
-            || self.receipt_focus == Some(Action::Cancel)
+            || self.receipt.is_some() && self.receipt_focus == Some(Action::Close)
+    }
+
+    fn navigate(&mut self, key: KeyCode) {
+        let current = self.draft.as_ref().map(Draft::focused_action)
+            .or_else(|| self.receipt_focus.clone()).unwrap_or(Action::Field(0));
+        let target = if matches!(key, KeyCode::Tab | KeyCode::BackTab) {
+            let len = self.tab_order.len();
+            if len == 0 { return; }
+            let i = self.tab_order.iter().position(|a| *a == current);
+            &self.tab_order[if key == KeyCode::BackTab {
+                i.unwrap_or(0).checked_sub(1).unwrap_or(len - 1)
+            } else {
+                i.map_or(0, |i| (i + 1) % len)
+            }]
+        } else {
+            let current = self.focus_stops.iter().position(|(_, a)| *a == current);
+            let Some(i) = view::directional_index(self.focus_stops.iter().map(|(r, _)| *r), current, key) else { return };
+            &self.focus_stops[i].1
+        };
+        if let Some(draft) = &mut self.draft {
+            draft.focus_action(target);
+        } else {
+            self.receipt_focus = (!matches!(target, Action::Field(_))).then(|| target.clone());
+            self.receipt_editing = false;
+            self.receipt_follow = self.receipt_focus.is_none();
+        }
     }
 
     pub fn key(
@@ -2394,9 +2385,9 @@ impl State {
                 }
                 KeyCode::Char('c' | 'C' | 'x' | 'X') => {
                     let input = if let Some(r) = &mut self.receipt {
-                        Some(&mut r.evidence)
+                        self.receipt_focus.is_none().then_some(&mut r.evidence)
                     } else {
-                        self.draft.as_mut().and_then(Draft::input)
+                        self.draft.as_mut().filter(|d| !d.header_close).and_then(Draft::input)
                     };
                     if let Some(input) = input {
                         if let Some(s) = input.selected_text() {
@@ -2420,6 +2411,47 @@ impl State {
                 _ => {}
             }
         }
+        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+            self.navigate(key.code);
+            return;
+        }
+        let arrow = key.modifiers.is_empty()
+            && matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right);
+        let width = usize::from(self.input_area.width.max(1));
+        if arrow {
+            let retain = !editing_locked && if let Some(d) = &self.draft {
+                d.editing && !d.header_close && d.input_at(d.focus)
+                    .is_some_and(|input| input.keeps_arrow(key, width, d.input_options().1))
+            } else {
+                self.receipt_editing && self.receipt_focus.is_none() && self.receipt.as_ref()
+                    .is_some_and(|r| r.evidence.keeps_arrow(key, width, true))
+            };
+            if !retain {
+                self.navigate(key.code);
+                return;
+            }
+        }
+        if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+            let target = self.draft.as_ref().map(Draft::focused_action)
+                .or_else(|| self.receipt_focus.clone()).unwrap_or(Action::Field(0));
+            if !self.focus_stops.iter().any(|(_, action)| *action == target) {
+                return;
+            }
+            if !matches!(target, Action::Field(_)) {
+                self.action(target, work, models, hierarchy);
+                return;
+            }
+            if let Some(d) = &mut self.draft {
+                if d.input_at(d.focus).is_none() {
+                    self.change(true, models, hierarchy);
+                    return;
+                }
+                if !d.editing { d.editing = true; return; }
+            } else if !self.receipt_editing {
+                self.receipt_editing = true;
+                return;
+            }
+        }
         if editing_locked {
             return;
         }
@@ -2433,46 +2465,8 @@ impl State {
                 self.receipt_follow = false;
                 return;
             }
-            if key.modifiers.is_empty()
-                && matches!(
-                    key.code,
-                    KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right
-                )
-            {
-                let retain = self.receipt_focus.is_none()
-                    && self.receipt.as_ref().is_some_and(|receipt| {
-                        receipt.evidence.keeps_arrow(
-                            key,
-                            usize::from(self.input_area.width.max(1)),
-                            true,
-                        )
-                    });
-                if !retain {
-                    if key.code == KeyCode::Up {
-                        self.receipt_focus = None;
-                        self.receipt_follow = true;
-                    } else {
-                        let current = self.receipt_focus.as_ref().and_then(|action| {
-                            self.hits
-                                .iter()
-                                .position(|(_, candidate)| candidate == action)
-                        });
-                        if let Some(index) = view::directional_index(
-                            self.hits.iter().map(|(rect, _)| *rect),
-                            current,
-                            key.code,
-                        ) {
-                            self.receipt_focus = Some(self.hits[index].1.clone());
-                        }
-                    }
-                    return;
-                }
-            }
-            if key.code == KeyCode::Enter
-                && let Some(action) = self.receipt_focus.clone()
-            {
-                self.action(action, work, models, hierarchy);
-            } else if self.receipt_focus.is_none() {
+            if self.receipt_focus.is_none() {
+                self.receipt_editing = true;
                 if matches!(key.code, KeyCode::Up | KeyCode::Down) {
                     self.receipt
                         .as_mut()
@@ -2496,9 +2490,7 @@ impl State {
         }
         if key.code == KeyCode::F(2) {
             if let Some(d) = &mut self.draft {
-                d.kind = (d.kind + 1) % 4;
-                d.focus = usize::MAX;
-                d.follow_focus = true;
+                d.focus_action(&Action::Kind((d.kind + 1) % 4));
             }
             return;
         }
@@ -2518,18 +2510,7 @@ impl State {
             d.follow_focus = false;
             return;
         }
-        if d.header_close {
-            match key.code {
-                KeyCode::Down => {
-                    d.header_close = false;
-                    d.focus = usize::MAX;
-                    d.follow_focus = true;
-                }
-                KeyCode::Enter => self.cancel(work),
-                _ => {}
-            }
-            return;
-        }
+        if d.header_close { return; }
         if let Some(forward) = view::selector_adjustment(key)
             && matches!(
                 d.field(d.focus),
@@ -2545,132 +2526,21 @@ impl State {
             self.change(forward, models, hierarchy);
             return;
         }
-        if key.modifiers.is_empty()
-            && matches!(
-                key.code,
-                KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right
-            )
-        {
-            let retain = d.input_at(d.focus).is_some_and(|input| {
-                input.keeps_arrow(
-                    key,
-                    usize::from(self.input_area.width.max(1)),
-                    d.input_options().1,
-                )
-            });
-            if !retain {
-                let forward = matches!(key.code, KeyCode::Down | KeyCode::Right);
-                if matches!(key.code, KeyCode::Up | KeyCode::Down) {
-                    if d.focus == usize::MAX && !forward {
-                        d.header_close = true;
-                        return;
-                    }
-                    d.focus = if d.focus == usize::MAX {
-                        if forward { 0 } else { usize::MAX }
-                    } else if !forward && d.focus == 0 {
-                        usize::MAX
-                    } else if forward {
-                        (d.focus + 1).min(d.fields() - 1)
-                    } else {
-                        d.focus - 1
-                    };
-                    d.component = 0;
-                } else if d.focus == usize::MAX {
-                    d.kind = if forward {
-                        (d.kind + 1).min(3)
-                    } else {
-                        d.kind.saturating_sub(1)
-                    };
-                } else if matches!(
-                    d.field(d.focus),
-                    Some(EditorField::Save | EditorField::Cancel)
-                ) {
-                    d.focus = d.fields() - if forward { 1 } else { 2 };
-                } else if d.field(d.focus) == Some(EditorField::Combine) {
-                    d.component = if forward { 1 } else { 0 };
-                } else if d.input_at(d.focus).is_none() {
-                    let maximum = if matches!(d.field(d.focus), Some(EditorField::Destination(_))) {
-                        2
-                    } else {
-                        1
-                    };
-                    d.component = (d.component + if forward { 1 } else { -1 }).clamp(-1, maximum);
-                } else {
-                    d.focus = if forward {
-                        (d.focus + 1).min(d.fields() - 1)
-                    } else {
-                        d.focus.saturating_sub(1)
-                    };
-                }
-                d.follow_focus = true;
-                return;
-            }
-        }
         match key.code {
-            KeyCode::Tab | KeyCode::BackTab => {
-                d.focus = if d.focus == usize::MAX {
-                    if key.code == KeyCode::Tab {
-                        0
-                    } else {
-                        d.fields() - 1
-                    }
-                } else if (key.code == KeyCode::BackTab && d.focus == 0)
-                    || (key.code == KeyCode::Tab && d.focus == d.fields() - 1)
-                {
-                    usize::MAX
-                } else if key.code == KeyCode::Tab {
-                    d.focus + 1
-                } else {
-                    d.focus - 1
-                };
-                d.follow_focus = true;
-            }
-            KeyCode::Enter | KeyCode::Char(' ') if d.focus == usize::MAX => {
+            KeyCode::Char(' ') if d.focus == usize::MAX => {
                 let kind = d.kind;
                 self.action(Action::Kind(kind), work, models, hierarchy);
-            }
-            KeyCode::Left | KeyCode::Right if d.focus == usize::MAX => {
-                let kind = if key.code == KeyCode::Right {
-                    (d.kind + 1) % 4
-                } else {
-                    (d.kind + 3) % 4
-                };
-                d.kind = kind;
-                d.follow_focus = true;
             }
             KeyCode::Delete if matches!(d.field(d.focus), Some(EditorField::Destination(_))) => {
                 if let Some(EditorField::Destination(index)) = d.field(d.focus) {
                     self.action(Action::Remove(index), work, models, hierarchy);
                 }
             }
-            KeyCode::Enter if d.field(d.focus) == Some(EditorField::Combine) => {
-                let conjunction = d.component == 0;
-                self.action(Action::Combine(conjunction), work, models, hierarchy);
-            }
-            KeyCode::Enter
-                if d.component == 2
-                    && matches!(d.field(d.focus), Some(EditorField::Destination(_))) =>
-            {
-                if let Some(EditorField::Destination(index)) = d.field(d.focus) {
-                    self.action(Action::Remove(index), work, models, hierarchy);
-                }
-            }
-            KeyCode::Enter if d.field(d.focus) == Some(EditorField::Add) => {
-                self.action(Action::Add, work, models, hierarchy)
-            }
-            KeyCode::Enter if d.field(d.focus) == Some(EditorField::Save) => self.save(work),
-            KeyCode::Enter if d.field(d.focus) == Some(EditorField::Cancel) => self.cancel(work),
-            KeyCode::Enter if d.input().is_none() => {
-                let forward = d.component >= 0;
-                self.change(forward, models, hierarchy);
-            }
-            KeyCode::Enter if !d.input_options().1 => {
-                d.focus = (d.focus + 1) % d.fields();
-                d.follow_focus = true;
-            }
+            KeyCode::Enter if !d.input_options().1 => self.navigate(KeyCode::Tab),
             _ => {
                 let width = usize::from(self.input_area.width.max(1));
                 let (maximum, multiline) = d.input_options();
+                d.editing = true;
                 if let Some(input) = d.input() {
                     let before = input.text.clone();
                     if matches!(key.code, KeyCode::Up | KeyCode::Down) {
@@ -2707,9 +2577,9 @@ impl State {
                 self.selected_portal = None;
                 self.route_focus = true;
                 self.decision_id = None;
-                self.inspect_node = false;
+                self.inspect_task = false;
             }
-            Action::Decision(id) => {
+            Action::Decision(id, _) => {
                 self.decision_id = Some(id);
             }
             Action::History => self.history = !self.history,
@@ -2731,9 +2601,10 @@ impl State {
                     self.receipt_scroll = 0;
                     self.receipt_follow = true;
                     self.receipt_focus = None;
+                    self.receipt_editing = false;
                 }
             }
-            Action::Cancel => self.cancel(work),
+            Action::Close | Action::Cancel => self.cancel(work),
             Action::Save => {
                 if self.receipt.is_some() {
                     self.submit_receipt(work);
@@ -2770,6 +2641,8 @@ impl State {
                     && draft.field(index).is_some_and(EditorField::multiline)
                 {
                     draft.focus = index;
+                    draft.editing = true;
+                    draft.component = 0;
                     draft.header_close = false;
                     let scroll = draft.scroll;
                     if let Some(input) = draft.input() {
@@ -2787,6 +2660,7 @@ impl State {
                         .evidence
                         .toggle_expanded_at(usize::from(self.receipt_scroll));
                     self.receipt_focus = None;
+                    self.receipt_editing = true;
                     if let Some(scroll) = restored {
                         self.receipt_scroll = scroll.min(usize::from(u16::MAX)) as u16;
                     }
@@ -2811,7 +2685,7 @@ impl State {
                 if let Some(d) = &mut self.draft {
                     d.focus = field;
                     d.header_close = false;
-                    d.component = if forward { 1 } else { -1 };
+                    d.component = 0;
                     d.follow_focus = true;
                 }
                 self.change(forward, models, hierarchy);
@@ -2842,7 +2716,6 @@ impl State {
                             true,
                             d.id.as_deref(),
                             &self.connections,
-                            &self.capacity_edges,
                         )
                         >= MAX_CONNECTIONS_PER_SIDE
                     {
@@ -2857,7 +2730,6 @@ impl State {
                                 false,
                                 d.id.as_deref(),
                                 &self.connections,
-                                &self.capacity_edges,
                             ) < MAX_CONNECTIONS_PER_SIDE
                     }) {
                         d.options.push(OptionDraft {
@@ -2885,9 +2757,8 @@ impl State {
                     if index < d.options.len() {
                         d.options.remove(index);
                         d.synchronize_options();
-                        d.focus = d.focus.min(d.fields() - 1);
+                        d.focus_action(&Action::Add);
                         d.invalidate();
-                        d.follow_focus = true;
                     }
                 }
             }
@@ -2939,12 +2810,15 @@ impl State {
                 self.dragging = false;
                 if let Some(receipt) = &mut self.receipt {
                     self.receipt_focus = None;
+                    self.receipt_editing = true;
                     self.receipt_follow = true;
                     receipt.evidence.begin_resize(mouse.row);
                 } else if let Some(draft) = &mut self.draft
                     && draft.field(*index).is_some_and(EditorField::multiline)
                 {
                     draft.focus = *index;
+                    draft.editing = true;
+                    draft.component = 0;
                     draft.header_close = false;
                     draft.follow_focus = true;
                     if let Some(input) = draft.input() {
@@ -2989,8 +2863,7 @@ impl State {
             }
             return true;
         }
-        if !self.writing
-            && !self.generating()
+        if !locked
             && (mouse.kind == MouseEventKind::Down(MouseButton::Left)
                 || mouse.kind == MouseEventKind::Drag(MouseButton::Left) && self.dragging)
         {
@@ -3013,6 +2886,7 @@ impl State {
                     d.focus = *index;
                     d.header_close = false;
                     d.component = 0;
+                    d.editing = true;
                     d.follow_focus = true;
                     if let Some(input) = d.input() {
                         input.place_cursor_selecting(
@@ -3037,13 +2911,13 @@ impl State {
             self.dragging = false;
             return self.modal();
         }
-        if !self.writing
-            && !self.generating()
+        if !locked
             && view::contains(self.input_area, mouse.column, mouse.row)
             && (mouse.kind == MouseEventKind::Down(MouseButton::Left)
                 || mouse.kind == MouseEventKind::Drag(MouseButton::Left) && self.dragging)
         {
             self.receipt_focus = None;
+            self.receipt_editing = true;
             let input = if let Some(r) = &mut self.receipt {
                 Some(&mut r.evidence)
             } else {
@@ -3101,6 +2975,12 @@ impl State {
             {
                 return true;
             }
+            if self.receipt.is_some() && action == Action::Field(0) {
+                self.receipt_focus = None;
+                self.receipt_editing = true;
+                self.receipt_follow = true;
+                return true;
+            }
             if self.receipt.is_some() && matches!(action, Action::Save | Action::Acknowledge | Action::Recover) {
                 self.receipt_focus = Some(action.clone());
             } else if action == Action::Save && let Some(draft) = &mut self.draft {
@@ -3121,6 +3001,7 @@ impl State {
         false
     }
     fn submit_receipt(&mut self, work: &Sender<Work>) {
+        if self.writing || self.uncertain { return; }
         let Some(r) = &self.receipt else {
             return;
         };
@@ -3146,17 +3027,6 @@ impl State {
         let path = format!("/api/connection-decisions/{id}/control");
         let body = json!({"action":r.action,"evidence":if r.evidence.text.trim().is_empty(){None}else{Some(&r.evidence.text)}});
         self.send(work, Purpose::Receipt, Method::POST, path, Some(body));
-    }
-    pub fn set_run_scope(&mut self, scope: Option<String>) {
-        if self.run_scope != scope {
-            self.run_scope = scope;
-            self.decision_id = None;
-        }
-    }
-    fn decision_in_scope(&self, decision: &Value) -> bool {
-        self.run_scope
-            .as_ref()
-            .is_none_or(|run| text(decision, "run_id") == run)
     }
     fn recover_generation(&mut self) {
         let Some(draft) = &mut self.draft else {
@@ -3219,7 +3089,7 @@ impl State {
             .map(|pair| pair.key.clone());
         self.route_focus = true;
         self.decision_id = None;
-        self.inspect_node = false;
+        self.inspect_task = false;
     }
     pub fn navigate_routes(&mut self, forward: bool) {
         let mut routes: Vec<_> = self
@@ -3252,7 +3122,7 @@ impl State {
         self.hovered_route = None;
         self.route_focus = true;
         self.decision_id = None;
-        self.inspect_node = false;
+        self.inspect_task = false;
     }
     pub fn inspector_key(
         &mut self,
@@ -3262,7 +3132,7 @@ impl State {
         models: &[Model],
         hierarchy: &HerdrHierarchy,
     ) -> bool {
-        if self.inspect_node {
+        if self.inspect_task {
             return false;
         }
         if key == KeyCode::Char('[') || key == KeyCode::Char(']') {
@@ -3270,12 +3140,11 @@ impl State {
                 .decisions
                 .iter()
                 .filter(|d| {
-                    self.decision_in_scope(d)
-                        && (self
+                    self
                             .selected
                             .as_ref()
                             .is_some_and(|id| text(d, "connection_id") == id)
-                            || source.is_some_and(|s| &d["source"] == s))
+                            || source.is_some_and(|s| &d["source"] == s)
                 })
                 .collect();
             if !list.is_empty() {
@@ -3308,13 +3177,11 @@ impl State {
     fn current_decision(&self, source: Option<&Value>) -> Option<&Value> {
         self.decisions
             .iter()
-            .filter(|d| self.decision_in_scope(d))
             .find(|d| Some(text(d, "id")) == self.decision_id.as_deref())
             .or_else(|| {
                 self.decisions
                     .iter()
                     .rev()
-                    .filter(|d| self.decision_in_scope(d))
                     .find(|d| {
                         self.selected
                             .as_ref()
@@ -3323,16 +3190,12 @@ impl State {
                     })
             })
     }
-    pub fn has_inspector(&self) -> bool {
-        self.visible_inspector && !self.inspect_node
-    }
     pub fn hide_inspector(&mut self) {
         self.hits.clear();
         self.editor_hits.clear();
         self.input_area = Rect::default();
         self.scrollbar = Rect::default();
         self.dragging = false;
-        self.visible_inspector = false;
     }
     pub fn draw_inspector(
         &mut self,
@@ -3340,23 +3203,17 @@ impl State {
         area: Rect,
         source: Option<&Value>,
         scroll: u16,
-        pinned: &[Value],
+        hits: &mut Vec<view::Hit>,
     ) -> bool {
         self.hide_inspector();
         if area.width < 8 || area.height < 4 {
             return false;
         }
-        if self.inspect_node {
+        if self.inspect_task {
             return false;
         }
         let decision = self.current_decision(source).cloned();
-        let connection = pinned
-            .iter()
-            .find(|c| {
-                self.selected.as_ref().is_some_and(|id| text(c, "id") == id)
-                    || source.is_some_and(|s| &c["configuration"]["source"] == s)
-            })
-            .or_else(|| self.selected_record())
+        let connection = self.selected_record()
             .or_else(|| {
                 source.and_then(|s| {
                     self.connections
@@ -3368,7 +3225,6 @@ impl State {
         if decision.is_none() && connection.is_none() {
             return false;
         }
-        self.visible_inspector = true;
         let mut content = String::new();
         if let Some(d) = &decision {
             content.push_str(&format!(
@@ -3379,8 +3235,8 @@ impl State {
                 text(d, "message")
             ));
             content.push_str(&format!(
-                "Source {} · run {} · attempt {}\nChoice: {}\n",
-                d["source"], d["run_id"], d["source_attempt_id"], d["choice"]
+                "Source {} · attempt {}\nChoice: {}\n",
+                d["source"], d["source_attempt_id"], d["choice"]
             ));
             for option in decision_options(d) {
                 content.push_str(&format!(
@@ -3389,7 +3245,7 @@ impl State {
                     text(option, "id")
                 ));
             }
-            content.push_str("normal → existing queue continuation / workflow successors\n");
+            content.push_str("normal → existing queue continuation\n");
             if !d["error"].is_null() {
                 content.push_str(&format!("Error: {}\n", text(d, "error")));
             }
@@ -3436,10 +3292,10 @@ impl State {
                         text(option, "id")
                     ));
                 }
-                content.push_str("normal → existing queue continuation / workflow successors\n");
+                content.push_str("normal → existing queue continuation\n");
             }
         }
-        let block = panel(" Routing · [ ] receipts · H context · F7 node ");
+        let block = panel(" Routing · [ ] receipts · H context · F7 task ");
         let inner = block.inner(area);
         frame.render_widget(ratatui::widgets::Clear, area);
         frame.render_widget(block, area);
@@ -3458,10 +3314,7 @@ impl State {
             let related: Vec<_> = self
                 .decisions
                 .iter()
-                .filter(|record| {
-                    self.decision_in_scope(record)
-                        && text(record, "connection_id") == text(d, "connection_id")
-                })
+                .filter(|record| text(record, "connection_id") == text(d, "connection_id"))
                 .collect();
             let index = related
                 .iter()
@@ -3477,8 +3330,8 @@ impl State {
                 .unwrap_or("");
             for (row, actions) in [
                 vec![
-                    ("[ Previous", Action::Decision(previous.into())),
-                    ("] Next", Action::Decision(next.into())),
+                    ("[ Previous", Action::Decision(previous.into(), false)),
+                    ("] Next", Action::Decision(next.into(), true)),
                     ("H Context", Action::History),
                 ],
                 vec![
@@ -3499,7 +3352,9 @@ impl State {
                         Paragraph::new(label).style(view::normal().fg(view::FOCUS)),
                         rect,
                     );
-                    self.hits.push((rect, action));
+                    if !rect.is_empty() {
+                        hits.push(view::Hit::plain(rect, view::Target::Dock(super::inspector::Action::Routing(action))));
+                    }
                     x = x.saturating_add(width);
                 }
             }
@@ -3507,6 +3362,10 @@ impl State {
         true
     }
     fn editor_action(&self, target: &view::Target) -> Option<Action> {
+        Self::target_action(target, self.draft.as_ref().map(|draft| draft.fields() - 3))
+    }
+
+    fn target_action(target: &view::Target, add_index: Option<usize>) -> Option<Action> {
         match target {
             view::Target::Field(Field::Connection(index)) if *index > usize::MAX / 2 => {
                 Some(Action::Remove(usize::MAX - *index))
@@ -3514,19 +3373,14 @@ impl State {
             view::Target::TaskKind(kind) => (0..4)
                 .find(|index| kind_palette(*index) == *kind)
                 .map(Action::Kind),
-            view::Target::Arrow(Field::Connection(index), conjunction)
-                if self.draft.as_ref()?.field(*index) == Some(EditorField::Combine) =>
-            {
+            view::Target::Arrow(Field::Connection(0), conjunction) => {
                 Some(Action::Combine(*conjunction))
             }
             view::Target::Arrow(Field::Connection(index), forward) => {
                 Some(Action::Arrow(*index, *forward))
             }
             view::Target::Field(Field::Connection(index)) => {
-                Some(match self.draft.as_ref()?.field(*index)? {
-                    EditorField::Add => Action::Add,
-                    _ => Action::Field(*index),
-                })
+                Some(if Some(*index) == add_index { Action::Add } else { Action::Field(*index) })
             }
             _ => None,
         }
@@ -3549,7 +3403,7 @@ impl State {
         elapsed: u128,
     ) {
         let title_icon = self.draft.as_ref().map(|draft| draft.title_icon);
-        let inner = self.draw_header(frame, "CONNECTION", title_icon);
+        let inner = self.draw_header(frame, "Connection", title_icon);
         let replay = self
             .draft
             .as_ref()
@@ -3581,7 +3435,7 @@ impl State {
             validation.as_deref().unwrap_or(&self.message)
         };
         let keyboard_hint = format!(
-            "Ctrl+S {save_label} · Esc Cancel · Ctrl+E Expand/Retract · Alt+↑/↓ Resize · Drag bottom grip · Tab Focus · ↑↓←→ Navigate · Shift←/→ or </> Adjust · Enter Activate"
+            "Ctrl+S {save_label} · Esc Cancel · Ctrl+E Expand/Retract · Alt+↑/↓ Resize · Drag bottom grip · Tab Focus · ↑↓←→ Navigate · Shift←/→ or </> Adjust · Enter Edit/Activate"
         );
         let footer_layout = menu::editor_footer(inner, save_label, feedback, &keyboard_hint);
         let compact = footer_layout.compact;
@@ -4040,12 +3894,12 @@ impl State {
                         view::menu_control_line(
                             "[×]",
                             Color::Reset,
-                            (draft.focus == index && draft.component == 2)
+                            (!draft.header_close && draft.focus == index && draft.component == 2)
                                 .then_some(view::MenuTextAnimation::Neutral),
                             elapsed,
                         ),
                         remove,
-                        draft.focus == index && draft.component == 2,
+                        !draft.header_close && draft.focus == index && draft.component == 2,
                         !blocked,
                         true,
                         view::normal().fg(view::MENU_BORDER),
@@ -4066,18 +3920,19 @@ impl State {
                     area.width,
                     height - label_height - help_height,
                 );
-                let focused = !draft.header_close && draft.focus == index;
+                let focused = !blocked && !draft.header_close && draft.focus == index && draft.component != 2;
                 if let Some(input) = draft.input_at(index) {
-                    view::editor_input(
+                    view::editor_input_with_border(
                         &mut body,
                         input,
                         field,
                         control,
-                        focused,
+                        focused && draft.editing,
                         multiline,
                         placeholder,
                         elapsed,
                         true,
+                        view::button_border(focused),
                     );
                 } else {
                     let action = editor_field == EditorField::Add;
@@ -4149,6 +4004,12 @@ impl State {
                 y = y.saturating_add(height).saturating_add(1);
             }
             body.height = y;
+            if !blocked && !area.is_empty() {
+                self.tab_order.extend(body.hits.iter()
+                    .filter(|hit| !hit.rect.is_empty())
+                    .filter_map(|hit| Self::target_action(&hit.target, Some(fields.len() - 3)))
+                    .filter(|action| !matches!(action, Action::Arrow(_, _))));
+            }
             let mut scroll = draft.scroll.min(u16::MAX as usize) as u16;
             self.maximum_scroll = view::editor_mount(
                 frame,
@@ -4242,7 +4103,7 @@ impl State {
             true,
             compact,
         );
-        self.hits.push((save, Action::Save));
+        if !blocked { self.hits.push((save, Action::Save)); }
         self.hits.push((cancel, Action::Cancel));
     }
 
@@ -4254,13 +4115,16 @@ impl State {
         elapsed: u128,
     ) {
         self.hits.clear();
+        self.focus_stops.clear();
+        self.tab_order.clear();
         self.editor_hits.clear();
         self.input_area = Rect::default();
         self.scrollbar = Rect::default();
         if self.draft.is_some() {
             self.draw_editor(frame, models, hierarchy, elapsed);
             self.hits
-                .push((view::editor_close(frame.area()), Action::Cancel));
+                .push((view::editor_close(frame.area()), Action::Close));
+            self.collect_focus_stops();
             return;
         }
         let title_icon = self
@@ -4268,10 +4132,11 @@ impl State {
             .as_ref()
             .filter(|receipt| receipt.action == "retry")
             .map(|_| super::graphics::IconKind::Refresh);
-        let inner = self.draw_header(frame, "CONNECTION RECEIPT", title_icon);
+        let inner = self.draw_header(frame, "Connection Receipt", title_icon);
         self.hits
-            .push((view::editor_close(frame.area()), Action::Cancel));
+            .push((view::editor_close(frame.area()), Action::Close));
         if inner.width < 12 || inner.height < 5 {
+            self.collect_focus_stops();
             return;
         }
         let hint = "Ctrl+S Submit · Esc Cancel · Ctrl+E Expand/Retract · Alt+↑/↓ Resize · Drag bottom grip · PgUp/PgDn Scroll · ↑↓←→ Focus";
@@ -4318,17 +4183,16 @@ impl State {
         );
         if let Some(r) = &mut self.receipt {
             let cancellation = if r.action == "cancel" {
-                "\nCancel abandons this decision, never selects normal. Queue stays paused; separate Play deliberately continues ordinary work. Workflow gate fails/pauses; no successor dispatches."
+                "\nCancel abandons this decision, never selects normal. Queue stays paused; separate Play deliberately continues ordinary work."
             } else {
                 ""
             };
             let receipt = format!(
-                "{} EXACT RECEIPT\nDecision: {}  revision: {}\nSource: {}\nRun: {}  attempt: {}\n{}{}",
+                "{} EXACT RECEIPT\nDecision: {}  revision: {}\nSource: {}\nAttempt: {}\n{}{}",
                 r.action.to_uppercase(),
                 text(&r.decision, "id"),
                 r.decision["revision"],
                 r.decision["source"],
-                r.decision["run_id"],
                 r.decision["source_attempt_id"],
                 text(&r.decision, "message"),
                 cancellation
@@ -4364,17 +4228,22 @@ impl State {
                 Field::Connection(0),
                 Rect::new(0, evidence_y, body.width, 1 + control_height),
             ));
-            view::editor_input(
+            let focused = self.receipt_focus.is_none() && !self.writing && !self.uncertain;
+            view::editor_input_with_border(
                 &mut content,
                 &r.evidence,
                 Field::Connection(0),
                 control,
-                self.receipt_focus.is_none(),
+                focused && self.receipt_editing,
                 true,
                 "Record the evidence for this exact receipt…",
                 elapsed,
                 true,
+                view::button_border(focused),
             );
+            if !body.is_empty() && !self.writing && !self.uncertain {
+                self.tab_order.push(Action::Field(0));
+            }
             self.maximum_scroll = view::editor_mount(
                 frame,
                 content,
@@ -4429,6 +4298,11 @@ impl State {
                 },
                 buttons.height,
             );
+            let enabled = match action {
+                Action::Save => !self.writing && !self.uncertain,
+                Action::Acknowledge | Action::Recover => self.pending == 0,
+                _ => true,
+            };
             let selected = self.receipt_focus.as_ref() == Some(&action);
             menu::scene_button(
                 frame,
@@ -4442,11 +4316,34 @@ impl State {
                 ),
                 rect,
                 menu::ButtonState::new(selected, self.pressed.as_ref() == Some(&action)),
-                true,
+                enabled,
                 footer.compact,
             );
-            self.hits.push((rect, action));
+            if enabled { self.hits.push((rect, action)); }
         }
+        self.collect_focus_stops();
+    }
+
+    fn collect_focus_stops(&mut self) {
+        if !self.writing && !self.generating() && !self.uncertain {
+            let add_index = self.draft.as_ref().map(|draft| draft.fields() - 3);
+            for hit in &self.editor_hits {
+                // Only the outer input/selector is a stop. Arrows remain independent
+                // pointer hits but enlarge the centre control's keyboard footprint.
+                let Some(action) = Self::target_action(&hit.target, add_index) else { continue };
+                if hit.rect.is_empty() { continue; }
+                if let Action::Arrow(index, _) = action {
+                    if let Some((rect, _)) = self.focus_stops.iter_mut().rev()
+                        .find(|(_, a)| *a == Action::Field(index)) {
+                        *rect = rect.union(hit.rect);
+                    }
+                } else {
+                    self.focus_stops.push((hit.rect, action));
+                }
+            }
+        }
+        self.tab_order.extend(self.hits.iter().filter(|(rect, _)| !rect.is_empty()).map(|(_, action)| action.clone()));
+        self.focus_stops.extend(self.hits.iter().filter(|(rect, _)| !rect.is_empty()).cloned());
     }
 }
 
@@ -4885,7 +4782,7 @@ fn orthogonal_route(
             }
         }
     }
-    if (plan.outer && plan.crossing_y.is_none()) || !clear(&points) {
+    if !clear(&points) {
         // Crossing a card column uses a real inter-card gap; no viewport
         // boundary influences this world-space choice.
         let mut crossings: Vec<_> = obstacles
@@ -4895,14 +4792,7 @@ fn orthogonal_route(
             .filter(|y| *y >= area.y && *y < area.bottom())
             .collect();
         let preferred = plan.crossing_y.unwrap_or_else(|| {
-            if plan.outer {
-                cards
-                    .iter()
-                    .map(|a| a.rect.bottom())
-                    .max()
-                    .unwrap_or(source.bottom())
-                    + 1
-            } else if end.1 < start.1 {
+            if end.1 < start.1 {
                 source.y - 2
             } else {
                 source.bottom() + 1
@@ -4964,7 +4854,7 @@ fn orthogonal_route(
                     continue;
                 }
                 // Ordinary multi-agent Graph may use obstacle rims as extra
-                // rails; workflow/Kanban keep their bounded planned corridors.
+                // rails; Kanban keeps its bounded planned corridors.
                 if next.1 != y && !vertical_lanes[(x - area.x) as usize] {
                     continue;
                 }
@@ -5046,6 +4936,11 @@ impl State {
             .any(|endpoint| endpoint.hit.is_some_and(|hit| view::contains(hit, x, y)))
     }
 
+    pub(super) fn route_hit_at(&self, x: u16, y: u16) -> bool {
+        self.arrow_hits.iter().any(|(rect, _)| view::contains(*rect, x, y))
+            || self.portal_pairs.iter().any(|pair| Self::portal_contains(pair, x, y))
+    }
+
     pub(super) fn hovered_portal_end(&self) -> Option<(&PortalPair, bool, Rect)> {
         let key = self.hovered_portal.as_ref()?;
         let (x, y) = self.portal_pointer?;
@@ -5105,24 +5000,16 @@ impl State {
         self.hovered_portal = Some(next.key.clone());
         self.hovered_route = Some(next.id.clone());
         self.route_focus = true;
-        self.inspect_node = false;
+        self.inspect_task = false;
         self.decision_id = None;
         true
     }
 
-    fn edge_specs<'a>(&'a self, pinned: &'a [Value]) -> impl Iterator<Item = EdgeSpec<'a>> + 'a {
-        let pinned_sources: std::collections::HashSet<_> = pinned
-            .iter()
-            .map(|record| &record["configuration"]["source"])
-            .collect();
+    fn edge_specs(&self) -> impl Iterator<Item = EdgeSpec<'_>> {
         let saved = self
             .connections
             .iter()
-            .filter(move |record| {
-                record["enabled"] != false
-                    && !pinned_sources.contains(&record["configuration"]["source"])
-            })
-            .chain(pinned.iter())
+            .filter(|record| record["enabled"] != false)
             .filter_map(|record| {
                 let configuration = &record["configuration"];
                 let options = items(configuration, "options");
@@ -5151,8 +5038,8 @@ impl State {
         saved.chain(preview)
     }
 
-    pub fn world_edges(&self, pinned: &[Value]) -> Vec<WorldEdge> {
-        self.edge_specs(pinned).map(|spec| spec.edge()).collect()
+    pub fn world_edges(&self) -> Vec<WorldEdge> {
+        self.edge_specs().map(|spec| spec.edge()).collect()
     }
 
     /// Keep only the old-sized route tier when this project becomes inactive.
@@ -5168,14 +5055,12 @@ impl State {
 
     pub fn task_max_degree(&self) -> usize {
         if let Some(routes) = self.world_routes.as_ref()
-            && routes.native_count == 0
-            && routes.matches_authored(self, &[])
+            && routes.matches_authored(self)
         {
             return routes.task_degree;
         }
         max_degree_refs(
-            self.edge_specs(&[])
-                .filter(|edge| edge.source["kind"] == "task")
+            self.edge_specs()
                 .map(|edge| (edge.source, edge.target)),
         )
     }
@@ -5185,10 +5070,9 @@ impl State {
         buffer: &mut Buffer,
         geometry: &RoutingGeometry,
         dag: bool,
-        pinned: &[Value],
         elapsed: u128,
     ) {
-        self.draw_projected_arrows(buffer, geometry, dag, pinned, elapsed, None);
+        self.draw_projected_arrows(buffer, geometry, dag, elapsed, None);
     }
 
     pub(super) fn draw_projected_arrows(
@@ -5196,7 +5080,6 @@ impl State {
         buffer: &mut Buffer,
         geometry: &RoutingGeometry,
         dag: bool,
-        pinned: &[Value],
         elapsed: u128,
         transform: Option<super::graphics::GraphTransform>,
     ) {
@@ -5238,9 +5121,7 @@ impl State {
                 }
             }
         }
-        let selected_route = pinned
-            .iter()
-            .chain(self.connections.iter())
+        let selected_route = self.connections.iter()
             .find(|record| self.selected.as_deref() == Some(text(record, "id")));
         let focused_pair = self
             .portal_pairs
@@ -5309,7 +5190,7 @@ impl State {
         let cached = self
             .world_routes
             .take()
-            .filter(|routes| routes.matches(self, geometry, dag, pinned));
+            .filter(|routes| routes.matches(self, geometry, dag));
         let mut paint = RoutePaint {
             preserve_existing_vertical: dag,
             transform,
@@ -5327,19 +5208,14 @@ impl State {
             }
             self.world_routes = Some(cached);
         } else {
-            let mut edges = geometry.edges.clone();
+            let mut edges = Vec::new();
             let mut option_ids = Vec::new();
-            for spec in self.edge_specs(pinned) {
+            for spec in self.edge_specs() {
                 edges.push(spec.edge());
                 option_ids.push(spec.option_id.map(str::to_owned));
             }
             let prepared = PreparedRoutes::new(&edges, anchors);
             let plans = plan_routes(&edges, geometry, dag, &prepared);
-            let native_keys: std::collections::HashSet<_> = geometry
-                .edges
-                .iter()
-                .map(|edge| edge.key.as_str())
-                .collect();
             let mut retained = WorldRoutes::key_bytes(geometry, &edges, &option_ids)
                 .map(|bytes| (bytes, Vec::with_capacity(edges.len())));
             let mut run_count = 0usize;
@@ -5425,7 +5301,7 @@ impl State {
                     source,
                     target,
                     portals,
-                    selectable: !edge.id.is_empty() && !native_keys.contains(edge.key.as_str()),
+                    selectable: !edge.id.is_empty(),
                     runs: runs.into_boxed_slice(),
                 };
                 self.paint_world_route(buffer, geometry, edge, &route, &mut paint);
@@ -5447,17 +5323,7 @@ impl State {
                     bounds: geometry.bounds,
                     dag,
                     ordinary_graph: geometry.ordinary_graph,
-                    native_count: geometry.edges.len(),
-                    task_degree: if geometry.edges.is_empty() {
-                        max_degree_refs(
-                            edges
-                                .iter()
-                                .filter(|edge| edge.source["kind"] == "task")
-                                .map(|edge| (&edge.source, &edge.target)),
-                        )
-                    } else {
-                        0
-                    },
+                    task_degree: max_degree_refs(edges.iter().map(|edge| (&edge.source, &edge.target))),
                     edges: edges.into_boxed_slice(),
                     option_ids: option_ids.into_boxed_slice(),
                     key_bytes,
@@ -5724,7 +5590,6 @@ mod tests {
                         target: Value::Null,
                         id: id.into(),
                         key: id.into(),
-                        loop_back: false,
                     };
                     let route = CachedRoute {
                         edge: 0,
@@ -5791,7 +5656,7 @@ mod tests {
             ..Default::default()
         };
         let mut buffer = Buffer::empty(area);
-        state.draw_arrows(&mut buffer, &geometry, true, &[], 0);
+        state.draw_arrows(&mut buffer, &geometry, true, 0);
         assert_eq!(port_height(state.task_max_degree()), 3);
         state.connections[2]["configuration"]["options"][0]["target"] = references[3].clone();
         assert_eq!(
@@ -5799,7 +5664,7 @@ mod tests {
             5,
             "same-count edits must refresh port clearance before rerouting"
         );
-        state.draw_arrows(&mut buffer, &geometry, true, &[], 0);
+        state.draw_arrows(&mut buffer, &geometry, true, 0);
         assert_eq!(state.task_max_degree(), 2);
         state.picking = true;
         state.source = Some(references[0].clone());
@@ -5949,15 +5814,6 @@ mod tests {
                     column: 1,
                 },
             ],
-            edges: (0..8)
-                .map(|index| WorldEdge {
-                    source: source.clone(),
-                    target: target.clone(),
-                    id: "shared-group".into(),
-                    key: format!("option-{index}"),
-                    loop_back: false,
-                })
-                .collect(),
             column_viewports: columns
                 .iter()
                 .map(|column| RouteViewport {
@@ -5974,9 +5830,13 @@ mod tests {
             },
             ..Default::default()
         };
-        let mut state = State::default();
+        let options: Vec<_> = (0..8).map(|index| json!({"id":format!("option-{index}"),"target":target})).collect();
+        let mut state = State {
+            connections: vec![json!({"id":"shared-group","configuration":{"source":source,"options":options}})],
+            ..Default::default()
+        };
         let mut buffer = Buffer::empty(area);
-        state.draw_arrows(&mut buffer, &geometry, false, &[], 0);
+        state.draw_arrows(&mut buffer, &geometry, false, 0);
         (state, geometry, buffer)
     }
 
@@ -5985,7 +5845,7 @@ mod tests {
         for width in [20, 24] {
             for scroll in [0, 1] {
                 let (state, geometry, buffer) = crowded_portals(width, scroll);
-                assert_eq!(state.portal_pairs.len(), geometry.edges.len());
+                assert_eq!(state.portal_pairs.len(), 8);
                 for pair in &state.portal_pairs {
                     assert_eq!(
                         pair.source_endpoint.border_x,
@@ -6261,7 +6121,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(70, 20)).unwrap();
         geometry.viewport.area = Rect::new(0, 0, 70, 12);
         terminal
-            .draw(|frame| state.draw_arrows(frame.buffer_mut(), &geometry, true, &[], 0))
+            .draw(|frame| state.draw_arrows(frame.buffer_mut(), &geometry, true, 0))
             .unwrap();
         let full = terminal.backend().buffer().clone();
 
@@ -6273,7 +6133,7 @@ mod tests {
                 offset_y: 2,
             };
             terminal
-                .draw(|frame| state.draw_arrows(frame.buffer_mut(), &geometry, true, &[], 0))
+                .draw(|frame| state.draw_arrows(frame.buffer_mut(), &geometry, true, 0))
                 .unwrap();
             let buffer = terminal.backend().buffer();
             for screen_y in 2..12 {
@@ -6314,7 +6174,7 @@ mod tests {
         for zoom in 0..view::DAG_ZOOM_LEVELS {
             source.reset();
             state.selected = (zoom % 2 == 0).then(|| "offscreen".to_owned());
-            state.draw_arrows(&mut source, &geometry, true, &[], 0);
+            state.draw_arrows(&mut source, &geometry, true, 0);
             assert!((0..20).all(|x| source[(x, 5)].symbol() == "─"));
             let mut fresh = State {
                 connections: state.connections.clone(),
@@ -6322,7 +6182,7 @@ mod tests {
                 ..Default::default()
             };
             let mut uncached = Buffer::empty(geometry.viewport.area);
-            fresh.draw_arrows(&mut uncached, &geometry, true, &[], 0);
+            fresh.draw_arrows(&mut uncached, &geometry, true, 0);
             assert_eq!(
                 source, uncached,
                 "cached pan slice/selection at zoom {zoom}"
@@ -6357,7 +6217,7 @@ mod tests {
         for (offset_y, expected) in [(-30, false), (0, true), (-30, false)] {
             geometry.viewport.offset_y = offset_y;
             source.reset();
-            state.draw_arrows(&mut source, &geometry, true, &[], 0);
+            state.draw_arrows(&mut source, &geometry, true, 0);
             assert_eq!(state.animated_route_visible(), expected);
             assert_eq!(state.selected.as_deref(), Some("offscreen"));
         }
@@ -6391,7 +6251,7 @@ mod tests {
                 }
             }));
             let mut reference = Buffer::empty(area);
-            state.draw_arrows(&mut reference, &geometry, true, &[], 0);
+            state.draw_arrows(&mut reference, &geometry, true, 0);
             let hits = state.arrow_hits.clone();
             state
                 .world_routes
@@ -6405,7 +6265,7 @@ mod tests {
                     "inactive projects retain only the original-sized route tier"
                 );
                 let mut after_parking = Buffer::empty(area);
-                state.draw_arrows(&mut after_parking, &geometry, true, &[], 0);
+                state.draw_arrows(&mut after_parking, &geometry, true, 0);
                 assert_eq!(after_parking, reference);
                 assert_eq!(state.arrow_hits, hits);
             }
@@ -6413,7 +6273,7 @@ mod tests {
     }
 
     #[test]
-    fn cached_routes_follow_same_count_geometry_topology_preview_and_pinned_changes() {
+    fn cached_routes_follow_same_count_geometry_topology_preview_and_configuration_changes() {
         let choices = candidates();
         let area = Rect::new(0, 0, 90, 24);
         let mut geometry = RoutingGeometry {
@@ -6429,13 +6289,6 @@ mod tests {
             columns: (0..3)
                 .map(|column| WorldRect::new(column * 30, 0, 30, 24))
                 .collect(),
-            edges: vec![WorldEdge {
-                source: choices[1].reference.clone(),
-                target: choices[2].reference.clone(),
-                id: "native".into(),
-                key: "native".into(),
-                loop_back: false,
-            }],
             bounds: area.into(),
             viewport: RouteViewport {
                 area,
@@ -6449,7 +6302,6 @@ mod tests {
             "configuration": {"source": choices[0].reference,
                 "options": [{"id": "choice", "target": choices[1].reference}]}
         }));
-        let mut pinned = Vec::new();
         let mut dag = true;
         for change in 0..14 {
             match change {
@@ -6459,24 +6311,16 @@ mod tests {
                         choices[2].reference.clone()
                 }
                 2 => geometry.anchors[2].rect.y += 6,
-                3 => geometry.edges[0].target = choices[0].reference.clone(),
-                4 => geometry.edges[0].loop_back = true,
+                3 => state.connections[0]["configuration"]["options"][0]["id"] = json!("revised"),
+                4 => state.connections[0]["enabled"] = json!(false),
                 5 => {
                     state.picking = true;
                     state.source = Some(choices[0].reference.clone());
                     state.hovered = Some(choices[1].reference.clone());
                 }
                 6 => state.hovered = Some(choices[2].reference.clone()),
-                7 => {
-                    let mut record = state.connections[0].clone();
-                    record["id"] = json!("pinned");
-                    record["configuration"]["options"][0]["target"] = choices[1].reference.clone();
-                    pinned.push(record);
-                }
-                8 => {
-                    pinned[0]["configuration"]["options"][0]["target"] =
-                        choices[2].reference.clone()
-                }
+                7 => state.connections[0]["enabled"] = json!(true),
+                8 => state.connections[0]["id"] = json!("renamed"),
                 9 => geometry.protected.push(WorldRect::new(63, 9, 1, 5)),
                 10 => geometry.bounds.height -= 2,
                 11 => dag = false,
@@ -6497,8 +6341,8 @@ mod tests {
             };
             let mut cached_buffer = Buffer::empty(area);
             let mut fresh_buffer = Buffer::empty(area);
-            state.draw_arrows(&mut cached_buffer, &geometry, dag, &pinned, 0);
-            fresh.draw_arrows(&mut fresh_buffer, &geometry, dag, &pinned, 0);
+            state.draw_arrows(&mut cached_buffer, &geometry, dag, 0);
+            fresh.draw_arrows(&mut fresh_buffer, &geometry, dag, 0);
             assert_eq!(cached_buffer, fresh_buffer, "render after change {change}");
             assert_eq!(
                 state.arrow_hits, fresh.arrow_hits,
@@ -6533,20 +6377,21 @@ mod tests {
     #[test]
     fn cached_portals_reproject_independent_column_scroll_and_focus() {
         let (mut state, mut geometry, _) = crowded_portals(24, 0);
-        for (source_scroll, target_scroll, key) in [(1, -1, "option-1"), (-1, 2, "option-5")] {
+        for (source_scroll, target_scroll, index) in [(1, -1, 1), (-1, 2, 5)] {
             geometry.column_viewports[0].offset_y = source_scroll;
             geometry.column_viewports[1].offset_y = target_scroll;
             state.selected = Some("shared-group".into());
-            state.selected_portal = Some(key.into());
+            state.selected_portal = Some(state.portal_pairs[index].key.clone());
             let mut fresh = State {
+                connections: state.connections.clone(),
                 selected: state.selected.clone(),
                 selected_portal: state.selected_portal.clone(),
                 ..Default::default()
             };
             let mut actual = Buffer::empty(geometry.viewport.area);
             let mut expected = Buffer::empty(geometry.viewport.area);
-            state.draw_arrows(&mut actual, &geometry, false, &[], 0);
-            fresh.draw_arrows(&mut expected, &geometry, false, &[], 0);
+            state.draw_arrows(&mut actual, &geometry, false, 0);
+            fresh.draw_arrows(&mut expected, &geometry, false, 0);
             assert_eq!(actual, expected);
             assert_eq!(state.arrow_hits, fresh.arrow_hits);
             for (cached, cold) in state.portal_pairs.iter().zip(&fresh.portal_pairs) {
@@ -6570,7 +6415,7 @@ mod tests {
         let (mut state, mut geometry, _) = crowded_portals(40, 0);
         geometry.column_viewports.clear();
         geometry.columns.clear();
-        geometry.edges.truncate(1);
+        state.connections[0]["configuration"]["options"].as_array_mut().unwrap().truncate(1);
         geometry.ordinary_graph = true;
         geometry.agent_lanes = vec![("Blue".into(), Color::Blue), ("Middle".into(), Color::Yellow), ("Green".into(), Color::Green)];
         geometry.graph_dividers = vec![25, 47];
@@ -6585,7 +6430,7 @@ mod tests {
                 geometry.agent_lanes.swap(0, 2);
             }
             let mut buffer = Buffer::empty(geometry.viewport.area);
-            state.draw_arrows(&mut buffer, &geometry, true, &[], 0);
+            state.draw_arrows(&mut buffer, &geometry, true, 0);
             let pair = state.portal_pairs.first().unwrap().clone();
             assert_eq!([pair.source_endpoint.border_x, pair.target_endpoint.border_x], if reverse { [47, 25] } else { [25, 47] });
             assert_eq!(buffer[(23, 3)].symbol(), "─");
@@ -6605,7 +6450,7 @@ mod tests {
         geometry.anchors[0].column = 1;
         geometry.graph_dividers = vec![25];
         let mut buffer = Buffer::empty(geometry.viewport.area);
-        state.draw_arrows(&mut buffer, &geometry, true, &[], 0);
+        state.draw_arrows(&mut buffer, &geometry, true, 0);
         assert!(state.portal_pairs.is_empty());
         assert_eq!(buffer[(35, 3)].symbol(), "─");
         assert_eq!(buffer[(16, 3)].symbol(), "◀");
@@ -6616,7 +6461,7 @@ mod tests {
         geometry.anchors[0].rect = WorldRect::new(12, 2, 12, 1);
         geometry.anchors[1].rect = WorldRect::new(12, 9, 12, 1);
         let mut buffer = Buffer::empty(geometry.viewport.area);
-        state.draw_arrows(&mut buffer, &geometry, true, &[], 0);
+        state.draw_arrows(&mut buffer, &geometry, true, 0);
         assert!(state.portal_pairs.is_empty());
         assert!((0..geometry.viewport.area.width).any(|x| buffer[(x, 6)].symbol() == "│"));
     }
@@ -6649,7 +6494,6 @@ mod tests {
             target: json!(1),
             id: "gutter".into(),
             key: "gutter".into(),
-            loop_back: false,
         }];
         let prepared = PreparedRoutes::new(&edges, &geometry.anchors);
         let plan = plan_routes(&edges, &geometry, true, &prepared)[0];
@@ -6694,7 +6538,6 @@ mod tests {
             target: json!("target"),
             id: "cross-agent".into(),
             key: "choice".into(),
-            loop_back: false,
         }];
         let geometry = RoutingGeometry {
             anchors: vec![
@@ -6814,7 +6657,6 @@ mod tests {
                 target: json!("target"),
                 id: "route".into(),
                 key: "option".into(),
-                loop_back: false,
             };
             let geometry = RoutingGeometry {
                 anchors: vec![
@@ -6889,7 +6731,6 @@ mod tests {
                 target: json!(if self_link { "source" } else { "target" }),
                 id: "return".into(),
                 key: "option".into(),
-                loop_back: true,
             };
             let mut anchors = vec![Anchor {
                 reference: edge.source.clone(),
@@ -6999,6 +6840,88 @@ mod tests {
             body["configuration"]["options"][1]["id"]
         );
         assert_eq!(state.connections[0]["traversals"], 2);
+    }
+
+    #[test]
+    fn compact_condition_grid_navigates_columns_without_toggling() {
+        let choices = candidates();
+        let mut state = State::default();
+        let (work, requests) = mpsc::channel();
+        let hierarchy = HerdrHierarchy::default();
+        state.toggle(choices.clone());
+        state.pick(choices[0].reference.clone(), &[], &hierarchy);
+        state.pick(choices[1].reference.clone(), &[], &hierarchy);
+        let draft = state.draft.as_mut().unwrap();
+        draft.focus_action(&Action::Kind(0));
+        let enabled = draft.enabled;
+        let mut terminal = Terminal::new(TestBackend::new(64, 48)).unwrap();
+        terminal.draw(|frame| state.draw(frame, &[], &hierarchy, 0)).unwrap();
+        assert!(!state.focus_stops.iter().any(|(_, action)| matches!(action, Action::Combine(_))));
+        let mut clipboard = Clipboard::Memory(String::new());
+        for (key, kind) in [(KeyCode::Down, 2), (KeyCode::Right, 3), (KeyCode::Up, 1)] {
+            state.key(KeyEvent::new(key, KeyModifiers::NONE), &work, &mut clipboard, &[], &hierarchy);
+            assert_eq!(state.draft.as_ref().unwrap().focused_action(), Action::Kind(kind));
+            assert_eq!(state.draft.as_ref().unwrap().enabled, enabled);
+        }
+        state.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &work, &mut clipboard, &[], &hierarchy);
+        assert_ne!(state.draft.as_ref().unwrap().enabled[1], enabled[1]);
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn destination_selector_unifies_arrow_hits_but_not_its_remove_button() {
+        let choices = candidates();
+        let mut state = State::default();
+        let (work, requests) = mpsc::channel();
+        let hierarchy = HerdrHierarchy::default();
+        state.toggle(choices.clone());
+        state.pick(choices[0].reference.clone(), &[], &hierarchy);
+        state.pick(choices[1].reference.clone(), &[], &hierarchy);
+        let draft = state.draft.as_mut().unwrap();
+        let field = draft.field_iter().position(|f| f == EditorField::Destination(0)).unwrap();
+        draft.focus_action(&Action::Field(field));
+        let mut terminal = Terminal::new(TestBackend::new(64, 32)).unwrap();
+        terminal.draw(|frame| state.draw(frame, &[], &hierarchy, 0)).unwrap();
+        let bounds = state.editor_hits.iter().filter_map(|hit| match hit.target {
+            view::Target::Field(Field::Connection(i)) | view::Target::Arrow(Field::Connection(i), _) if i == field => Some(hit.rect),
+            _ => None,
+        }).reduce(Rect::union).unwrap();
+        assert!(state.focus_stops.contains(&(bounds, Action::Field(field))));
+        assert!(!state.tab_order.iter().any(|action| matches!(action, Action::Arrow(_, _))));
+        let mut clipboard = Clipboard::Memory(String::new());
+        state.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &work, &mut clipboard, &[], &hierarchy);
+        assert_eq!(state.draft.as_ref().unwrap().focused_action(), Action::Remove(0));
+        assert_eq!(state.draft.as_ref().unwrap().options.len(), 1);
+        state.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &work, &mut clipboard, &[], &hierarchy);
+        let draft = state.draft.as_ref().unwrap();
+        assert!(draft.options.is_empty());
+        assert_eq!(draft.focused_action(), Action::Add);
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn locked_receipt_keeps_close_cancel_and_reconcile_distinct() {
+        let mut state = State::default();
+        let (work, requests) = mpsc::channel();
+        let hierarchy = HerdrHierarchy::default();
+        state.decisions.push(json!({"id":"receipt","revision":1,"status":"failed"}));
+        state.action(Action::Retry("receipt".into()), &work, &[], &hierarchy);
+        state.uncertain = true;
+        state.receipt_focus = Some(Action::Cancel);
+        let mut terminal = Terminal::new(TestBackend::new(80, 28)).unwrap();
+        terminal.draw(|frame| state.draw(frame, &[], &hierarchy, 0)).unwrap();
+        assert!(!state.close_focused());
+        assert!(state.tab_order.contains(&Action::Close));
+        assert!(!state.tab_order.contains(&Action::Field(0)));
+        assert!(!state.tab_order.contains(&Action::Save));
+        let mut clipboard = Clipboard::Memory(String::new());
+        state.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), &work, &mut clipboard, &[], &hierarchy);
+        assert_eq!(state.receipt_focus, Some(Action::Acknowledge));
+        assert!(state.uncertain);
+        state.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &work, &mut clipboard, &[], &hierarchy);
+        assert!(!state.uncertain);
+        assert!(state.receipt.is_some());
+        assert!(requests.try_recv().is_err());
     }
 
     #[test]
@@ -7189,7 +7112,9 @@ mod tests {
         state.pick(choices[0].reference.clone(), &[], &Default::default());
         state.pick(choices[1].reference.clone(), &[], &Default::default());
         let mut clipboard = Clipboard::Memory(String::new());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         for _ in 0..100 {
+            terminal.draw(|frame| state.draw(frame, &[], &Default::default(), 0)).unwrap();
             state.key(
                 KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
                 &work,
@@ -7198,6 +7123,7 @@ mod tests {
                 &Default::default(),
             );
         }
+        terminal.draw(|frame| state.draw(frame, &[], &Default::default(), 0)).unwrap();
         state.key(
             KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
             &work,
@@ -7221,7 +7147,7 @@ mod tests {
         let source = task_ref(uuid::Uuid::from_u128(1));
         let mut state = State {
             connections: vec![
-                json!({"id":"other-scope","configuration":{"source":node_ref("workflow","node")}}),
+                json!({"id":"other-task","configuration":{"source":task_ref(uuid::Uuid::from_u128(2))}}),
                 json!({"id":"task-source","configuration":{"source":source}}),
             ],
             ..Default::default()
@@ -7622,7 +7548,7 @@ mod tests {
                             .set_fg(view::CYAN);
                     }
                 }
-                state.draw_arrows(frame.buffer_mut(), geometry, true, &[], 0);
+                state.draw_arrows(frame.buffer_mut(), geometry, true, 0);
             };
             let mut terminal = Terminal::new(TestBackend::new(70, 84)).unwrap();
             terminal
@@ -7727,7 +7653,7 @@ mod tests {
             };
             let mut terminal = Terminal::new(TestBackend::new(60, 100)).unwrap();
             terminal
-                .draw(|frame| state.draw_arrows(frame.buffer_mut(), &geometry, true, &[], 0))
+                .draw(|frame| state.draw_arrows(frame.buffer_mut(), &geometry, true, 0))
                 .unwrap();
             let full = terminal.backend().buffer().clone();
             let offsets: &[i32] = match count {
@@ -7772,7 +7698,7 @@ mod tests {
                 offset_y: -9,
             };
             terminal
-                .draw(|frame| state.draw_arrows(frame.buffer_mut(), &geometry, true, &[], 0))
+                .draw(|frame| state.draw_arrows(frame.buffer_mut(), &geometry, true, 0))
                 .unwrap();
             for y in 1..17 {
                 for x in 1..25 {
@@ -7821,7 +7747,7 @@ mod tests {
         };
         let mut terminal = Terminal::new(TestBackend::new(60, 80)).unwrap();
         terminal
-            .draw(|frame| state.draw_arrows(frame.buffer_mut(), &geometry, true, &[], 0))
+            .draw(|frame| state.draw_arrows(frame.buffer_mut(), &geometry, true, 0))
             .unwrap();
         let buffer = terminal.backend().buffer();
         for rank in 0..5u16 {
@@ -7891,7 +7817,7 @@ mod tests {
         };
         let mut terminal = Terminal::new(TestBackend::new(60, 100)).unwrap();
         terminal
-            .draw(|frame| state.draw_arrows(frame.buffer_mut(), &geometry, true, &[], 0))
+            .draw(|frame| state.draw_arrows(frame.buffer_mut(), &geometry, true, 0))
             .unwrap();
         let buffer = terminal.backend().buffer();
         let short_x = (17..39)
@@ -7946,7 +7872,7 @@ mod tests {
         };
         let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
         terminal
-            .draw(|frame| state.draw_arrows(frame.buffer_mut(), &geometry, false, &[], 0))
+            .draw(|frame| state.draw_arrows(frame.buffer_mut(), &geometry, false, 0))
             .unwrap();
         let buffer = terminal.backend().buffer();
         let mut turns = Vec::new();
@@ -8022,7 +7948,6 @@ mod tests {
                         ..Default::default()
                     },
                     false,
-                    &[],
                     0,
                 );
             })

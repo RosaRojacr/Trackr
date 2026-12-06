@@ -24,3 +24,11 @@
 - Browser screenshot status ignores stale Refresh replies. After an ambiguous screenshot action, Prompt stays disabled until a fresh valid screenshot read; ordinary board refresh and failed reads cannot lift the lock.
 
 This is not a release tag, redistribution decision or deployed-version claim.
+
+## Deployment update
+
+- **Added Context Menu for agents** — Inspect the selected agent’s published task information in the terminal or browser, search it, and organize a working copy into categories and subcategories without changing the original.
+- **Miscellaneous UI changes** — Improved keyboard navigation and focus indicators, clarified workspace and agent controls, and made task numbering consistent within each agent’s queue.
+- Drag an inactive task or its checklist to another agent’s Graph lane to reassign it and choose its queue position in one move.
+- Managed tasks now report whether they achieved their goal, not just whether the agent’s turn ended. Verified results can settle after a restart; work with uncertain side effects is not replayed automatically.
+- Removed the standalone Workflow editor, commands, and API. Kanban, Graph, task connections, and task-local loops remain. Back up the database before upgrading; retired Workflow records are preserved offline and are not run.

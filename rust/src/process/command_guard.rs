@@ -25,14 +25,14 @@ const ENTRY: &str = "--trackr-internal-command-guard";
 static DATABASE_LOCK: OnceLock<File> = OnceLock::new();
 
 #[doc(hidden)]
-pub fn retain_workflow_database_lock(file: &File) -> io::Result<()> {
+pub fn retain_command_database_lock(file: &File) -> io::Result<()> {
     DATABASE_LOCK
         .set(file.try_clone()?)
-        .map_err(|_| io::Error::other("Workflow database lock already registered"))
+        .map_err(|_| io::Error::other("Command database lock already registered"))
 }
 
 #[cfg(not(test))]
-pub(crate) struct WorkflowChild {
+pub(crate) struct GuardedChild {
     child: Child,
     // EOF is the cancellation signal even when the backend is killed with SIGKILL.
     lifetime: UnixStream,
@@ -46,11 +46,11 @@ fn close_on_exec(fd: RawFd, set: bool) -> io::Result<()> {
 }
 
 #[cfg(not(test))]
-impl WorkflowChild {
+impl GuardedChild {
     pub(crate) fn spawn(program: String, args: Vec<String>, cwd: Option<String>) -> io::Result<Self> {
         let lock = DATABASE_LOCK
             .get()
-            .ok_or_else(|| io::Error::other("No owned workflow database lock"))?
+            .ok_or_else(|| io::Error::other("No owned command database lock"))?
             .as_raw_fd();
         let (mut lifetime, guard) = UnixStream::pair()?;
         let guard_fd = guard.as_raw_fd();
@@ -116,7 +116,7 @@ impl WorkflowChild {
         // filesystem/database ownership must remain fenced until it can reap them.
         tokio::time::timeout(Duration::from_secs(6), child.wait())
             .await
-            .map_err(|_| io::Error::other("Workflow guard could not confirm command cleanup"))?
+            .map_err(|_| io::Error::other("Command guard could not confirm command cleanup"))?
     }
 }
 
@@ -196,18 +196,18 @@ fn guard() -> io::Result<ExitStatus> {
         args.next()
             .and_then(|v| v.to_str()?.parse::<RawFd>().ok())
             .filter(|&fd| fd > 2)
-            .ok_or_else(|| io::Error::other("Invalid workflow guard descriptor"))
+            .ok_or_else(|| io::Error::other("Invalid command guard descriptor"))
     };
     let socket_fd = descriptor()?;
     let lock_fd = descriptor()?;
     if socket_fd == lock_fd {
-        return Err(io::Error::other("Workflow guard descriptors must be distinct"));
+        return Err(io::Error::other("Command guard descriptors must be distinct"));
     }
     close_on_exec(socket_fd, true)?;
     close_on_exec(lock_fd, true)?;
     let mut socket = unsafe { UnixStream::from_raw_fd(socket_fd) };
     let _lock = unsafe { File::from_raw_fd(lock_fd) };
-    let program = args.next().ok_or_else(|| io::Error::other("No workflow command"))?;
+    let program = args.next().ok_or_else(|| io::Error::other("No guarded command"))?;
     let child = start_child(&socket, &program, args);
     let errno = child.as_ref().err().map_or(0, |error| error.raw_os_error().unwrap_or(libc::EIO));
     if child.is_ok() {
@@ -236,7 +236,7 @@ fn guard() -> io::Result<ExitStatus> {
 
 /// Internal re-entry of the verified backend executable, before Tokio or Clap.
 #[doc(hidden)]
-pub fn handle_workflow_guard() {
+pub fn handle_command_guard() {
     if !env::args_os().nth(1).is_some_and(|arg| arg == ENTRY) {
         return;
     }

@@ -382,18 +382,31 @@ where
         F: FnOnce(&mut Frame) -> Result<(), E>,
         E: Into<io::Error>,
     {
+        self.try_draw_with_clear(|frame| render_callback(frame).map(|()| false))
+    }
+
+    /// Render once, optionally invalidating the previous frame before flushing
+    /// its diff. Image compositors decide this after laying out their layers.
+    pub fn try_draw_with_clear<F, E>(&mut self, render_callback: F) -> io::Result<CompletedFrame>
+    where
+        F: FnOnce(&mut Frame) -> Result<bool, E>,
+        E: Into<io::Error>,
+    {
         // Autoresize - otherwise we get glitches if shrinking or potential desync between widgets
         // and the terminal (if growing), which may OOB.
         self.autoresize()?;
 
         let mut frame = self.get_frame();
 
-        render_callback(&mut frame).map_err(Into::into)?;
+        let clear = render_callback(&mut frame).map_err(Into::into)?;
 
         // We can't change the cursor position right away because we have to flush the frame to
         // stdout first. But we also can't keep the frame around, since it holds a &mut to
         // Buffer. Thus, we're taking the important data out of the Frame and dropping it.
         let cursor_position = frame.cursor_position;
+        if clear {
+            self.clear()?;
+        }
 
         // Draw to stdout
         self.flush()?;

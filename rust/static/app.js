@@ -21,12 +21,12 @@
     target.replaceChildren(fragment);
   };
   const menuMoveHint = [
-    ["key", "↑"], ["text", " "], ["key", "↓"], ["text", " Move · "],
+    ["key", "↑↓←→"], ["text", " Focus nearest control · "],
     ["key", "Enter"], ["text", " Activate · "], ["key", "Shift"],
     ["text", "+"], ["key", "←"], ["text", "/"], ["key", "→"],
     ["text", " or "], ["key", "<"], ["text", "/"], ["key", ">"], ["text", " Adjust"],
   ];
-  const MENU_ROOT_SELECTOR = "dialog, .project-switcher, #workflows";
+  const MENU_ROOT_SELECTOR = "dialog, .project-switcher";
   const isMenuField = (input) => input.closest(MENU_ROOT_SELECTOR) !== null;
   const svgEl = (tag, attributes) => { const node = document.createElementNS("http://www.w3.org/2000/svg", tag); for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value); return node; };
   const menuLabel = (title, requirement = null, counter = null) => `${title}${requirement ? ` (${requirement})` : ""}:${counter ? ` ${counter[0]}/${counter[1]}${counter[2] ? ` ${counter[2]}` : ""}` : ""}`;
@@ -57,7 +57,7 @@
     const original = prefix.textContent.trim(), optional = /\(optional\)/i.test(original);
     const title = input.matches('select[id$="-model"], select[data-field="model"]') ? "Model Selection"
       : original.replace(/\s*\((?:required|optional)\)/ig, "").replace(/:\s*$/, "").trim();
-    const required = input.required || /\(required\)/i.test(original) || ["node-id", "node-program", "loop-end", "loop-command", "definition-name"].includes(input.id);
+    const required = input.required || /\(required\)/i.test(original) || ["loop-end", "loop-command"].includes(input.id);
     const requirement = required ? "Required" : optional ? "Optional" : null;
     const update = () => menuFieldLabel(input, input.dataset.menuLabelTitle || title, input.dataset.menuLabelRequirement || requirement);
     input.addEventListener("input", update); input.addEventListener("change", update); update();
@@ -97,8 +97,8 @@
   };
   const multilineOwner = (input) => [
     input.parentElement, input.closest("dialog"), ...document.querySelectorAll("dialog[open]"),
-    S.selectedProjectId, S.selected, S.selectedEdge, S.scope, S.runId,
-    S.taskDraft, S.connectionDraft, S.definitionDraft, S.rosterDraft,
+    S.selectedProjectId, S.selected, S.selectedEdge,
+    S.taskDraft, S.connectionDraft, S.rosterDraft,
     interventions.selected?.key, input.dataset.askEntry, input.dataset.askQuestion, input.dataset.askMode,
   ];
   const multilineAvailable = (input) => {
@@ -152,7 +152,7 @@
       setMenuHint(state.button, [["text", `${expanded ? "⌄" : "⌃"} ${action} `], ["key", "Ctrl+E"]]);
     }
     state.button.setAttribute("aria-label", `${action} ${multilineLabel(input)} (Ctrl+E)`);
-    state.grip.setAttribute("aria-label", `Resize ${multilineLabel(input)}; Up shrinks, Down grows`);
+    state.grip.setAttribute("aria-label", `Resize ${multilineLabel(input)}; Alt+Up shrinks, Alt+Down grows`);
     multilineHeight(input);
   };
   const presentMultiline = (input, change, focus = false) => {
@@ -205,7 +205,7 @@
     button.type = grip.type = "button"; button.className = "multiline-toggle";
     button.setAttribute("aria-controls", input.id); button.setAttribute("aria-keyshortcuts", "Control+E");
     grip.setAttribute("role", "separator"); grip.setAttribute("aria-orientation", "horizontal");
-    grip.setAttribute("aria-controls", input.id); grip.setAttribute("aria-keyshortcuts", "ArrowUp ArrowDown Control+E");
+    grip.setAttribute("aria-controls", input.id); grip.setAttribute("aria-keyshortcuts", "Alt+ArrowUp Alt+ArrowDown Control+E");
     grip.append(el("span"));
     tools.append(grip, button); input.after(tools);
     multilineEditors.set(input, { tools, button, grip, defaultHeight: null, preferredHeight: null, scroll: [input.scrollLeft, input.scrollTop], presentedScroll: null, restoring: false, revision: 0 });
@@ -269,7 +269,7 @@
     const target = event.target, grip = target.closest(".multiline-grip");
     const input = target.matches("textarea") ? target : grip ? $(grip.getAttribute("aria-controls")) : null;
     if (!input || !multilineAvailable(input)) return;
-    if (!event.ctrlKey && (event.altKey || grip) && ["ArrowUp", "ArrowDown"].includes(event.key)) {
+    if (!event.ctrlKey && event.altKey && ["ArrowUp", "ArrowDown"].includes(event.key)) {
       event.preventDefault(); event.stopImmediatePropagation(); prepareMultiline(input);
       const bounds = multilineHeight(input);
       if (bounds) resizeMultiline(input, bounds.rendered + (event.key === "ArrowDown" ? bounds.row : -bounds.row));
@@ -352,9 +352,9 @@
       if (button && !button.disabled) activate(button.dataset.segment, button);
     });
     container.addEventListener("keydown", (event) => {
-      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-      const buttons = [...container.querySelectorAll("[data-segment]:not(:disabled)")], index = buttons.indexOf(document.activeElement);
-      const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : (index + (event.key === "ArrowLeft" ? -1 : 1) + buttons.length) % buttons.length;
+      if (!["Home", "End"].includes(event.key)) return;
+      const buttons = [...container.querySelectorAll("[data-segment]:not(:disabled)")];
+      const next = event.key === "Home" ? 0 : buttons.length - 1;
       if (buttons[next]) { event.preventDefault(); buttons[next].focus(); }
     });
   };
@@ -510,8 +510,8 @@
   const taskImageComposer = window.TrackrImageComposer.create({
     input: taskDescription, band: taskImageBand, status: taskImageStatus, notice: taskImageNotice, help: taskImageHelp,
     getContext: () => ({ draft: S.taskDraft, projectId: S.selectedProjectId, projectEpoch: S.projectEpoch, open: $("task-dialog").open, busy: S.busy, uncertain: S.uncertain,
-      native: isNativeTask(S.taskDraft?.original) || (!S.taskDraft?.workflow && isNativeTask(S.tasks.find((task) => task.id === S.taskDraft?.original?.id))),
-      supported: Boolean(S.taskDraft && !S.taskDraft.orchestrate && (!S.taskDraft.workflow || $("node-operation").value === "task")) }),
+      native: isNativeTask(S.taskDraft?.original) || isNativeTask(S.tasks.find((task) => task.id === S.taskDraft?.original?.id)),
+      supported: Boolean(S.taskDraft && !S.taskDraft.orchestrate) }),
     importPaths: (paths) => send("/api/task-images/import", "POST", { paths }),
     onChange: () => { refreshMenuCounters(); controls(); },
     onError: (error) => message(error.message, true, "task-message"),
@@ -566,11 +566,11 @@
     for (const child of [...form.children]) if (child !== header && child !== footer) body.append(child);
     const keyboardHelp = el("p", undefined, "editor-keyboard-help muted");
     setMenuHint(keyboardHelp, [
-      ["key", "↑"], ["key", "↓"], ["text", " Move · "], ["key", "Enter"], ["text", " Activate · "],
+      ["key", "↑↓←→"], ["text", " Focus nearest control · "], ["key", "Enter"], ["text", " Activate / edit · "],
       ["key", "Shift"], ["key", "←"], ["text", "/"], ["key", "→"], ["text", " or "],
       ["key", "<"], ["text", "/"], ["key", ">"], ["text", " Adjust · "],
       ["key", "Ctrl+E"], ["text", " Expand/retract editor · "],
-      ["key", "Alt+↑/↓"], ["text", " Resize field / ↑/↓ on grip · "],
+      ["key", "Alt+↑/↓"], ["text", " Resize field · "],
       ["key", "Ctrl/Cmd+S"], ["text", " Save · "], ["key", "Esc"], ["text", " Cancel"],
     ]);
     form.addEventListener("keydown", (event) => {
@@ -588,16 +588,30 @@
     path.setAttribute("d", "M23 23L77 77M77 23L23 77"); icon.append(path);
     close.replaceChildren(icon); close.classList.add("editor-close"); close.setAttribute("aria-label", "Close editor");
   }
-  const bindMenuSelector = (group, previous, value, next, numeric = false) => {
+  const bindMenuSelector = (group, previous, value, next) => {
     group.classList.add("selector-group");
     const pieces = [previous, value, next];
     for (const piece of pieces) piece.classList.add("selector-piece");
     previous.classList.add("selector-previous"); next.classList.add("selector-next");
-    if (numeric) value.dataset.selectorNumber = "true";
+    previous.tabIndex = next.tabIndex = -1;
+    value.classList.add("selector-value");
+    if (value.tagName === "OUTPUT") value.tabIndex = 0;
+    const keys = value.getAttribute("aria-keyshortcuts");
+    value.setAttribute("aria-keyshortcuts", [...new Set((keys ? keys.split(/\s+/) : []).concat("Shift+ArrowLeft", "Shift+ArrowRight"))].join(" "));
     group.addEventListener("focusin", (event) => group.classList.toggle("selector-selected", pieces.includes(event.target)));
     group.addEventListener("focusout", (event) => group.classList.toggle("selector-selected", pieces.includes(event.relatedTarget)));
   };
-  // Preserve native validation; visible arrows are ordinary focusable buttons.
+  const enabledMenuOptions = select => [...select.options].filter(option => !option.disabled && !option.parentElement?.disabled);
+  const stepMenuOption = (select, direction) => {
+    const options = enabledMenuOptions(select);
+    if (!options.length) return;
+    const index = options.findIndex(option => option.selected);
+    const next = index < 0 ? (direction < 0 ? options.length - 1 : 0) : (index + direction + options.length) % options.length;
+    if (next === index) return;
+    select.value = options[next].value;
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  };
+  // The native value owns keyboard focus; both pointer arrows retain their actions.
   const menuSelector = (select) => {
     const wrapper = el("span", undefined, "menu-selector"), label = select.closest("label");
     const numeric = select.matches("input[type='number']");
@@ -615,19 +629,14 @@
           select.dispatchEvent(new Event("change", { bubbles: true }));
           return;
         }
-        const options = [...select.options].filter((option) => !option.disabled);
-        if (select.disabled || !options.length) return;
-        const index = options.findIndex((option) => option.selected);
-        const next = index < 0 ? (direction < 0 ? options.length - 1 : 0) : (index + direction + options.length) % options.length;
-        select.value = options[next].value;
-        select.dispatchEvent(new Event("change", { bubbles: true }));
+        stepMenuOption(select, direction);
       });
       return button;
     });
     wrapper.append(arrows[0], select, arrows[1]);
-    bindMenuSelector(wrapper, arrows[0], select, arrows[1], numeric);
+    bindMenuSelector(wrapper, arrows[0], select, arrows[1]);
     const sync = () => {
-      const options = numeric ? [] : [...select.options].filter((option) => !option.disabled);
+      const options = numeric ? [] : enabledMenuOptions(select);
       arrows.forEach((button, index) => {
         button.disabled = select.disabled || (numeric
           ? Number.isFinite(select.valueAsNumber) && (index ? select.max !== "" && select.valueAsNumber >= Number(select.max) : select.min !== "" && select.valueAsNumber <= Number(select.min))
@@ -640,10 +649,11 @@
     sync();
   };
   for (const select of document.querySelectorAll("#task-dialog select, #connection-dialog select, #roster-model, dialog input[type='number']")) menuSelector(select);
-  bindMenuSelector($("parallelism-stepper"), $("parallelism-less"), $("parallelism-limit"), $("parallelism-more"), true);
-  bindMenuSelector($("agent-limit-stepper"), $("agent-limit-less"), $("agent-limit"), $("agent-limit-more"), true);
-  bindMenuSelector($("roster-color").parentElement, $("roster-color-prev"), $("roster-color"), $("roster-color-next"));
+  bindMenuSelector($("parallelism-stepper"), $("parallelism-less"), $("parallelism-limit"), $("parallelism-more"));
+  bindMenuSelector($("agent-limit-stepper"), $("agent-limit-less"), $("agent-limit"), $("agent-limit-more"));
   bindMenuSelector($("agent-filter-control"), $("agent-filter-prev"), $("agent-filter"), $("agent-filter-next"));
+  bindMenuSelector($("context-find-nav"), $("context-find-prev"), $("context-find-count"), $("context-find-next"));
+  bindMenuSelector($("zoom-reset").parentElement, $("zoom-out"), $("zoom-reset"), $("zoom-in"));
   for (const kind of CONNECTION_SECTIONS) for (const [value, label] of [["python", "Python"], ["javascript", "JavaScript"], ["typescript", "TypeScript"], ["rust", "Rust"], ["c", "C"], ["cpp", "C++"], ["go", "Go"], ["ruby", "Ruby"], ["php", "PHP"], ["perl", "Perl"], ["shell", "Shell"], ["lua", "Lua"], ["r", "R"]]) conditionField(kind, "language").add(new Option(label, value));
   const kinds = { standard: "Default", agentic_loop: "Agentic Loop", prompt_user_to_complete_task: "Prompt User to Complete Task", ask_user: "Ask User" };
   const MAX_CONNECTIONS_PER_SIDE = 5;
@@ -651,17 +661,17 @@
   const connectionOnly = (task) => task?.trigger_mode === "connection_only";
   const requiresConnectionEntry = (task) => ["connection_only", "connection_only_entry_fifo_exit"].includes(task?.trigger_mode);
   const taskTriggerLabelText = (task) => task?.trigger_mode === "connection_only" ? "connection_only · Connection only" : !task?.trigger_mode || task.trigger_mode === "fifo" ? "fifo · Queue admission" : TASK_TRIGGER_MODES.find((mode) => mode.value === task.trigger_mode)?.label || task.trigger_mode;
-  const connectionOnlyHelp = "Connection-only entry requires a fresh resolved Connection; FIFO and manual Doing cannot admit it.";
+  const connectionOnlyHelp = "Connection-only entry requires a resolved, selected Connection. Its single safe goal retry requires the original selection; FIFO and manual Doing cannot start it.";
   const isSteeringTask = (task) => isNativeTask(task) && task.native_source.steering === true;
   const steeringCardTitle = (task) => `Steering · ${task.description?.trim() ? task.description : task.images?.length ? "Image attachment" : "Empty message"}`;
-  const failedNativeObservation = (task) => isNativeTask(task) && task.status === "done" && task.execution_state === "failed";
+  const failedTerminalTask = (task) => task?.status === "done" && task.execution_state === "failed";
   const cardTitle = (item, projection = null) => {
     const title = isSteeringTask(item.task) ? steeringCardTitle(item.task) : projection ? `${projection.childrenOnly ? "Subagents" : "TODO"} · ${item.title}` : item.title;
-    return failedNativeObservation(item.task) ? `Failed · ${title}` : title;
+    return failedTerminalTask(item.task) ? `Failed · ${title}` : title;
   };
   const nativeActivityLabel = (task) => {
     const activity = task.native_source.activity;
-    return activity === "offline" && !failedNativeObservation(task) ? "offline · outcome unknown" : activity === "archived" ? "archived · non-executable" : activity;
+    return activity === "offline" && !failedTerminalTask(task) ? "offline · outcome unknown" : activity === "archived" ? "archived · non-executable" : activity;
   };
   const nativeReadOnlyMessage = "Herdr observed · non-executable in Trackr. Editing and execution controls are unavailable. Duplicate creates a fresh managed Standard To-do from this saved prompt; Connect explicitly creates managed replay copies. Neither controls the original session. Delete removes only this observation from Trackr; Herdr work and history are unaffected, and this prompt will not reappear on sync or restart.";
   const requireManagedTask = (task) => { if (isNativeTask(task)) throw new Error(nativeReadOnlyMessage); };
@@ -696,7 +706,7 @@
     const managed = new Set(tasks.filter((task) => !isNativeTask(task)).map((task) => task.id));
     return ids.every((id, index) => isNativeTask(tasks[index]) ? id === tasks[index].id : managed.has(id));
   };
-  const taskInsertionOrder = (tasks, source, target, placement) => {
+  const taskInsertionOrder = (tasks, source, target, placement, allowUnchanged = false) => {
     const managed = tasks.filter((task) => !isNativeTask(task)).map((task) => task.id);
     const from = managed.indexOf(source), to = managed.indexOf(target);
     if (from < 0 || to < 0 || from === to) return null;
@@ -704,13 +714,13 @@
     managed.splice(managed.indexOf(target) + (placement === "after" ? 1 : 0), 0, source);
     let index = 0;
     const ids = tasks.map((task) => isNativeTask(task) ? task.id : managed[index++]);
-    return ids.every((id, index) => id === tasks[index].id) ? null : ids;
+    return !allowUnchanged && ids.every((id, index) => id === tasks[index].id) ? null : ids;
   };
   const TODO_LIMITS = { phases: 256, items: 4096, titleBytes: 4096, contentBytes: 32768, instructions: 5000, configBytes: 1048576 };
   const todoEncoder = new TextEncoder();
   const todoOriginalText = new WeakMap();
   const todoDefinitionValue = (input) => { const original = todoOriginalText.get(input); return original && input.value === original.rendered ? original.value : input.value; };
-  const S = { tasks: [], workflows: [], runs: [], connections: [], decisions: [], generations: [], queue: { maintenance: { operation_id: null } }, hierarchy: { workspaces: [], tabs: [], panes: [], agents: [] }, models: [], discoveryError: "", projects: [], selectedProjectId: "", projectActivity: new Map(), projectStates: new Map(), projectEpoch: 0, projectOpen: false, scope: "", runId: "", view: "kanban", selected: "", selectedEdge: "", busy: false, uncertain: false, reading: false, readEpoch: 0, pick: null, hover: null, zoom: 1, boardKey: "", geometry: null, manualDraft: null, humanDraft: null, decisionDraft: null, taskDraft: null, connectionDraft: null, definitionDraft: null, definitionBase: null, generationTimer: null };
+  const S = { tasks: [], connections: [], decisions: [], generations: [], queue: { maintenance: { operation_id: null } }, hierarchy: { workspaces: [], tabs: [], panes: [], agents: [] }, models: [], discoveryError: "", projects: [], selectedProjectId: "", projectActivity: new Map(), projectStates: new Map(), projectEpoch: 0, projectOpen: false, view: "kanban", selected: "", selectedEdge: "", busy: false, uncertain: false, reading: false, readEpoch: 0, pick: null, hover: null, zoom: 1, boardKey: "", geometry: null, humanDraft: null, decisionDraft: null, taskDraft: null, connectionDraft: null, generationTimer: null };
   S.orderingVersion = null;
   S.inspectorHeight = 260;
   S.inspectorResize = null;
@@ -727,12 +737,12 @@
   S.laneOrder = [];
   S.laneSelection = null;
   S.agentFilter = "";
-  const graphHorizontal = () => S.view === "dag" && !S.scope && S.graphDirection === "left_to_right";
+  const graphHorizontal = () => S.view === "dag" && S.graphDirection === "left_to_right";
   let screenshotSnapshot = null;
   let screenshotReadEpoch = 0;
   let screenshotReadRequired = false;
   const screenshotTarget = () => {
-    if (S.scope || !S.projectLoaded || !bindingReady()) return null;
+    if (!S.projectLoaded || !bindingReady()) return null;
     if (S.agentFilter.startsWith("managed:")) {
       const id = S.agentFilter.slice("managed:".length);
       return projectManagedAgents().some((agent) => agent.id === id) ? { project_id: S.selectedProjectId, owner: { kind: "managed", id } } : null;
@@ -806,6 +816,7 @@
   let projectHistoryEpoch = 0, projectHistoryReading = false;
   const projectChanges = { revision: null, epoch: 0, writes: 0, running: false, stopped: false, controller: null, wake: null, refresh: null, resolveRefresh: null };
   const projectSelection = { pending: null, running: false, controller: null };
+  let nativeSourceInfo = null, nativeSourceError = "", nativeSourceRead = 0;
   const isProvisionalProject = (id) => typeof id === "string" && id.startsWith("pending:");
   const selectedProject = () => S.projects.find((project) => project.id === S.selectedProjectId);
   const projectBinding = () => selectedProject()?.workspace_binding;
@@ -818,13 +829,13 @@
   const bindingSummary = (project = selectedProject()) => {
     if (project && isProvisionalProject(project.id) && projectCreationPending()) return "Creating workspace… Herdr has not confirmed its identity yet.";
     const binding = project?.workspace_binding;
-    return project ? `${project.name} · workspace ${binding?.status || "unavailable"} · ${binding?.workspace_id || "not yet available"}${binding?.cwd ? ` · cwd ${binding.cwd}` : " · execution directory unavailable"}${binding?.error ? ` · ${binding.error}` : ""}. Project membership does not authorize execution.` : "Select or create a project. Tasks, workflows and routing belong to its workspace; execution has separate requirements.";
+    return project ? `${project.name} · workspace ${binding?.status || "unavailable"} · ${binding?.workspace_id || "not yet available"}${binding?.cwd ? ` · cwd ${binding.cwd}` : " · execution directory unavailable"}${binding?.error ? ` · ${binding.error}` : ""}. Project membership does not authorize execution.` : "Select or create a project. Tasks and routing belong to its workspace; execution has separate requirements.";
   };
   let suppressDragClick = false;
   const checklistHelp = "Expand checklist / Collapse checklist changes only this local display, shared by Kanban and Graph. Unfinished lists start expanded, including empty phases. The checklist collapses once when all items complete, execution succeeds, or the task moves to Done, even with subagent details attached. A failed native observation in Done keeps unfinished items visible. Reopen to inspect the checklist and children; this survives polls and view changes. Disclosure resets when completion or generation changes. Scroll long text to read every item. Disclosure is unavailable during a drag or connection pick; it never changes execution or checklist status.";
-  const boardHelp = () => `${S.scope ? "Select a node or saved connection." : "B/Shift+B selects the previous/next owner. Selecting a live agent here or in Agents focuses its Herdr pane; selecting it in Herdr updates Trackr."} ${S.view === "dag" ? "Wheel zooms (50–160%); Shift+wheel pans; G rotates agent lanes." : "Drag managed cards within a column to reorder, or across columns to change status."} Native observations remain read-only. ${checklistHelp}`;
+  const boardHelp = () => `B/Shift+B selects the previous/next owner. Selecting a live agent here or in Agents focuses its Herdr pane; selecting it in Herdr updates Trackr. ${S.view === "dag" ? "Wheel zooms (50–160%); Shift+wheel pans; G rotates agent lanes." : "Drag managed cards within a column to reorder, or across columns to change status."} ${S.view === "dag" ? "Grab a managed task or an attached checklist node to drag them together. Drop an inactive agent task into another named lane to adopt its owner and model at the indicated queue position. " : ""}Native observations remain read-only. ${checklistHelp}`;
   const afkGhosts = new Map(), seenAfkDeletions = new Map();
-  const visibleAfkGhosts = () => S.scope ? [] : [...afkGhosts.values()].filter((ghost) => ghost.projectId === S.selectedProjectId);
+  const visibleAfkGhosts = () => [...afkGhosts.values()].filter((ghost) => ghost.projectId === S.selectedProjectId);
   const acceptTaskList = (snapshot) => {
     const now = performance.now();
     for (const [key, observed] of seenAfkDeletions) if (now - observed > 60000) seenAfkDeletions.delete(key);
@@ -832,7 +843,7 @@
       const key = `${S.selectedProjectId}:${event.task.id}`;
       if (seenAfkDeletions.has(key)) continue;
       seenAfkDeletions.set(key, now);
-      const priorPosition = !S.scope && S.geometry?.view === S.view ? S.geometry.positions.get(`task:${event.task.id}`) : null;
+      const priorPosition = S.geometry?.view === S.view ? S.geometry.positions.get(`task:${event.task.id}`) : null;
       const ghost = { key, task: event.task, projectId: S.selectedProjectId, status: event.task.status, position: event.position, started: now, priorPositions: priorPosition ? { [graphLayoutKey()]: priorPosition } : {} };
       afkGhosts.set(key, ghost);
       setTimeout(() => {
@@ -850,27 +861,16 @@
     if ($("roster-dialog").open) { rosterOptions(); rosterControls(); }
     if (S.taskDraft) renderTaskPrerequisites();
   };
-  const saved = () => S.workflows.find((w) => w.id === S.scope);
-  const run = () => S.runs.find((r) => r.id === S.runId);
-  const definition = () => run()?.definition || saved()?.definition;
-  const refKey = (ref) => ref.kind === "task" ? `task:${ref.task_id}` : `node:${ref.workflow_id}:${ref.node_id}`;
+  const refKey = (ref) => `task:${ref.task_id}`;
   const sameRef = (a, b) => a && b && refKey(a) === refKey(b);
-  const gate = (node) => node.operation.type === "connection_gate" || node.metadata?.connection_gate === true;
-  const scopeRef = (ref) => S.scope ? ref.kind === "node" && ref.workflow_id === S.scope : ref.kind === "task";
-  const items = () => S.scope ? (definition()?.nodes || []).filter((n) => !gate(n)).map((node) => {
-    const current = run()?.nodes.find((n) => n.id === node.id);
-    return { ref: { kind: "node", workflow_id: S.scope, node_id: node.id }, id: node.id, title: node.title, kind: node.operation.type === "task" ? node.operation.task.task_kind : node.operation.type, status: current?.status || "pending", detail: current ? `${current.status} · visit ${current.visit}` : "definition only", node, current };
-  }) : S.tasks.map((task) => ({ ref: { kind: "task", task_id: task.id }, id: task.id, title: task.title, kind: task.task_kind, status: task.status, detail: isNativeTask(task) ? nativeActivityLabel(task) : `${task.status} · ${task.execution_state}`, task }));
+  const items = () => S.tasks.map((task) => ({ ref: { kind: "task", task_id: task.id }, id: task.id, title: task.title, kind: task.task_kind, status: task.status, detail: isNativeTask(task) ? nativeActivityLabel(task) : `${task.status} · ${task.execution_state}`, task }));
   const selected = () => items().find((item) => refKey(item.ref) === S.selected);
   const clearSelection = () => { S.selected = ""; S.selectedEdge = ""; S.laneSelection = null; };
   const titleFor = (ref) => {
-    if (ref.kind === "task") {
-      const task = S.tasks.find((task) => task.id === ref.task_id);
-      return task ? `#${taskDisplayOrdinal(task)} ${task.title}` : ref.task_id;
-    }
-    return items().find((item) => sameRef(item.ref, ref))?.title || ref.node_id;
+    const task = S.tasks.find((task) => task.id === ref.task_id);
+    return task ? `#${taskDisplayOrdinal(task)} ${task.title}` : ref.task_id;
   };
-  const nativeRef = (ref) => ref?.kind === "task" && isNativeTask(S.tasks.find((task) => task.id === ref.task_id));
+  const nativeRef = (ref) => Boolean(ref) && isNativeTask(S.tasks.find((task) => task.id === ref.task_id));
   const requireManagedRef = (ref) => { if (nativeRef(ref)) throw new Error(nativeReadOnlyMessage); };
   const requireManagedConnection = (configuration) => {
     if (!configuration) return;
@@ -880,16 +880,15 @@
   const message = (text, failure = false, id = "message") => { $(id).textContent = text; $(id).classList.toggle("failure", failure); };
   const options = (select, entries, selectedValue, empty = "Select…") => { select.replaceChildren(new Option(empty, ""), ...entries.map(([value, label]) => new Option(label, value))); select.value = selectedValue || ""; };
   const parse = (id, label) => { try { return JSON.parse($(id).value); } catch (error) { throw new Error(`${label}: ${error.message}`); } };
-  const validJsonInput = (id) => { try { JSON.parse($(id).value); return true; } catch { return false; } };
   const number = (id, min, max) => { const value = Number($(id).value); if (!Number.isSafeInteger(value) || value < min || value > max) throw new Error(`${$(id).closest("label")?.textContent.trim() || id} must be an integer from ${min} to ${max}.`); return value; };
   const scopedPath = (path, projectId = S.selectedProjectId) => {
     const bare = path.split("?")[0];
     if (bare === "/api/tasks/completed" && !projectId) throw new Error("Clean-up requires an explicit project.");
     const scoped = bare === "/api/queue" || bare === "/api/tasks" || bare === "/api/task-lists" || bare.startsWith("/api/tasks/")
       || bare === "/api/managed-agents" || bare.startsWith("/api/managed-agents/")
-      || bare.startsWith("/api/hierarchy/agents/")
-      || bare === "/api/workflows" || (bare.startsWith("/api/workflows/") && bare !== "/api/workflows/validate")
-      || bare === "/api/workflow-runs" || bare.startsWith("/api/workflow-runs/")
+      || bare === "/api/hierarchy" || bare === "/api/models" || bare === "/api/spaces"
+      || bare === "/api/hierarchy/tabs" || bare === "/api/hierarchy/agents" || bare.startsWith("/api/hierarchy/agents/")
+      || bare === "/api/project-native-source"
       || bare === "/api/connections" || bare.startsWith("/api/connections/")
       || bare === "/api/connection-decisions" || bare.startsWith("/api/connection-decisions/")
       || bare === "/api/connection-generations" || bare.startsWith("/api/connection-generations/")
@@ -908,29 +907,19 @@
     const { space_id, space_name, ...authored } = configuration;
     return authored;
   };
-  const definitionDraftFromHistory = (snapshot) => {
-    const definition = clone(snapshot);
-    definition.nodes = definition.nodes.map((node) => {
-      const operation = node.operation;
-      if (operation.type === "task") return { ...node, operation: { ...operation, task: authoredConfiguration(operation.task) } };
-      if (operation.type === "command") { const { cwd, ...inherited } = operation; return { ...node, operation: inherited }; }
-      return node;
-    });
-    return definition;
-  };
   const send = (path, method, body, projectId = S.selectedProjectId) => {
     if (body?.configuration && ["POST", "PUT"].includes(method) && ["/api/connections", "/api/connection-generations"].some((root) => path === root || path.startsWith(root + "/"))) body = { ...body, configuration: authoredConfiguration(body.configuration) };
     return request(path, { method, headers: { "Content-Type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }, projectId);
   };
-  const boardNavigation = () => ({ scope: S.scope, runId: S.runId, view: S.view, graphDirection: S.graphDirection, laneOrder: S.laneOrder, agentFilter: S.agentFilter, selected: S.selected, selectedEdge: S.selectedEdge, zoom: S.zoom, scrollLeft: $("board").scrollLeft, scrollTop: $("board").scrollTop });
-  const editorDrafts = new Map(), editorKeys = { task: "", connection: "", definition: "", roster: "" };
-  const editorContainers = { task: ["todo-definition-phases", "subagent-definition-rows"], connection: ["connection-options", ...CONNECTION_SECTIONS.map((kind) => `connection-${kind}-options`)], definition: ["definition-nodes", "definition-edges"], roster: [] };
+  const boardNavigation = () => ({ view: S.view, graphDirection: S.graphDirection, laneOrder: S.laneOrder, agentFilter: S.agentFilter, selected: S.selected, selectedEdge: S.selectedEdge, zoom: S.zoom, scrollLeft: $("board").scrollLeft, scrollTop: $("board").scrollTop });
+  const editorDrafts = new Map(), editorKeys = { task: "", connection: "", roster: "" };
+  const editorContainers = { task: ["todo-definition-phases", "subagent-definition-rows"], connection: ["connection-options", ...CONNECTION_SECTIONS.map((kind) => `connection-${kind}-options`)], roster: [] };
   const retainEditor = (kind) => {
     const draft = S[`${kind}Draft`], key = editorKeys[kind]; if (!draft || !key) return;
     if (kind === "task") { taskImageComposer.retain(); taskImageComposer.invalidate(); }
     const dialog = $(kind === "roster" ? "roster-form" : `${kind}-dialog`);
     editorDrafts.set(key, {
-      draft, base: kind === "definition" ? S.definitionBase : null,
+      draft,
       children: editorContainers[kind].map((id) => [id, [...$(id).childNodes]]),
       fields: [...dialog.querySelectorAll("input:not([type=file]), select, textarea")].map((node) => ({ node, value: node.value, checked: node.checked, options: node.tagName === "SELECT" ? [...node.options].map((option) => option.cloneNode(true)) : null })),
       text: [...dialog.querySelectorAll('[role="status"], h2, #task-save, #connection-source')].map((node) => [node, node.textContent, node.className, node.dataset.menuTitleIcon]),
@@ -941,7 +930,6 @@
     const retained = editorDrafts.get(key); editorKeys[kind] = key;
     if (!retained) return false;
     S[`${kind}Draft`] = retained.draft;
-    if (kind === "definition") S.definitionBase = retained.base;
     for (const [id, children] of retained.children) $(id).replaceChildren(...children);
     for (const { node, value, checked, options } of retained.fields) { if (options) node.replaceChildren(...options.map((option) => option.cloneNode(true))); node.value = value; if (checked !== undefined) node.checked = checked; }
     for (const [node, text, className, titleIcon] of retained.text) {
@@ -955,14 +943,14 @@
   const discardEditor = (kind) => { editorDrafts.delete(editorKeys[kind]); editorKeys[kind] = ""; S[`${kind}Draft`] = null; };
   const closeProjectEditors = () => {
     saveInterventionDraft();
-    for (const kind of ["task", "connection", "definition", "roster"]) retainEditor(kind);
+    for (const kind of ["task", "connection", "roster"]) retainEditor(kind);
     cancelTaskDrag();
     clearTimeout(S.generationTimer); S.generationTimer = null;
     for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
-    S.pick = null; S.hover = null; S.geometry = null; S.boardKey = ""; S.manualDraft = null; S.humanDraft = null; S.decisionDraft = null; S.taskDraft = null; S.connectionDraft = null; S.definitionDraft = null; S.definitionBase = null;
+    S.pick = null; S.hover = null; S.geometry = null; S.boardKey = ""; S.humanDraft = null; S.decisionDraft = null; S.taskDraft = null; S.connectionDraft = null;
     S.rosterDraft = null;
     S.rosterNativeId = "";
-    $("human-response").value = ""; $("manual-output").value = ""; $("manual-error").value = ""; $("run-evidence").value = ""; $("decision-evidence").value = "";
+    $("human-response").value = ""; $("decision-evidence").value = "";
   };
   const captureProjectNavigation = () => {
     if (!S.selectedProjectId) return;
@@ -973,11 +961,14 @@
   const resetProjectBoard = () => {
     closeProjectEditors();
     S.checklistDisplay.clear();
-    S.tasks = []; S.orderingVersion = null; S.workflows = []; S.runs = []; S.connections = []; S.decisions = []; S.generations = []; S.queue = { maintenance: S.queue.maintenance };
+    S.tasks = []; S.orderingVersion = null; S.connections = []; S.decisions = []; S.generations = []; S.queue = { maintenance: S.queue.maintenance };
     S.managedAgents = [];
     S.defaultModel = null;
+    S.models = []; S.discoveryError = ""; S.hierarchyAvailable = false;
+    S.hierarchy = { workspaces: [], tabs: [], panes: [], agents: [] };
+    nativeSourceInfo = null; nativeSourceError = "";
     S.projectLoaded = false;
-    S.scope = ""; S.runId = ""; S.view = "kanban"; S.graphDirection = "top_to_bottom"; S.selected = ""; S.selectedEdge = ""; S.zoom = 1;
+    S.view = "kanban"; S.graphDirection = "top_to_bottom"; S.selected = ""; S.selectedEdge = ""; S.zoom = 1;
     S.laneOrder = []; S.laneSelection = null;
     S.agentFilter = "";
     ++projectHistoryEpoch; projectHistoryReading = false;
@@ -989,17 +980,14 @@
     const state = S.projectStates.get(id); if (!state) return;
     Object.assign(S, state);
     if (S.view === "dag") S.zoom = Math.max(.5, S.zoom);
-    restoreEditor("definition", `${id}:definition`);
   };
   const restoreProjectScroll = (id, epoch) => {
     const state = S.projectStates.get(id);
     if (state) requestAnimationFrame(() => { if (S.selectedProjectId === id && S.projectEpoch === epoch) { $("board").scrollLeft = state.scrollLeft; $("board").scrollTop = state.scrollTop; } });
   };
-  const projectActivity = ({ queue = {}, runs = {}, generations = {}, decisions = {} }) => {
-    const terminal = new Set(["succeeded", "failed", "cancelled"]);
-    const workflow = (runs.runs || []).some((run) => !terminal.has(run.status) && !run.paused);
+  const projectActivity = ({ queue = {}, generations = {}, decisions = {} }) => {
     const routing = (generations.generations || []).some((generation) => generation.status === "running") || (decisions.decisions || []).some((decision) => decision.status === "evaluating");
-    return queue.playing || workflow || routing ? queue.usage?.paused ? "held" : "running" : "paused";
+    return queue.playing || routing ? queue.usage?.paused ? "held" : "running" : "paused";
   };
   let projectTabsSelection = "", projectTabsFrame = 0, projectTabsReveal = false;
   let projectTabsMotion = null, projectTabsMotionFrame = 0;
@@ -1108,8 +1096,8 @@
   const refreshProjectActivity = async (projects = S.projects, epoch = S.projectEpoch) => {
     const activityEpoch = ++interventions.activityEpoch;
     const result = await Promise.allSettled(projects.filter((project) => project.id !== S.selectedProjectId && !isProvisionalProject(project.id)).map(async (project) => {
-      const [queue, runs, generations, decisions, tasks] = await Promise.all([request("/api/queue", {}, project.id), request("/api/workflow-runs", {}, project.id), request("/api/connection-generations", {}, project.id), request("/api/connection-decisions", {}, project.id), request("/api/tasks", {}, project.id)]);
-      return { id: project.id, activity: projectActivity({ queue, runs, generations, decisions }), snapshot: { queue, runs: runs.runs, decisions: decisions.decisions, tasks: tasks.tasks } };
+      const [queue, generations, decisions, tasks] = await Promise.all([request("/api/queue", {}, project.id), request("/api/connection-generations", {}, project.id), request("/api/connection-decisions", {}, project.id), request("/api/tasks", {}, project.id)]);
+      return { id: project.id, activity: projectActivity({ queue, generations, decisions }), snapshot: { queue, decisions: decisions.decisions, tasks: tasks.tasks } };
     }));
     if (epoch !== S.projectEpoch || activityEpoch !== interventions.activityEpoch) return;
     for (const entry of result) if (entry.status === "fulfilled" && S.projects.some((project) => project.id === entry.value.id)) {
@@ -1119,6 +1107,26 @@
     if (failures.length) message(`Some project attention states could not be refreshed: ${failures.map((entry) => entry.reason.message).join("; ")}. Last snapshots retained.`, true, "project-message");
     renderProjects(); renderInterventions(); controls();
   };
+  const refreshNativeSource = async () => {
+    const projectId = S.selectedProjectId, epoch = S.projectEpoch, read = ++nativeSourceRead;
+    if (!projectId || isProvisionalProject(projectId)) return;
+    let info = null, diagnostic = "";
+    try {
+      const result = await request("/api/project-native-source", {}, projectId);
+      if (!["legacy", "private_editor", "single"].includes(result?.source)
+        || !["not_instrumented", "requires_live_attestation"].includes(result.editor)
+        || typeof result.private_creation_enabled !== "boolean") throw new Error("Unrecognized source capability.");
+      info = result;
+    } catch (error) { diagnostic = `Native source unavailable: ${error.message}`; }
+    if (read !== nativeSourceRead || projectId !== S.selectedProjectId || epoch !== S.projectEpoch) return;
+    const hierarchyScopeChanged = (nativeSourceInfo?.source === "single") !== (info?.source === "single");
+    nativeSourceInfo = info; nativeSourceError = diagnostic;
+    if (hierarchyScopeChanged) {
+      S.hierarchyAvailable = false; agentFocus.readScope = "";
+      void refreshRosterHierarchy().catch(() => {});
+    }
+    renderProjectControls();
+  };
   const activateProject = (project) => {
     captureProjectNavigation(); resetProjectBoard();
     if (project) upsert(S.projects, project);
@@ -1126,6 +1134,7 @@
     ++S.projectEpoch; ++S.readEpoch; S.reading = false;
     if (project) restoreProjectNavigation(project.id);
     render(); renderProjects();
+    if (project && !isProvisionalProject(project.id)) { void refreshNativeSource(); void discover(); }
     if (project && !isProvisionalProject(project.id) && $("project-archives").open) void refreshProjectHistory();
   };
   const acceptProjectListing = (listing, authoritative = true) => {
@@ -1305,10 +1314,27 @@
       $("project-operation-replay").hidden = !draft.pending; $("project-operation-replay").disabled = locked;
       message(projectStorageError || draft.message, Boolean(projectStorageError || draft.pending || draft.error), "project-operation-message");
     }
+    const source = $("project-create-source"), privateOption = source.querySelector('[value="private_editor"]');
+    if (creation.pending) source.value = new URLSearchParams(creation.pending.path.split("?")[1]).get("native_source") ?? "";
+    const single = nativeSourceInfo?.source === "single";
+    source.querySelector('[value="legacy"]').disabled = single;
+    privateOption.disabled = nativeSourceInfo?.private_creation_enabled === false;
+    source.disabled = locked || projectCreationRunning || Boolean(creation.pending);
+    $("project-create-source-field").hidden = single && !source.value;
+    $("project-create-source-help").hidden = $("project-create-source-field").hidden;
+    const sourceLabel = { legacy: "Legacy source", private_editor: "Private editor source", single: "Single source" }[nativeSourceInfo?.source];
+    const capability = sourceLabel ? `${sourceLabel}. ${nativeSourceInfo.source === "legacy" || nativeSourceInfo.editor === "not_instrumented"
+      ? "Native owners are not instrumented for live context editing."
+      : "Live context editing requires attestation of the exact owner in the operator TUI; the source alone grants no access."}`
+      : nativeSourceError || "Native source and live context capability not yet known.";
+    for (const node of document.querySelectorAll("[data-native-source-status]")) if (node.textContent !== capability) node.textContent = capability;
     for (const id of ["project-create", "project-add"]) {
       $(id).disabled = locked || projectCreationRunning;
-      setTooltip($(id), creation.pending ? "Retry the exact retained workspace operation; never creates a second request." : "Open a local workspace tab immediately. Herdr confirms its identity and supplies its default Workspace N name.");
+      setTooltip($(id), creation.pending ? "Retry the retained workspace operation on its original source."
+        : id === "project-add" && !$("project-create-source-field").hidden ? "Choose the source for a new project and workspace."
+        : "Create a workspace with Herdr’s default Workspace N name.");
     }
+    if (!creation.pending && (!source.selectedOptions[0] || source.selectedOptions[0].disabled)) $("project-create").disabled = true;
     $("project-create-replay").hidden = !creation.pending; $("project-create-replay").disabled = locked || projectCreationRunning;
     $("project-status-refresh").disabled = S.busy || Boolean(S.pick) || Boolean(S.drag);
     for (const control of $("workspace-rename-form").querySelectorAll("input, button")) control.disabled = S.busy;
@@ -1393,7 +1419,11 @@
   };
   const createProject = async () => {
     const draft = projectDrafts.create;
-    return performProjectOperation(draft, draft.pending || { path: "/api/projects", method: "POST", body: { operation_id: crypto.randomUUID() } }, true);
+    if (draft.pending) return performProjectOperation(draft, draft.pending, true);
+    const source = $("project-create-source");
+    if (!source.selectedOptions[0] || source.selectedOptions[0].disabled) throw new Error("Choose a configured workspace source.");
+    const path = source.value ? `/api/projects?native_source=${encodeURIComponent(source.value)}` : "/api/projects";
+    return performProjectOperation(draft, { path, method: "POST", body: { operation_id: crypto.randomUUID() } }, true);
   };
   const renameProject = async () => {
     const project = selectedProject(), draft = projectDraft(project);
@@ -1435,7 +1465,8 @@
       if (result?.id !== projectId || typeof result.workspace_binding?.status !== "string") throw new Error("Reconnect did not confirm this exact project's workspace status.");
       upsert(S.projects, result);
       draft.error = result.workspace_binding.status !== "ready";
-      draft.message = `Reconnect result for ${label}: ${bindingSummary(result)} No workspace was created, directory changed, task replayed or Play requested.`;
+      draft.message = `Reconnect result for ${label}: ${bindingSummary(result)} No workspace creation or Play requested.`;
+      if (!draft.error) draft.message += " Ready readback wakes an existing queue to reconcile its attempts; the wake is not watchdog evidence and does not release holds or change Play/Pause intent.";
     } catch (error) {
       if (!error.rejected) {
         if (projectId === S.selectedProjectId && epoch === S.projectEpoch) S.uncertain = true;
@@ -1526,7 +1557,6 @@
         };
         radio.addEventListener("change", choose);
         row.addEventListener("click", (event) => { if (!radio.disabled && !event.target.closest("label, input")) { radio.checked = true; radio.focus(); choose(); } });
-        radio.addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); if (radio.checked) $("project-load-open").click(); } });
         return row;
       }));
       message(listing.saves.length ? `${listing.saves.length} saved project(s). Select a file, then Open as new project.${S.uncertain ? " Refresh persisted state before importing; a prior operation has an unknown outcome." : ""}` : "No saved projects in this directory. Cancel and Save an active project first.", false, "project-load-message");
@@ -1574,7 +1604,7 @@
   const mutate = async (path, method, body, accept, statusId = "message", onUncertain) => {
     if (S.busy || S.uncertain || S.pick || S.drag) throw new Error(S.uncertain ? "Outcome unknown. Explicitly Refresh and review persisted state before another mutation." : "Finish the current operation first.");
     const cleaning = method === "DELETE" && path === "/api/tasks/completed";
-    if (cleaning && (!S.selectedProjectId || isProvisionalProject(S.selectedProjectId) || !S.projectLoaded || S.scope)) throw new Error("Select and load an ordinary project board before Clean-up.");
+    if (cleaning && (!S.selectedProjectId || isProvisionalProject(S.selectedProjectId) || !S.projectLoaded)) throw new Error("Select and load an ordinary project board before Clean-up.");
     const taskPath = !cleaning && path.match(/^\/api\/tasks\/([^/?]+)(?:\/|$)/);
     const deletesTask = !cleaning && method === "DELETE" && /^\/api\/tasks\/[^/?]+$/.test(path);
     const task = taskPath ? S.tasks.find((task) => task.id === decodeURIComponent(taskPath[1])) : null;
@@ -1620,7 +1650,7 @@
         } catch (error) { orderError = `Operation confirmed, but task${changesStatus ? " and queue" : cleaning ? " and connection" : ""} snapshot refresh failed: ${error.message}. Refresh before dragging. Do not repeat the confirmed operation.`; }
       }
       if (owned && (projectId !== S.selectedProjectId || projectEpoch !== S.projectEpoch)) return value;
-      const revealed = !S.scope && (changesTaskDefinition || changesMembership) && value?.id && S.tasks.some((task) => task.id === value.id) ? revealTaskResult(value.id) : false;
+      const revealed = (changesTaskDefinition || changesMembership) && value?.id && S.tasks.some((task) => task.id === value.id) ? revealTaskResult(value.id) : false;
       const agentMessage = cleaning ? `Clean-up: removed ${value.deleted_ids.length} Done tasks. Herdr history is unchanged.` : deletesObservation ? "Observation deleted from Trackr only. Herdr work and history are unaffected; this prompt will not reappear on sync or restart." : value?.agent_binding ? `Task saved. Agent ${value.agent_binding.name} is ready with ${value.agent_binding.model}; Play starts work.` : changesMembership ? "Task membership updated. Named agents retain their base runtime after their last task is deleted; task-local context runtimes are released. Task execution still follows playback." : "Operation confirmed. No execution is implied by authoring; nothing is automatically retried.";
       const feedback = orderError || (changesStatus ? value.deleted ? "Task deleted due to User being AFK!" : "Task status saved; task order and queue refreshed. No retry was made." : agentMessage);
       if (!projectParallelism) message(`${feedback}${revealed ? " Selected the saved task and its owner." : ""}`, Boolean(orderError), statusId);
@@ -1649,16 +1679,16 @@
       if (explicit && membershipAvailable) { S.uncertain = false; controls(); }
       return membershipAvailable;
     }
+    if (explicit) void refreshNativeSource();
     if (!force && (S.busy || S.pick || S.drag || (S.reading && !explicit))) return;
     const epoch = ++S.readEpoch, projectId = S.selectedProjectId, projectEpoch = S.projectEpoch; S.reading = true; controls();
     try {
-      const [tasks, queue, workflows, runs, connections, decisions, generations] = await Promise.all([request("/api/tasks", {}, projectId), request("/api/queue", {}, projectId), request("/api/workflows", {}, projectId), request("/api/workflow-runs", {}, projectId), request("/api/connections", {}, projectId), request("/api/connection-decisions", {}, projectId), request("/api/connection-generations", {}, projectId), readTodoLists(todoState(projectId)), Promise.allSettled([refreshRosterHierarchy()])]);
+      const [tasks, queue, connections, decisions, generations] = await Promise.all([request("/api/tasks", {}, projectId), request("/api/queue", {}, projectId), request("/api/connections", {}, projectId), request("/api/connection-decisions", {}, projectId), request("/api/connection-generations", {}, projectId), readTodoLists(todoState(projectId)), Promise.allSettled([refreshRosterHierarchy()])]);
       if (epoch !== S.readEpoch || projectId !== S.selectedProjectId || projectEpoch !== S.projectEpoch) return;
       const firstSnapshot = !S.projectLoaded; S.projectLoaded = true;
-      acceptTaskList(tasks); S.queue = queue; acceptPresence(queue.user_presence); S.workflows = workflows.workflows; S.runs = runs.runs; S.connections = connections.connections; S.decisions = decisions.decisions;
-      S.generations = generations.generations; S.projectActivity.set(projectId, projectActivity({ queue, runs, generations, decisions }));
-      interventions.snapshots.set(projectId, { queue, tasks: tasks.tasks, runs: runs.runs, decisions: decisions.decisions });
-      if (S.scope && !saved()) { S.scope = ""; S.runId = ""; clearSelection(); } if (S.runId && !run()) { S.runId = ""; clearSelection(); }
+      acceptTaskList(tasks); S.queue = queue; acceptPresence(queue.user_presence); S.connections = connections.connections; S.decisions = decisions.decisions;
+      S.generations = generations.generations; S.projectActivity.set(projectId, projectActivity({ queue, generations, decisions }));
+      interventions.snapshots.set(projectId, { queue, tasks: tasks.tasks, decisions: decisions.decisions });
       if (S.selectedEdge && !S.connections.some((c) => c.id === S.selectedEdge)) clearSelection();
       if (explicit && membershipAvailable) S.uncertain = false;
       $("snapshot").textContent = `Read ${new Date().toLocaleTimeString()} · drafts retained`;
@@ -1725,8 +1755,9 @@
     // A dialog editor owns its draft. Polls may observe changes while it is
     // open, but must never retarget its save/delete actions or steal its focus.
     const modal = document.querySelector("dialog[open]");
-    if (S.busy || S.uncertain || S.drag || S.pick || S.projectOpen || (modal && (modal !== $("roster-dialog") || $("roster-overview").hidden))) return;
+    if (S.busy || S.uncertain || S.drag || S.pick || S.projectOpen || $("context-dialog").open || (modal && (modal !== $("roster-dialog") || $("roster-overview").hidden))) return;
     if (project.id !== S.selectedProjectId) {
+      if (nativeSourceInfo?.source !== "single") return;
       agentFocus.observed = stamp;
       agentFocus.arrival = { stamp, epoch: S.projectEpoch + 1, rosterOpen: $("roster-dialog").open };
       void selectProject(project.id);
@@ -1781,11 +1812,16 @@
     if (agentFocus.pending && !agentFocus.sending) void drainAgentFocus();
   };
   const refreshRosterHierarchy = () => {
+    if (!S.selectedProjectId || isProvisionalProject(S.selectedProjectId)) return Promise.resolve(false);
     const scope = focusScope(), revision = agentFocus.revision;
-    if (agentFocus.read?.scope === scope && agentFocus.read.revision === revision) return agentFocus.read.promise;
-    const read = { scope, revision }, current = () => agentFocus.read === read && scope === focusScope() && revision === agentFocus.revision && !agentFocus.sending;
+    // Only a confirmed single-source installation can follow external focus
+    // across its workspaces. Unknown and coexisting sources stay project-scoped.
+    const single = nativeSourceInfo?.source === "single";
+    if (agentFocus.read?.scope === scope && agentFocus.read.revision === revision && agentFocus.read.single === single) return agentFocus.read.promise;
+    const read = { scope, revision, single }, current = () => agentFocus.read === read && scope === focusScope()
+      && revision === agentFocus.revision && single === (nativeSourceInfo?.source === "single") && !agentFocus.sending;
     agentFocus.read = read;
-    read.promise = request("/api/hierarchy").then((hierarchy) => {
+    read.promise = request("/api/hierarchy", {}, single ? "" : S.selectedProjectId).then((hierarchy) => {
       if (!current()) return false;
       S.hierarchy = hierarchy; S.hierarchyAvailable = true; agentFocus.readScope = scope;
       followHierarchyFocus();
@@ -1797,11 +1833,15 @@
       if (agentFocus.read === read) agentFocus.read = null;
       if (scope === focusScope() && $("task-dialog").open) hierarchyOptions();
       if (scope === focusScope() && $("roster-dialog").open) { rosterOptions(); rosterControls(); }
+      if (scope === focusScope() && $("context-dialog").open) syncContextInspector();
     });
     return read.promise;
   };
   const discover = async () => {
-    const results = await Promise.allSettled([request("/api/models"), refreshRosterHierarchy()]);
+    const projectId = S.selectedProjectId, epoch = S.projectEpoch;
+    if (!projectId || isProvisionalProject(projectId)) return;
+    const results = await Promise.allSettled([request("/api/models", {}, projectId), refreshRosterHierarchy()]);
+    if (projectId !== S.selectedProjectId || epoch !== S.projectEpoch) return;
     if (results[0].status === "fulfilled") S.models = results[0].value.models;
     S.discoveryError = results.filter((r) => r.status === "rejected").map((r) => r.reason.message).join("; ");
     message(S.discoveryError || `${S.models.length} credential-available models. Ask User targets are existing tabs and agents in the project's exact workspace.`, Boolean(S.discoveryError), "discovery-message");
@@ -1831,8 +1871,8 @@
     }));
     rows.hidden = !ids.length;
   };
-  const queueInputWait = (projectQueue = false) => {
-    if ((!projectQueue && S.scope) || S.userPresence?.mode === "afk") return "";
+  const queueInputWait = () => {
+    if (S.userPresence?.mode === "afk") return "";
     const task = S.tasks.find((item) => activeTaskIds().includes(item.id) && ["prompt_user_to_complete_task", "ask_user"].includes(item.task_kind));
     if (!task || isNativeTask(task) || task.status === "done") return "";
     if (task.task_kind === "prompt_user_to_complete_task") return "Complete the active Prompt User to Complete Task request using Done before playing the queue.";
@@ -1842,10 +1882,10 @@
   const projectPlaybackUnavailable = () => {
     if (S.busy || S.uncertain || S.pick || S.drag) return S.uncertain ? "Outcome unknown. Refresh persisted state before another mutation." : "Finish the current operation first.";
     if (!S.selectedProjectId || isProvisionalProject(S.selectedProjectId) || !S.projectLoaded || typeof S.queue.playing !== "boolean") return "Select and refresh a persisted project before changing playback.";
-    return !S.queue.playing ? queueInputWait(true) || (!bindingReady() ? "Project workspace is unavailable. Refresh its binding before playing." : "") : "";
+    return !S.queue.playing ? queueInputWait() || (!bindingReady() ? "Project workspace is unavailable. Refresh its binding before playing." : "") : "";
   };
   const controlProjectPlayback = async (control, statusId = "message") => {
-    const projectId = S.selectedProjectId, epoch = S.projectEpoch, scope = S.scope;
+    const projectId = S.selectedProjectId, epoch = S.projectEpoch;
     const rosterDialog = control === $("roster-project-playback") ? $("roster-dialog") : null;
     const restoreRosterFocus = Boolean(rosterDialog?.open && document.activeElement === control);
     if (control?.dataset.projectId !== projectId || control?.dataset.projectEpoch !== String(epoch)) throw new Error("Project playback control is stale. Refresh and activate the current project control.");
@@ -1859,45 +1899,43 @@
     }, statusId);
     // A pending mutation can disable the focused button and move focus to body.
     // Restore only that lost focus, within the same project and open Agents dialog.
-    if (restoreRosterFocus && projectId === S.selectedProjectId && epoch === S.projectEpoch && scope === S.scope && rosterDialog === $("roster-dialog") && rosterDialog.open && control.isConnected && !control.disabled && (document.activeElement === document.body || document.activeElement === control)) control.focus();
+    if (restoreRosterFocus && projectId === S.selectedProjectId && epoch === S.projectEpoch && rosterDialog === $("roster-dialog") && rosterDialog.open && control.isConnected && !control.disabled && (document.activeElement === document.body || document.activeElement === control)) control.focus();
   };
   const controls = () => {
     const lock = S.busy || S.uncertain || Boolean(S.pick) || Boolean(S.drag); const item = selected();
-    for (const button of document.querySelectorAll("#top-actions button, header button, .scope-row button")) button.disabled = lock;
+    for (const button of document.querySelectorAll("#top-actions button, header button")) button.disabled = lock;
     for (const button of $("board").querySelectorAll(".checklist-disclosure")) button.disabled = Boolean(S.pick || S.drag);
     for (const button of $("presence-control").querySelectorAll("button")) button.disabled = lock || !S.userPresence;
     $("project-save").disabled = lock || !S.selectedProjectId || isProvisionalProject(S.selectedProjectId);
     $("project-load").disabled = S.busy || Boolean(S.pick) || Boolean(S.drag);
-    $("scope").disabled = S.busy || Boolean(S.pick) || Boolean(S.drag); $("run").disabled = S.busy || Boolean(S.pick) || Boolean(S.drag);
     $("project-tab").disabled = S.busy || Boolean(S.drag); for (const entry of document.querySelectorAll(".project-entry")) entry.disabled = S.busy || Boolean(S.pick) || Boolean(S.drag);
     renderProjectControls();
     $("refresh").disabled = S.busy || Boolean(S.pick) || Boolean(S.drag) || S.reading;
     $("decisions").disabled = S.busy || Boolean(S.pick) || Boolean(S.drag) || interventions.opening;
     interventionControls(lock);
     $("edit-task").disabled = lock || !(selectedConnection() || (item && !isNativeTask(item.task) && item.task?.execution_state !== "running")); $("delete-task").disabled = lock || !(item || selectedConnection());
-    $("duplicate-task").disabled = lock || !item?.task || Boolean(S.scope);
-    for (const id of ["new-task", "connect", "orchestrate", "scope-editor", "agents"]) $(id).disabled = lock || !S.selectedProjectId || isProvisionalProject(S.selectedProjectId);
+    $("duplicate-task").disabled = lock || !item?.task;
+    for (const id of ["new-task", "connect", "orchestrate", "agents"]) $(id).disabled = lock || !S.selectedProjectId || isProvisionalProject(S.selectedProjectId);
     for (const id of ["new-task", "orchestrate", "agents"]) $(id).disabled ||= !S.projectLoaded;
-    $("connect").disabled ||= connectionItems().length < 2;
+    $("connect").disabled ||= items().length < 2;
     renderAgentFilter();
     screenshotControls();
     setTooltip($("connect"), "Choose a source and destination for a saved connection.");
-    $("play").textContent = S.scope ? run() ? run().paused ? "Resume" : "Pause" : "Start paused" : S.queue.playing ? "Pause" : "Play";
-    $("play").dataset.playbackInk = String(S.scope ? Boolean(run()?.paused) : !S.queue.playing);
-    $("play").dataset.playbackTone = S.scope ? run()?.paused ? "play" : run() ? "pause" : "" : S.queue.playing ? "pause" : "play";
+    $("play").textContent = S.queue.playing ? "Pause" : "Play";
+    $("play").dataset.playbackInk = String(!S.queue.playing);
+    $("play").dataset.playbackTone = S.queue.playing ? "pause" : "play";
     $("play").dataset.projectId = S.selectedProjectId; $("play").dataset.projectEpoch = String(S.projectEpoch);
     const playWait = !S.queue.playing && queueInputWait();
-    const maintenanceHelp = S.queue.maintenance.operation_id ? `Admission-only maintenance (${S.queue.maintenance.operation_id}): current work can finish; queued work waits. Play records desired intent and cannot bypass the hold. New workflow start/resume/step waits for release by the owning operation. Ordinary Pause still pauses active turns at model/tool boundaries.` : "";
-    const playHelp = playWait || (S.queue.usage?.paused ? S.scope ? "Workflow pause/resume remains independent of the usage hold." : S.queue.playing ? "Pause also holds managed root and child agents at model/tool boundaries and disables automatic resumption. In-flight work may finish." : "Play arms automatic continuation of the same step once all quota blockers clear." : "");
-    const inhibitionHelp = "Linux: while any workspace has queue playback, a resumed/stepping workflow or unpaused orchestration/routing work, the backend requests idle-lock/sleep inhibition, including AFK, quota holds and closed dashboards. Pausing/stopping the last active scope or backend exit releases it. D-Bus failures are logged; playback continues. System timeouts and explicit locking are unchanged.";
+    const maintenanceHelp = S.queue.maintenance.operation_id ? `Admission-only maintenance (${S.queue.maintenance.operation_id}): current work can finish; queued work waits. Play records desired intent and cannot bypass the hold. Pause still pauses active turns at model/tool boundaries.` : "";
+    const playHelp = playWait || (S.queue.usage?.paused ? S.queue.playing ? "Pause also holds managed root and child agents at model/tool boundaries and disables automatic resumption. In-flight work may finish." : "Play arms automatic continuation of the same step once all quota blockers clear." : "");
+    const inhibitionHelp = "Linux: while any workspace has queue playback or unpaused orchestration/routing work, the backend requests idle-lock/sleep inhibition, including AFK, quota holds and closed dashboards. Pausing/stopping the last active scope or backend exit releases it. D-Bus failures are logged; playback continues. System timeouts and explicit locking are unchanged.";
     setTooltip($("play"), [playHelp, maintenanceHelp, inhibitionHelp].filter(Boolean).join(" "));
-    $("play").disabled = lock || (Boolean(S.scope) && !saved()) || Boolean(playWait) || (!bindingReady() && (S.scope ? !run() || run().paused : !S.queue.playing));
-    if (!S.scope) $("play").disabled = Boolean(projectPlaybackUnavailable());
+    $("play").disabled = Boolean(projectPlaybackUnavailable());
     setTooltip($("play-help"), $("play").dataset.tooltip); $("play-help").tabIndex = playWait || maintenanceHelp ? 0 : -1;
     $("play-help").setAttribute("aria-label", playWait || maintenanceHelp || "Queue playback");
     $("play-reason").textContent = playWait || (maintenanceHelp ? "Maintenance: current work can finish; queued work waits" : "");
     for (const id of ["zoom-in", "zoom-out", "zoom-reset"]) $(id).disabled = Boolean(S.drag);
-    $("graph-direction").disabled = Boolean(S.drag || S.pick) || S.view !== "dag" || Boolean(S.scope);
+    $("graph-direction").disabled = Boolean(S.drag || S.pick) || S.view !== "dag";
     for (const button of document.querySelectorAll(".cleanup-control")) button.disabled = cleanupDisabled(button);
     $("inspector").inert = Boolean(S.pick) || Boolean(S.drag);
     $("inspector-resize").setAttribute("aria-disabled", String(Boolean(lock || document.querySelector("dialog[open]"))));
@@ -1910,37 +1948,30 @@
     $("set-status").disabled = $("task-status").disabled || (requiresConnectionEntry(item?.task) && $("task-status").value === "doing");
     setTooltip($("set-status"), requiresConnectionEntry(item?.task) ? connectionOnlyHelp : "Apply the selected task status.");
     $("project-history-refresh").disabled = lock || projectHistoryReading || !S.selectedProjectId || isProvisionalProject(S.selectedProjectId);
-    for (const button of document.querySelectorAll("[data-run-action]")) { const a = button.dataset.runAction; button.disabled = lock || (!bindingReady() && !["pause", "cancel"].includes(a)) || !run() || (["resume", "step", "invalidate", "revise"].includes(a) && !run().paused) || (["retry", "invalidate"].includes(a) && !item) || (a === "pause" && run().paused); }
-    $("start-run").disabled = lock || !bindingReady() || !saved(); $("manual-submit").disabled = lock || !currentManual() || !validJsonInput("manual-output");
     $("human-submit").disabled = lock || !currentHuman();
     const receipt = currentDecision(); $("decision-resolve").disabled = lock || !currentDecisionQuestion() || !$("decision-choice").value;
     $("decision-retry").disabled = lock || !receipt || !["failed", "interrupted"].includes(receipt.status) || !$("decision-evidence").value.trim();
     $("decision-cancel").disabled = lock || !receipt || ["resolved", "cancelled"].includes(receipt.status);
-    for (const id of ["task-save", "definition-create", "definition-save", "definition-delete", "definition-validate"]) $(id).disabled = S.busy || S.uncertain || !bindingReady();
-    $("definition-save").disabled ||= !S.definitionBase; $("definition-delete").disabled ||= !definitionDeleteTarget();
+    $("task-save").disabled = S.busy || S.uncertain || !bindingReady();
     for (const field of document.querySelectorAll("#task-form input, #task-form select, #task-form textarea")) field.disabled = S.busy;
-    taskTriggerSelect.disabled ||= Boolean(S.taskDraft?.workflow || S.taskDraft?.orchestrate || activeTaskIds().includes(S.taskDraft?.original?.id));
+    taskTriggerSelect.disabled ||= Boolean(S.taskDraft?.orchestrate || activeTaskIds().includes(S.taskDraft?.original?.id));
     for (const button of document.querySelectorAll("#task-form button")) button.disabled = S.busy || (S.uncertain && !button.hasAttribute("data-close") && button.id !== "discovery-refresh");
-    $("task-save").disabled ||= !bindingReady() || isNativeTask(S.taskDraft?.original) || (!S.taskDraft?.workflow && isNativeTask(S.tasks.find((task) => task.id === S.taskDraft?.original?.id)));
+    $("task-save").disabled ||= !bindingReady() || isNativeTask(S.taskDraft?.original) || isNativeTask(S.tasks.find((task) => task.id === S.taskDraft?.original?.id));
     taskAssignmentControls(); rosterControls(); parallelismControls();
     taskImageControls();
     taskPrerequisiteControls();
     todoDefinitionCounts();
     subagentDefinitionControls();
-    for (const field of document.querySelectorAll("#definition-dialog input, #definition-dialog textarea, #definition-dialog select")) field.disabled = S.busy;
-    for (const button of document.querySelectorAll("#definition-dialog button:not(#definition-create):not(#definition-save):not(#definition-delete):not(#definition-validate)")) button.disabled = S.busy;
-    $("node-id").disabled = S.busy || Boolean(S.taskDraft?.workflow && S.taskDraft?.original);
-    definitionCapacity();
     connectionControls();
     todoControls();
     // Native disabled remains the interaction guard; only lasting unavailability dims controls.
     const pendingProject = isProvisionalProject(S.selectedProjectId) && projectCreationPending();
     const hasProject = Boolean(S.selectedProjectId) && (!isProvisionalProject(S.selectedProjectId) || pendingProject);
     const presentation = {
-      "new-task": hasProject, connect: hasProject, orchestrate: hasProject, "scope-editor": hasProject,
+      "new-task": hasProject, connect: hasProject, orchestrate: hasProject,
       "edit-task": Boolean(selectedConnection() || (item && !isNativeTask(item.task) && item.task?.execution_state !== "running")),
-      "delete-task": Boolean(item || selectedConnection()), "duplicate-task": Boolean(item?.task) && !S.scope,
-      play: !(S.scope && !saved()) && !playWait && (pendingProject || bindingReady() || (S.scope ? run() && !run().paused : S.queue.playing)),
+      "delete-task": Boolean(item || selectedConnection()), "duplicate-task": Boolean(item?.task),
+      play: !playWait && (pendingProject || bindingReady() || S.queue.playing),
       refresh: true, decisions: true, "project-save": hasProject, "project-load": true,
       "presence-afk": Boolean(S.userPresence), "presence-active": Boolean(S.userPresence),
       "view-kanban": true, "view-dag": true, "project-add": !projectStorageError,
@@ -1951,7 +1982,6 @@
     }
     refreshMenuCounters();
   };
-  const acceptRun = (value) => { if (S.scope !== value.workflow_id || S.runId !== value.id) clearSelection(); upsert(S.runs, value); S.scope = value.workflow_id; S.runId = value.id; };
   const usageTime = (timestamp) => {
     const remaining = Math.max(0, timestamp - Date.now()), minutes = Math.ceil(remaining / 60000);
     const countdown = remaining === 0 ? "due; awaiting provider check" : minutes < 60 ? `in ${minutes}m` : `in ${Math.floor(minutes / 60)}h ${minutes % 60}m`;
@@ -1961,9 +1991,8 @@
     const usage = S.queue.usage, maintenance = S.queue.maintenance.operation_id, root = $("usage-status");
     root.classList.toggle("held", Boolean(usage?.paused || maintenance)); root.classList.toggle("disabled", usage?.policy.enabled === false && !maintenance);
     $("usage-heading").textContent = maintenance ? usage?.paused ? "Maintenance + usage held" : "Admission-only maintenance" : !usage ? "Checking usage…" : !usage.policy.enabled ? "Usage guard off" : usage.paused ? "Usage held" : "Usage";
-    const intent = S.queue.playing ? maintenance ? "Queue Play intent retained; new work waits for maintenance release and any other blockers." : usage?.paused ? "Queue armed: continues the same step automatically when all quota blockers clear; no Play or confirmation needed. Pause disarms automatic resumption." : "Queue playback enabled." : "Queue paused: releasing maintenance or quota holds will not restart it. Play records desired intent and cannot bypass either hold.";
-    const workflow = S.scope && run() ? ` Selected workflow: ${run().paused ? "paused; releasing holds does not resume it" : ["succeeded", "failed", "cancelled"].includes(run().status) ? run().status : "not paused; current work may finish subject to other holds"}.` : "";
-    $("usage-intent").textContent = `${usage ? intent : "Waiting for the backend snapshot."}${maintenance ? ` Maintenance owner: ${maintenance}. Current work can finish; queued work waits. Maintenance never pauses active agent turns. Only the owning operation may release it.` : ""}${workflow}${usage?.paused ? " Quota hold: managed root and child agents wait at their next model/tool boundary. In-flight calls/tools may finish; human prompts and other pauses still apply." : ""}`;
+    const intent = S.queue.playing ? maintenance ? "Queue Play intent retained; new work waits for maintenance release and any other blockers." : usage?.paused ? "Queue armed: continues the same step automatically when all quota blockers clear; no Play or confirmation needed. Pause disarms automatic resumption." : "Queue playback enabled. Startup restores recorded Play intent; explicit Pause stays paused." : "Queue paused: releasing maintenance or quota holds will not restart it. Play records desired intent and cannot bypass either hold.";
+    $("usage-intent").textContent = `${usage ? intent : "Waiting for the backend snapshot."}${maintenance ? ` Maintenance owner: ${maintenance}. Current work can finish; queued work waits. Maintenance never pauses active agent turns. Only the owning operation may release it.` : ""}${usage?.paused ? " Quota hold: managed root and child agents wait at their next model/tool boundary. In-flight calls/tools may finish; human prompts and other pauses still apply." : ""}`;
     const timing = [];
     if (usage?.policy.enabled) {
       timing.push(`Hold at ≥${usage.policy.five_hour_percent}% (5h) or ≥${usage.policy.weekly_percent}% (weekly)`);
@@ -1983,6 +2012,7 @@
       if (group) { group.windows.push(window); if (window.used_percent > group.window.used_percent) group.window = window; }
       else groups.set(key, { window, windows: [window] });
     }
+    const focusedWindow = document.activeElement?.closest(".usage-window")?.dataset.usageKey;
     $("usage-windows").replaceChildren(...[...groups.values()].map(({ window, windows }) => {
       const guarded = window.window === "five_hour" || window.window === "weekly";
       const threshold = window.window === "five_hour" ? usage.policy.five_hour_percent : window.window === "weekly" ? usage.policy.weekly_percent : 100;
@@ -2000,76 +2030,55 @@
       }
       setTooltip(row, `${label} usage\n${amount.textContent}\n${guarded ? "Most restrictive usage; configured pause limit" : "No configured pause limit for this window."}\n\n${windows.map((item) => `${item.provider}${windows.length > 1 ? " account " + item.account.slice(0, 8) : ""} · ${Math.round(item.used_percent)}%${item.blocking ? " · blocking" : ""}${item.limit_label ? "\n" + item.limit_label : ""}\n${item.reset_at_ms != null ? `${item.reset_label || "Resets"}: ${usageTime(item.reset_at_ms)}` : "Reset time unknown"}\nObserved ${new Date(item.observed_at_ms).toLocaleString()}\nBucket ${item.scope}`).join("\n\n")}`);
       row.tabIndex = 0; row.setAttribute("aria-label", row.dataset.tooltip);
+      row.dataset.usageKey = guarded ? window.window : JSON.stringify([window.provider, window.account, window.window, window.scope]);
       return row;
     }));
+    if (focusedWindow) [...$("usage-windows").children].find(row => row.dataset.usageKey === focusedWindow)?.focus({preventScroll:true});
     if (usage && !usage.windows.length) $("usage-windows").append(el("li", !usage.policy.enabled ? "No quota observations." : usage.paused ? "Waiting for quota data." : "No supported windows reported.", "muted"));
     $("usage-error").hidden = !usage?.error; $("usage-error").textContent = usage?.error ? `Usage lookup: ${usage.error}` : "";
   };
   const render = () => {
     if (S.projectLoaded) reconcileBoardSelection();
-    if (S.projectLoaded && S.selectedEdge && !visibleConnections().some((c) => c.id === S.selectedEdge)) S.selectedEdge = "";
-    options($("scope"), S.workflows.map((w) => [w.id, `${w.definition.name} · r${w.revision}`]), S.scope, "Managed queue & Herdr observations");
-    options($("run"), S.runs.filter((r) => r.workflow_id === S.scope).map((r) => [r.id, `${r.id.slice(0, 8)} · r${r.revision} · ${r.status}${r.paused ? " · paused" : ""}`]), S.runId, "Saved definition only");
-    $("run-label").hidden = !S.scope; $("workflow-controls").hidden = !S.scope; $("ordinary-controls").hidden = Boolean(S.scope);
-    $("board-heading").textContent = S.scope ? `${saved()?.definition.name || "Workflow"} · ${run() ? `run r${run().revision}` : `saved r${saved()?.revision}`}` : "Managed queue & Herdr observations";
+    if (S.projectLoaded && S.selectedEdge && !S.connections.some((c) => c.id === S.selectedEdge)) S.selectedEdge = "";
     renderSegments($("view-control"), S.view);
     renderSegments($("presence-control"), S.userPresence?.mode);
     if (!S.pick && !S.drag) $("board-help").textContent = boardHelp();
     renderBoard(); renderInspector(); renderDecisions(); renderProjects(); renderUsage(); renderInterventions(); controls();
+    if ($("context-dialog").open) syncContextInspector();
   };
   const hue = (id) => { let n = 2166136261; for (const c of id) n = Math.imul(n ^ c.charCodeAt(0), 16777619); return `hsl(${(n >>> 0) % 360} 83% 73%)`; };
-  const visibleConnections = () => {
-    if (!run()) return S.connections.filter((c) => scopeRef(c.configuration.source));
-    return graphConnections(definition());
-  };
-  const selectedConnection = () => S.connections.find((c) => c.id === S.selectedEdge && scopeRef(c.configuration.source) && !nativeRef(c.configuration.source) && !c.configuration.options.some((option) => nativeRef(option.target)));
+  const selectedConnection = () => S.connections.find((c) => c.id === S.selectedEdge && !nativeRef(c.configuration.source) && !c.configuration.options.some((option) => nativeRef(option.target)));
   // Deleted groups retain every receipt; non-normal resolved receipts consume one traversal each.
   const traversalCount = (connection) => S.connections.find((c) => c.id === connection.id)?.traversals ?? S.decisions.filter((d) => d.connection_id === connection.id && d.status === "resolved" && d.choice && d.choice !== "normal").length;
-  const workflowEdges = (graph, workflowId) => {
-    const result = [], gates = new Set((graph?.nodes || []).filter(gate).map((node) => node.id));
-    for (const raw of graph?.edges || []) {
-      if (gates.has(raw.target)) continue;
-      const edge = { ...raw, sources: raw.sources.filter((id) => !gates.has(id)) };
-      for (const id of edge.sources) result.push({ id: edge.id + ":" + id, source: { kind: "node", workflow_id: workflowId, node_id: id }, target: { kind: "node", workflow_id: workflowId, node_id: edge.target }, label: `${edge.id} · ${edge.join.toUpperCase()}${edge.condition ? ` · ${edge.condition.node}${edge.condition.pointer} = ${JSON.stringify(edge.condition.equals)}` : ""}`, loop: edge.loop_back, edge, color: hue(edge.id) });
-    }
-    return result;
-  };
-  const graphConnections = (graph) => (graph?.nodes || []).filter(gate).map((node) => node.metadata?.connection).filter(Boolean);
-  const connectionDegrees = (graph, workflowId, connections = graphConnections(graph), excludedId = null) => {
+  const connectionDegrees = (connections, excludedId = null) => {
     const degrees = new Map();
-    const increment = (ref, side) => { if (ref.kind === "node") ref = { ...ref, workflow_id: workflowId }; const key = refKey(ref); if (!degrees.has(key)) degrees.set(key, { ref, incoming: 0, outgoing: 0 }); degrees.get(key)[side]++; };
+    const increment = (ref, side) => { const key = refKey(ref); if (!degrees.has(key)) degrees.set(key, { ref, incoming: 0, outgoing: 0 }); degrees.get(key)[side]++; };
     const arrow = (source, target) => { increment(source, "outgoing"); increment(target, "incoming"); };
-    for (const edge of workflowEdges(graph, workflowId)) arrow(edge.source, edge.target);
     for (const connection of connections) if (connection.id !== excludedId) for (const option of connection.configuration.options) arrow(connection.configuration.source, option.target);
     return degrees;
   };
-  const degreeErrors = (degrees) => [...degrees.values()].flatMap(({ ref, incoming, outgoing }) => [["incoming", incoming], ["outgoing", outgoing]].filter(([, count]) => count > MAX_CONNECTIONS_PER_SIDE).map(([side, count]) => `${ref.kind === "task" ? ref.task_id : ref.node_id}: ${count}/${MAX_CONNECTIONS_PER_SIDE} ${side} authored arrows`));
-  const assertDegrees = (degrees) => { const errors = degreeErrors(degrees); if (errors.length) throw new Error(`${errors.join("; ")}. Every task/node allows five incoming and five outgoing authored arrows. Explicitly remove or retarget choices/edges; FIFO links do not count. Nothing is discarded automatically.`); };
-  const connectionItems = () => S.scope ? (saved()?.definition.nodes || []).filter((node) => !gate(node)).map((node) => ({ ref: { kind: "node", workflow_id: S.scope, node_id: node.id }, id: node.id, title: node.title, node })) : items();
-  const savedConnectionDegrees = () => connectionDegrees(saved()?.definition, S.scope, S.connections.filter((connection) => scopeRef(connection.configuration.source)), S.connectionDraft?.id);
+  const degreeErrors = (degrees) => [...degrees.values()].flatMap(({ ref, incoming, outgoing }) => [["incoming", incoming], ["outgoing", outgoing]].filter(([, count]) => count > MAX_CONNECTIONS_PER_SIDE).map(([side, count]) => `${ref.task_id}: ${count}/${MAX_CONNECTIONS_PER_SIDE} ${side} authored arrows`));
+  const assertDegrees = (degrees) => { const errors = degreeErrors(degrees); if (errors.length) throw new Error(`${errors.join("; ")}. Every task allows five incoming and five outgoing authored arrows. Explicitly remove or retarget destinations; FIFO links do not count. Nothing is discarded automatically.`); };
+  const savedConnectionDegrees = () => connectionDegrees(S.connections, S.connectionDraft?.id);
   const boardEdges = (graphOwners = null) => {
     const result = [];
-    if (S.scope) {
-      result.push(...workflowEdges(definition(), S.scope));
-    } else {
-      const previous = new Map();
-      for (const task of S.tasks) {
-        const lane = graphOwners?.keys.get(task) || taskAgentKey(task);
-        let key = lane;
-        if (lane === "unassigned") {
-          const managed = task.agent_id || task.assigned_agent?.id;
-          key = managed ? `history:managed:${managed}` : `history:native:${task.native_source?.agent_id || task.agent_binding?.agent_id || ""}`;
-        }
-        const before = previous.get(key);
-        previous.set(key, task);
-        if (!before) continue;
-        const managed = !isNativeTask(before) && !isNativeTask(task);
-        if (connectionOnly(task)) continue;
-        if (!managed && S.view !== "dag") continue;
-        result.push({ id: (managed ? "fifo:" : "order:") + task.id, source: { kind: "task", task_id: before.id }, target: { kind: "task", task_id: task.id }, label: S.view === "dag" ? "Agent task order; not an explicit prerequisite" : "Normal FIFO continuation", normal: true, color: { todo: "#89b4fa", doing: "#f9e2af", done: "#a6e3a1" }[task.status] });
+    const previous = new Map();
+    for (const task of S.tasks) {
+      const lane = graphOwners?.keys.get(task) || taskAgentKey(task);
+      let key = lane;
+      if (lane === "unassigned") {
+        const managed = task.agent_id || task.assigned_agent?.id;
+        key = managed ? `history:managed:${managed}` : `history:native:${task.native_source?.agent_id || task.agent_binding?.agent_id || ""}`;
       }
+      const before = previous.get(key);
+      previous.set(key, task);
+      if (!before) continue;
+      const managed = !isNativeTask(before) && !isNativeTask(task);
+      if (connectionOnly(task)) continue;
+      if (!managed && S.view !== "dag") continue;
+      result.push({ id: (managed ? "fifo:" : "order:") + task.id, source: { kind: "task", task_id: before.id }, target: { kind: "task", task_id: task.id }, label: S.view === "dag" ? "Agent task order; not an explicit prerequisite" : "Normal FIFO continuation", normal: true, color: { todo: "#89b4fa", doing: "#f9e2af", done: "#a6e3a1" }[task.status] });
     }
-    for (const connection of visibleConnections()) {
+    for (const connection of S.connections) {
       for (const option of connection.configuration.options) {
         if (nativeRef(connection.configuration.source) || nativeRef(option.target)) continue;
         result.push({ id: option.id, source: connection.configuration.source, target: option.target, label: option.label, connection, color: hue(connection.id) });
@@ -2106,9 +2115,8 @@
     return { native: null, phases: config.phases, label: `Authored preview · awaiting native initialization${stale ? " · native read unavailable or stale" : ""}`, stale, pending: true, historical: false };
   };
   const taskSubagentProjection = (item) => {
-    const task = item?.task ?? (item?.node?.operation.type === "task" ? item.node.operation.task : null);
+    const task = item?.task;
     const plan = task?.task_config?.type === "subagents" ? task.task_config.agents : [];
-    // Workflow definition nodes are authored inputs, not native Task receipts.
     const observed = item?.task?.subagents ?? [];
     if (!plan.length && !observed.length) return null;
     const counts = new Map();
@@ -2158,7 +2166,7 @@
       : projection.observed ? ["observed", source.endpoint, source.session_id, projection.observed.generation_id]
       : projection.childrenOnly ? ["subagents", projection.children.plan.map((child) => child.name)]
       : ["preview", projection.phases.map((phase) => [phase.id, phase.items.map((child) => child.id)])]);
-    const finished = (item.status === "done" && !failedNativeObservation(item.task)) || item.status === "succeeded" || item.task?.execution_state === "succeeded"
+    const finished = (item.status === "done" && !failedTerminalTask(item.task)) || item.status === "succeeded" || item.task?.execution_state === "succeeded"
       || Boolean(native || projection.observed)
       && projection.phases.some((phase) => phase.items.length)
       && projection.phases.every((phase) => phase.items.every((child) => child.status === "completed"));
@@ -2285,7 +2293,7 @@
     const heading = el("div", undefined, "graph-card-heading");
     heading.append(el("span", `${ordinal}.`, "graph-card-number"), el("strong", title));
     if (item.kind !== "standard" || isNativeTask(item.task)) heading.append(graphKindIcon(item));
-    if (!failedNativeObservation(item.task)) heading.append(graphCompletion(item.status === "done"));
+    if (!failedTerminalTask(item.task)) heading.append(graphCompletion(item.status === "done"));
     return heading;
   };
   const measureSteeringCard = (canvas, item, ordinal, width) => {
@@ -2355,6 +2363,7 @@
     const group = el("section", undefined, "todo-graph-group");
     group.setAttribute("aria-label", projection.children ? `${item.title}: ${projection.label}` : `${item.title} checklist; ordered work within one task`);
     group.dataset.ownerRef = refKey(item.ref);
+    if (S.view === "dag" && isNativeTask(item.task)) group.dataset.nativeObserved = "true";
     group.style.setProperty("--kind", taskOwnerColor(item.task));
     group.id = checklistRegionId(item);
     for (const [phaseIndex, phase] of projection.phases.entries()) {
@@ -2474,17 +2483,12 @@
   };
   const reconcileBoardSelection = () => {
     if (S.projectLoaded === false) return;
-    if (S.selected && !selected()) {
-      const first = S.scope ? items()[0] : null;
-      S.selected = first ? refKey(first.ref) : ""; S.selectedEdge = "";
-    }
+    if (S.selected && !selected()) clearSelection();
     const item = selected();
-    if (!S.scope) {
-      if (item?.task) S.agentFilter = taskAgentKey(item.task);
-      else {
-        const choices = agentFilterChoices();
-        if (!choices.some((choice) => choice.key === S.agentFilter)) S.agentFilter = choices[0]?.key || (S.tasks.length ? "unassigned" : "");
-      }
+    if (item?.task) S.agentFilter = taskAgentKey(item.task);
+    else {
+      const choices = agentFilterChoices();
+      if (!choices.some((choice) => choice.key === S.agentFilter)) S.agentFilter = choices[0]?.key || (S.tasks.length ? "unassigned" : "");
     }
   };
   const agentFilterChoices = () => {
@@ -2496,9 +2500,7 @@
     return [...choices.values()];
   };
   const renderAgentFilter = () => {
-    const root = $("agent-filter-control"); root.hidden = Boolean(S.scope);
-    for (const id of ["board-task-counts", "board-active-agents", "board-completion"]) $(id).hidden = Boolean(S.scope);
-    if (root.hidden) return;
+    const root = $("agent-filter-control");
     const choices = agentFilterChoices(), select = $("agent-filter"), key = JSON.stringify([choices, S.agentFilter]);
     if (select.dataset.snapshot !== key) {
       select.replaceChildren(...choices.map((choice) => { const option = el("option", agentDisplayLabel(choice.name, choice.model)); option.value = choice.key; return option; }));
@@ -2524,7 +2526,6 @@
   };
   const applyBoardOwner = (key) => {
     S.laneSelection = null;
-    if (S.scope) { S.agentFilter = key; return; }
     S.agentFilter = key; S.selectedEdge = "";
     const matching = items().filter((item) => !key || taskAgentKey(item.task) === key);
     if (!matching.some((item) => refKey(item.ref) === S.selected)) S.selected = matching[0] ? refKey(matching[0].ref) : "";
@@ -2533,7 +2534,7 @@
     render(); if (S.pick) syncPick(); centerAgentLane(); captureProjectNavigation();
   };
   const setAgentFilter = (key) => {
-    if (S.scope || S.busy || S.uncertain || S.drag || document.querySelector("dialog[open]")) return;
+    if (S.busy || S.uncertain || S.drag || document.querySelector("dialog[open]")) return;
     if (!agentFilterChoices().some((choice) => choice.key === key)) return;
     chooseAgentOwner(key);
   };
@@ -2544,7 +2545,7 @@
   };
   const centerAgentLane = () => {
     const g = S.geometry, board = $("board");
-    if (!g || S.scope) return;
+    if (!g) return;
     const point = g.positions.get(S.selected);
     if (point) {
       if (S.view !== "dag" || g.horizontal) board.scrollLeft = Math.max(0, (point.x + point.width / 2) * S.zoom - board.clientWidth / 2);
@@ -2597,6 +2598,17 @@
       decisions: "M12 3.36V14.4M12 18.72v1.44",
       person: "M8 20H4v-3a5 5 0 0 1 10 0M9 3a4 4 0 1 0 0 8 4 4 0 0 0 0-8M15 17l3 3 5-6",
       message: "M4 4h16v12H9l-5 4V4M8 8h8M8 12h5",
+      document: "M5 2h9l5 5v15H5z M14 2v6h5 M8 13h8 M8 17h6",
+      duplicate: "M5 17H3V3h12v2 M7 7h13v15H7z M10 12h7 M10 17h5",
+      hidden: "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z M6 18 18 6",
+      layers: "M2 7l10-5 10 5-10 5z M2 12l10 5 10-5 M2 17l10 5 10-5",
+      cube: "M2 7l10-5 10 5v11l-10 5-10-5z M2 7l10 5 10-5 M12 12v11",
+      calendar: "M2 5h20v17H2z M7 2v6 M17 2v6 M9 12h6 M12 12v4",
+      fastForward: "M2 4l10 8-10 8z M13 4l10 8-10 8z",
+      database: "M2 5a10 4 0 1 0 20 0 10 4 0 1 0-20 0 M2 5v14a10 4 0 0 0 20 0V5 M2 12a10 4 0 0 0 20 0",
+      chevronLeft: "m15 6-6 6 6 6",
+      refresh: "M20 8a8 8 0 0 0-14-2L3 9m0-6v6h6M4 16a8 8 0 0 0 14 2l3-3m0 6v-6h-6",
+      empty: "M3 3h18v18H3z",
     };
     const icon = svgEl("svg", { viewBox: "0 0 24 24", class: "outline-icon", "aria-hidden": "true" });
     icon.append(svgEl("path", { d: paths[action] }));
@@ -2605,7 +2617,10 @@
   const setMenuTitle = (target, action, ...content) => {
     const heading = typeof target === "string" ? $(target) : target;
     const label = el("span", undefined, "menu-title-text");
-    label.append(...content.map((part) => typeof part === "string" ? document.createTextNode(part) : part));
+    // Strings are application labels. DOM nodes carry literal content such as a project name.
+    label.append(...content.map((part) => typeof part === "string" ? document.createTextNode(
+      part.replace(/[A-Za-z]+/g, word => word[0].toUpperCase() + word.slice(1).toLowerCase())
+    ) : part));
     heading.classList.add("menu-title");
     heading.dataset.menuTitleIcon = action || "";
     const icon = menuActionIcon(action);
@@ -2614,14 +2629,16 @@
     heading.replaceChildren(icon, label);
   };
   for (const [heading, action] of [
-    [document.querySelector(".project-switcher > .section-heading > h2"), null],
+    [$("project-switcher-heading"), null],
     [$("intervention-heading"), "decisions"],
     [$("project-load-heading"), "load"],
     [$("workspace-rename-heading"), "edit"],
+    [$("owner-delete-heading"), null],
     [$("roster-heading"), "agents"],
+    [$("context-heading"), "layers"],
+    [$("context-public-heading"), null],
     [$("task-heading"), "new"],
     [$("connection-heading"), "connect"],
-    [$("definition-heading"), null],
   ]) {
     heading.parentElement.classList.add("menu-header");
     setMenuTitle(heading, action, heading.textContent);
@@ -2643,7 +2660,7 @@
     for (const [key, lane] of lanes) if (!ordered.has(key)) ordered.set(key, lane);
     return { lanes: ordered, keys };
   };
-  const laneInteractionBlocked = () => S.view !== "dag" || S.scope || !S.projectLoaded || !S.selectedProjectId
+  const laneInteractionBlocked = () => S.view !== "dag" || !S.projectLoaded || !S.selectedProjectId
     || isProvisionalProject(S.selectedProjectId) || S.projectOpen || S.busy || S.uncertain || S.pick || S.inspectorResize || multilineDrag || document.querySelector("dialog[open]");
   const sameLaneSelection = (selection, lane) => lane && selection.projectId === S.selectedProjectId && selection.epoch === S.projectEpoch
     && selection.key === lane.key && selection.nativeIdentity === lane.nativeIdentity;
@@ -2692,21 +2709,27 @@
     }
     drag.ghost.style.transform = `translate3d(${event.clientX - drag.grabX}px, ${event.clientY - drag.grabY}px, 0)`;
   };
+  // The painted exterior bands extend to the viewport edges. Account for
+  // scroll and zoom, excluding the scrollbar and board-external overlays.
+  const graphLaneAt = (event, hit = document.elementFromPoint(event.clientX, event.clientY)) => {
+    const g = S.geometry, board = $("board");
+    if (!g?.agentLanes?.length || !board.contains(hit)) return null;
+    const rect = board.getBoundingClientRect(), x = event.clientX - rect.left - board.clientLeft, y = event.clientY - rect.top - board.clientTop;
+    if (!(x >= 0 && x < board.clientWidth && y >= 0 && y < board.clientHeight)) return null;
+    const cross = (g.horizontal ? y + board.scrollTop : x + board.scrollLeft) / S.zoom;
+    return g.agentLanes.findLast((lane, index) => !index || cross >= lane.start);
+  };
   const finishLaneDrag = (event, drag) => {
     const valid = laneGestureCurrent(drag) && event.isPrimary && event.button === 0 && !event.buttons && !modifiedGesture(event);
-    const board = $("board"), lanes = S.geometry?.agentLanes;
+    const lanes = S.geometry?.agentLanes;
     const moved = drag.active || Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) >= 6;
-    if (valid && moved && board.contains(document.elementFromPoint(event.clientX, event.clientY))) {
-      const rect = board.getBoundingClientRect(), x = event.clientX - rect.left - board.clientLeft, y = event.clientY - rect.top - board.clientTop;
-      if (x >= 0 && x < board.clientWidth && y >= 0 && y < board.clientHeight) {
-        const cross = (S.geometry.horizontal ? y + board.scrollTop : x + board.scrollLeft) / S.zoom;
-        const target = lanes.findLastIndex((lane, index) => !index || cross >= lane.start), source = lanes.indexOf(drag.lane);
-        const current = [...currentGraphLanes().values()];
-        if (target !== source && current.length === lanes.length && lanes.every((lane, index) => lane.key === current[index].key && lane.nativeIdentity === current[index].nativeIdentity)) {
-          const order = lanes.map((lane) => lane.key);
-          [order[source], order[target]] = [order[target], order[source]];
-          S.laneOrder = order; captureProjectNavigation();
-        }
+    const destination = valid && moved && graphLaneAt(event);
+    if (destination && destination !== drag.lane) {
+      const current = [...currentGraphLanes().values()];
+      if (current.length === lanes.length && lanes.every((lane, index) => lane.key === current[index].key && lane.nativeIdentity === current[index].nativeIdentity)) {
+        const source = lanes.indexOf(drag.lane), target = lanes.indexOf(destination), order = lanes.map((lane) => lane.key);
+        [order[source], order[target]] = [order[target], order[source]];
+        S.laneOrder = order; captureProjectNavigation();
       }
     }
     cancelTaskDrag(Boolean(valid)); renderBoard();
@@ -2861,8 +2884,8 @@
   };
   const extendGraphWorkspace = (anchor = null) => {
     const g = S.geometry, board = $("board");
-    if (g?.view !== "dag" || S.scope || S.pick) return;
-    if (S.drag) { if (S.drag.lane) positionAgentLabels(); return; }
+    if (g?.view !== "dag" || S.pick) return;
+    if (S.drag) { positionAgentLabels(); return; }
     const width = Math.max(g.width, ((anchor?.left ?? board.scrollLeft) + (board.clientWidth || 800) * 2) / S.zoom);
     const height = Math.max(g.height, ((anchor?.top ?? board.scrollTop) + (board.clientHeight || 600) * 2) / S.zoom);
     if (width !== g.width || height !== g.height) {
@@ -2876,7 +2899,7 @@
   };
   const cleanupDisabled = (button) => !S.selectedProjectId || isProvisionalProject(S.selectedProjectId) || !S.projectLoaded
     || button.dataset.projectId !== S.selectedProjectId || button.dataset.projectEpoch !== String(S.projectEpoch)
-    || button.dataset.view !== S.view || Boolean(S.scope || S.busy || S.uncertain || S.pick || S.drag);
+    || button.dataset.view !== S.view || Boolean(S.busy || S.uncertain || S.pick || S.drag);
   const cleanCompleted = async (button) => {
     if (cleanupDisabled(button)) return;
     const { projectId, projectEpoch } = button.dataset;
@@ -2914,30 +2937,30 @@
   const renderBoard = (ownerNavigation = false) => {
     if (S.view === "dag") S.zoom = Math.max(.5, S.zoom);
     reconcileBoardSelection(); renderAgentFilter();
-    const graph = S.view === "dag", ordinaryGraph = graph && !S.scope, horizontal = graphHorizontal();
+    const graph = S.view === "dag", horizontal = graphHorizontal();
     $("board").closest(".board-panel").classList.toggle("graph-view", graph);
     $("graph-navigation").hidden = !graph;
-    $("graph-direction").hidden = !ordinaryGraph;
+    $("graph-direction").hidden = !graph;
     const navigation = $("graph-navigation"), broom = navigation.querySelector(".cleanup-control");
-    if (broom && (!ordinaryGraph || broom.dataset.projectId !== S.selectedProjectId || broom.dataset.projectEpoch !== String(S.projectEpoch))) broom.remove();
-    if (ordinaryGraph && !broom?.parentElement) navigation.append(cleanupButton("dag"));
+    if (broom && (!graph || broom.dataset.projectId !== S.selectedProjectId || broom.dataset.projectEpoch !== String(S.projectEpoch))) broom.remove();
+    if (graph && !broom?.parentElement) navigation.append(cleanupButton("dag"));
     syncGraphZoom();
     const nativeState = todoState(), nativeStatus = $("board-native-status");
-    nativeStatus.hidden = Boolean(S.scope) || !S.selectedProjectId;
+    nativeStatus.hidden = !S.selectedProjectId;
     nativeStatus.textContent = nativeState?.listError || (nativeState?.listReadAt ? `Native lists observed ${new Date(nativeState.listReadAt).toLocaleTimeString()}${todoListFreshRead(nativeState) ? "" : " · stale snapshot; refresh to reconcile"}. Preview, pending and historical work are labeled separately.` : "Native list observations pending. Authored plans are previews, not execution receipts.");
     nativeStatus.classList.toggle("warning", Boolean(nativeState && !todoListFreshRead(nativeState)));
-    if (S.drag && (S.scope || S.view !== S.drag.view || S.selectedProjectId !== S.drag.projectId || S.projectEpoch !== S.drag.projectEpoch)) cancelTaskDrag();
+    if (S.drag && (S.view !== S.drag.view || S.selectedProjectId !== S.drag.projectId || S.projectEpoch !== S.drag.projectEpoch)) cancelTaskDrag();
     const canonical = items(), indices = new Map(canonical.map((item, index) => [refKey(item.ref), index]));
-    const displayOrdinals = S.scope ? null : taskDisplayOrdinals();
+    const displayOrdinals = taskDisplayOrdinals();
     const allGhosts = visibleAfkGhosts(), canonicalLayout = canonical.slice();
-    const ownerVisible = (item) => graph || S.scope || taskAgentKey(item.task) === S.agentFilter;
+    const ownerVisible = (item) => graph || taskAgentKey(item.task) === S.agentFilter;
     const list = canonical.filter(ownerVisible), ghosts = allGhosts.filter(ownerVisible);
     const visible = new Set(list.map((item) => refKey(item.ref)));
     // Deletions record their index at removal time. Undo them newest-first only
     // for visual slots; ghosts never enter task state, dependency edges or selection.
     for (const ghost of allGhosts.toReversed()) canonicalLayout.splice(Math.min(ghost.position, canonicalLayout.length), 0, ghost);
     const layout = canonicalLayout.filter(ownerVisible);
-    const graphOwners = ordinaryGraph ? graphOwnersFor(layout) : null;
+    const graphOwners = graph ? graphOwnersFor(layout) : null;
     const selection = S.laneSelection;
     if (selection && (S.selected || S.selectedEdge || S.pick || !sameLaneSelection(selection, graphOwners?.lanes.get(selection.key)))) S.laneSelection = null;
     if (S.drag?.lane && (!S.laneSelection || S.drag.direction !== S.graphDirection || laneInteractionBlocked())) cancelTaskDrag();
@@ -2954,7 +2977,7 @@
     }));
     // The exact render inputs, not counts or a hash, own retained geometry.
     // Navigation identity also prevents reuse across otherwise identical projects.
-    const key = JSON.stringify([S.selectedProjectId, S.projectEpoch, S.scope, S.runId, S.view, S.graphDirection, ordinaryGraph && S.laneOrder, S.laneSelection?.key, !S.scope ? S.agentFilter : "", S.managedAgents, projectBinding(), projectLiveAgents(), canonical, layout, ghosts, edges, [...projections], S.selected, S.selectedEdge, innerHeight, $("board").clientWidth, $("board").clientHeight]);
+    const key = JSON.stringify([S.selectedProjectId, S.projectEpoch, S.view, S.graphDirection, graph && S.laneOrder, S.laneSelection?.key, S.agentFilter, S.managedAgents, projectBinding(), projectLiveAgents(), canonical, layout, ghosts, edges, [...projections], S.selected, S.selectedEdge, innerHeight, $("board").clientWidth, $("board").clientHeight]);
     const g = S.geometry, mounted = g?.canvas.parentElement?.parentElement === $("board");
     const retained = mounted && g.contentKey === key && S.boardKey === key;
     if (retained || (S.pick && mounted && !ownerNavigation)) {
@@ -2966,6 +2989,8 @@
     if ((S.pick && !ownerNavigation) || S.drag) return; S.boardKey = key;
     checklistResizeObserver.disconnect();
     const focused = document.activeElement, focus = focused?.closest(".node-card")?.dataset.ref, childFocus = focused?.closest(".todo-graph-item"), edgeFocus = focused?.closest(".edge-chip")?.dataset.edgeId;
+    const laneFocus = focused?.closest(".agent-lane-heading")?.parentElement.dataset.agentKey;
+    const portalFocus = focused?.closest(".portal")?.dataset;
     const focusedChild = childFocus && [childFocus.dataset.ownerRef, childFocus.dataset.todoItem];
     const focusedCondition = focused?.closest(".loop-condition")?.dataset.ownerRef;
     const focusedDisclosure = focused?.closest(".checklist-disclosure")?.dataset.ownerRef;
@@ -2981,32 +3006,32 @@
     const scroll = { left: $("board").scrollLeft, top: $("board").scrollTop };
     const canvas = el("div", undefined, "graph-canvas"); const wrap = el("div", undefined, "canvas-wrap"); const svg = svgEl("svg", { "aria-hidden": "true" }); canvas.append(svg);
     canvas.classList.toggle("dag", S.view === "dag");
-    canvas.classList.toggle("ordinary-graph", ordinaryGraph);
+    canvas.classList.toggle("ordinary-graph", graph);
     canvas.classList.toggle("horizontal-graph", horizontal);
     const positions = new Map(), ghostPositions = new Map(), todoGroups = new Map();
     const place = (item, position) => {
       if (!item.ref) { ghostPositions.set(item.key, position); return; }
       const key = refKey(item.ref);
-      if (ordinaryGraph) position.taskLabel = `#${displayOrdinals.get(item.id)} ${item.title}`;
+      if (graph) position.taskLabel = `#${displayOrdinals.get(item.id)} ${item.title}`;
       positions.set(key, position);
     };
-    const rowHeight = graph ? 104 : 235; const columnWidth = 450, graphCardWidth = ordinaryGraph ? 336 : 272; let cardInset = graph ? 160 : 100, width, height;
+    const rowHeight = graph ? 104 : 235; const columnWidth = 450, graphCardWidth = graph ? 336 : 272; let cardInset = graph ? 160 : 100, width, height;
     if (S.view === "kanban") {
       const degree = new Map();
       for (const edge of edges) for (const ref of [edge.source, edge.target]) {
         const key = refKey(ref); degree.set(key, (degree.get(key) || 0) + 1);
       }
       const maxDegree = Math.min(MAX_CONNECTIONS_PER_SIDE, Math.max(1, ...degree.values()));
-      const columns = S.scope ? [["Pending / ready", ["pending", "ready"]], ["Running / waiting", ["running", "waiting"]], ["Succeeded", ["succeeded"]], ["Failed / interrupted", ["failed", "interrupted", "cancelled"]], ["Skipped", ["skipped"]]] : [["To do", ["todo"]], ["Doing", ["doing"]], ["Done", ["done"]]];
+      const columns = [["To do", ["todo"]], ["Doing", ["doing"]], ["Done", ["done"]]];
       const groups = columns.map(([, states]) => layout.filter((i) => states.includes(i.status))), top = 75 + maxDegree * 14;
       wrap.append(canvas); $("board").replaceChildren(wrap);
       width = columns.length * columnWidth + 20; height = top + rowHeight;
       columns.forEach(([name, states], col) => {
         const panel = el("section", undefined, "kanban-column");
-        if (!S.scope) panel.dataset.status = states[0];
+        panel.dataset.status = states[0];
         panel.style.left = `${10 + col * columnWidth}px`; panel.style.width = `${columnWidth - 20}px`;
         panel.append(el("h3", `${name} · ${groups[col].filter((item) => item.ref).length}`)); canvas.prepend(panel);
-        if (!S.scope && states[0] === "done") panel.prepend(cleanupButton("kanban"));
+        if (states[0] === "done") panel.prepend(cleanupButton("kanban"));
         let y = top;
         groups[col].forEach((item, row) => {
           const p = { x: cardInset + col * columnWidth, y, width: 230, height: (loopCardProgress(item) ? 172 : 124) + (item.task?.blocked_by?.length ? 24 : 0) + (item.task && !isNativeTask(item.task) ? 24 : 0), col, row, left: 10 + col * columnWidth, right: (col + 1) * columnWidth - 10 };
@@ -3032,22 +3057,22 @@
       for (const edge of edges) if (!edge.normal) for (const ref of [edge.source, edge.target]) ports.set(refKey(ref), (ports.get(refKey(ref)) || 0) + 1);
       layout.forEach((item, row) => {
         const lane = graphOwners?.keys.get(item.task);
-        if (ordinaryGraph) { const progress = ownerProgress.get(lane); x = progress?.x ?? cardInset; y = progress?.y ?? 40; }
-        const p = { x: horizontal ? x : cardInset, y: horizontal ? 40 : y, width: graphCardWidth, height: Math.max(ordinaryGraph ? 56 : 72, ((item.ref && ports.get(refKey(item.ref))) || 0) * 8 + 24), col: horizontal ? row : 0, row: horizontal ? 0 : row };
-        if (ordinaryGraph && isSteeringTask(item.task)) p.height = Math.max(p.height, measureSteeringCard(canvas, item, displayOrdinals.get(item.id), p.width));
-        if (ordinaryGraph && loopCardProgress(item)) p.height += 48;
+        const progress = ownerProgress.get(lane); x = progress?.x ?? cardInset; y = progress?.y ?? 40;
+        const p = { x: horizontal ? x : cardInset, y: horizontal ? 40 : y, width: graphCardWidth, height: Math.max(56, ((item.ref && ports.get(refKey(item.ref))) || 0) * 8 + 24), col: horizontal ? row : 0, row: horizontal ? 0 : row };
+        if (isSteeringTask(item.task)) p.height = Math.max(p.height, measureSteeringCard(canvas, item, displayOrdinals.get(item.id), p.width));
+        if (loopCardProgress(item)) p.height += 48;
         if (item.task?.blocked_by?.length) p.height += 24;
         if (item.task && !isNativeTask(item.task)) p.height += 24;
         place(item, p);
         const projection = item.ref && projections.get(refKey(item.ref));
-        if (ordinaryGraph && projection?.children) p.height += 24;
+        if (projection?.children) p.height += 24;
         let group;
         if (projection?.expanded) {
           group = todoGraphGroup(item, projection);
           group.style.width = `${p.width + 34}px`;
           canvas.append(group); todoGroups.set(refKey(item.ref), group);
         }
-        layoutGraphTask(p, group ? { width: group.offsetWidth, height: group.offsetHeight } : null, ordinaryGraph && item.ref && item.kind === "agentic_loop");
+        layoutGraphTask(p, group ? { width: group.offsetWidth, height: group.offsetHeight } : null, item.ref && item.kind === "agentic_loop");
         if (group) {
           group.style.left = `${p.x + p.width / 2 - p.checklist.width / 2}px`;
           group.style.top = `${p.checklist.y}px`;
@@ -3055,13 +3080,13 @@
         bottom = Math.max(bottom, p.continuationY);
         if (horizontal) {
           x = graphTaskRight(p) + 128;
-        } else y = p.continuationY + (ordinaryGraph ? 48 : 32);
-        if (ordinaryGraph) ownerProgress.set(lane, { x, y });
+        } else y = p.continuationY + 48;
+        ownerProgress.set(lane, { x, y });
       });
-      width = Math.max(ordinaryGraph ? 720 : 600, horizontal ? x : cardInset + graphCardWidth + (ordinaryGraph ? 128 : 64), ...[...todoGroups.values()].map((group) => group.offsetLeft + group.offsetWidth + 64));
-      height = Math.max(ordinaryGraph ? 440 : 380, horizontal ? bottom + 48 : y);
+      width = Math.max(720, horizontal ? x : cardInset + graphCardWidth + 128, ...[...todoGroups.values()].map((group) => group.offsetLeft + group.offsetWidth + 64));
+      height = Math.max(440, horizontal ? bottom + 48 : y);
     }
-    const agentLanes = ordinaryGraph
+    const agentLanes = graph
       ? arrangeAgentLanes(canvas, graphOwners, positions, ghostPositions, todoGroups, horizontal, width, height)
       : { width, height, panels: [] };
     width = agentLanes.width; height = agentLanes.height;
@@ -3118,26 +3143,26 @@
     drawEdges(null, lanes);
     for (const item of list) {
       const index = indices.get(refKey(item.ref));
-      const ordinal = !S.scope && item.task ? displayOrdinals.get(item.id) : index + 1;
+      const ordinal = displayOrdinals.get(item.id);
       const p = positions.get(refKey(item.ref)); if (!p) continue;
       const projection = projections.get(refKey(item.ref)), kind = item.kind;
-      const loopGroup = p.loop ? el("div", undefined, "loop-owner-group") : null;
+      const taskGroup = graph && (p.loop || !isNativeTask(item.task)) ? el("div", undefined, p.loop ? "loop-owner-group" : "") : null;
+      if (taskGroup && !isNativeTask(item.task)) taskGroup.classList.add("graph-drag-unit");
       const titleLabel = cardTitle(item, graph ? projection : null);
       let titleHeading;
       const card = el("button", undefined, "node-card"); card.type = "button"; card.dataset.ref = refKey(item.ref); card.dataset.kind = kind; card.dataset.status = item.status; card.style.left = `${p.x}px`; card.style.top = `${p.y}px`; card.setAttribute("aria-pressed", String(S.selected === refKey(item.ref))); card.setAttribute("aria-label", `${titleLabel}; ${kinds[kind] || kind}; ${item.detail}${projection ? `; ${projection.label}` : ""}`);
       if (kind === "standard") card.style.setProperty("--standard-accent", taskOwnerColor(item.task));
+      if (failedTerminalTask(item.task)) card.dataset.failed = "true";
       if (projection) card.style.setProperty("--kind", taskOwnerColor(item.task));
       if (S.view === "dag") { card.style.width = `${p.width}px`; card.style.height = `${p.height}px`; }
       else card.style.height = `${p.height}px`;
       card.dataset.column = p.col; card.dataset.row = p.row; card.dataset.order = index + 1;
-      if (!S.scope && item.task) {
-        card.dataset.displayOrdinal = ordinal;
-        card.setAttribute("aria-label", `Task ${ordinal}: ${card.getAttribute("aria-label")}`);
-      }
+      card.dataset.displayOrdinal = ordinal;
+      card.setAttribute("aria-label", `Task ${ordinal}: ${card.getAttribute("aria-label")}`);
       if (item.task && !isNativeTask(item.task)) {
         card.dataset.taskId = item.id; card.classList.add("reorderable");
         const dragHelp = S.view === "dag"
-          ? "Drag onto a managed task or visible FIFO arrow to reorder. Native observations keep their positions; status is unchanged."
+          ? `Drag this task or an attached checklist node onto a managed task or FIFO arrow in this lane to reorder.${taskCanReassign(item.task) ? " Drop in a different named lane to adopt its owner and model at the indicated queue position; status stays unchanged." : ""}`
           : connectionOnly(item.task)
             ? "Drag within this column to reorder, or move to To do/Done. Doing is unavailable: only a selected Connection may admit this task."
             : "Drag within this column to reorder managed tasks without moving native observations, or into another column to change status. When quota is available, Doing starts this task under project capacity and owner/preemption guards. A usage hold rejects before cancellation.";
@@ -3145,7 +3170,7 @@
       }
       if (isNativeTask(item.task)) { card.dataset.nativeObserved = "true"; setTooltip(card, `${titleLabel}\n${item.task.description ?? ""}`); }
       if (isSteeringTask(item.task)) card.dataset.nativeSteering = "true";
-      if (ordinaryGraph) {
+      if (graph) {
         const heading = graphCardHeading(item, ordinal, titleLabel), task = item.task;
         titleHeading = heading;
         card.append(heading);
@@ -3160,7 +3185,7 @@
           condition.append(text);
           condition.setAttribute("aria-label", `${label}. Inspect ${item.title}.`);
           setTooltip(condition, label);
-          condition.addEventListener("click", () => selectCard(item)); loopGroup.append(condition);
+          condition.addEventListener("click", () => selectCard(item)); taskGroup.append(condition);
           for (const [caption, bounds] of [["True", shape.trueBadge], ["False", shape.falseBadge]]) {
             const branch = el("button", undefined, "loop-branch-label"); branch.type = "button";
             branch.dataset.ownerRef = refKey(item.ref); branch.dataset.branch = caption;
@@ -3168,15 +3193,15 @@
             Object.assign(branch.style, { left: `${bounds.left}px`, top: `${bounds.top}px`, width: `${bounds.width}px`, height: `${bounds.height}px` });
             branch.setAttribute("aria-label", `${caption} branch of ${item.title}. Inspect owning Loop.`);
             setTooltip(branch, `${caption} branch of ${item.title}; inspect owning Loop.`);
-            branch.addEventListener("click", () => selectCard(item)); loopGroup.append(branch);
+            branch.addEventListener("click", () => selectCard(item)); taskGroup.append(branch);
           }
         }
       } else {
-        titleHeading = el("strong", item.task ? `${ordinal}. ${titleLabel}` : titleLabel);
+        titleHeading = el("strong", `${ordinal}. ${titleLabel}`);
         card.append(titleHeading, el("span", isNativeTask(item.task) ? nativeActivityLabel(item.task) : item.detail));
         if (!isNativeTask(item.task)) card.append(el("small", projection ? `${kinds[kind] || kind} · ${projection.label}` : `${kinds[kind] || kind} · ${item.id.slice(0, 10)}`));
       }
-      if (projection?.children && (ordinaryGraph || isNativeTask(item.task))) card.append(el("small", projection.children.label, "subagent-summary"));
+      if (projection?.children && (graph || isNativeTask(item.task))) card.append(el("small", projection.children.label, "subagent-summary"));
       if (item.task && !isNativeTask(item.task)) {
         card.dataset.triggerMode = item.task.trigger_mode || "fifo";
         card.append(el("small", taskTriggerLabelText(item.task), "task-trigger-badge"));
@@ -3199,13 +3224,13 @@
       }
       if (projection?.expandable) titleHeading.classList.add("checklist-title");
       card.addEventListener("click", () => selectCard(item)); card.addEventListener("pointerenter", () => preview(item.ref)); card.addEventListener("focus", () => preview(item.ref)); card.addEventListener("pointerleave", () => { if (S.hover && sameRef(S.hover, item.ref)) preview(null); }); card.addEventListener("blur", () => { if (S.pick) preview(null); });
-      if (loopGroup) { loopGroup.prepend(card); canvas.append(loopGroup); } else canvas.append(card);
+      if (taskGroup) { taskGroup.prepend(card); canvas.append(taskGroup); } else canvas.append(card);
       if (projection?.expandable) {
         const disclosure = checklistDisclosure(item, projection, card, titleHeading);
-        (loopGroup || canvas).append(disclosure);
+        (taskGroup || canvas).append(disclosure);
         if (!projection.expanded) { const region = el("section"); region.id = checklistRegionId(item); region.hidden = true; canvas.append(region); }
       }
-      const group = todoGroups.get(refKey(item.ref)); if (group) canvas.append(group);
+      const group = todoGroups.get(refKey(item.ref)); if (group) (taskGroup || canvas).append(group);
     }
     for (const ghost of ghosts) {
       const position = ghost.priorPositions[graphLayoutKey()] || ghostPositions.get(ghost.key);
@@ -3216,7 +3241,7 @@
       card.append(el("strong", "Task deleted due to User being AFK!")); canvas.append(card);
     }
     if (!layout.length) {
-      const empty = el("p", S.scope ? "This definition has no visible nodes. Use New Task or the definition editor." : "No tasks yet. Create a task or orchestrate a real task list.", "empty-state");
+      const empty = el("p", "No tasks yet. Create a task or orchestrate a real task list.", "empty-state");
       Object.assign(empty.style, { position: "absolute", left: `${cardInset}px`, top: "75px", width: "272px", margin: "0", padding: "0" }); canvas.append(empty);
     }
     wrap.append(canvas); $("board").replaceChildren(wrap);
@@ -3224,7 +3249,7 @@
     extendGraphWorkspace(scroll);
     $("board").scrollLeft = scroll.left; $("board").scrollTop = scroll.top;
     positionAgentLabels();
-    $("board").setAttribute("aria-label", ordinaryGraph ? `Task graph in source order, ${horizontal ? "left to right" : "top to bottom"}; expanded checklists remain top to bottom; scroll to inspect every task and checklist item` : S.view === "dag" ? "Vertical workflow graph" : "Task workspace; scroll horizontally to see all columns");
+    $("board").setAttribute("aria-label", graph ? `Task graph in source order, ${horizontal ? "left to right" : "top to bottom"}; expanded checklists remain top to bottom; scroll to inspect every task and checklist item` : "Task workspace; scroll horizontally to see all columns");
     $("edge-list").replaceChildren();
     for (const edge of edges.filter((e) => !e.normal)) {
       const button = el("button", `${edge.connection ? edge.id.slice(0, 4) + " · " : ""}${titleFor(edge.source)} → ${titleFor(edge.target)} · ${edge.label}`, "edge-chip");
@@ -3232,6 +3257,8 @@
       button.addEventListener("click", () => selectEdge(edge)); bindEdgeHover(button, edge.connection?.id); $("edge-list").append(button);
     }
     if (focused?.id === "done-cleanup") canvas.querySelector(".cleanup-control")?.focus({ preventScroll: true });
+    if (laneFocus) S.geometry.agentLanes.find(lane => lane.key === laneFocus)?.heading.focus({preventScroll:true});
+    if (portalFocus) [...canvas.querySelectorAll(".portal")].find(node => node.dataset.edgeId === portalFocus.edgeId && node.dataset.side === portalFocus.side)?.focus({preventScroll:true});
     if (focus) ([...canvas.querySelectorAll(".node-card")].find((c) => c.dataset.ref === focus) || [...canvas.querySelectorAll(".node-card")].find((c) => c.dataset.ref === S.selected) || $("board")).focus({ preventScroll: true });
     if (focusedChild) ([...canvas.querySelectorAll(".todo-graph-item")].find((c) => c.dataset.ownerRef === focusedChild[0] && c.dataset.todoItem === focusedChild[1]) || [...canvas.querySelectorAll(".checklist-disclosure")].find((c) => c.dataset.ownerRef === focusedChild[0]))?.focus({ preventScroll: true });
     if (focusedCondition) [...canvas.querySelectorAll(".loop-condition")].find((condition) => condition.dataset.ownerRef === focusedCondition)?.focus({ preventScroll: true });
@@ -3253,13 +3280,41 @@
     if (drag.lane && keepLane !== true) {
       S.laneSelection = null; drag.card.setAttribute("aria-pressed", "false"); S.boardKey = "";
     }
-    drag.card.classList.remove("drag-source");
+    (drag.unit || drag.card).classList.remove("drag-source");
+    for (const route of drag.routes || []) route.classList.remove("drag-source-route");
     drag.ghost?.remove();
     drag.target?.classList.remove("drop-before", "drop-after");
     drag.column?.classList.remove("drop-status");
+    drag.ownerPanel?.classList.remove("drop-owner");
+    for (const lane of drag.ownerTargets || []) lane.panel.classList.remove("owner-drop-available");
     document.body.classList.remove("task-dragging");
     if ($("board").hasPointerCapture(drag.pointerId)) $("board").releasePointerCapture(drag.pointerId);
     $("board-help").textContent = boardHelp(); controls();
+  };
+  const taskCanReassign = (task) => task && task.project_id === S.selectedProjectId && !isNativeTask(task)
+    && ["standard", "agentic_loop"].includes(task.task_kind) && task.status !== "doing" && task.execution_state !== "running" && !activeTaskIds().includes(task.id);
+  const taskDropAgent = (drag, lane) => {
+    if (laneInteractionBlocked() || !bindingReady() || drag.projectId !== S.selectedProjectId || drag.projectEpoch !== S.projectEpoch
+      || drag.direction !== S.graphDirection || !lane || lane.projectId !== drag.projectId || lane.epoch !== drag.projectEpoch
+      || lane.key !== `managed:${lane.id}` || lane.key === drag.sourceLaneKey || lane.id === drag.sourceOwner) return null;
+    const task = S.tasks.find((task) => task.id === drag.taskId);
+    if (!taskCanReassign(task) || task !== drag.sourceTask || (task.agent_id ?? null) !== drag.sourceOwner || taskAgentKey(task) !== drag.sourceLaneKey) return null;
+    return S.managedAgents.find((agent) => agent.project_id === drag.projectId && agent.id === lane.id && agent.model === lane.model);
+  };
+  const graphLaneSlot = (event, lane) => {
+    const g = S.geometry, rect = g.canvas.getBoundingClientRect();
+    const progress = (g.horizontal ? event.clientX - rect.left : event.clientY - rect.top) / S.zoom;
+    if (!Number.isFinite(progress)) return null;
+    let last = null;
+    for (const item of lane.items) {
+      if (!item.ref || isNativeTask(item.task)) continue; // Ghosts and fixed observations are not insertion anchors.
+      const p = g.positions.get(refKey(item.ref));
+      if (!p || p.laneKey !== lane.key) return null;
+      const center = g.horizontal ? p.x + p.width / 2 : p.y + p.height / 2;
+      if (progress < center) return { targetTaskId: item.id, placement: "before" };
+      last = item.id;
+    }
+    return { targetTaskId: last, placement: "after" };
   };
   const taskDropTarget = (event, drag) => {
     // Native hit testing follows the rendered SVG curves, canvas scale, and scroll clipping.
@@ -3267,6 +3322,17 @@
     const hit = document.elementFromPoint(event.clientX, event.clientY);
     if (!hit || !$("board").contains(hit)) return null;
     if (nativeRef({ kind: "task", task_id: drag.taskId }) || hit.closest('[data-native-observed="true"]')) return null;
+    if (drag.view === "dag") {
+      if (hit.closest(".checklist-disclosure, .portal, .edge-hit") || hit.closest("[data-connection-id]")?.dataset.connectionId) return null;
+      const lane = graphLaneAt(event, hit);
+      if (!lane || !drag.sourceLaneKey) return null;
+      if (lane.key !== drag.sourceLaneKey) {
+        if (!drag.ownerTargets?.includes(lane)) return null;
+        if (!event.isPrimary || modifiedGesture(event) || (event.buttons !== 0 && event.buttons !== 1)) return null;
+        const agent = taskDropAgent(drag, lane), slot = agent && graphLaneSlot(event, lane);
+        return slot ? { kind: "owner", lane, agent, ...slot } : null;
+      }
+    }
     if (drag.view === "kanban") {
       // Columns are behind cards, SVG routes and blank canvas, so use their
       // rendered bounds rather than the hit element's ancestry.
@@ -3282,12 +3348,14 @@
     if (card) {
       const targetTaskId = card.dataset.taskId, targetIndex = drag.taskIds.indexOf(targetTaskId);
       if (targetTaskId === drag.taskId || targetIndex < 0 || nativeRef({ kind: "task", task_id: targetTaskId })) return null;
+      if (drag.view === "dag" && S.geometry.positions.get(card.dataset.ref)?.laneKey !== drag.sourceLaneKey) return null;
       return { kind: "card", card, targetTaskId, placement: targetIndex > drag.taskIds.indexOf(drag.taskId) ? "after" : "before" };
     }
     const edge = drag.view === "dag" && hit.closest(".fifo-drop-hit");
     if (!edge) return null;
     const { sourceTaskId, targetTaskId } = edge.dataset;
-    const currentFifo = S.geometry.edges.some((route) => route.normal && route.source.kind === "task" && route.target.kind === "task" && route.source.task_id === sourceTaskId && route.target.task_id === targetTaskId);
+    if (S.geometry.positions.get(refKey({ kind: "task", task_id: targetTaskId }))?.laneKey !== drag.sourceLaneKey) return null;
+    const currentFifo = S.geometry.edges.some((route) => route.normal && route.source.task_id === sourceTaskId && route.target.task_id === targetTaskId);
     if (sourceTaskId === drag.taskId || targetTaskId === drag.taskId || !drag.taskIds.includes(sourceTaskId) || !drag.taskIds.includes(targetTaskId) || !currentFifo || nativeRef({ kind: "task", task_id: sourceTaskId }) || nativeRef({ kind: "task", task_id: targetTaskId })) return null;
     return { kind: "fifo", sourceTaskId, targetTaskId, placement: "before" };
   };
@@ -3297,6 +3365,28 @@
     ghost.classList.toggle("ordinary-graph", drag.view === "dag");
     ghost.inert = true; ghost.setAttribute("aria-hidden", "true");
     ghost.style.setProperty("--graph-scale", drag.scale);
+    if (drag.unit) {
+      // Children and internal connectors share canvas coordinates. Keep that origin
+      // and shift it by the card's position, not the bounds of the grabbed child.
+      const origin = el("div", undefined, "drag-graph-origin"), copy = drag.unit.cloneNode(true);
+      origin.style.left = `${-parseFloat(drag.card.style.left)}px`;
+      origin.style.top = `${-parseFloat(drag.card.style.top)}px`;
+      drag.routes = S.geometry.ownerRoutes?.get(drag.card.dataset.ref);
+      if (drag.routes?.length) {
+        const svg = svgEl("svg", { width: 1, height: 1, "aria-hidden": "true" });
+        for (const route of drag.routes) svg.append(route.cloneNode(true));
+        origin.append(svg);
+      }
+      for (const element of copy.querySelectorAll("[id], [aria-controls], [data-task-id], [data-ref]")) {
+        for (const name of ["id", "aria-controls", "data-task-id", "data-ref"]) element.removeAttribute(name);
+      }
+      origin.append(copy); ghost.append(origin);
+      ghost.classList.toggle("horizontal-graph", S.geometry.horizontal);
+      ghost.style.setProperty("--grab-x", `${drag.grabX / drag.scale}px`);
+      ghost.style.setProperty("--grab-y", `${drag.grabY / drag.scale}px`);
+      document.body.append(ghost);
+      return ghost;
+    }
     const card = drag.card.cloneNode(true);
     // Copy only card presentation, never its task identity or interaction targets.
     for (const attribute of [...card.attributes]) if (!["data-kind", "aria-pressed"].includes(attribute.name)) card.removeAttribute(attribute.name);
@@ -3308,33 +3398,58 @@
   };
   const beginTaskDrag = (event) => {
     suppressDragClick = false;
-    const card = event.target.closest(".node-card[data-task-id]");
-    if (!card || event.button !== 0 || !event.isPrimary || S.scope || S.pick || S.busy || S.uncertain || S.drag || S.inspectorResize || document.querySelector("dialog[open]")) return;
+    const unit = S.view === "dag" && event.target.closest(".graph-drag-unit");
+    const card = unit ? unit.querySelector(".node-card[data-task-id]") : event.target.closest(".node-card[data-task-id]");
+    if (!card || event.button !== 0 || !event.isPrimary || S.pick || S.busy || S.uncertain || S.drag || S.inspectorResize || document.querySelector("dialog[open]")) return;
+    if (S.view === "dag" && (event.buttons !== 1 || modifiedGesture(event) || laneInteractionBlocked())) return;
     if (nativeRef({ kind: "task", task_id: card.dataset.taskId })) return;
     if (!Number.isSafeInteger(S.orderingVersion)) { message("Refresh the ordered task snapshot before dragging.", true); return; }
     // Freeze the exact snapshot throughout this gesture, including in-flight polling.
     ++S.readEpoch; S.reading = false;
     const rect = card.getBoundingClientRect();
     S.drag = { pointerId: event.pointerId, card, taskId: card.dataset.taskId, sourceStatus: card.dataset.status, startX: event.clientX, startY: event.clientY, grabX: event.clientX - rect.left, grabY: event.clientY - rect.top, scale: rect.width / card.offsetWidth, ghost: null, active: false, target: null, column: null, projectId: S.selectedProjectId, projectEpoch: S.projectEpoch, view: S.view, version: S.orderingVersion, taskIds: S.tasks.map((task) => task.id) };
+    if (S.view === "dag") {
+      S.drag.sourceTask = S.tasks.find((task) => task.id === card.dataset.taskId);
+      S.drag.unit = unit;
+      S.drag.sourceOwner = S.drag.sourceTask?.agent_id ?? null;
+      S.drag.sourceLaneKey = S.geometry.positions.get(card.dataset.ref)?.laneKey;
+      S.drag.direction = S.graphDirection;
+    }
     controls();
   };
   const moveTaskDrag = (event) => {
     const drag = S.drag; if (!drag || event.pointerId !== drag.pointerId) return;
     if (drag.lane) { moveLaneDrag(event, drag); return; }
-    if (!(event.buttons & 1)) { cancelTaskDrag(); return; }
+    if (!(event.buttons & 1) || (drag.view === "dag" && (!event.isPrimary || event.buttons !== 1 || modifiedGesture(event)))) { cancelTaskDrag(); return; }
     if (!drag.active && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 6) return;
     event.preventDefault();
     if (!drag.active) {
       drag.active = true; suppressDragClick = true;
       $("board").setPointerCapture(drag.pointerId);
       drag.ghost = createTaskDragGhost(drag);
-      drag.card.classList.add("drag-source"); document.body.classList.add("task-dragging");
+      (drag.unit || drag.card).classList.add("drag-source"); document.body.classList.add("task-dragging");
+      for (const route of drag.routes || []) route.classList.add("drag-source-route");
+      if (drag.view === "dag") {
+        drag.ownerTargets = S.geometry.agentLanes.filter((lane) => taskDropAgent(drag, lane));
+        drag.slotCards = new Map([...S.geometry.canvas.querySelectorAll(".node-card[data-task-id]")].map((card) => [card.dataset.taskId, card]));
+        for (const lane of drag.ownerTargets) lane.panel.classList.add("owner-drop-available");
+      }
     }
     drag.ghost.style.transform = `translate3d(${event.clientX - drag.grabX}px, ${event.clientY - drag.grabY}px, 0) scale(${drag.scale})`;
     drag.target?.classList.remove("drop-before", "drop-after");
     drag.column?.classList.remove("drop-status");
-    const drop = taskDropTarget(event, drag); drag.target = drop?.card || null; drag.column = drop?.column || null;
-    if (drop?.kind === "status") {
+    drag.ownerPanel?.classList.remove("drop-owner");
+    delete drag.ghost.dataset.ownerDrop;
+    const drop = taskDropTarget(event, drag); drag.target = drop?.card || (drop?.kind === "owner" && drag.slotCards.get(drop.targetTaskId)) || null; drag.column = drop?.column || null;
+    drag.ownerPanel = drop?.lane?.panel || null;
+    if (drop?.kind === "owner") {
+      drag.ownerPanel.classList.add("drop-owner");
+      const label = agentDisplayLabel(drop.agent.name, drop.agent.model);
+      const slot = drag.target ? `${drop.placement} ${S.geometry.positions.get(drag.target.dataset.ref).taskLabel}` : "first managed task in this lane";
+      drag.target?.classList.add(drop.placement === "after" ? "drop-after" : "drop-before");
+      drag.ghost.dataset.ownerDrop = `Assign to ${label} · ${slot}`;
+      $("board-help").textContent = `Release to assign to ${label}: ${slot}. Status and saved connections stay unchanged. Escape cancels.`;
+    } else if (drop?.kind === "status") {
       drop.column.classList.add("drop-status");
       $("board-help").textContent = drop.status === "doing"
         ? "Release in Doing to start when quota is available. A usage hold rejects before cancellation; otherwise active ordinary work returns to To do, next in line. Escape cancels."
@@ -3344,15 +3459,20 @@
       $("board-help").textContent = `Release to move ${drop.placement} ${titleFor({ kind: "task", task_id: drop.card.dataset.taskId })}; intervening managed tasks shift, while native observations keep their positions. Task status and saved connections stay unchanged. Escape cancels.`;
     } else if (drop?.kind === "fifo") {
       $("board-help").textContent = `Release to insert between ${titleFor({ kind: "task", task_id: drop.sourceTaskId })} and ${titleFor({ kind: "task", task_id: drop.targetTaskId })}. Native observations keep their positions; task status and saved connections stay unchanged. Escape cancels.`;
-    } else $("board-help").textContent = drag.view === "dag" ? "Drag onto another task or a FIFO arrow between two other tasks to choose its insertion point. Release elsewhere or press Escape to cancel." : "Drag onto a task in this column to reorder, or anywhere in another column to change status. Release outside columns or press Escape to cancel.";
+    } else $("board-help").textContent = drag.view === "dag" ? "Drop on a task or FIFO arrow in the same lane to reorder. Drop in a highlighted named agent lane to reassign. Release elsewhere or press Escape to cancel." : "Drag onto a task in this column to reorder, or anywhere in another column to change status. Release outside columns or press Escape to cancel.";
   };
   const finishTaskDrag = async (event) => {
     const drag = S.drag; if (!drag || event.pointerId !== drag.pointerId) return;
     if (drag.lane) { finishLaneDrag(event, drag); return; }
-    const drop = drag.active && event.button === 0 ? taskDropTarget(event, drag) : null;
+    const validRelease = drag.view !== "dag" || (event.isPrimary && !event.buttons && !modifiedGesture(event)
+      && !laneInteractionBlocked() && drag.direction === S.graphDirection);
+    const drop = drag.active && validRelease && event.button === 0 ? taskDropTarget(event, drag) : null;
     cancelTaskDrag();
     if (!drop) return;
-    if (S.scope || S.view !== drag.view || S.selectedProjectId !== drag.projectId || S.projectEpoch !== drag.projectEpoch || S.orderingVersion !== drag.version || S.tasks.length !== drag.taskIds.length || S.tasks.some((task, index) => task.id !== drag.taskIds[index]) || S.tasks.find((task) => task.id === drag.taskId)?.status !== drag.sourceStatus) {
+    const source = S.tasks.find((task) => task.id === drag.taskId);
+    const graphChanged = drag.view === "dag" && (source !== drag.sourceTask || (source?.agent_id ?? null) !== drag.sourceOwner || taskAgentKey(source) !== drag.sourceLaneKey);
+    if (S.view !== drag.view || S.selectedProjectId !== drag.projectId || S.projectEpoch !== drag.projectEpoch || S.orderingVersion !== drag.version
+        || S.tasks.length !== drag.taskIds.length || S.tasks.some((task, index) => task.id !== drag.taskIds[index]) || source?.status !== drag.sourceStatus || graphChanged) {
       message("The board changed during the drag. Refresh and choose the move again; nothing was written.", true); return;
     }
     if (drop.kind === "status") {
@@ -3366,13 +3486,35 @@
       }
       return;
     }
-    const taskIds = taskInsertionOrder(S.tasks, drag.taskId, drop.targetTaskId, drop.placement);
+    const moving = drop.kind === "owner";
+    if (moving) {
+      // The render is frozen during a gesture. Roster/runtime reconciliation can
+      // change which tasks belong to this lane without changing the mixed ID list.
+      const rendered = drop.lane.items.filter((item) => item.ref);
+      const current = currentGraphLanes().get(drop.lane.key)?.items.filter((item) => item.ref);
+      if (!current || rendered.length !== current.length || rendered.some((item, index) => item.id !== current[index].id)) {
+        message("The destination lane changed during the drag. Refresh and choose the move again; nothing was written.", true); return;
+      }
+    }
+    const taskIds = moving && !drop.targetTaskId ? drag.taskIds : taskInsertionOrder(S.tasks, drag.taskId, drop.targetTaskId, drop.placement, moving);
     if (!taskIds) return;
+    const body = { expected_version: drag.version, task_ids: taskIds };
+    if (moving) body.lane_move = { task_id: drag.taskId, expected_agent_id: drag.sourceOwner, agent_id: drop.agent.id, model: drop.agent.model };
     try {
-      await mutate("/api/tasks/order", "PUT", { expected_version: drag.version, task_ids: taskIds }, (snapshot) => { acceptTaskList(snapshot); S.selected = refKey({ kind: "task", task_id: drag.taskId }); S.selectedEdge = ""; });
-      message("Task order saved. Numbers updated; statuses and saved connections are unchanged.");
+      await mutate("/api/tasks/order", "PUT", body, (snapshot) => {
+        if (moving) {
+          const saved = snapshot.tasks?.find((task) => task.id === drag.taskId);
+          if (saved?.project_id !== drag.projectId || saved.agent_id !== drop.agent.id || saved.model !== drop.agent.model
+              || snapshot.tasks.length !== taskIds.length || snapshot.tasks.some((task, index) => task.id !== taskIds[index]))
+            throw new Error("Task response did not confirm the requested assignment and order");
+        }
+        acceptTaskList(snapshot); S.selected = refKey({ kind: "task", task_id: drag.taskId }); S.selectedEdge = "";
+      });
+      if (S.selectedProjectId !== drag.projectId || S.projectEpoch !== drag.projectEpoch) return;
+      if (moving) { centerAgentLane(); captureProjectNavigation(); }
+      message(`${moving ? "Task assignment and order saved." : "Task order saved."} Numbers updated; statuses and saved connections are unchanged.`);
     } catch (error) {
-      if (error.rejected) { S.orderingVersion = null; message(`Order was not saved: ${error.message}. Refresh before choosing a new move. No retry was made.`, true); }
+      if (S.selectedProjectId === drag.projectId && S.projectEpoch === drag.projectEpoch && error.rejected) { S.orderingVersion = null; message(`${moving ? "Assignment and order were" : "Order was"} not saved: ${error.message}. Refresh before choosing a new move. No retry was made.`, true); }
       // mutate retains the explicit reconciliation warning for an uncertain response.
     }
   };
@@ -3391,8 +3533,9 @@
     if (!event.detail || event.defaultPrevented) return;
     const button = event.target.closest?.("button");
     // Lane headers select and capture on pointerdown; the viewport owns Delete.
-    if (!button || button === document.activeElement || button.disabled || button.getAttribute("aria-disabled") === "true" || button.classList.contains("agent-lane-heading")) return;
-    button.focus({ preventScroll: true });
+    if (!button || button.disabled || button.getAttribute("aria-disabled") === "true" || button.classList.contains("agent-lane-heading")) return;
+    const focus = button.matches(".selector-previous, .selector-next") ? button.parentElement.querySelector(".selector-value") : button;
+    if (focus && focus !== document.activeElement && !focus.disabled) focus.focus({ preventScroll: true });
   };
   document.addEventListener("click", focusClickedButton, true);
   document.addEventListener("pointerdown", (event) => {
@@ -3411,85 +3554,70 @@
     if (target.isContentEditable) return true;
     if (!target.matches("input, textarea") || ["checkbox", "radio", "button", "submit", "reset", "range", "color", "file"].includes(target.type)) return false;
     const start = target.selectionStart, end = target.selectionEnd;
-    if (start === null || end === null) return false;
+    if (start === null || end === null) return key === "ArrowLeft" || key === "ArrowRight";
     if (start !== end) return true;
     if (key === "ArrowLeft") return start > 0;
     if (key === "ArrowRight") return end < target.value.length;
     return target.tagName === "TEXTAREA" && (key === "ArrowUp" ? start > 0 : end < target.value.length);
   };
-  const menuControlRows = (root) => {
-    const rows = [];
-    for (const control of root.querySelectorAll("button, input, select, textarea, summary, [contenteditable='true'], [tabindex]")) {
-      if (control.matches(":disabled, [hidden], input[type='hidden'], [tabindex='-1']:not(button, input, select, textarea)") || control.closest("#board, .task-drag-ghost")) continue;
-      if (!S.projectOpen && control.closest(".project-switcher")) continue;
-      const rect = control.getBoundingClientRect();
-      if (!control.getClientRects().length || !rect.width || !rect.height) continue;
-      const item = { control, rect, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }, row = rows.at(-1);
-      // DOM order keeps scrollable bodies before their fixed footers. Geometry
-      // groups only actual neighboring controls, never off-screen hidden fields.
-      if (row && Math.abs(row[0].y - item.y) < Math.min(row[0].rect.height, rect.height) / 2) row.push(item);
-      else rows.push([item]);
-    }
-    for (const row of rows) row.sort((a, b) => a.x - b.x);
-    return rows;
-  };
   const adjustMenuSelector = (event, target) => {
     const direction = event.key === "<" || (event.shiftKey && event.key === "ArrowLeft") ? -1
       : event.key === ">" || (event.shiftKey && event.key === "ArrowRight") ? 1 : 0;
-    if (!direction || !target.classList.contains("selector-piece")) return false;
-    const group = target.closest(".selector-group");
-    if (!group || target.disabled || target.isContentEditable) return false;
-    // Numeric selector values are adjustment targets; editable hex/text fields
-    // retain Shift caret selection and literal text entry.
-    if (target.matches("textarea, input") && !target.dataset.selectorNumber) return false;
+    if (!direction || target.disabled || target.isContentEditable) return false;
+    const group = target.classList.contains("selector-piece") && target.closest(".selector-group");
+    if (!group && !(target.tagName === "SELECT" && !target.multiple)) return false;
+    // Once editing a selector's text, Shift selection and literal < > stay native.
+    if (target.dataset.navigationField === "edit" && target.matches("input, textarea") && target.type !== "color") return false;
     event.preventDefault(); event.stopImmediatePropagation();
-    group.querySelector(direction < 0 ? ".selector-previous" : ".selector-next")?.click();
+    if (group) group.querySelector(direction < 0 ? ".selector-previous" : ".selector-next")?.click();
+    else stepMenuOption(target, direction);
     return true;
   };
   const navigateMenu = (event) => {
     if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || S.drag || S.inspectorResize) return;
     const target = event.target;
-    if (!(target instanceof Element) || target.closest("#board")) return;
-    if (target === $("inspector-resize") && ["ArrowUp", "ArrowDown"].includes(event.key)) return;
-    if (adjustMenuSelector(event, target) || event.shiftKey) return;
-    const dialog = target.closest("dialog");
-    const horizontal = event.key === "ArrowLeft" || event.key === "ArrowRight";
-    const vertical = event.key === "ArrowUp" || event.key === "ArrowDown";
-    if (horizontal && target.matches("[data-inspector-tab]")) return;
-    if (dialog?.id === "intervention-dialog") {
-      const option = target.matches(interventionOptionSelector);
-      if ((vertical && (target.id === "intervention-response" || !interventionEditable(target)))
-        || (horizontal && (target.closest(".intervention-actions") || (option && target.type === "radio")))
-        || (event.key === "Enter" && option)) return;
-    }
-    const root = dialog || (S.projectOpen && target.closest(".project-switcher")) || document.body;
-    if (!dialog && !target.closest("button, input, select, textarea, summary, [tabindex], [contenteditable='true']")) return;
-    if (event.key === "Enter" && target.matches("input[type='checkbox'], input[type='radio']")) {
-      event.preventDefault(); event.stopImmediatePropagation();
-      if (!event.repeat && !target.disabled) target.click();
+    if (!(target instanceof Element)) return;
+    // Open native pickers own selection keys until committed or dismissed.
+    if (target.tagName === "SELECT" && (!globalThis.CSS || CSS.supports("selector(:open)")) && target.matches(":open")) return;
+    if (adjustMenuSelector(event, target)) return;
+    if (event.shiftKey) {
+      if (event.key.startsWith("Arrow") && target.dataset.navigationField === "browse") target.dataset.navigationField = "edit";
       return;
     }
-    if ((!horizontal && !vertical) || menuTextKeepsArrow(target, event.key)) return;
-    const rows = menuControlRows(root), rowIndex = rows.findIndex((row) => row.some((item) => item.control === target));
-    let next;
-    if (rowIndex < 0) next = rows[0]?.[0];
-    else {
-      const row = rows[rowIndex], index = row.findIndex((item) => item.control === target), current = row[index];
-      if (event.key === "ArrowLeft" || event.key === "ArrowRight") next = row[index + (event.key === "ArrowLeft" ? -1 : 1)];
-      else {
-        const adjacent = rows[rowIndex + (event.key === "ArrowUp" ? -1 : 1)];
-        next = adjacent?.reduce((best, item) => !best || Math.abs(item.x - current.x) < Math.abs(best.x - current.x) ? item : best, null);
+    const textSelector = target.classList.contains("selector-value") && target.matches("input") && target.type !== "color";
+    const browsing = target.dataset.navigationField === "browse" || (textSelector && target.dataset.navigationField !== "edit");
+    if (event.key === "Enter") {
+      if (target.matches("input[type='checkbox'], input[type='radio']")) {
+        event.preventDefault(); event.stopImmediatePropagation();
+        if (!event.repeat && !target.disabled) target.click();
+      } else if (browsing && target.id !== "context-query") {
+        // Enter starts caret mode; subsequent Enter/newlines remain native.
+        target.dataset.navigationField = "edit";
+        event.preventDefault(); event.stopImmediatePropagation();
+      } else if (target.matches("button") && event.repeat) {
+        event.preventDefault(); event.stopImmediatePropagation();
       }
+      return;
     }
-    // Suppress native select/number/radio changes and older local arrow handlers
-    // even at an edge. A roster row selects its owner; controls never activate.
+    if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return;
+    if (!browsing && menuTextKeepsArrow(target, event.key)) return;
+    const root = target.closest("dialog") || document.querySelector("dialog:modal:focus-within") || document.querySelector("dialog:modal")
+      || (S.projectOpen ? $("project-switcher") : document.body);
+    const items = TrackrNavigation.stops(root, target);
+    const value = target.matches(".selector-previous, .selector-next") ? target.parentElement.querySelector(".selector-value") : target;
+    const next = TrackrNavigation.nearest(items, items.find(item => item.control === value), event.key);
+    // Edge presses never fall through to native select/radio changes or scroll.
     event.preventDefault(); event.stopImmediatePropagation();
-    if (next) {
-      next.control.focus({ preventScroll: true });
-      next.control.scrollIntoView({ block: "nearest", inline: "nearest" });
-      if (next.control.classList.contains("roster-entry")) next.control.click();
-    }
+    if (!next) return;
+    const control = next.control;
+    control.focus({ preventScroll: true });
+    control.scrollIntoView({ block: "nearest", inline: "nearest" });
+    if (control.isContentEditable || control.matches("textarea, input") && !["checkbox", "radio", "color", "file", "button", "submit", "reset"].includes(control.type)) control.dataset.navigationField = "browse";
   };
+  for (const type of ["focusout", "pointerdown", "beforeinput"]) document.addEventListener(type, event => {
+    if (event.type === "focusout") delete event.target.dataset.navigationField;
+    else if (event.target.isContentEditable || event.target.matches?.("textarea, input")) event.target.dataset.navigationField = "edit";
+  }, true);
   document.addEventListener("keydown", navigateMenu, true);
   window.addEventListener("blur", cancelTaskDrag);
   document.addEventListener("visibilitychange", () => { if (document.hidden) cancelTaskDrag(); });
@@ -3614,7 +3742,7 @@
       if (skipFifo && edge.normal) continue;
       const a = g.positions.get(refKey(edge.source)), b = g.positions.get(refKey(edge.target));
       if (!a || !b) continue;
-      const route = edge.normal ? g.horizontal ? "across" : "down" : edge.loop || (g.horizontal ? b.x <= a.x : b.y <= a.y) ? "return" : "forward";
+      const route = edge.normal ? g.horizontal ? "across" : "down" : (g.horizontal ? b.x <= a.x : b.y <= a.y) ? "return" : "forward";
       const crossLane = g.horizontal ? a.y !== b.y : a.x !== b.x;
       const side = g.horizontal ? route === "return" ? "top" : "bottom" : route === "return" ? "left" : "right";
       const sourceSide = crossLane ? g.horizontal ? b.y > a.y ? "bottom" : "top" : b.x > a.x ? "right" : "left" : g.horizontal ? "top" : side;
@@ -3790,6 +3918,7 @@
   const drawEdges = (previewEdge = null, lanes = null) => {
     const g = S.geometry; if (!g) return;
     g.todoExits = new Map();
+    g.ownerRoutes = new Map();
     g.svg.replaceChildren(); g.canvas.style.setProperty("--graph-scale", S.zoom); for (const portal of g.canvas.querySelectorAll(".portal")) portal.remove();
     g.lanes = lanes ?? planLanes(previewEdge ? [...g.edges, previewEdge] : g.edges, g);
     const defs = svgEl("defs", {}), shimmer = svgEl("linearGradient", { id: "route-shimmer", gradientUnits: "userSpaceOnUse", x1: 0, y1: 0, x2: g.width, y2: g.height });
@@ -3808,6 +3937,11 @@
       };
       const continuationOwners = new Set();
       for (const edge of g.edges) if (edge.normal && g.positions.has(refKey(edge.target))) continuationOwners.add(refKey(edge.source));
+      const ownerPath = (owner, node) => {
+        if (!g.ownerRoutes.has(owner)) g.ownerRoutes.set(owner, []);
+        g.ownerRoutes.get(owner).push(node);
+        g.sequential.append(node);
+      };
       for (const [owner, group] of g.todoGroups) {
         // The child group is one unit of work inside the parent. Its rows are
         // not sequential Todo items or individually addressable routing nodes.
@@ -3819,22 +3953,22 @@
         const routes = orderedTodoRoutes({ parent: { left: p.x, top: p.y, right: p.x + p.width, bottom: p.y + p.height }, children,
           phases: [...group.querySelectorAll(".todo-graph-phase")].map(measure), continuation });
         const append = (points) => {
-          if (points.length) g.sequential.append(svgEl("path", { d: roundedRoute(points), class: "todo-order-route", "marker-end": "url(#graph-arrow)" }));
+          if (points.length) ownerPath(owner, svgEl("path", { d: roundedRoute(points), class: "todo-order-route", "marker-end": "url(#graph-arrow)" }));
         };
         append(routes.entry);
         for (const points of routes.links) append(points);
         if (p.loop) append(routes.exit);
         else if (routes.exit.length) g.todoExits.set(owner, routes.exit);
       }
-      for (const p of g.positions.values()) {
+      for (const [owner, p] of g.positions) {
         if (!p.loop) continue;
         const shape = graphLoopGeometry(p), { cx, cy, left, right, top, bottom, trueBadge, falseBadge, rail, entry, returnTip } = shape;
-        const line = (points, arrow = false) => g.sequential.append(svgEl("path", { d: roundedRoute(points), class: "task-loop-route", ...(arrow ? { "marker-end": "url(#graph-arrow)" } : {}) }));
+        const line = (points, arrow = false) => ownerPath(owner, svgEl("path", { d: roundedRoute(points), class: "task-loop-route", ...(arrow ? { "marker-end": "url(#graph-arrow)" } : {}) }));
         if (!p.checklist) line([entry, [cx, top]], true);
         line([[right, cy], [trueBadge.left, cy]], true);
         line([[trueBadge.left + trueBadge.width, cy], [rail, cy], [rail, returnTip[1]], returnTip], true);
         line([[cx, bottom], [cx, falseBadge.top]], true);
-        g.sequential.append(svgEl("rect", { x: left, y: top, width: right - left, height: bottom - top, class: "loop-outline" }));
+        ownerPath(owner, svgEl("rect", { x: left, y: top, width: right - left, height: bottom - top, class: "loop-outline" }));
       }
     }
     g.edges.forEach((edge, index) => drawEdge(edge, index));
@@ -3842,7 +3976,7 @@
   };
   const drawEdge = (edge, index, previewOnly = false) => {
     const g = S.geometry, plan = g?.lanes.get(edge); if (!plan) return; const { a, b, route, sy, ty, out, into } = plan;
-    const color = g.view === "dag" ? "rgb(238,237,242)" : edge.color || (previewOnly ? "#f5c2e7" : edge.normal ? "#89b4fa" : "#9399b2"); const markerId = g.view === "dag" ? "graph-arrow" : `arrow-${previewOnly ? "preview" : index}`; const cls = `${previewOnly ? "preview" : ""} ${edge.normal ? "sequential" : ""} ${edge.loop || route === "return" ? "loop" : ""} ${edge.connection?.id === S.selectedEdge ? "selected" : ""}`;
+    const color = g.view === "dag" ? "rgb(238,237,242)" : edge.color || (previewOnly ? "#f5c2e7" : edge.normal ? "#89b4fa" : "#9399b2"); const markerId = g.view === "dag" ? "graph-arrow" : `arrow-${previewOnly ? "preview" : index}`; const cls = `${previewOnly ? "preview" : ""} ${edge.normal ? "sequential" : ""} ${route === "return" ? "loop" : ""} ${edge.connection?.id === S.selectedEdge ? "selected" : ""}`;
     const vertical = route === "down";
     const sourceSide = !edge.normal && g.view === "dag" ? plan.sourceSide : vertical ? "bottom" : g.horizontal && route === "across" ? a.loop || a.checklist ? "bottom" : "right" : g.horizontal && plan.side === "bottom" ? "right" : plan.side || "right";
     const targetSide = !edge.normal && g.view === "dag" ? plan.targetSide : vertical ? "top" : g.horizontal && (route === "across" || plan.side === "bottom") ? "left" : plan.side || "left";
@@ -3872,7 +4006,7 @@
       if (edge.connection || previewOnly) g.glows.append(svgEl("path", { d, class: `edge-glow ${cls}`, ...attributes, "stroke-width": 10 / S.zoom }));
       const p = svgEl("path", { d, class: `edge-path ${cls}`, ...attributes, ...(destination ? { "data-target-ref": refKey(edge.target) } : {}), ...(arrow ? { "marker-end": `url(#${markerId})` } : {}) }); p.style.setProperty("--edge", color); layer.append(p);
       if (!previewOnly && edge.connection) { const hit = svgEl("path", { d: tip ? `${d} L ${tip[0]} ${tip[1]}` : d, class: "edge-hit", ...attributes, "stroke-width": 18 / S.zoom }); hit.style.strokeWidth = `${18 / S.zoom}px`; hit.addEventListener("click", (event) => { event.stopPropagation(); selectEdge(edge); }); bindEdgeHover(hit, edge.connection.id); g.hits.append(hit); }
-      if (!previewOnly && edge.normal && S.view === "dag" && edge.source.kind === "task" && edge.target.kind === "task" && !nativeRef(edge.source) && !nativeRef(edge.target)) {
+      if (!previewOnly && edge.normal && S.view === "dag" && !nativeRef(edge.source) && !nativeRef(edge.target)) {
         layer.append(svgEl("path", { d: tip ? `${d} L ${tip[0]} ${tip[1]}` : d, class: "fifo-drop-hit", "data-source-task-id": edge.source.task_id, "data-target-task-id": edge.target.task_id }));
       }
     };
@@ -3887,6 +4021,7 @@
       p.dataset.connectionId = edge.connection?.id || ""; p.dataset.edgeId = edge.id;
       p.dataset.side = side === "Exit" ? sourceSide : targetSide;
       p.append(el("span", previewOnly ? "new" : edge.id.slice(0, 4))); p.tabIndex = -1;
+      p.disabled = previewOnly;
       p.addEventListener("click", (event) => { event.stopPropagation(); if (!previewOnly) selectEdge(edge); });
       bindEdgeHover(p, edge.connection?.id); g.canvas.append(p);
     };
@@ -3939,13 +4074,13 @@
     clearSelection(); S.selectedEdge = edge.connection?.id || "";
     if (document.activeElement?.closest(".node-card")) $("board").focus({ preventScroll: true });
     render();
-    if (!S.uncertain) message(edge.connection ? `Selected ${edge.label}. Edit (E) changes the full exclusive group in the latest saved definition; existing runs remain pinned.` : `${edge.label}. Edit structural edges in Workflows → Definition / new scope.`);
+    if (!S.uncertain) message(edge.connection ? `Selected ${edge.label}. Edit (E) changes the saved connection group.` : edge.label);
   };
   const selectCard = (item) => {
     if (S.pick) {
       if (!S.pick.source) {
         S.pick.source = item.ref; S.selected = refKey(item.ref);
-        if (!S.scope && item.task) S.agentFilter = taskAgentKey(item.task);
+        if (item.task) S.agentFilter = taskAgentKey(item.task);
         $("board-help").textContent = "Choose a destination; Escape cancels without writes.";
         renderAgentFilter(); captureProjectNavigation(); syncPick();
       } else if (!sameRef(S.pick.source, item.ref)) {
@@ -3956,9 +4091,9 @@
     const binding = humanBinding();
     if (binding?.taskId === item.id && !currentHuman()) { S.humanDraft = binding; $("human-response").value = ""; }
     S.selected = refKey(item.ref); S.selectedEdge = "";
-    if (!S.scope && item.task) S.agentFilter = taskAgentKey(item.task);
+    if (item.task) S.agentFilter = taskAgentKey(item.task);
     render(); centerAgentLane(); captureProjectNavigation();
-    if (!S.uncertain) message(`Selected ${item.title}. ${isNativeTask(item.task) ? nativeReadOnlyMessage : item.task?.execution_state === "running" ? "Editing is disabled while this task is running." : "Edit (E) opens this task or node."}`);
+    if (!S.uncertain) message(`Selected ${item.title}. ${isNativeTask(item.task) ? nativeReadOnlyMessage : item.task?.execution_state === "running" ? "Editing is disabled while this task is running." : "Edit (E) opens this task."}`);
   };
   const syncPick = () => { document.body.classList.toggle("connecting", Boolean(S.pick)); for (const card of document.querySelectorAll(".node-card")) { card.setAttribute("aria-pressed", String(card.dataset.ref === S.selected)); card.classList.toggle("connection-source", Boolean(S.pick?.source) && card.dataset.ref === refKey(S.pick.source)); card.classList.toggle("connection-target", Boolean(S.hover) && card.dataset.ref === refKey(S.hover)); } controls(); };
   const preview = (ref) => { if (!S.pick?.source || !S.geometry) return; S.hover = ref && !sameRef(ref, S.pick.source) ? ref : null; drawEdges(S.hover ? { id: "preview", source: S.pick.source, target: S.hover, label: "Unsaved connection preview" } : null); syncPick(); };
@@ -3993,7 +4128,7 @@
       if (epoch !== state.listEpoch) return;
       state.lists = result.lists; state.listReadAt = Date.now(); state.listError = "";
       state.latestTaskLists.clear();
-      for (const list of result.lists) if (list.task_id && list.workflow == null) state.latestTaskLists.set(list.task_id, list);
+      for (const list of result.lists) if (list.task_id) state.latestTaskLists.set(list.task_id, list);
     } catch (error) {
       if (epoch === state.listEpoch) state.listError = `Native list read failed: ${error.message}. Retained observations are stale.`;
     }
@@ -4242,9 +4377,9 @@
     message(bindingDraft?.message || "", Boolean(bindingDraft?.error), "todo-bind-message");
     todoRecords($("todo-bindings"), (state?.bindings || []).map((entry) => [entry.id, `${entry.active ? entry.capability : "removed"} · source ${entry.source_id} · revision ${entry.revision}`, entry]), "No explicit bindings for this project.");
     $("todo-list-scope").value = state?.scope || "project";
-    const task = selected()?.task, lists = (state?.lists || []).filter((entry) => state.scope !== "task" || (entry.task_id === task?.id && entry.workflow == null));
+    const task = selected()?.task, lists = (state?.lists || []).filter((entry) => state.scope !== "task" || entry.task_id === task?.id);
     if (list && !lists.includes(list)) lists.unshift(list);
-    const entries = lists.map((entry) => [entry.id, `${entry.synchronization === "pending" ? "PENDING ACKNOWLEDGEMENT" : entry.current ? "CURRENT" : "HISTORICAL"} · ${entry.present ? "present" : "ABSENT / init target"} · ${entry.synchronization} · ${entry.task_id ? S.tasks.find((task) => task.id === entry.task_id)?.title || entry.task_id : entry.workflow ? `workflow ${entry.workflow.run_id} / ${entry.workflow.node_id} / attempt ${entry.workflow.attempt_id}` : "observed project source"} · ${entry.id}`]);
+    const entries = lists.map((entry) => [entry.id, `${entry.synchronization === "pending" ? "PENDING ACKNOWLEDGEMENT" : entry.current ? "CURRENT" : "HISTORICAL"} · ${entry.present ? "present" : "ABSENT / init target"} · ${entry.synchronization} · ${entry.task_id ? S.tasks.find((task) => task.id === entry.task_id)?.title || entry.task_id : "observed project source"} · ${entry.id}`]);
     if (state?.listId && !list) entries.unshift([state.listId, `Retained draft · list unavailable ${state.listId}`]);
     todoOptions($("todo-list"), entries, state?.listId, "Select a list to inspect");
     $("todo-list-help").textContent = `${state?.scope === "task" ? task ? `Filtering by task ${task.id}. ` : "Select an ordinary task on the board; no task is assumed. " : "All current and historical project lists, including sources without a task. "}${list && state.scope === "task" && list.task_id !== task?.id ? "Retained selected list is outside this filter; selection was not retargeted. " : ""}${!lists.length ? "No matching projections. Bind an observed source explicitly above; absent committed sources provide an init target." : "Select a UUID explicitly; refresh never selects a newer generation."}`;
@@ -4258,7 +4393,6 @@
       $("todo-list-identity").textContent = [
         `List ${list.id} · ${lifecycle} · ${list.synchronization} at last read`,
         `Project ${list.project_id} · task ${list.task_id ?? "none"}`,
-        list.workflow ? `Workflow run ${list.workflow.run_id} · node ${list.workflow.node_id} · attempt ${list.workflow.attempt_id}` : "Workflow owner none",
         `Source ${list.source_id} · instance ${list.source_instance_id}`,
         `Session ${list.session_id} · branch ${list.branch_id} · generation ${list.generation_id ?? "none"}`,
         `Native revision ${list.native_revision} · source sequence ${list.source_sequence} · durability ${activeSource?.snapshot.durability ?? "unavailable"}`,
@@ -4371,17 +4505,31 @@
   };
   const resizeInspectorKey = (event) => {
     if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.shiftKey || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
-    if (!event.altKey && event.target !== $("inspector-resize")) return;
+    if (!event.altKey) return;
     if (S.inspectorResize || inspectorResizeBlocked()) return;
     event.preventDefault(); event.stopImmediatePropagation();
     const bounds = layoutInspector();
     S.inspectorHeight = Math.max(bounds.minimum, Math.min(bounds.maximum, bounds.rendered + (event.key === "ArrowUp" ? 24 : -24)));
     layoutInspector();
   };
+  const markFooterTab = (tab, active) => {
+    tab.setAttribute("aria-selected", String(active)); tab.tabIndex = active ? 0 : -1;
+  };
+  const bindFooterTabs = (group, activate) => {
+    const tabs=[...group.querySelectorAll('[role="tab"]')];
+    for (const tab of tabs) {
+      tab.addEventListener("click",()=>activate(tab,false));
+      tab.addEventListener("keydown",event=>{
+        if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey || event.isComposing) return;
+        const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : null;
+        if(next!==null){ event.preventDefault(); if(!tabs[next].disabled) tabs[next].focus(); }
+      });
+    }
+  };
   const selectInspectorTab = (name, focus = false) => {
     for (const tab of document.querySelectorAll("[data-inspector-tab]")) {
       const active = tab.dataset.inspectorTab === name;
-      tab.setAttribute("aria-selected", String(active)); tab.tabIndex = active ? 0 : -1;
+      markFooterTab(tab,active);
       $(tab.getAttribute("aria-controls")).hidden = !active;
       if (active && focus) tab.focus();
     }
@@ -4393,11 +4541,7 @@
     const item = selected(), entries = [], root = $("task-activity"), filter = $("activity-filter").value;
     if (item?.task?.execution_output != null) entries.push({ kind: "execution", title: "Execution output", value: item.task.execution_output });
     if (item?.task?.execution_error != null) entries.push({ kind: "error", title: "Execution error", value: item.task.execution_error });
-    if (item?.node && run()) {
-      for (const event of run().events.filter((event) => event.node_id === item.id)) entries.push({ kind: event.kind.includes("fail") || event.kind.includes("error") ? "error" : "execution", title: `#${event.sequence} · ${event.kind}`, value: json(event) });
-      for (const receipt of run().attempts.filter((receipt) => receipt.node_id === item.id)) entries.push({ kind: receipt.error ? "error" : "execution", title: `Visit ${receipt.visit} · ${receipt.status}`, value: json(receipt) });
-    }
-    if (item) for (const decision of S.decisions.filter((decision) => sameRef(decision.source, item.ref) && (!S.runId || decision.run_id === S.runId))) entries.push({ kind: decision.error ? "error" : "routing", title: `Routing · ${decision.status} · ${decision.id.slice(0, 8)}`, value: json(decision) });
+    if (item) for (const decision of S.decisions.filter((decision) => sameRef(decision.source, item.ref))) entries.push({ kind: decision.error ? "error" : "routing", title: `Routing · ${decision.status} · ${decision.id.slice(0, 8)}`, value: json(decision) });
     const visible = entries.filter((entry) => filter === "all" || entry.kind === filter);
     $("activity-heading").textContent = `▤ Activity Log (${visible.length})`;
     root.replaceChildren(...visible.map((entry) => {
@@ -4408,13 +4552,8 @@
   const renderInspectorConnections = (item) => {
     const incoming = [], outgoing = [];
     if (item) {
-      for (const connection of visibleConnections()) for (const option of connection.configuration.options) {
+      for (const connection of S.connections) for (const option of connection.configuration.options) {
         const row = { connection, source: connection.configuration.source, target: option.target, label: connection.configuration.kind, id: connection.id };
-        if (sameRef(row.target, item.ref)) incoming.push(row);
-        if (sameRef(row.source, item.ref)) outgoing.push(row);
-      }
-      if (definition()) for (const edge of workflowEdges(definition(), S.scope)) {
-        const row = { ...edge, label: edge.edge.join, id: edge.edge.id };
         if (sameRef(row.target, item.ref)) incoming.push(row);
         if (sameRef(row.source, item.ref)) outgoing.push(row);
       }
@@ -4434,23 +4573,19 @@
         });
         record.addEventListener("toggle", () => more.setAttribute("aria-expanded", String(record.open)));
         summary.append(more);
-        record.append(summary, actions, el("pre", json(row.connection || row.edge)));
+        record.append(summary, actions, el("pre", json(row.connection)));
         const endpoint = side === "incoming" ? row.source : row.target, endpointItem = items().find((entry) => sameRef(entry.ref, endpoint));
         if (endpointItem) {
           const follow = el("button", "Go to endpoint"); follow.type = "button";
           follow.addEventListener("click", () => followBoardRef(endpoint)); actions.append(follow);
         }
-        if (row.connection) {
-          const inspect = el("button", "Select connection"); inspect.type = "button";
-          inspect.addEventListener("click", () => { S.selected = ""; S.selectedEdge = row.connection.id; render(); });
-          actions.append(inspect);
-          if (S.connections.some((saved) => saved.id === row.connection.id) && !nativeRef(row.connection.configuration.source) && !row.connection.configuration.options.some((option) => nativeRef(option.target))) {
-            const edit = el("button", "Edit connection"); edit.type = "button";
-            edit.addEventListener("click", () => { S.selected = ""; S.selectedEdge = row.connection.id; render(); $("edit-task").click(); });
-            actions.append(edit);
-          }
-        } else {
-          const edit = el("button", "Edit workflow definition"); edit.type = "button"; edit.addEventListener("click", () => $("scope-editor").click()); actions.append(edit);
+        const inspect = el("button", "Select connection"); inspect.type = "button";
+        inspect.addEventListener("click", () => { S.selected = ""; S.selectedEdge = row.connection.id; render(); });
+        actions.append(inspect);
+        if (!nativeRef(row.connection.configuration.source) && !row.connection.configuration.options.some((option) => nativeRef(option.target))) {
+          const edit = el("button", "Edit connection"); edit.type = "button";
+          edit.addEventListener("click", () => { S.selected = ""; S.selectedEdge = row.connection.id; render(); $("edit-task").click(); });
+          actions.append(edit);
         }
         root.append(record);
       }
@@ -4491,20 +4626,21 @@
   };
   const renderInspectorPrerequisites = (item) => {
     const task = item?.task, root = $("selected-prerequisites"), rows = $("selected-prerequisite-list");
-    root.hidden = !task || isNativeTask(task) || Boolean(S.scope); rows.replaceChildren();
+    root.hidden = !task || isNativeTask(task); rows.replaceChildren();
     if (root.hidden) return;
     const declared = task.prerequisite_ids || [], blocked = task.blocked_by || [];
-    $("selected-prerequisite-status").textContent = blocked.length ? `Blocked: ${blocked.length} prerequisite${blocked.length === 1 ? "" : "s"} unresolved. This is an admission barrier, not a failure.` : declared.length ? task.status === "done" || task.execution_state === "running" ? "No current admission blockers: already Running or Done work is not gated retroactively." : "All declared prerequisites are Done. Other execution gates still apply." : "[] · No explicit prerequisites.";
+    const admitted = task.status === "done" || task.execution_state === "running";
+    $("selected-prerequisite-status").textContent = blocked.length ? `Blocked: ${blocked.length} prerequisite${blocked.length === 1 ? "" : "s"} unresolved. This is an admission barrier, not a failure.` : declared.length ? admitted ? "No current admission blockers: already Running or Done work is not gated retroactively." : "All declared prerequisites are satisfied. Other execution gates still apply." : "[] · No explicit prerequisites.";
     $("selected-prerequisite-status").classList.toggle("warning", blocked.length > 0);
     const projectId = S.selectedProjectId, projectEpoch = S.projectEpoch;
     for (const id of new Set([...declared, ...blocked])) {
       const prerequisite = S.tasks.find((entry) => entry.id === id), row = el("li");
       row.dataset.prerequisiteId = id;
-      row.append(el("p", prerequisiteIdentity(id)), el("p", blocked.includes(id) ? "Unresolved · requires Done" : prerequisite?.status === "done" ? "Satisfied · Done" : "Not currently gating admitted work", "muted"));
+      row.append(el("p", prerequisiteIdentity(id)), el("p", blocked.includes(id) ? "Unresolved · requires nonfailed Done and any reported goal achieved" : admitted ? "Not currently gating admitted work" : "Satisfied · Done", "muted"));
       if (prerequisite) {
         const follow = el("button", "Go to prerequisite"); follow.type = "button";
         follow.addEventListener("click", () => {
-          if (S.selectedProjectId !== projectId || S.projectEpoch !== projectEpoch || S.scope) return;
+          if (S.selectedProjectId !== projectId || S.projectEpoch !== projectEpoch) return;
           followBoardRef({ kind: "task", task_id: id });
         });
         row.append(follow);
@@ -4512,26 +4648,88 @@
       rows.append(row);
     }
   };
+  let goalRead = 0;
+  const bindGoalHistory = (task) => {
+    const panel = $("selected-goals");
+    panel.hidden = !task || isNativeTask(task) || task.project_id !== S.selectedProjectId;
+    const key = panel.hidden ? "" : `${S.projectEpoch}:${task.project_id}:${task.id}`;
+    if (panel.dataset.selection === key) return;
+    panel.dataset.selection = key;
+    ++goalRead;
+    $("goal-attempts").replaceChildren(); $("goal-status").textContent = "";
+    $("read-goals").disabled = false;
+  };
+  $("read-goals").addEventListener("click", async () => {
+    const task = selected()?.task, project = S.selectedProjectId, epoch = S.projectEpoch;
+    if (!task || isNativeTask(task) || task.project_id !== project) return;
+    const read = ++goalRead;
+    const current = () => read === goalRead && project === S.selectedProjectId && epoch === S.projectEpoch && selected()?.task?.id === task.id;
+    $("read-goals").disabled = true;
+    $("goal-attempts").replaceChildren(); $("goal-status").textContent = "Reading goal attempts…";
+    try {
+      const { attempts, recoveries = [] } = await request(`/api/tasks/${task.id}/goal-attempts`, {}, project);
+      if (!current()) return;
+      $("goal-attempts").replaceChildren(...attempts.map(({ attempt_id, execution_succeeded, execution_error, report, disposition }) => {
+        const row = el("details"), execution = execution_succeeded ? "succeeded" : "failed";
+        row.append(el("summary", `Execution: ${execution} · Goal: ${report.outcome} · ${disposition}`),
+          el("pre", `Attempt: ${attempt_id}${execution_error == null ? "" : `\nExecution error: ${execution_error}`}\nReason: ${report.reason}\nEvidence: ${report.evidence}\nReplay safe: ${report.replay_safe}`));
+        return row;
+      }), ...recoveries.map((incident) => {
+        const row = el("details");
+        const open = incident.resolved_ms == null;
+        const state = incident.disposition ?? (!open ? "resolved" : incident.escalated_ms == null ? "recovering" : "needs attention");
+        const lines = [
+          `Attempt: ${incident.attempt_id}`,
+          `Runtime: ${incident.runtime_id ?? "unverified"} · Run: ${incident.run_id ?? "unverified"}`,
+          `First observation: ${incident.first_failure}`,
+          `${open ? "Outstanding uncertainty" : "Last observation"} (${incident.observation}): ${incident.detail}`,
+          `Cleanup: ${incident.cleanup_phase ?? "no cleanup proof"}`,
+          `Progress: ${incident.progress}`,
+          `Recent actions: ${incident.recent_actions?.join(", ") || "none recorded"}`,
+          `Guarded stop: ${incident.stop_state ?? "none recorded"}`,
+          `Reported capabilities: ${incident.capabilities?.join(", ") || "none recorded"}`,
+          `Retry spent: ${incident.retry_spent} · Play generation: ${incident.play_generation}`,
+          `First/last/deadline (Unix ms): ${incident.first_ms}/${incident.last_ms}/${incident.deadline_ms}`,
+        ];
+        if (incident.elapsed_ms != null) lines.push(`Elapsed (ms): ${incident.elapsed_ms}`);
+        if (incident.escalated_ms != null) lines.push(`Escalated (Unix ms): ${incident.escalated_ms}`);
+        if (open) lines.push(`Next safe readback: ${incident.next_readback || "not recorded"}`);
+        else lines.push(`Resolved (Unix ms): ${incident.resolved_ms}`);
+        row.append(el("summary", open ? `Recovery-owner handoff: ${state} (not a user question)` : `Recovery history: ${state}`),
+          el("pre", lines.join("\n")));
+        return row;
+      }));
+      $("goal-status").textContent = attempts.length || recoveries.length
+        ? `${attempts.length} goal attempts, ${recoveries.length} worker incidents. Read again to refresh.`
+        : "No recorded goal attempts or worker recovery incidents.";
+    } catch (error) {
+      if (current()) $("goal-status").textContent = `Goal history unavailable: ${error.message}`;
+    } finally {
+      if (current()) $("read-goals").disabled = false;
+    }
+  });
   const renderInspector = () => {
     layoutInspector();
-    const item = selected(), connection = visibleConnections().find((c) => c.id === S.selectedEdge);
-    $("selected-title").textContent = item?.title || (connection ? "Selected connection" : "Nothing selected"); $("selected-summary").textContent = item ? `${kinds[item.kind] || item.kind} · ${item.detail} · ${item.id}` : connection ? selectedConnection() ? "Edit (E) changes the latest saved connection; existing runs remain pinned." : "This pinned connection is no longer saved. It can be inspected, but not edited." : "Select a card or saved arrow in either view.";
-    const task = item?.task || (item?.node?.operation.type === "task" ? item.node.operation.task : null);
+    const item = selected(), connection = S.connections.find((c) => c.id === S.selectedEdge);
+    $("selected-title").textContent = item?.title || (connection ? "Selected connection" : "Nothing selected"); $("selected-summary").textContent = item ? `${kinds[item.kind] || item.kind} · ${item.detail} · ${item.id}` : connection ? "Edit (E) changes the saved connection." : "Select a card or saved arrow in either view.";
+    const task = item?.task;
+    bindGoalHistory(task);
     $("inspector").dataset.taskKind = task?.task_kind || "";
     renderInspectorAccent(item);
     const source = task?.native_source;
     $("selected-number").textContent = item?.task ? `#${taskDisplayOrdinal(item.task)}` : "";
-    $("selected-status").textContent = failedNativeObservation(task) ? "· Done · Failed" : source ? `· ${nativeActivityLabel(task)}` : item ? `· ${ { todo: "To do", doing: "Doing", done: "Done" }[item.status] || item.status}` : "";
+    $("selected-status").textContent = failedTerminalTask(task) ? "· Done · Failed" : source ? `· ${nativeActivityLabel(task)}` : item ? `· ${ { todo: "To do", doing: "Doing", done: "Done" }[item.status] || item.status}` : "";
+    $("selected-status").dataset.failed = String(failedTerminalTask(task));
     $("selected-status").dataset.status = source?.activity || item?.status || "";
     if (task?.blocked_by?.length) $("selected-status").textContent += ` · Blocked (${task.blocked_by.length})`;
-    $("selected-description").textContent = task?.description ?? (item?.node?.operation.type === "manual" ? item.node.operation.prompt : connection ? `${titleFor(connection.configuration.source)} → ${connection.configuration.options.map((option) => titleFor(option.target)).join(", ")}` : item?.node ? displayJson(item.node.operation) : "Select a task, node or saved connection.");
+    $("selected-description").textContent = task?.description ?? (connection ? `${titleFor(connection.configuration.source)} → ${connection.configuration.options.map((option) => titleFor(option.target)).join(", ")}` : "Select a task or saved connection.");
     const metadata = $("selected-metadata"); metadata.replaceChildren();
-    const workspace = `${bindingSummary()} · ${item?.task?.execution_state || item?.current?.status || "definition only"}`;
+    const workspace = task?.execution_state ? `${bindingSummary()} · ${task.execution_state}` : bindingSummary();
     const lane = taskAgentLane(task);
     if (lane?.key.startsWith("managed:")) metadata.append(el("dt", "Named owner"), el("dd", agentDisplayLabel(lane.name, lane.model)));
     else if (task?.assigned_agent || task?.agent_id) metadata.append(el("dt", "Recorded owner"), el("dd", agentDisplayLabel(task.assigned_agent?.name || task.agent_id, task.assigned_agent?.model)));
     const recordedAgent = source?.agent_name ?? task?.agent_binding?.name;
-    for (const [label, value] of [["◇ Model", task?.model], ["Agent", recordedAgent == null ? recordedAgent : agentDisplayLabel(recordedAgent, source?.model || task?.agent_binding?.model || task?.model)], ["Agent ID", source?.agent_id ?? task?.agent_binding?.agent_id], ["Agent tab", source?.tab_id ?? task?.agent_binding?.tab_id], ["▱ Workspace", workspace], ["♧ Type", item ? kinds[item.kind] || item.kind : connection?.configuration.kind], ["▤ Task ID", item?.id || connection?.id], ...(source ? [["Input kind", source.steering ? "Steering" : "Prompt"], ["Parent prompt ID", source.parent_prompt_id ?? "None"], ["Native activity", nativeActivityLabel(task)], ...(failedNativeObservation(task) ? [["Execution error", task.execution_error]] : []), ["Herdr endpoint", source.endpoint], ["Durable workspace ID", source.workspace_durable_id], ["Session ID", source.session_id], ["Prompt ID", source.prompt_id], ["Session file", source.session_file], ["Diagnostic", source.diagnostic ?? "None reported"]] : [])]) {
+    for (const [label, value] of [["◇ Model", task?.model], ["Agent", recordedAgent == null ? recordedAgent : agentDisplayLabel(recordedAgent, source?.model || task?.agent_binding?.model || task?.model)], ["Agent ID", source?.agent_id ?? task?.agent_binding?.agent_id], ["Agent tab", source?.tab_id ?? task?.agent_binding?.tab_id], ["▱ Workspace", workspace], ["♧ Type", item ? kinds[item.kind] || item.kind : connection?.configuration.kind], ["▤ Task ID", item?.id || connection?.id], ...(failedTerminalTask(task) ? [["Execution error", task.execution_error]] : []), ...(source ? [["Input kind", source.steering ? "Steering" : "Prompt"], ["Parent prompt ID", source.parent_prompt_id ?? "None"], ["Native activity", nativeActivityLabel(task)], ["Herdr endpoint", source.endpoint], ["Durable workspace ID", source.workspace_durable_id], ["Session ID", source.session_id], ["Prompt ID", source.prompt_id], ["Session file", source.session_file], ["Diagnostic", source.diagnostic ?? "None reported"]] : [])]) {
       const term = el("dt", label), detail = el("dd", value ?? "—"); metadata.append(term, detail);
       if (label === "▤ Task ID" && value) {
         const copy = el("button", "⧉"); copy.type = "button"; copy.setAttribute("aria-label", "Copy task or connection ID");
@@ -4539,35 +4737,27 @@
       }
     }
     if (task) metadata.append(el("dt", "Images"), el("dd", imageSummary(task.images)));
-    $("selected-context").textContent = source ? `Observed context is read-only; no context can be assigned to this native agent through its task card.${task.context_spaces?.length ? `\n${json(task.context_spaces)}` : "\nNo retained context spaces."}` : task ? task.context_spaces?.length ? json(task.context_spaces) : "No retained context spaces for this task." : item?.node ? json(item.node.metadata || {}) : "Select a task to inspect retained context.";
-    $("selected-execution").textContent = source ? `Observed execution: ${item.task.execution_state} · ${nativeActivityLabel(task)}. Playback and task controls do not affect this native agent. Delete removes this observation from Trackr only, without affecting Herdr work or history; this prompt will not reappear on sync or restart.` : item ? `◷ Execution: ${item.task?.execution_state || item.current?.status || "definition only"}` : "Select a task to inspect execution.";
+    $("task-inspect-context").disabled=!item?.task || item.task.project_id!==S.selectedProjectId;
+    $("selected-context").textContent = source ? `Observed context is read-only; no context can be assigned to this native agent through its task card.${task.context_spaces?.length ? `\n${json(task.context_spaces)}` : "\nNo retained context spaces."}` : task ? task.context_spaces?.length ? json(task.context_spaces) : "No retained context spaces for this task." : "Select a task to inspect retained context.";
+    $("selected-execution").textContent = source ? `Observed execution: ${item.task.execution_state} · ${nativeActivityLabel(task)}. Playback and task controls do not affect this native agent. Delete removes this observation from Trackr only, without affecting Herdr work or history; this prompt will not reappear on sync or restart.` : item ? `◷ Execution: ${task.execution_state}` : "Select a task to inspect execution.";
     if (task && !source) metadata.append(el("dt", "Admission mode"), el("dd", taskTriggerLabelText(task)));
     renderSelectedSubagents(item);
     renderInspectorPrerequisites(item); renderInspectorConnections(item); renderTaskActivity(); renderSelectedTodo();
     $("task-status-row").hidden = !item?.task || Boolean(source); if (item?.task) $("task-status").value = item.task.status;
-    $("selected-output").hidden = Boolean(connection); $("selected-output").textContent = item ? displayJson(item.task || { node: item.node, current: item.current || null }) : "Select a task, node or saved connection.";
+    $("selected-output").hidden = Boolean(connection); $("selected-output").textContent = item ? displayJson(task) : "Select a task or saved connection.";
     const activeIds = activeTaskIds();
     renderQueueActivity();
-    $("execution-summary").textContent = S.scope ? run() ? `Run ${run().id} · revision ${run().revision} · ${run().status} · ${run().paused ? "PAUSED" : "not paused"}${run().error ? " · " + run().error : ""}` : "Definition only. Start creates a paused run; saved authoring does not execute work." : `${S.queue.playing ? S.queue.usage?.paused ? "ARMED · USAGE HELD · automatic resume" : "PLAYING" : "PAUSED · no automatic resume"} · active ${activeIds.length}: ${activeIds.join(", ") || "none"}${S.queue.error ? " · " + S.queue.error : ""}`;
-    $("dialogue-admission-status").textContent = !S.scope && task?.task_kind === "ask_user" && activeIds.includes(item.id) ? S.queue.ask_user_status || "" : "";
+    const idle = S.queue.idle_wait;
+    $("execution-summary").textContent = `${S.queue.playing ? S.queue.usage?.paused ? "ARMED · USAGE HELD · automatic resume" : "PLAYING" : "PAUSED · no automatic resume"} · active ${activeIds.length}: ${activeIds.join(", ") || "none"}${S.queue.error ? " · " + S.queue.error : ""}${idle ? ` · ${idle.stage} · ${idle.task_id} · since ${new Date(idle.since_ms).toISOString()} · ${idle.next_readback}` : ""}`;
+    $("dialogue-admission-status").textContent = task?.task_kind === "ask_user" && activeIds.includes(item.id) ? S.queue.ask_user_status || "" : "";
     $("dialogue-admission-status").hidden = !$("dialogue-admission-status").textContent;
-    $("selected-connection").replaceChildren(); if (connection) $("selected-connection").append(el("p", `Connection ${connection.id} · ${run() ? "pinned " : ""}revision ${connection.revision} · ${connection.configuration.kind} · ${traversalCount(connection)}/${connection.configuration.max_traversals} route traversals`));
+    $("selected-connection").replaceChildren(); if (connection) $("selected-connection").append(el("p", `Connection ${connection.id} · revision ${connection.revision} · ${connection.configuration.kind} · ${traversalCount(connection)}/${connection.configuration.max_traversals} route traversals`));
     if (connection?.code) { const code = el("details"); code.append(el("summary", `Approved code · SHA-256 ${connection.code_sha256}`), el("pre", connection.code)); $("selected-connection").append(code); }
-    renderManual(); renderHuman(); renderHistory();
+    renderHuman(); renderHistory();
     renderTodos();
   };
   const pendingQuestion = (id) => interventions.available && !interventions.uncertain.has(id) ? interventions.questions.get(id) : null;
   const sourceQuestion = (kind, matches) => [...interventions.questions.values()].find((question) => question.project_id === S.selectedProjectId && question.source.kind === kind && matches(question.source));
-  const manualQuestion = (node) => node && sourceQuestion("manual", (source) => source.run_id === S.runId && source.attempt_id === node.attempt_id);
-  const waitingManual = () => (run()?.nodes || []).filter((node) => node.status === "waiting" && node.attempt_id && definition()?.nodes.find((item) => item.id === node.id)?.operation.type === "manual" && manualQuestion(node));
-  const currentManual = () => S.manualDraft?.runId === S.runId && pendingQuestion(S.manualDraft.questionId)?.source.attempt_id === S.manualDraft.attemptId ? waitingManual().find((node) => node.attempt_id === S.manualDraft.attemptId) : null;
-  const renderManual = () => {
-    const entries = waitingManual().map((node) => [node.attempt_id, `${node.id} · visit ${node.visit} · ${node.attempt_id}`]);
-    if (S.manualDraft && !currentManual()) entries.unshift([S.manualDraft.attemptId, `UNAVAILABLE · ${S.manualDraft.attemptId}`]);
-    options($("manual-attempt"), entries, S.manualDraft?.attemptId, "Select a waiting attempt");
-    const question = currentManual() && pendingQuestion(S.manualDraft.questionId);
-    $("manual-prompt").textContent = question ? `${questionText(question)}\n\nQuestion ${question.id}` : S.manualDraft ? "This exact request cannot currently be answered. Refresh shared questions before continuing." : "Select an exact waiting receipt before authoring output.";
-  };
   const humanBinding = () => {
     const question = sourceQuestion("prompt_user_to_complete_task", (source) => activeTaskIds().includes(source.task_id));
     return question ? { questionId: question.id, taskId: question.source.task_id, attemptId: question.source.attempt_id, projectId: question.project_id, projectEpoch: S.projectEpoch } : null;
@@ -4579,24 +4769,23 @@
   const questionText = (question) => [...new Set([question.intent, ...question.questions.map((item) => item.question)].filter(Boolean))].join("\n\n");
   const renderHuman = () => {
     const binding = humanBinding();
-    $("human-form").hidden = Boolean(S.scope) || (!binding && !S.humanDraft);
+    $("human-form").hidden = (!binding && !S.humanDraft);
     if (binding && !S.humanDraft) { S.humanDraft = binding; $("human-response").value = interventions.drafts.get(binding.questionId)?.response || ""; }
     const live = currentHuman(), question = live && pendingQuestion(live.questionId);
     $("human-prompt").textContent = question ? question.questions[0].question : "This exact request cannot currently be answered. Refresh shared questions before continuing.";
     $("human-binding").textContent = S.humanDraft ? `Question ${S.humanDraft.questionId} · task ${S.humanDraft.taskId} · attempt ${S.humanDraft.attemptId}. No response transfers to another request.` : "";
     $("human-submit").textContent = "Complete";
   };
-  const currentDecision = () => S.decisions.find((d) => d.id === S.decisionDraft?.id && S.decisionDraft.projectId === S.selectedProjectId && S.decisionDraft.projectEpoch === S.projectEpoch && scopeRef(d.source) && (!S.runId || d.run_id === S.runId) && d.connection_id === S.decisionDraft.connectionId && d.revision === S.decisionDraft.revision && d.source_attempt_id === S.decisionDraft.attemptId && d.run_id === S.decisionDraft.runId);
+  const currentDecision = () => S.decisions.find((d) => d.id === S.decisionDraft?.id && S.decisionDraft.projectId === S.selectedProjectId && S.decisionDraft.projectEpoch === S.projectEpoch && d.connection_id === S.decisionDraft.connectionId && d.revision === S.decisionDraft.revision && d.source_attempt_id === S.decisionDraft.attemptId);
   const decisionOptions = (d) => d.context?.options || [];
   const decisionDestination = (d, choice) => {
     if (choice === "normal") {
-      if (d.source.kind !== "task") return "Continue the current workflow";
       const next = S.tasks.find((task) => !isNativeTask(task) && task.status === "todo");
       return next ? `Continue to Task ${taskDisplayOrdinal(next)} · ${next.title}` : "Finish the queue; no tasks remain queued";
     }
     const target = decisionOptions(d).find((option) => option.id === choice)?.target;
     if (!target) return "Destination unavailable";
-    const task = target.kind === "task" ? S.tasks.find((task) => task.id === target.task_id) : null;
+    const task = S.tasks.find((task) => task.id === target.task_id);
     return task ? `Task ${taskDisplayOrdinal(task)} · ${task.title}` : titleFor(target);
   };
   const currentDecisionQuestion = () => {
@@ -4605,7 +4794,7 @@
   };
   const bindDecision = (d, choice = "") => {
     const question = d && sourceQuestion("routing", (source) => source.decision_id === d.id);
-    S.decisionDraft = d ? { questionId: question?.id, id: d.id, connectionId: d.connection_id, revision: d.revision, attemptId: d.source_attempt_id, runId: d.run_id, projectId: S.selectedProjectId, projectEpoch: S.projectEpoch } : null;
+    S.decisionDraft = d ? { questionId: question?.id, id: d.id, connectionId: d.connection_id, revision: d.revision, attemptId: d.source_attempt_id, projectId: S.selectedProjectId, projectEpoch: S.projectEpoch } : null;
     options($("decision-choice"), question ? question.choices.map((item) => [item.id, `${item.label} → ${decisionDestination(d, item.id)}`]) : [], choice, "Choose explicitly");
   };
   const destinationPreview = (d, choice, prefix = "Destination: ") => {
@@ -4615,8 +4804,8 @@
     return option ? `${prefix}${decisionDestination(d, choice)}${option.condition ? "\n" + option.condition : ""}` : "This option is no longer available. Choose from the exact receipt.";
   };
   const renderDecisions = () => {
-    const receipts = S.decisions.filter((d) => scopeRef(d.source) && (!S.runId || d.run_id === S.runId)); const entries = receipts.map((d) => [d.id, `${d.status} · ${titleFor(d.source)} · r${d.revision} · ${d.id.slice(0, 8)}`]); if (S.decisionDraft && !receipts.some((d) => d.id === S.decisionDraft.id)) entries.unshift([S.decisionDraft.id, `Retained draft · ${S.decisionDraft.id}`]); options($("decision-select"), entries, S.decisionDraft?.id, "Select an exact decision receipt");
-    const d = currentDecision(); $("decision-binding").textContent = d ? `Receipt ${d.id} · connection ${d.connection_id} r${d.revision} · attempt ${d.source_attempt_id || "none"} · run ${d.run_id || "ordinary queue"} · ${d.status}` : S.decisionDraft ? "Draft receipt no longer exists in this snapshot; submission disabled." : "No receipt selected. Refresh never rebinds your choice to a newer decision.";
+    const receipts = S.decisions; const entries = receipts.map((d) => [d.id, `${d.status} · ${titleFor(d.source)} · r${d.revision} · ${d.id.slice(0, 8)}`]); if (S.decisionDraft && !receipts.some((d) => d.id === S.decisionDraft.id)) entries.unshift([S.decisionDraft.id, `Retained draft · ${S.decisionDraft.id}`]); options($("decision-select"), entries, S.decisionDraft?.id, "Select an exact decision receipt");
+    const d = currentDecision(); $("decision-binding").textContent = d ? `Receipt ${d.id} · connection ${d.connection_id} r${d.revision} · attempt ${d.source_attempt_id || "none"} · ${d.status}` : S.decisionDraft ? "Draft receipt no longer exists in this snapshot; submission disabled." : "No receipt selected. Refresh never rebinds your choice to a newer decision.";
     $("decision-message").textContent = d ? `${d.message || ""}${d.error ? "\nError: " + d.error : ""}${d.choice ? "\nResolved choice: " + d.choice : ""}` : ""; $("decision-context").textContent = d ? json(d) : "No receipt selected.";
     let preview = $("decision-destination");
     if (!preview) { preview = el("p", "", "route-preview"); preview.id = "decision-destination"; preview.setAttribute("aria-live", "polite"); $("decision-choice").closest("label").after(preview); }
@@ -4626,44 +4815,44 @@
     const snapshot = question.project_id === S.selectedProjectId ? S : interventions.snapshots.get(question.project_id);
     const source = question.source;
     const decision = source.kind === "routing" ? snapshot?.decisions.find((item) => item.id === source.decision_id) : null;
-    const workflowRun = source.kind === "manual" ? snapshot?.runs.find((item) => item.id === source.run_id) : null;
-    const node = workflowRun?.nodes.find((item) => item.attempt_id === source.attempt_id);
     const task = source.kind === "prompt_user_to_complete_task" ? snapshot?.tasks.find((item) => item.id === source.task_id) : null;
-    return { key: question.id, projectId: question.project_id, kind: source.kind, title: question.title, question, decision, workflowRun, node, task };
+    // Recovery uses the same typed selection/text editor, not a routing decision.
+    return { key: question.id, projectId: question.project_id, kind: source.kind === "recovery" ? "omp" : source.kind, title: question.title, question, decision, task };
   };
   const interventionOwner = (entry, compact = false) => {
     const project = S.projects.find((item) => item.id === (entry.projectId || S.selectedProjectId))?.name;
     return project || (compact ? "" : "No associated Trackr project");
   };
   const interventionKind = (entry) => {
-    if (entry.kind !== "routing") return { omp: "Ask User", prompt_user_to_complete_task: "Prompt User to Complete Task", manual: "Manual checkpoint" }[entry.kind];
+    if (entry.question.source.kind === "recovery") return "Recovery permission";
+    if (entry.kind !== "routing") return { omp: "Ask User", prompt_user_to_complete_task: "Prompt User to Complete Task" }[entry.kind];
     const labels = entry.question.choices.map((item) => item.label.trim().toLowerCase());
     return labels.length === 2 && labels.includes("yes") && labels.includes("no") ? "Yes / No decision" : `Multiple-choice decision · ${labels.length} options`;
   };
   const questionIdentity = (question) => {
     const source = question.source;
-    const identity = source.kind === "omp" ? `Session ${source.session_id} · tool call ${source.tool_call_id}` : source.kind === "prompt_user_to_complete_task" ? `Task ${source.task_id} · attempt ${source.attempt_id}` : source.kind === "routing" ? `Decision ${source.decision_id}` : `Run ${source.run_id} · attempt ${source.attempt_id}`;
+    if (source.kind === "recovery") return `Question ${question.id}\nTask ${source.task_id} · attempt ${source.attempt_id} · recovery ${source.operation_id}`;
+    const identity = source.kind === "omp" ? `Session ${source.session_id} · tool call ${source.tool_call_id}` : source.kind === "prompt_user_to_complete_task" ? `Task ${source.task_id} · attempt ${source.attempt_id}` : `Decision ${source.decision_id}`;
     return `Question ${question.id}\n${identity}`;
   };
   const questionOutcome = (question) => {
     if (question.status === "cancelled") return `${question.title}: request cancelled${question.error ? " — " + question.error : ""}. No answer was committed.`;
     const answer = question.answer;
+    if (question.source.kind === "recovery") return `${question.title}: decision recorded for this attempt. Read the incident for the applied result.`;
     if (question.source.kind === "omp") return `${question.title}: ${answer?.kind === "chat" ? "chat requested" : "answer committed"} for OMP session ${question.source.session_id}. This does not mark a Trackr task Done.`;
     if (question.source.kind === "prompt_user_to_complete_task") return `${question.title}: ${answer?.outcome === "cannot_complete" ? "cannot-complete outcome" : "completion"} committed for the exact prompt-user-to-complete-task attempt.`;
-    if (question.source.kind === "routing") return `${question.title}: routing choice ${answer?.choice || ""} committed for the exact decision. Pause and usage holds remain authoritative.`;
-    return `${question.title}: ${answer?.error ? "checkpoint error" : "checkpoint output"} committed for the exact manual attempt. Pause and usage holds remain authoritative.`;
+    return `${question.title}: routing choice ${answer?.choice || ""} committed for the exact decision. Pause and usage holds remain authoritative.`;
   };
   const retireQuestion = (question, announce = false) => {
     const id = question.id, visible = interventions.selected?.key === id;
-    const bound = [S.humanDraft, S.manualDraft, S.decisionDraft].some((draft) => draft?.questionId === id);
+    const bound = [S.humanDraft, S.decisionDraft].some((draft) => draft?.questionId === id);
     interventions.questions.delete(id); interventions.drafts.delete(id); interventions.uncertain.delete(id); interventions.seen.delete(id); interventions.dismissed.delete(id);
     if (S.humanDraft?.questionId === id) { S.humanDraft = null; $("human-response").value = ""; }
-    if (S.manualDraft?.questionId === id) { S.manualDraft = null; $("manual-output").value = ""; $("manual-error").value = ""; }
     if (S.decisionDraft?.questionId === id) { S.decisionDraft = null; $("decision-choice").value = ""; $("decision-evidence").value = ""; }
     if (visible) {
       interventions.selected = null;
       $("intervention-questions").replaceChildren();
-      for (const field of ["intervention-response", "intervention-output", "intervention-manual-error"]) $(field).value = "";
+      $("intervention-response").value = "";
       $("intervention-dialog").close();
     }
     if (visible || bound || announce) message(`${questionOutcome(question)} [${id}]`, question.status === "cancelled");
@@ -4677,7 +4866,7 @@
       if (epoch !== interventions.readEpoch) return false;
       acceptPresence(presence);
       const pending = new Map(listing.questions.filter((question) => question.status === "pending").map((question) => [question.id, question]));
-      const retained = new Set([...interventions.drafts.keys(), ...interventions.uncertain, interventions.selected?.key, S.humanDraft?.questionId, S.manualDraft?.questionId, S.decisionDraft?.questionId].filter(Boolean));
+      const retained = new Set([...interventions.drafts.keys(), ...interventions.uncertain, interventions.selected?.key, S.humanDraft?.questionId, S.decisionDraft?.questionId].filter(Boolean));
       const reconciled = await Promise.all([...retained].filter((id) => !pending.has(id) || interventions.uncertain.has(id)).map(async (id) => {
         const question = await request(`/api/questions/${id}`, {}, "");
         if (question.id !== id) throw new Error("Question identity changed in the response.");
@@ -4691,7 +4880,7 @@
         else retireQuestion(question);
       }
       for (const ids of [interventions.seen, interventions.dismissed]) for (const id of ids) if (!interventions.questions.has(id)) ids.delete(id);
-      renderInterventions(); renderManual(); renderHuman(); renderDecisions();
+      renderInterventions(); renderHuman(); renderDecisions();
       return true;
     } catch (error) {
       if (epoch === interventions.readEpoch) {
@@ -4710,13 +4899,13 @@
   const revealInterventionOption = (option) => {
     (option.closest(".intervention-choice-card") || option).scrollIntoView({ block: "nearest", inline: "nearest" });
   };
-  const navigateInterventionOptions = (target, direction, scrollAtBoundary = false) => {
+  const navigateInterventionOptions = (target, direction) => {
     const root = target.closest("#intervention-selector, #intervention-questions, #intervention-choice") || $("intervention-dialog");
     const options = interventionOptions(root);
     if (!options.length) return false;
     const index = options.indexOf(document.activeElement);
     const next = index < 0 ? (direction > 0 ? 0 : options.length - 1) : Math.max(0, Math.min(options.length - 1, index + direction));
-    if (scrollAtBoundary && next === index) return false;
+    if (next === index) return false;
     options[next].focus({ preventScroll: true });
     revealInterventionOption(options[next]);
     return true;
@@ -4741,7 +4930,6 @@
     && !projectFiles.listing && !projectFiles.loading && !projectHistoryReading
     && !(currentHuman() && $("human-response").value.trim())
     && !(currentDecision()?.status === "waiting" && $("decision-choice").value)
-    && !(currentManual() && ($("manual-output").value.trim() || $("manual-error").value.trim()))
     && !document.hidden && !document.querySelector("dialog[open]")
     && !document.activeElement?.matches("input, textarea, select, [contenteditable='true']");
   const scheduleIntervention = () => {
@@ -4789,7 +4977,7 @@
     if (!entry || !$("intervention-dialog").open) return;
     const draft = interventions.drafts.get(entry.key) || {};
     if (entry.kind === "omp") saveAskEditor();
-    else Object.assign(draft, { response: $("intervention-response").value, choice: interventionChoice(), output: $("intervention-output").value, error: $("intervention-manual-error").value });
+    else Object.assign(draft, { response: $("intervention-response").value, choice: interventionChoice() });
     interventions.drafts.set(entry.key, draft);
   };
   const liveIntervention = () => {
@@ -4800,7 +4988,7 @@
     const live = liveIntervention(), entry = interventions.selected;
     for (const button of $("intervention-selector").querySelectorAll("button")) button.disabled = S.busy || interventions.opening;
     for (const input of $("intervention-form").querySelectorAll("input, textarea, select, .ask-note-selector")) input.disabled = S.busy || interventions.opening || !live;
-    const unanswered = (live?.kind === "omp" && !askResultsReady(live, readAskResults(live))) || (live?.kind === "manual" && !validJsonInput("intervention-output"));
+    const unanswered = live?.kind === "omp" && !askResultsReady(live, readAskResults(live));
     $("intervention-submit").disabled = lock || interventions.opening || !live || unanswered || (live.kind === "routing" && !live.question.choices.some((item) => item.id === interventionChoice()));
     $("intervention-later").disabled = S.busy || interventions.opening || (["omp", "prompt_user_to_complete_task"].includes(entry?.kind) && !live);
     $("intervention-inspect").disabled = S.busy || interventions.opening || !entry?.projectId || !S.projects.some((project) => project.id === entry.projectId) || entry.kind === "omp";
@@ -4833,7 +5021,7 @@
     if (!selectedEntry) {
       $("intervention-dialog").dataset.kind = "selector";
       setMenuTitle("intervention-heading", "decisions", "Shared Questions & Decisions");
-      $("intervention-dialog").setAttribute("aria-labelledby", "intervention-title");
+      $("intervention-dialog").setAttribute("aria-labelledby", "intervention-heading intervention-title");
       $("intervention-selector-label").open = true;
       $("intervention-title").textContent = entries.length ? "Choose a question to review" : "No questions pending"; $("intervention-title").hidden = false;
       $("intervention-question").hidden = true;
@@ -4853,14 +5041,14 @@
     if (human) {
       const project = el("span", projectName);
       setTooltip(project, projectName);
-      setMenuTitle("intervention-heading", entry.kind === "prompt_user_to_complete_task" ? "person" : "message", project, el("span", ` · ${entry.kind === "prompt_user_to_complete_task" ? "Prompt User to Complete Task" : "Ask User"}`));
+      setMenuTitle("intervention-heading", entry.kind === "prompt_user_to_complete_task" ? "person" : "message", project, ` · ${interventionKind(entry)}`);
     } else setMenuTitle("intervention-heading", "decisions", interventionKind(entry));
     $("intervention-eyebrow").textContent = human ? "" : interventionOwner(entry, true); $("intervention-eyebrow").hidden = human;
     if (entry.kind === "prompt_user_to_complete_task") $("intervention-instructions").textContent = entry.task ? `Title: ${entry.task.title}\n\nDescription:\n${entry.task.description || ""}` : "Task information unavailable. Refresh the project snapshot.";
-    $("intervention-status").textContent = !live ? "Awaiting reconciliation" : entry.kind === "omp" ? "Awaiting your answer" : entry.kind === "manual" && entry.workflowRun?.paused ? "Workflow paused" : snapshot?.queue?.playing === false ? "Queue paused" : "Awaiting you";
+    $("intervention-status").textContent = !live ? "Awaiting reconciliation" : entry.kind === "omp" ? "Awaiting your answer" : snapshot?.queue?.playing === false ? "Queue paused" : "Awaiting you";
     $("intervention-help").textContent = interventions.error || (interventions.uncertain.has(entry.key) ? "Answer outcome unknown. Refresh this exact question before trying again; no retry was made." : live ? entry.kind === "omp" ? "Only Send submits your answer and the active editor. Other sends your custom reply; regular choices send the optional note. You can also answer in OMP; the first answer wins." : "This answers the exact shared request. The backend preserves pause and usage holds." : "This request is no longer available to answer. Refresh to inspect its committed state.");
     $("intervention-binding").textContent = questionIdentity(entry.question);
-    $("intervention-source").textContent = json({ question: entry.question, ...(entry.decision ? { decision: entry.decision } : {}), ...(entry.node ? { manual_attempt: entry.node } : {}) });
+    $("intervention-source").textContent = json({ question: entry.question, ...(entry.decision ? { decision: entry.decision } : {}) });
     if (entry.kind === "routing") {
       renderInterventionChoices(entry);
       const prompt = questionText(entry.question);
@@ -4887,6 +5075,13 @@
         if (!other && question.recommended === optionIndex) content.append(el("span", "Recommended", "ask-recommended"));
         if (option.description) content.append(el("span", option.description, "ask-description preserve-lines"));
         if (option.preview) content.append(el("pre", option.preview, "ask-preview"));
+        input.addEventListener("click", () => {
+          // Re-activating a checked radio emits no change event. It still
+          // opens this exact question's editor, but browsing its row does not.
+          if (!question.multi && draft.activeAskId !== question.id && (other ? answer.other : answer.selected_options.includes(option.label))) {
+            saveAskEditor(); showAskEditor(entry, index);
+          }
+        });
         input.addEventListener("change", () => {
           saveAskEditor();
           answer.other = other && input.checked;
@@ -4915,10 +5110,9 @@
     const draft = interventions.drafts.get(entry.key) || {};
     if (S.humanDraft?.questionId === entry.key) draft.response ??= $("human-response").value;
     if (S.decisionDraft?.questionId === entry.key) draft.choice ??= $("decision-choice").value;
-    if (S.manualDraft?.questionId === entry.key) { draft.output ??= $("manual-output").value; draft.error ??= $("manual-error").value; }
     interventions.drafts.set(entry.key, draft); interventions.selected = entry;
     $("intervention-dialog").dataset.kind = entry.kind === "omp" ? "dialogue" : entry.kind;
-    $("intervention-dialog").setAttribute("aria-labelledby", ["omp", "prompt_user_to_complete_task"].includes(entry.kind) ? "intervention-heading" : entry.kind === "routing" ? "intervention-question" : "intervention-title");
+    $("intervention-dialog").setAttribute("aria-labelledby", entry.kind === "routing" ? "intervention-heading intervention-question" : "intervention-heading");
     $("intervention-eyebrow").textContent = interventionKind(entry);
     $("intervention-title").textContent = entry.kind === "omp"
       ? entry.question.questions.length === 1 ? entry.question.questions[0].question : `Answer ${entry.question.questions.length} questions`
@@ -4933,9 +5127,8 @@
     $("intervention-inspect").hidden = entry.kind === "omp" || !entry.projectId;
     message("", false, "intervention-message");
     $("intervention-human").hidden = !["omp", "prompt_user_to_complete_task"].includes(entry.kind);
-    $("intervention-routing").hidden = entry.kind !== "routing"; $("intervention-manual").hidden = entry.kind !== "manual";
-    const instructions = entry.kind === "omp" ? "" : entry.kind === "prompt_user_to_complete_task" ? entry.task ? `Title: ${entry.task.title}\n\nDescription:\n${entry.task.description || ""}` : "Task information unavailable. Refresh the project snapshot." : entry.kind === "manual" ? entry.question.questions[0].question : questionText(entry.question);
-    $("intervention-title").hidden ||= entry.kind === "manual" && (instructions === entry.title || instructions.startsWith(`${entry.title}\n\n`));
+    $("intervention-routing").hidden = entry.kind !== "routing";
+    const instructions = entry.kind === "omp" ? "" : entry.kind === "prompt_user_to_complete_task" ? entry.task ? `Title: ${entry.task.title}\n\nDescription:\n${entry.task.description || ""}` : "Task information unavailable. Refresh the project snapshot." : questionText(entry.question);
     $("intervention-instructions").textContent = instructions;
     $("intervention-instructions").hidden = !instructions;
     $("intervention-info").hidden = !instructions;
@@ -4945,11 +5138,9 @@
     if (entry.kind === "omp") $("intervention-response").removeAttribute("maxlength");
     else $("intervention-response").maxLength = 5000;
     interventionNoteLabel();
-    $("intervention-output").value = draft.output ?? ""; $("intervention-manual-error").value = draft.error ?? "";
-    $("intervention-manual-prompt").textContent = entry.kind === "manual" ? instructions : "";
     if (entry.kind === "routing") renderInterventionChoices(entry, draft.choice || "");
     else { $("intervention-choice").replaceChildren(); delete $("intervention-choice").dataset.snapshot; }
-    $("intervention-submit").textContent = { routing: "Confirm", manual: "Confirm checkpoint", prompt_user_to_complete_task: "Done", omp: "Send" }[entry.kind];
+    $("intervention-submit").textContent = { routing: "Confirm", prompt_user_to_complete_task: "Done", omp: "Send" }[entry.kind];
     if (entry.kind === "omp") renderAskQuestions(entry, draft);
     else $("intervention-questions").replaceChildren();
     $("intervention-dialog").querySelector(".intervention-body").scrollTop = 0;
@@ -4975,7 +5166,7 @@
         bindIntervention(questionEntry(question));
       } else {
         interventions.selected = null; $("intervention-owner").textContent = "Shared questions";
-        for (const id of ["intervention-human", "intervention-routing", "intervention-manual"]) $(id).hidden = true;
+        for (const id of ["intervention-human", "intervention-routing"]) $(id).hidden = true;
         $("intervention-binding").textContent = ""; message("", false, "intervention-message");
       }
       if (!$("intervention-dialog").open) $("intervention-dialog").showModal();
@@ -5022,7 +5213,7 @@
         const target = statusId === "intervention-message" && interventions.selected?.key !== id ? "message" : statusId;
         message(`${question.title} [${id}]: ${error.message}. ${reconciled ? "This request is still pending; your draft is retained." : "Outcome unknown; refresh this exact question to reconcile."} No retry was made.`, true, target);
       }
-    } finally { S.busy = false; renderInterventions(); renderManual(); renderHuman(); renderDecisions(); controls(); }
+    } finally { S.busy = false; renderInterventions(); renderHuman(); renderDecisions(); controls(); }
   };
   const submitHuman = async (response, statusId = "message") => {
     const binding = currentHuman();
@@ -5037,10 +5228,8 @@
   const renderHistory = () => {
     const root = $("history"); const open = new Set([...root.querySelectorAll("details[open]")].map((d) => d.dataset.historyId)); root.replaceChildren();
     const add = (id, label, value) => { const d = el("details"); d.dataset.historyId = id; d.open = open.has(id); d.append(el("summary", label), el("pre", displayJson(value))); root.append(d); return d; };
-    if (run()) { add("run", "Run inputs, counters and error", { inputs: run().inputs, loop_iterations: run().loop_iterations, error: run().error }); for (const a of run().attempts) add(a.id, `${a.node_id} · visit ${a.visit} · r${a.revision} · ${a.status}`, a); for (const e of run().events) add("event:" + e.sequence, `#${e.sequence} · ${e.kind} · ${e.node_id || ""}`, e); }
-    if (definition()) { for (const edge of definition().edges) add("edge:" + edge.id, `Edge ${edge.id} · ${edge.join} · ${edge.loop_back ? "bounded return" : "forward"}`, { ...edge, loop: definition().loops.find((l) => l.edge_id === edge.id) || null }); }
-    for (const d of S.decisions.filter((d) => scopeRef(d.source) && (!S.runId || d.run_id === S.runId))) add(d.id, `Decision ${d.id.slice(0, 8)} · r${d.revision} · ${d.status} · ${d.choice || "unresolved"}`, d);
-    for (const g of S.generations.filter((g) => scopeRef(g.configuration.source))) {
+    for (const d of S.decisions) add(d.id, `Decision ${d.id.slice(0, 8)} · r${d.revision} · ${d.status} · ${d.choice || "unresolved"}`, d);
+    for (const g of S.generations) {
       const entry = add("generation:" + g.id, `Generation ${g.id.slice(0, 8)} · ${g.status} · never activates by itself`, g);
       const recover = el("button", "Recover generation draft"); recover.dataset.generationId = g.id;
       recover.addEventListener("click", attempt(async () => {
@@ -5051,7 +5240,7 @@
         if (g.status === "running") pollGeneration();
       }, "connection-message")); entry.append(recover);
     }
-    if (!root.childNodes.length) root.append(el("p", "No retained run or connection history in this scope.", "muted"));
+    if (!root.childNodes.length) root.append(el("p", "No retained connection history in this project.", "muted"));
   };
   const hierarchyOptions = (tab = $("task-tab").value, agent = $("task-agent").value) => {
     const workspace = projectBinding()?.workspace_id, tabSelect = $("task-tab"), agentSelect = $("task-agent");
@@ -5118,7 +5307,7 @@
     }
     return [...agents.values()];
   };
-  const nativeRosterStatus = (agent) => `${agent.liveAgent.native_mutable === true ? "Native · Live · Editable" : "Native · Live · Protected"}${agent.observation ? ` · Last observed ${nativeActivityLabel(agent.observation)}` : ""}`;
+  const nativeRosterStatus = (agent) => `${agent.liveAgent.native_mutable === true ? "Native · Live · Pane rename available" : "Native · Live · Protected"}${agent.observation ? ` · Last observed ${nativeActivityLabel(agent.observation)}` : ""}`;
   const nativeRosterModel = (agent) => agent.model ? `Last observed: ${agent.model}` : "Not reported";
   const nativeRosterHelp = (agent) => !agent ? "This native agent is no longer in the current workspace inventory. Refresh the hierarchy."
     : agent.liveAgent.native_mutable !== true ? "Protected runtime: native rename is unavailable. Delete requires verified Herdr guards and exact ownership, and preserves task/session history. Retained shared-worker tasks require explicit requeue or reassignment, not just Play."
@@ -5161,10 +5350,10 @@
   };
   const taskAssignmentControls = () => {
     const draft = S.taskDraft; if (!draft) return;
-    const supported = !draft.orchestrate && (!draft.workflow || $("node-operation").value === "task") && !["prompt_user_to_complete_task", "ask_user"].includes($("task-kind").value);
+    const supported = !draft.orchestrate && !["prompt_user_to_complete_task", "ask_user"].includes($("task-kind").value);
     $("task-managed-agent-field").hidden = !supported;
     $("task-managed-agent").disabled = S.busy || !supported || !projectManagedAgents().length;
-    $("task-managed-agent").required = supported && !draft.workflow && !draft.original;
+    $("task-managed-agent").required = supported && !draft.original;
     const id = supported ? $("task-managed-agent").value : "", agent = projectManagedAgents().find((entry) => entry.id === id);
     if (agent && $("task-model").value !== agent.model) modelOptions($("task-model"), agent.model);
     $("task-model").disabled = S.busy || Boolean(id);
@@ -5191,12 +5380,20 @@
     if (!agentLimitDrafts.has(S.selectedProjectId)) agentLimitDrafts.set(S.selectedProjectId, { value: "", dirty: false, message: "", error: false });
     return agentLimitDrafts.get(S.selectedProjectId);
   };
+  const lockLimitField = (stepper, input, disabled) => {
+    // A confirmed adjustment may temporarily disable its own field. Retain a
+    // local focus anchor, but never steal focus back after the user moves away.
+    stepper.tabIndex = disabled ? 0 : -1;
+    if (disabled && document.activeElement === input) stepper.focus({preventScroll:true});
+    input.disabled = disabled;
+    if (!disabled && document.activeElement === stepper) input.focus({preventScroll:true});
+  };
   const agentLimitControls = () => {
     const limit = projectAgentLimit(), draft = agentLimitDraft(), input = $("agent-limit"), count = projectManagedAgents().length;
     const locked = S.busy || S.uncertain || Boolean(S.pick || S.drag) || !S.projectLoaded || !draft || limit === null;
     if (draft && !draft.dirty) draft.value = limit === null ? "" : String(limit);
     if (input.value !== (draft?.value || "")) input.value = draft?.value || "";
-    input.disabled = locked;
+    lockLimitField($("agent-limit-stepper"), input, locked);
     input.dataset.projectId = S.selectedProjectId; input.dataset.projectEpoch = String(S.projectEpoch);
     $("agent-limit-save").disabled = locked;
     $("agent-limit-save").hidden = !draft?.dirty;
@@ -5208,8 +5405,8 @@
     state.dataset.playbackTone = S.queue.playing ? "pause" : "play";
     state.dataset.projectId = S.selectedProjectId; state.dataset.projectEpoch = String(S.projectEpoch);
     state.disabled = Boolean(projectPlaybackUnavailable());
-    setTooltip(state, projectPlaybackUnavailable() || `${S.queue.playing ? "Pause" : "Play"} this project's ordinary task queue. Workflow playback and unsaved drafts are unchanged.`);
-    $("roster-agent-count").textContent = `Managed agents: (${count}/${limit ?? "unavailable"})`;
+    setTooltip(state, projectPlaybackUnavailable() || `${S.queue.playing ? "Pause" : "Play"} this project's ordinary task queue. Unsaved drafts are unchanged.`);
+    $("roster-agent-total").textContent = `(${count}/${limit ?? "unavailable"})`;
     $("roster-new").disabled = locked || !bindingReady() || count >= limit;
     setTooltip($("roster-new"), limit === null ? "Refresh project capacity before creating agents." : count >= limit ? "Agent capacity reached. Increase capacity or remove an unused agent." : "Create an idle Herdr agent in this workspace without starting tasks or playback.");
     const restriction = S.uncertain ? "Project Agent Limit outcome unknown. Refresh persisted state before another mutation." : S.busy ? "A change is pending. Wait for confirmation." : S.pick || S.drag ? "Finish or cancel the current selection or drag." : !S.projectLoaded || !draft || limit === null ? "Select and refresh a persisted project before changing Project Agent Limit." : !valid ? `Enter a whole decimal integer from ${Math.max(1, count)} to 65535. Arrows do not replace an invalid draft.` : "";
@@ -5279,7 +5476,8 @@
     if (draft && !draft.dirty) draft.value = limit === null ? "" : String(limit);
     if (input.value !== (draft?.value || "")) input.value = draft?.value || "";
     input.dataset.projectId = S.selectedProjectId; input.dataset.projectEpoch = String(S.projectEpoch);
-    input.disabled = locked || Boolean(unavailable);
+    const stepper = $("parallelism-stepper");
+    lockLimitField(stepper, input, locked || Boolean(unavailable));
     $("parallelism-save").disabled = locked || Boolean(unavailable);
     $("parallelism-save").hidden = !draft?.dirty;
     const valid = /^(?:[1-9]|1[0-6])$/.test(input.value), invalid = valid ? "" : "Enter a whole decimal integer from 1 to 16 in Project Concurrency, then use Save. Arrows do not replace an invalid draft.";
@@ -5289,8 +5487,6 @@
     setTooltip($("parallelism-save"), restriction || "Save the typed Project Concurrency value.");
     setTooltip($("parallelism-less"), restriction || invalid || (Number(input.value) <= 1 ? "Project Concurrency is at its minimum of 1." : "Decrease Project Concurrency and save immediately."));
     setTooltip($("parallelism-more"), restriction || invalid || (Number(input.value) >= 16 ? "Project Concurrency is at its maximum of 16." : "Increase Project Concurrency and save immediately."));
-    const stepper = $("parallelism-stepper");
-    stepper.tabIndex = input.disabled ? 0 : -1;
     setTooltip(stepper, restriction || invalid);
     $("parallelism-refresh").disabled = S.busy || Boolean(S.pick || S.drag);
     $("roster-close").disabled = S.busy;
@@ -5426,11 +5622,12 @@
     if (!root.children.length) root.append(el("p", "No agents yet.", "muted"));
     if (focused) [...root.querySelectorAll("button")].find((button) => button.dataset.agentId === focused.id && (button.dataset.nativeAgent === "true") === focused.native && button.classList.contains("roster-permission") === focused.permission)?.focus({ preventScroll: true });
     renderRosterDetails(natives);
+    if (inspection && $("context-dialog").open) syncContextInspector();
   };
   const showRosterOverview = () => {
     if (S.busy) return;
     retainEditor("roster");
-    setMenuTitle("roster-heading", "agents", "AGENTS"); $("roster-overview").hidden = false; $("roster-actions").hidden = false; $("roster-form").hidden = true;
+    setMenuTitle("roster-heading", "agents", "Agents"); $("roster-overview").hidden = false; $("roster-actions").hidden = false; $("roster-form").hidden = true;
     $("roster-dialog").classList.toggle("agent-editor", false); $("roster-close").hidden = true;
     const renamed = $("roster-dialog").classList.contains("rename-only");
     $("roster-dialog").classList.remove("rename-only");
@@ -5456,10 +5653,14 @@
     clearPointerPopup($("roster-dialog"));
     rosterControls();
   };
-  const cycleRosterColor = (direction) => {
-    if (S.busy || S.uncertain || S.rosterNativeId) return;
-    const colors = ["#89b4fa", "#cba6f7", "#f5c2e7", "#f38ba8", "#fab387", "#f9e2af", "#a6e3a1", "#94e2d5", "#89dceb", "#b4befe"], index = colors.indexOf($("roster-color").value);
-    $("roster-color").value = colors[index < 0 ? direction < 0 ? colors.length - 1 : 0 : (index + direction + colors.length) % colors.length]; $("roster-color-picker").value = $("roster-color").value;
+  const rosterPastels = ["#89b4fa", "#cba6f7", "#f5c2e7", "#f38ba8", "#fab387", "#f9e2af", "#a6e3a1", "#94e2d5", "#89dceb", "#b4befe"];
+  const cycleColor = (prefix,direction) => {
+    const field=$(prefix), index=rosterPastels.indexOf(field.value.toLowerCase());
+    field.value=rosterPastels[index<0 ? direction<0 ? rosterPastels.length-1 : 0 : (index+direction+rosterPastels.length)%rosterPastels.length];
+    $(`${prefix}-picker`).value=field.value;
+  };
+  const cycleRosterColor = direction => {
+    if (!S.busy && !S.uncertain && !S.rosterNativeId) cycleColor("roster-color",direction);
   };
   const rosterControls = () => {
     const native = Boolean(S.rosterNativeId), renameOnly = $("roster-dialog").classList.contains("rename-only"), id = native ? S.rosterNativeId : S.rosterDraft?.id, locked = S.busy || S.uncertain, agent = native ? projectNativeAgents().find((entry) => entry.id === id) : projectManagedAgents().find((entry) => entry.id === id), missing = Boolean(id && !agent);
@@ -5498,7 +5699,7 @@
     setMenuHint("parallelism-keys", menuMoveHint);
     setMenuHint("agent-limit-keys", menuMoveHint);
     setMenuHint("roster-editor-keys", native ? [
-      ["key", "↑"], ["text", " "], ["key", "↓"], ["text", " Move · "], ["key", "Enter"],
+      ["key", "↑↓←→"], ["text", " Focus nearest control · "], ["key", "Enter"],
       ["text", " Activate · "], ["key", "Ctrl/Cmd+S"], ["text", " Save name · "], ["key", "Esc"], ["text", " Close"],
     ] : [
       ...menuMoveHint, ["text", " · "], ["key", "Ctrl/Cmd+S"], ["text", " Save · "],
@@ -5507,7 +5708,7 @@
     ]);
     setMenuHint("roster-keyboard-help", [
       ["key", "N"], ["text", " New · "], ["key", "E"], ["text", " Edit · "],
-      ["key", "D"], ["text", "/"], ["key", "Delete"], ["text", " Delete immediately · "], ["key", "I"], ["text", " Details · "],
+      ["key", "D"], ["text", "/"], ["key", "Delete"], ["text", " Delete immediately · "], ["key", "C"], ["text", " Context · "],
       ["key", "Space"], ["text", " Play/Pause agent · "], ["key", "Esc"], ["text", " Close"],
     ]);
     for (const button of $("roster-list").querySelectorAll("button")) button.disabled = locked || Boolean(S.pick || S.drag);
@@ -5665,7 +5866,7 @@
     }, statusId);
     if (projectId !== S.selectedProjectId || projectEpoch !== S.projectEpoch) return;
     editRoster(); showRosterOverview();
-    message("Named agent deleted. No tasks or workflows were deleted.", false, statusId); await refresh();
+    message("Named agent deleted. No tasks were deleted.", false, statusId); await refresh();
   };
   const taskMenuLabels = () => {
     const orchestrate = Boolean(S.taskDraft?.orchestrate);
@@ -5679,8 +5880,8 @@
     ]) menuFieldLabel($(id), text, requirement);
   };
   const taskFields = () => {
-    const draft = S.taskDraft; if (!draft) return; const operation = draft.workflow ? $("node-operation").value : "task"; const kind = $("task-kind").value;
-    $("task-kind-fields").hidden = operation !== "task"; $("task-kind").closest("label").hidden = true; $("task-kinds").hidden = draft.orchestrate;
+    const draft = S.taskDraft; if (!draft) return; const kind = $("task-kind").value;
+    $("task-kind").closest("label").hidden = true; $("task-kinds").hidden = draft.orchestrate;
     for (const button of $("task-kinds").children) button.setAttribute("aria-pressed", String(button.dataset.taskKind === kind));
     $("task-mode-help").hidden = draft.orchestrate;
     $("task-mode-label").hidden = draft.orchestrate;
@@ -5690,28 +5891,24 @@
       prompt_user_to_complete_task: "Wait for a person to complete the work.",
       ask_user: "Ask through the selected workspace agent.",
     }[kind];
-    $("task-dialog").dataset.taskKind = !draft.orchestrate && operation === "task" ? kind : "";
+    $("task-dialog").dataset.taskKind = !draft.orchestrate ? kind : "";
     $("task-dialog").dataset.orchestrate = String(draft.orchestrate);
     taskMenuLabels();
-    $("node-fields").hidden = !draft.workflow; $("node-value-row").hidden = operation !== "value"; $("node-command-fields").hidden = operation !== "command";
     taskImages.hidden = false;
-    taskTriggerFields.hidden = draft.orchestrate || operation !== "task";
-    for (const option of taskTriggerSelect.options) option.disabled = draft.workflow && option.value !== "fifo";
+    taskTriggerFields.hidden = draft.orchestrate;
     updateTriggerPreview();
-    taskTriggerSelect.disabled = S.busy || draft.workflow || activeTaskIds().includes(draft.original?.id);
-    $("loop-fields").hidden = operation !== "task" || kind !== "agentic_loop" || draft.orchestrate;
-    $("standard-plan-fields").hidden = operation !== "task" || kind !== "standard" || draft.orchestrate;
+    taskTriggerSelect.disabled = S.busy || activeTaskIds().includes(draft.original?.id);
+    $("loop-fields").hidden = kind !== "agentic_loop" || draft.orchestrate;
+    $("standard-plan-fields").hidden = kind !== "standard" || draft.orchestrate;
     $("todo-definition-plan").hidden = $("standard-plan-mode").value !== "todo_list";
     $("subagent-definition-plan").hidden = $("standard-plan-mode").value !== "subagents";
-    $("dialog-target-fields").hidden = operation !== "task" || !(kind === "ask_user" || draft.orchestrate);
+    $("dialog-target-fields").hidden = !(kind === "ask_user" || draft.orchestrate);
     $("task-model").closest("label").hidden = !draft.orchestrate && ["prompt_user_to_complete_task", "ask_user"].includes(kind);
     taskAssignmentControls();
     renderTaskPrerequisites();
     $("orchestrate-fields").hidden = !draft.orchestrate;
     $("loop-poll-row").hidden = $("loop-pattern").value !== "monitor"; $("loop-verify-fields").hidden = $("loop-pattern").value !== "verify_repair"; $("loop-fallback-fields").hidden = $("loop-pattern").value !== "escalation_fallback";
-    taskAgentHelp.textContent = draft.workflow
-      ? "Saving a workflow definition does not launch an agent. Execution uses the exact selected OMP model. Named-agent Pause also gates workflow tasks; Agent Play still requires project playback and available quota."
-      : !draft.orchestrate && ["prompt_user_to_complete_task", "ask_user"].includes(kind)
+    taskAgentHelp.textContent = !draft.orchestrate && ["prompt_user_to_complete_task", "ask_user"].includes(kind)
         ? "No new agent is created. Ask User addresses only the selected existing agent in this workspace."
         : !draft.orchestrate && !draft.original ? "Select a named agent to create executable work in this project." : "";
     taskImageComposer.render();
@@ -5899,12 +6096,12 @@
   };
   const taskPrerequisiteControls = () => {
     const draft = S.taskDraft, ids = draft?.prerequisiteIds || [];
-    const locked = !draft || draft.workflow || draft.orchestrate || draft.projectId !== S.selectedProjectId || S.busy || S.uncertain || isNativeTask(draft.original);
+    const locked = !draft || draft.orchestrate || draft.projectId !== S.selectedProjectId || S.busy || S.uncertain || isNativeTask(draft.original);
     for (const input of $("task-prerequisite-choices").querySelectorAll("input")) input.disabled = Boolean(locked) || (!input.checked && ids.length >= 64);
   };
   const renderTaskPrerequisites = () => {
     const draft = S.taskDraft, root = $("task-prerequisite-choices");
-    $("task-prerequisites").hidden = !draft || draft.workflow || draft.orchestrate;
+    $("task-prerequisites").hidden = !draft || draft.orchestrate;
     if ($("task-prerequisites").hidden || draft.projectId !== S.selectedProjectId) return;
     const ids = draft.prerequisiteIds, chosen = new Set(ids);
     const candidates = S.tasks.filter((task) => task.id !== draft.original?.id && !isNativeTask(task));
@@ -5935,7 +6132,7 @@
   const taskPrerequisitePayload = () => {
     const draft = S.taskDraft;
     if (!draft || draft.projectId !== S.selectedProjectId) throw new Error("This task draft belongs to another project. Reopen its project before saving.");
-    if (draft.workflow || draft.orchestrate) return {};
+    if (draft.orchestrate) return {};
     if (draft.original && !draft.prerequisitesEdited) return {};
     const ids = draft.prerequisiteIds;
     if (!Array.isArray(ids) || ids.length > 64 || ids.some((id) => typeof id !== "string") || new Set(ids).size !== ids.length) throw new Error("Select at most 64 unique prerequisite task IDs. The draft has not been changed.");
@@ -5946,24 +6143,20 @@
     $("task-save").disabled ||= Boolean(draft?.imagesReading);
     taskImageComposer.render();
   };
-  const openTask = (item = null, orchestrate = false, draftNode = false) => {
+  const openTask = (item = null, orchestrate = false) => {
     if (!S.projectLoaded) throw new Error("Wait for the workspace task snapshot before choosing its default model.");
     requireManagedTask(item?.task);
     if (item?.task) requireManagedTask(S.tasks.find((task) => task.id === item.id));
     if (item?.task?.execution_state === "running") throw new Error("Running tasks cannot be edited.");
-    const workflow = !orchestrate && Boolean(S.scope || draftNode);
-    const node = draftNode ? item : workflow ? saved()?.definition.nodes.find((n) => n.id === item?.id) : null;
-    if (workflow && item && !node) throw new Error("The selected pinned node is absent from the latest saved revision. Inspect history; it cannot be silently recreated.");
-    const task = workflow ? node?.operation.type === "task" ? node.operation.task : null : item?.task;
+    const task = item?.task;
     if ((task?.task_kind ?? "standard") === "standard" && task?.task_config != null && !["todo_list", "subagents"].includes(task.task_config.type)) throw new Error("Unsupported Standard task configuration. The saved plan was not replaced.");
     if (task?.task_config?.type === "subagents") validatedSubagentPlan(task.task_config);
     if (task?.prerequisite_ids !== undefined && !Array.isArray(task.prerequisite_ids)) throw new Error("The saved prerequisite_ids must be an array. Refresh this task; no draft was replaced.");
-    if (workflow && task?.prerequisite_ids?.length) throw new Error("Workflow tasks use workflow edges, not ordinary prerequisite IDs. Repair the definition JSON explicitly.");
-    if (!workflow && item?.task) { S.agentFilter = taskAgentKey(item.task); S.selected = `task:${item.task.id}`; S.selectedEdge = ""; render(); centerAgentLane(); captureProjectNavigation(); }
+    if (task) { S.agentFilter = taskAgentKey(item.task); S.selected = `task:${item.task.id}`; S.selectedEdge = ""; render(); centerAgentLane(); captureProjectNavigation(); }
     retainEditor("task");
-    const defaultAgent = !task && !orchestrate ? (!workflow ? S.agentFilter?.startsWith("managed:") ? S.agentFilter.slice("managed:".length) : "" : projectManagedAgents()[0]?.id || "") : "";
+    const defaultAgent = !task && !orchestrate && S.agentFilter?.startsWith("managed:") ? S.agentFilter.slice("managed:".length) : "";
     if (defaultAgent && !projectManagedAgents().some((agent) => agent.id === defaultAgent)) throw new Error("The selected named agent is unavailable. Select an available agent before creating a task.");
-    const key = `${S.selectedProjectId}:task:${orchestrate ? "orchestrate" : workflow ? `${draftNode ? "draft" : "saved"}:${S.scope}` : "ordinary"}:${node?.id || task?.id || `new:${defaultAgent}`}`;
+    const key = `${S.selectedProjectId}:task:${orchestrate ? "orchestrate" : "ordinary"}:${task?.id || `new:${defaultAgent}`}`;
     if (restoreEditor("task", key)) {
       if (S.taskDraft.contentConflict && confirm("Discard this stale draft and open the latest saved description and attachments?")) {
         discardEditor("task"); editorKeys.task = key;
@@ -5971,13 +6164,13 @@
         taskImageComposer.initialize(); taskManagedAgentOptions(); hierarchyOptions(); taskFields(); todoDefinitionCounts(); controls(); $("task-dialog").showModal(); taskImageComposer.render(); return;
       }
     }
-    S.taskDraft = { workflow, orchestrate, draftNode, projectId: S.selectedProjectId, preferredAgent: task?.agent_id || defaultAgent, preserveExistingOwnership: Boolean(task && !task.agent_id && ["standard", "agentic_loop"].includes(task.task_kind || "standard")), prerequisiteIds: [...(task?.prerequisite_ids === undefined ? [] : task.prerequisite_ids)], original: node || task, workflowId: S.scope, baseRevision: saved()?.revision, images: [...(task?.images || [])], imagesReading: false };
+    S.taskDraft = { orchestrate, projectId: S.selectedProjectId, preferredAgent: task?.agent_id || defaultAgent, preserveExistingOwnership: Boolean(task && !task.agent_id && ["standard", "agentic_loop"].includes(task.task_kind || "standard")), prerequisiteIds: [...(task?.prerequisite_ids === undefined ? [] : task.prerequisite_ids)], original: task, images: [...(task?.images || [])], imagesReading: false };
     $("task-form").reset(); $("task-message").textContent = ""; $("task-magic").hidden = true;
-    setMenuTitle("task-heading", orchestrate ? "orchestrate" : item ? "edit" : "new", orchestrate ? "Orchestrate task queue" : item ? workflow ? "Edit node" : "Edit Task" : workflow ? "New node" : "New Task");
-    $("task-save").textContent = orchestrate ? "Generate real task list" : draftNode ? "Apply to definition draft" : item ? "Save" : workflow ? "Create node revision" : "Create Task";
-    $("task-title").value = node?.title || task?.title || ""; $("task-description").value = node?.operation.type === "manual" ? node.operation.prompt : task?.description || "";
+    setMenuTitle("task-heading", orchestrate ? "orchestrate" : item ? "edit" : "new", orchestrate ? "Orchestrate Task Queue" : item ? "Edit Task" : "New Task");
+    $("task-save").textContent = orchestrate ? "Generate real task list" : item ? "Save" : "Create Task";
+    $("task-title").value = task?.title || ""; $("task-description").value = task?.description || "";
     taskImageComposer.initialize();
-    $("task-kind").value = task?.task_kind || "standard"; $("node-id").value = node?.id || ""; $("node-id").disabled = Boolean(node); $("node-operation").value = node?.operation.type || "task";
+    $("task-kind").value = task?.task_kind || "standard";
     taskTriggerSelect.value = task?.trigger_mode || "fifo";
     modelOptions($("task-model"), task?.model ?? S.defaultModel ?? (!task ? S.models[0]?.selector : null)); modelOptions($("loop-model"), task?.task_config?.fallback_model);
     taskManagedAgentOptions(task?.agent_id || defaultAgent);
@@ -5988,17 +6181,15 @@
     if (config?.type === "agentic_loop") { for (const [id, key] of [["loop-pattern", "loop_pattern"], ["loop-end", "end_condition"], ["loop-time", "time_limit_minutes"], ["loop-iterations", "max_iterations"], ["loop-poll", "poll_interval_seconds"], ["loop-command", "verification_command"], ["loop-timeout", "verification_timeout_seconds"], ["loop-agent", "fallback_agent"], ["loop-escalate", "escalate_after_iterations"]]) if (config[key] != null) $(id).value = config[key]; }
     $("todo-definition-phases").replaceChildren(); for (const phase of config?.type === "todo_list" ? config.phases : []) todoDefinitionPhase(phase); todoDefinitionCounts();
     hierarchyOptions(config?.tab_id || "", config?.agent_id || "");
-    if (node?.operation.type === "value") $("node-value").value = json(node.operation.value);
-    if (node?.operation.type === "command") { $("node-program").value = node.operation.program; $("node-args").value = json(node.operation.args); $("node-timeout").value = node.operation.timeout_seconds; }
     taskFields(); S.taskDraft.modelAtOpen = $("task-model").value;
     controls(); $("task-dialog").showModal(); taskImageComposer.render();
   };
   const taskPayload = () => {
     const kind = $("task-kind").value; let config = null;
-    const draft = S.taskDraft, original = draft.workflow ? null : draft.original;
+    const draft = S.taskDraft, original = draft.original;
     const kindChanged = !original || kind !== (original.task_kind || "standard");
     const currentOwner = $("task-managed-agent").value || null;
-    if (!draft.workflow && !original && !["prompt_user_to_complete_task", "ask_user"].includes(kind) && !currentOwner) {
+    if (!original && !["prompt_user_to_complete_task", "ask_user"].includes(kind) && !currentOwner) {
       throw new Error("Select a named agent; create one in Agents if the roster is empty.");
     }
     if (kind === "agentic_loop") {
@@ -6022,7 +6213,6 @@
     requireProjectBinding();
     const triggerMode = taskTriggerSelect.value;
     if (!TASK_TRIGGER_MODES.some((mode) => mode.value === triggerMode)) throw new Error("Choose one of the four entry/exit policies explicitly.");
-    if (S.taskDraft.workflow && triggerMode !== "fifo") throw new Error("Workflow tasks require fifo admission; use workflow edges.");
     const body = { title: $("task-title").value, ...taskImageComposer.payload(), ...assignment, ...taskPrerequisitePayload() };
     if (original) {
       const savedImages = original.images ?? [];
@@ -6060,29 +6250,15 @@
     if (draft.projectId !== S.selectedProjectId) throw new Error("This task draft belongs to another project. Reopen its project before saving.");
     if (draft.contentConflict) throw new Error("Description or attachments changed. Close, refresh the board, and reopen this task to review the saved content.");
     if (draft.imagesReading) throw new Error("Wait for image files to finish loading before saving.");
-    if ((draft.orchestrate || (draft.workflow && $("node-operation").value !== "task")) && draft.images.length) throw new Error("This operation cannot save image attachments. Remove its inline image tokens, or choose Trackr task. No images were discarded.");
-    if (!draft.workflow) { requireManagedTask(draft.original); requireManagedTask(S.tasks.find((task) => task.id === draft.original?.id)); }
+    if (draft.orchestrate && draft.images.length) throw new Error("Orchestration cannot save image attachments. Remove its inline image tokens, or create a task instead. No images were discarded.");
+    requireManagedTask(draft.original); requireManagedTask(S.tasks.find((task) => task.id === draft.original?.id));
     if (draft.orchestrate) {
       const preferences = {}; for (const kind of ["agentic_loop", "prompt_user_to_complete_task", "ask_user"]) preferences[kind] = number("preference-" + kind, 0, 5);
       requireProjectBinding();
       const body = { title: $("task-title").value, description: $("task-description").value, model: requireModel($("task-model").value), usage_policy: $("usage-policy").value, task_type_preferences: preferences, ask_user_target: preferences.ask_user === 1 ? null : dialogTarget() };
-      $("task-magic").hidden = false; message("The real orchestrator is running. The form remains open until its response. Tasks are created in the ordinary queue, not copied into a workflow.", false, "task-message");
-      try { await mutate("/api/task-lists", "POST", body, (result) => { for (const task of result.tasks) upsert(S.tasks, task); S.scope = ""; S.runId = ""; clearSelection(); discardEditor("task"); $("task-dialog").close(); }, "task-message"); } finally { $("task-magic").hidden = true; }
+      $("task-magic").hidden = false; message("The real orchestrator is running. The form remains open until its response. Tasks are created in the project queue.", false, "task-message");
+      try { await mutate("/api/task-lists", "POST", body, (result) => { for (const task of result.tasks) upsert(S.tasks, task); clearSelection(); discardEditor("task"); $("task-dialog").close(); }, "task-message"); } finally { $("task-magic").hidden = true; }
       return;
-    }
-    if (draft.workflow) {
-      let operation; const type = $("node-operation").value;
-      if (type === "task") operation = { type, task: taskPayload() };
-      else if (type === "value") operation = { type, value: parse("node-value", "Node value") };
-      else if (type === "manual") operation = { type, prompt: $("task-description").value };
-      else operation = { type, program: $("node-program").value, args: parse("node-args", "Arguments"), timeout_seconds: number("node-timeout", 1, 86400) };
-      const node = { id: $("node-id").value.trim(), title: $("task-title").value, operation, metadata: draft.original?.metadata || {} };
-      if (!node.id) throw new Error("A stable node ID is required.");
-      const graph = draft.draftNode ? definitionFromText() : definitionDraftFromHistory(saved().definition);
-      if (!draft.original && graph.nodes.some((n) => n.id === node.id)) throw new Error("A node with that ID already exists.");
-      const index = graph.nodes.findIndex((n) => n.id === draft.original?.id); if (index < 0) graph.nodes.push(node); else graph.nodes[index] = node;
-      if (draft.draftNode) { S.definitionDraft = graph; renderDefinition(); discardEditor("task"); $("task-dialog").close(); return; }
-      await mutate(`/api/workflows/${encodeURIComponent(draft.workflowId)}`, "PUT", { expected_revision: draft.baseRevision, definition: graph }, (w) => { upsert(S.workflows, w); discardEditor("task"); $("task-dialog").close(); }, "task-message"); return;
     }
     if (draft.savingMediaGuard) return;
     const body = taskPayload();
@@ -6100,100 +6276,7 @@
       throw error;
     }
   };
-  const emptyDefinition = () => ({ name: "", nodes: [], edges: [], loops: [], max_steps: 100, time_limit_seconds: 3600, metadata: {} });
-  const definitionFromText = () => {
-    const graph = parse("definition-json", "Definition JSON");
-    if (!Array.isArray(graph.nodes) || !Array.isArray(graph.edges) || !Array.isArray(graph.loops)) throw new Error("Definition requires nodes, edges and loops arrays.");
-    for (const node of graph.nodes) {
-      const operation = node?.operation;
-      if (operation?.type === "task" && ["space_id", "space_name"].some((key) => Object.hasOwn(operation.task || {}, key))) throw new Error(`Node ${node.id}: task space_id and space_name cannot be authored. Remove these fields; workspace authority is inherited from the project. Your JSON is retained unchanged.`);
-      if (operation?.type === "task" && Object.hasOwn(operation.task || {}, "prerequisite_ids") && (!Array.isArray(operation.task.prerequisite_ids) || operation.task.prerequisite_ids.length)) throw new Error(`Node ${node.id}: ordinary prerequisite_ids cannot be used in workflows. Use workflow edges; the JSON draft is retained.`);
-      if (operation?.type === "task" && Object.hasOwn(operation.task || {}, "trigger_mode") && operation.task.trigger_mode !== "fifo") throw new Error(`Node ${node.id}: workflow tasks require trigger_mode fifo. Use workflow edges; the JSON draft is retained.`);
-      if (operation?.type === "task" && Object.hasOwn(operation.task || {}, "subagents")) throw new Error(`Node ${node.id}: subagents is read-only evidence. Author child assignments in task_config.`);
-      if (operation?.type === "task" && operation.task?.task_config?.type === "subagents") {
-        if ((operation.task.task_kind ?? "standard") !== "standard") throw new Error(`Node ${node.id}: subagent plans require a Standard task.`);
-        operation.task.task_config = validatedSubagentPlan(operation.task.task_config);
-      }
-      if (operation?.type === "command" && Object.hasOwn(operation, "cwd")) throw new Error(`Node ${node.id}: command cwd cannot be authored. Remove this field; cwd is inherited from the project. Your JSON is retained unchanged.`);
-    }
-    return graph;
-  };
-  const definitionCapacity = () => {
-    if (!S.definitionDraft) return;
-    let warning = "";
-    try { const errors = degreeErrors(connectionDegrees(definitionFromText(), S.definitionBase?.id || "")); if (errors.length) warning = `${errors.join("; ")}. All legacy edges and choices are retained. Repair the draft explicitly before saving; pinned history stays unchanged.`; }
-    catch (error) { warning = error.message; }
-    message(warning || "Each node allows five incoming and five outgoing authored arrows. Structural edges and connection destinations share this limit; gate plumbing does not count. The server rechecks every save.", Boolean(warning), "definition-degree-warning");
-    $("definition-create").disabled = S.busy || S.uncertain || !bindingReady() || Boolean(warning);
-    $("definition-save").disabled = S.busy || S.uncertain || !bindingReady() || Boolean(warning) || !S.definitionBase;
-    $("definition-delete").disabled = S.busy || S.uncertain || !bindingReady() || !definitionDeleteTarget();
-  };
-  const setDefinitionDraft = (workflow) => { editorKeys.definition = `${S.selectedProjectId}:definition`; S.definitionDraft = workflow ? definitionDraftFromHistory(workflow.definition) : emptyDefinition(); S.definitionBase = workflow ? { id: workflow.id, revision: workflow.revision } : null; renderDefinition(); };
-  const definitionDeleteTarget = () => {
-    const selected = saved();
-    return selected && S.definitionBase?.id === selected.id ? selected.id : null;
-  };
-  const renderDefinition = () => {
-    const graph = S.definitionDraft; if (!graph) return;
-    $("definition-name").value = graph.name; $("definition-steps").value = graph.max_steps; $("definition-time").value = graph.time_limit_seconds; $("definition-json").value = json(graph);
-    $("definition-binding").textContent = S.definitionBase ? `Draft bound to ${S.definitionBase.id} revision ${S.definitionBase.revision}. Existing runs stay pinned.` : "New local workflow draft. No saved definition or execution yet.";
-    const degrees = connectionDegrees(graph, S.definitionBase?.id || "");
-    $("definition-nodes").replaceChildren();
-    for (const node of graph.nodes.filter((n) => !gate(n))) {
-      const row = el("div", undefined, "definition-node"); row.append(el("strong", `${node.id} · ${node.title} · ${node.operation.type}`)); const actions = el("div", undefined, "button-row");
-      const degree = degrees.get(refKey({ kind: "node", workflow_id: S.definitionBase?.id || "", node_id: node.id }));
-      row.append(el("p", `${degree?.incoming || 0}/${MAX_CONNECTIONS_PER_SIDE} incoming · ${degree?.outgoing || 0}/${MAX_CONNECTIONS_PER_SIDE} outgoing authored arrows`, "muted"));
-      const edit = el("button", "Edit node"); edit.addEventListener("click", attempt(() => { S.definitionDraft = definitionFromText(); const current = S.definitionDraft.nodes.find((n) => n.id === node.id); if (!current) throw new Error("This node is absent from the JSON draft. Apply JSON to refresh the structured editor."); openTask(current, false, true); }, "definition-message"));
-      const remove = el("button", "Remove node", "danger"); remove.addEventListener("click", attempt(() => { const next = definitionFromText(); if (next.edges.some((e) => e.sources.includes(node.id) || e.target === node.id || e.condition?.node === node.id) || next.loops.some((l) => l.nodes.includes(node.id))) throw new Error("Remove this node’s edges, conditions and loop membership first. No relationships are silently discarded."); next.nodes = next.nodes.filter((n) => n.id !== node.id); S.definitionDraft = next; renderDefinition(); }, "definition-message")); actions.append(edit, remove); row.append(actions); $("definition-nodes").append(row);
-    }
-    $("definition-edges").replaceChildren();
-    const hiddenNodes = new Set(graph.nodes.filter(gate).map((n) => n.id));
-    for (const edge of graph.edges) {
-      if (hiddenNodes.has(edge.target)) continue;
-      if (edge.sources.some((id) => hiddenNodes.has(id))) {
-        const sources = edge.sources.filter((id) => !hiddenNodes.has(id));
-        if (sources.length) $("definition-edges").append(el("p", `${edge.id}: ${sources.join(" + ")} → ${edge.target} · ${edge.join.toUpperCase()} · normal edge guarded by a saved connection. Use Edit Connection for routing; Advanced JSON retains the complete definition.`, "muted"));
-      } else renderDefinitionEdge(edge);
-    }
-    controls();
-  };
   const field = (root, label, input) => { const l = el("label", label); l.append(input); root.append(l); prepareMenuFieldLabel(input); prepareMultiline(input); return input; };
-  const renderDefinitionEdge = (edge) => {
-    const row = el("details", undefined, "definition-edge"); row.append(el("summary", `${edge.id}: ${edge.sources.join(" + ")} → ${edge.target} · ${edge.join.toUpperCase()}${edge.loop_back ? " · return" : ""}`));
-    const input = (name, value, type = "text") => { const f = el("input"); f.type = type; f.value = value; field(row, name, f); return f; };
-    const id = input("Stable edge ID", edge.id), sources = input("Source node IDs (comma separated)", edge.sources.join(", "));
-    const target = el("select"); options(target, S.definitionDraft.nodes.filter((n) => !gate(n)).map((n) => [n.id, `${n.id} · ${n.title}`]), edge.target, "Select target"); field(row, "Target", target);
-    const capacity = el("p", undefined, "muted"); capacity.setAttribute("role", "status"); row.append(capacity);
-    const updateCapacity = () => {
-      try {
-        const graph = definitionFromText(), workflowId = S.definitionBase?.id || "", sourceIds = sources.value.split(",").map((value) => value.trim()).filter(Boolean);
-        const degrees = connectionDegrees({ ...graph, edges: graph.edges.filter((entry) => entry.id !== edge.id) }, workflowId);
-        const degree = (nodeId, side) => degrees.get(refKey({ kind: "node", workflow_id: workflowId, node_id: nodeId }))?.[side] || 0;
-        for (const option of target.options) if (option.value) {
-          const node = graph.nodes.find((entry) => entry.id === option.value), count = degree(option.value, "incoming") + sourceIds.length;
-          option.textContent = `${option.value} · ${node?.title || "unavailable"} · ${count}/${MAX_CONNECTIONS_PER_SIDE} incoming with this edge${count > MAX_CONNECTIONS_PER_SIDE ? " (over limit)" : ""}`;
-          option.disabled = option.value !== target.value && count > MAX_CONNECTIONS_PER_SIDE;
-        }
-        const outgoing = sourceIds.map((id) => `${id}: ${degree(id, "outgoing") + 1}/${MAX_CONNECTIONS_PER_SIDE} outgoing`);
-        capacity.textContent = `${outgoing.join(" · ")}${target.value ? ` · ${target.value}: ${degree(target.value, "incoming") + sourceIds.length}/${MAX_CONNECTIONS_PER_SIDE} incoming` : ""}. Each source-to-target branch counts separately. Draft edits remain local until an explicit valid save.`;
-        capacity.classList.toggle("failure", sourceIds.some((id) => degree(id, "outgoing") + 1 > MAX_CONNECTIONS_PER_SIDE) || degree(target.value, "incoming") + sourceIds.length > MAX_CONNECTIONS_PER_SIDE);
-      } catch (error) { capacity.textContent = error.message; capacity.classList.add("failure"); }
-    };
-    sources.addEventListener("input", updateCapacity); target.addEventListener("change", updateCapacity); updateCapacity();
-    const join = el("select"); join.add(new Option("ALL sources", "all")); join.add(new Option("ANY source", "any")); join.value = edge.join; field(row, "Join", join);
-    const condition = el("textarea"); condition.className = "small-json"; condition.value = json(edge.condition); condition.placeholder = 'null or {"node":"ID","pointer":"/field","equals":true}'; field(row, "Condition JSON", condition);
-    const loop = S.definitionDraft.loops.find((l) => l.edge_id === edge.id); const back = el("input"); back.type = "checkbox"; back.checked = edge.loop_back; field(row, "Bounded loop-back edge", back).closest("label").className = "inline";
-    const loopId = input("Loop ID", loop?.id || ""), members = input("Loop member node IDs (comma separated)", loop?.nodes.join(", ") || ""), max = input("Maximum iterations", loop?.max_iterations || 3, "number");
-    const apply = el("button", "Apply edge draft"); apply.addEventListener("click", attempt(() => {
-      const graph = definitionFromText(); let predicate; try { predicate = JSON.parse(condition.value); } catch (e) { throw new Error("Invalid condition JSON: " + e.message); }
-      const next = { ...edge, id: id.value.trim(), sources: sources.value.split(",").map((v) => v.trim()).filter(Boolean), target: target.value, join: join.value, condition: predicate, loop_back: back.checked };
-      if (graph.edges.some((e) => e.id !== edge.id && e.id === next.id)) throw new Error("Edge ID already exists.");
-      graph.edges = graph.edges.map((e) => e.id === edge.id ? next : e); graph.loops = graph.loops.filter((l) => l.edge_id !== edge.id);
-      if (back.checked) graph.loops.push({ id: loopId.value.trim(), edge_id: next.id, nodes: members.value.split(",").map((v) => v.trim()).filter(Boolean), max_iterations: Number(max.value) });
-      S.definitionDraft = graph; renderDefinition();
-    }, "definition-message"));
-    const remove = el("button", "Remove edge + its loop", "danger"); remove.addEventListener("click", attempt(() => { const graph = definitionFromText(); graph.edges = graph.edges.filter((e) => e.id !== edge.id); graph.loops = graph.loops.filter((l) => l.edge_id !== edge.id); S.definitionDraft = graph; renderDefinition(); }, "definition-message")); row.append(apply, remove); $("definition-edges").append(row);
-  };
   const canonical = (value) => JSON.stringify(value, (_, v) => v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, v[k]])) : v);
   const codeKind = () => S.connectionDraft?.enabled.some((kind) => ["pre_coded", "linked_code"].includes(kind)) || false;
   const scalarKey = (value) => `${typeof value}:${JSON.stringify(value)}`;
@@ -6209,8 +6292,8 @@
   const connectionConfig = () => {
     const draft = S.connectionDraft;
     if (!draft.defaultsReady) throw new Error(draft.defaultsError || "Loading connection defaults…");
-    const available = connectionItems(), source = available.find((item) => sameRef(item.ref, draft.source));
-    if (!source) throw new Error("The connection source is no longer available in the latest saved scope.");
+    const available = items(), source = available.find((item) => sameRef(item.ref, draft.source));
+    if (!source) throw new Error("The connection source is no longer available in the project.");
     const rows = [...$("connection-options").children];
     const opts = rows.map((row, index) => {
       const target = available.find((item) => refKey(item.ref) === row.querySelector("select").value);
@@ -6220,7 +6303,7 @@
     });
     if (!opts.length || opts.length > MAX_CONNECTIONS_PER_SIDE) throw new Error("Choose 1–5 destinations. Remove excess legacy destinations explicitly; nothing is discarded automatically.");
     if (new Set(opts.map((option) => refKey(option.target))).size !== opts.length) throw new Error("Each destination may appear only once. Remove or retarget the repeated destination.");
-    assertDegrees(connectionDegrees(saved()?.definition, S.scope, [...S.connections.filter((connection) => scopeRef(connection.configuration.source) && connection.id !== draft.id), { configuration: { source: draft.source, options: opts } }]));
+    assertDegrees(connectionDegrees([...S.connections.filter((connection) => connection.id !== draft.id), { configuration: { source: draft.source, options: opts } }]));
     requireProjectBinding();
     const shared = { source: draft.source, normal_label: connectionLabel($("connection-normal-label").value, "Normal continuation label"), options: opts, max_traversals: draft.maxTraversals, timeout_seconds: draft.timeoutSeconds };
     const single = (kind) => {
@@ -6269,7 +6352,7 @@
     return { ...shared, ...condition, options: shared.options.map((option) => ({ ...option, ...(criteria[option.id] !== undefined ? { condition: criteria[option.id] } : {}) })) };
   };
   const connectionDestinations = () => {
-    const selects = [...$("connection-options").querySelectorAll("select")], counts = new Map(), degrees = savedConnectionDegrees(), available = connectionItems();
+    const selects = [...$("connection-options").querySelectorAll("select")], counts = new Map(), degrees = savedConnectionDegrees(), available = items();
     for (const select of selects) if (select.value) counts.set(select.value, (counts.get(select.value) || 0) + 1);
     const duplicates = [...counts].filter(([, count]) => count > 1).map(([key]) => available.find((item) => refKey(item.ref) === key)?.title || key);
     const sourceCount = (degrees.get(refKey(S.connectionDraft.source))?.outgoing || 0) + selects.length;
@@ -6288,7 +6371,7 @@
       select.setAttribute("aria-invalid", String(invalid)); select.closest(".option-row").classList.toggle("duplicate-destination", invalid);
       if (full) warnings.push(`${available.find((item) => refKey(item.ref) === select.value)?.title || select.value}: ${incoming}/${MAX_CONNECTIONS_PER_SIDE} incoming authored arrows.`);
     }
-    $("connection-degree-summary").textContent = `Source: ${sourceCount}/${MAX_CONNECTIONS_PER_SIDE} outgoing · each destination allows ${MAX_CONNECTIONS_PER_SIDE} incoming.${S.scope ? " Latest saved definition." : " FIFO links do not count."}`;
+    $("connection-degree-summary").textContent = `Source: ${sourceCount}/${MAX_CONNECTIONS_PER_SIDE} outgoing · each destination allows ${MAX_CONNECTIONS_PER_SIDE} incoming. FIFO links do not count.`;
     $("connection-destination-warning").hidden = !warnings.length;
     message(warnings.length ? `${warnings.join(" ")} All saved choices are retained; explicitly remove or retarget them before saving. Stored history is unchanged.` : "", true, "connection-destination-warning");
     return sourceCount < MAX_CONNECTIONS_PER_SIDE && available.some((item) => !sameRef(item.ref, S.connectionDraft.source) && !counts.has(refKey(item.ref)) && (degrees.get(refKey(item.ref))?.incoming || 0) < MAX_CONNECTIONS_PER_SIDE);
@@ -6303,9 +6386,9 @@
       invalidateGeneration();
     }); heading.append(title, remove); row.append(heading);
     const select = el("select"); select.required = true; select.dataset.field = "destination"; select.setAttribute("aria-describedby", "connection-degree-summary connection-destination-warning");
-    options(select, connectionItems().filter((i) => !sameRef(i.ref, S.connectionDraft.source)).map((i) => [refKey(i.ref), `${titleFor(i.ref)} · ${i.id.slice(0, 10)}`]), option.target ? refKey(option.target) : "", "Choose a destination");
+    options(select, items().filter((i) => !sameRef(i.ref, S.connectionDraft.source)).map((i) => [refKey(i.ref), `${titleFor(i.ref)} · ${i.id.slice(0, 10)}`]), option.target ? refKey(option.target) : "", "Choose a destination");
     if (option.target && ![...select.options].some((o) => o.value === refKey(option.target))) { select.add(new Option(`${titleFor(option.target)} — unavailable`, refKey(option.target))); select.value = refKey(option.target); }
-    field(row, "Task / node", select); menuSelector(select);
+    field(row, "Task", select); menuSelector(select);
     const label = el("input"); label.dataset.field = "label"; label.value = option.label || ""; label.maxLength = 1000; label.placeholder = "Use the source and destination names"; field(row, "Choice label (optional)", label);
     for (const kind of ["linked_code", "pre_coded", "llm_judge"]) {
       const config = S.connectionDraft.conditions[kind].configuration;
@@ -6370,9 +6453,9 @@
     editorKeys.connection = key;
     const enabled = config?.kind === "composite" ? config.composition.conditions.map((condition) => condition.kind) : config?.kind === "unconditional" ? [] : [config?.kind || "human"];
     const d = S.connectionDraft = { id: existing?.id || null, revision: existing?.revision ?? null, draftId: crypto.randomUUID(), source: clone(source), enabled, combination: config?.composition?.operator || "and", conditions: {}, generation: null, generationKey: "", generationInputKey: "", saveIntent: "", pollEpoch: 0, pollingError: false, defaultsReady: false, defaultsError: "", defaultDirectory: "", maxTraversals: config?.max_traversals, timeoutSeconds: config?.timeout_seconds };
-    $("connection-form").reset(); $("connection-message").textContent = ""; setMenuTitle("connection-heading", titleIcon, "CONNECTION"); $("connection-source").textContent = `${titleFor(source)}${existing ? ` · revision ${existing.revision}` : ""}`;
+    $("connection-form").reset(); $("connection-message").textContent = ""; setMenuTitle("connection-heading", titleIcon, "Connection"); $("connection-source").textContent = `${titleFor(source)}${existing ? ` · revision ${existing.revision}` : ""}`;
     $("connection-normal-label").value = config?.normal_label || "";
-    const task = connectionItems().find((item) => sameRef(item.ref, source)); const sourceTask = task?.task || task?.node?.operation.task;
+    const sourceTask = S.tasks.find((task) => task.id === source.task_id);
     for (const kind of CONNECTION_SECTIONS) {
       const saved = config?.kind === "composite" ? config.composition.conditions.find((condition) => condition.kind === kind) : config?.kind === kind ? config : null;
       d.conditions[kind] = { configuration: saved, normalReturns: (saved?.code?.mappings || []).filter((mapping) => mapping.choice === "normal").map((mapping) => clone(mapping.value)), linkedDirectory: saved?.code?.directory || null, defaultFile: "" };
@@ -6439,7 +6522,7 @@
     d.saveIntent = ""; connectionFields();
   };
   const replayConnection = (configuration) => Boolean(nativeRef(configuration?.source) || configuration?.options?.some((option) => nativeRef(option.target)));
-  const draftReplayConnection = () => Boolean(nativeRef(S.connectionDraft?.source) || [...$("connection-options").querySelectorAll("select")].some((select) => connectionItems().some((item) => refKey(item.ref) === select.value && nativeRef(item.ref))));
+  const draftReplayConnection = () => Boolean(nativeRef(S.connectionDraft?.source) || [...$("connection-options").querySelectorAll("select")].some((select) => items().some((item) => refKey(item.ref) === select.value && nativeRef(item.ref))));
   const connectionControls = () => {
     const d = S.connectionDraft; if (!d) return;
     const generating = d.generation?.status === "running", lock = S.busy || S.uncertain || generating; let validation = "";
@@ -6527,7 +6610,7 @@
       else message(`Generation ${d.generation?.status || "failed"}: ${d.generation?.error || "No source saved."} Nothing was activated.`, true, "connection-message");
     } catch (error) { d.saveIntent = ""; d.pollingError = true; connectionControls(); throw error; }
   };
-  // One two-action surface for workspace tabs and exact live graph owners.
+  // Shared popup for workspace tabs, graph owners and inspector categories.
   let contextTarget = null, workspaceRenameTarget = null, contextDeleteTarget = null, contextReturnFocus = null, contextOrigin = null;
   const pointerPopups = new Map();
   const popupOrigin = (event, fallback = contextOrigin) => {
@@ -6561,7 +6644,16 @@
     }
     return name;
   };
+  const categoryActionLabel = (action, category) => action==="new" ? "New Subcategory"
+    : `${action==="edit" ? "Edit" : "Delete"} ${category.parent ? "Subcategory" : "Category"}`;
   const requireContextTarget = (target, action) => {
+    if (target?.kind==="category") {
+      const {s,row}=target;
+      if (inspection!==s || !s.id || !validateContextOwner(s) || row!==s.selected || !s.groups.includes(row)) throw new Error("Reopen the menu on a current category.");
+      if (action==="new" && s.categories.length>=32) throw new Error("Category limit reached.");
+      if (action==="delete" && row.category===s.uncategorized) throw new Error("Uncategorized cannot be deleted.");
+      return row;
+    }
     if (!target || target.scope !== focusScope()) throw new Error("Workspace identity changed. Reopen the menu on the exact target.");
     if (S.busy || S.uncertain || S.pick || S.drag) throw new Error("Finish the current operation, or explicitly Refresh an unknown outcome first.");
     if (target.kind === "workspace") {
@@ -6583,13 +6675,22 @@
   };
   const showContextMenu = (event, target) => {
     event.preventDefault(); event.stopPropagation();
-    if (document.querySelector("dialog[open]")) return;
+    const category=target.kind==="category";
+    if (category ? !$("context-dialog").open || $("owner-context-menu").open || $("context-public-dialog").open : document.querySelector("dialog[open]")) return;
     contextTarget = target;
-    contextOrigin = popupOrigin(event, null);
-    contextReturnFocus = event.currentTarget;
+    contextOrigin=popupOrigin(event,null);
+    if (!contextOrigin && event.type==="keydown") {
+      const rect=event.currentTarget.getBoundingClientRect();
+      contextOrigin={x:rect.left,y:rect.bottom};
+    }
+    contextReturnFocus = category ? target.row.button : event.currentTarget;
     const menu = $("owner-context-menu");
-    for (const action of ["rename", "delete"]) {
+    menu.setAttribute("aria-label",category ? `${target.row.category.parent ? "Subcategory" : "Category"} actions` : "Workspace or agent actions");
+    for (const action of ["new", "rename", "delete"]) {
       const button = $(`owner-context-${action}`);
+      button.hidden = action==="new" && !category;
+      if (button.hidden) { button.disabled=true; continue; }
+      button.textContent=category ? categoryActionLabel(action==="rename" ? "edit" : action,target.row.category) : action==="rename" ? "Rename" : "Delete";
       try { requireContextTarget(target, action); button.disabled = false; button.title = ""; }
       catch (error) { button.disabled = true; button.title = error.message; }
     }
@@ -6617,9 +6718,19 @@
     showContextMenu(event, { kind: native ? "native" : "managed", id: lane.id, name: live.name, scope: focusScope(),
       ...(native ? { target: nativeRosterTarget(agent), endpoint: binding.endpoint, incarnation: binding.server_incarnation } : {}) });
   };
+  const newContextSubcategory = event => {
+    const target=contextTarget;
+    if (target?.kind!=="category") return;
+    const row=requireContextTarget(target,"new"), origin=popupOrigin(event);
+    let parent=row.category;
+    while (parent.parent) parent=parent.parent;
+    $("owner-context-menu").close();
+    openCategoryForm("new",target.s,row,parent,origin);
+  };
   const renameContextOwner = (event) => {
     const target = contextTarget, owner = requireContextTarget(target, "rename"), origin = popupOrigin(event);
     $("owner-context-menu").close();
+    if (target.kind==="category") return openCategoryForm("edit",target.s,owner,null,origin);
     if (target.kind === "workspace") {
       workspaceRenameTarget = target;
       $("workspace-rename-name").value = owner.name;
@@ -6638,8 +6749,9 @@
   const deleteContextOwner = async (event) => {
     const target = contextTarget, owner = requireContextTarget(target, "delete"), origin = popupOrigin(event);
     $("owner-context-menu").close();
+    if (target.kind==="category") return openCategoryForm("delete",target.s,owner,null,origin);
     contextDeleteTarget = target;
-    $("owner-delete-copy").textContent = target.kind === "workspace" ? projectDeletePrompt(owner) : `Delete "${owner.name}"? This stops its active work and removes this exact agent. Task results, workflows and saved session history are preserved.`;
+    $("owner-delete-copy").textContent = target.kind === "workspace" ? projectDeletePrompt(owner) : `Delete "${owner.name}"? This stops its active work and removes this exact agent. Task results and saved session history are preserved.`;
     message("", false, "owner-delete-message");
     showPointerPopup($("owner-delete-dialog"), origin);
     $("owner-delete-cancel").focus();
@@ -6668,16 +6780,16 @@
     if (!draft.pending && !draft.error) $("workspace-rename-dialog").close();
     else message(draft.message, true, "workspace-rename-message");
   };
+  $("owner-context-new").addEventListener("click", attempt(newContextSubcategory));
   $("owner-context-rename").addEventListener("click", attempt(renameContextOwner));
   $("owner-context-delete").addEventListener("click", attempt(deleteContextOwner));
   $("workspace-rename-form").addEventListener("submit", attempt(saveWorkspaceRename, "workspace-rename-message"));
   $("owner-delete-form").addEventListener("submit", attempt(confirmContextDelete, "owner-delete-message"));
   $("owner-context-menu").addEventListener("keydown", (event) => {
-    if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
+    if (!["Home", "End"].includes(event.key)) return;
     event.preventDefault();
-    const buttons = [...$("owner-context-menu").querySelectorAll("button")].filter((button) => !button.disabled);
-    const index = buttons.indexOf(document.activeElement);
-    const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : (index + (event.key === "ArrowUp" ? -1 : 1) + buttons.length) % buttons.length;
+    const buttons = [...$("owner-context-menu").querySelectorAll("button")].filter((button) => !button.disabled && !button.hidden);
+    const next = event.key === "Home" ? 0 : buttons.length - 1;
     buttons[next]?.focus();
   });
   for (const id of ["owner-context-menu", "workspace-rename-dialog", "owner-delete-dialog", "roster-dialog"]) {
@@ -6687,6 +6799,12 @@
       if (event.target === $(id) && (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom)) closeDialog(id);
     });
     $(id).addEventListener("close", () => {
+      if (id==="owner-context-menu" && !$(id).open && contextTarget?.kind==="category") {
+        const returnFocus=contextReturnFocus;
+        if (!$("context-public-dialog").open && $("context-dialog").open && returnFocus?.isConnected) returnFocus.focus({preventScroll:true});
+        contextTarget=null; contextReturnFocus=null;
+        clearPointerPopup($(id)); return;
+      }
       if (!$(id).open) clearPointerPopup($(id));
       if (id === "owner-delete-dialog" && !$(id).open) contextDeleteTarget = null;
       if (!contextReturnFocus) return;
@@ -6699,6 +6817,7 @@
   }
   const closeDialog = (id) => {
     if (S.busy) return;
+    if (id === "context-dialog") { $("context-close").click(); return; }
     if (id === "owner-delete-dialog") contextDeleteTarget = null;
     clearPointerPopup($(id));
     const renameOnly = id === "roster-dialog" && $("roster-dialog").classList.contains("rename-only");
@@ -6709,34 +6828,22 @@
       // Dismiss the currently known batch, not future request identities.
       for (const entry of interventions.pending) interventions.dismissed.add(entry.key);
     }
-    if (["task-dialog", "connection-dialog", "definition-dialog", "roster-dialog"].includes(id)) retainEditor(id.split("-")[0]);
+    if (["task-dialog", "connection-dialog", "roster-dialog"].includes(id)) retainEditor(id.split("-")[0]);
     $(id).close(); if (id === "connection-dialog") { clearTimeout(S.generationTimer); S.connectionDraft = null; }
     if (renameOnly) { $("roster-dialog").classList.remove("rename-only"); rosterControls(); }
     if (id === "intervention-dialog") renderInterventions();
   };
-  const runControl = async (action) => {
-    if (!run()) throw new Error("Select a run first."); const body = { action };
-    if (["retry", "invalidate"].includes(action)) { if (!selected()) throw new Error("Select a node first."); body.node_id = selected().id; }
-    if (action === "retry") { body.evidence = $("run-evidence").value.trim(); if (!body.evidence) throw new Error("Reconciliation evidence is required before retrying."); }
-    if (action === "revise") body.revision = number("adopt-revision", 1, Number.MAX_SAFE_INTEGER);
-    if (["invalidate", "cancel"].includes(action) && !confirm(action === "invalidate" ? "Invalidate this node and descendants? Later execution may repeat effects; history is retained." : "Cancel this run? Completed effects are not undone.")) return;
-    await mutate(`/api/workflow-runs/${run().id}/control`, "POST", body, acceptRun);
-  };
-  const startRun = () => { if (!saved()) throw new Error("Select a saved definition first."); return mutate(`/api/workflows/${S.scope}/runs`, "POST", { inputs: parse("run-inputs", "Start inputs") }, acceptRun); };
   const deleteSelected = async () => {
     const connection = selectedConnection();
     if (connection) {
-      if (!confirm("Delete this saved connection group and disable future routing for its source? Retained receipts and pinned workflow runs remain in history.")) return;
+      if (!confirm("Delete this saved connection group and disable future routing for its source? Receipts remain in history.")) return;
       await mutate(`/api/connections/${connection.id}`, "DELETE", undefined, () => { S.connections = S.connections.filter((entry) => entry.id !== connection.id); clearSelection(); });
       await refresh(); return;
     }
     const item = selected(); if (!item) return;
-    if (!isNativeTask(item.task) && !confirm(`Delete “${item.title}”?${item.task ? " Related unresolved routing decisions are cancelled without an answer, route choice or traversal; their history is retained. Deletion waits for matching owned routing cleanup. Cancelling related routing pauses ordinary playback until you press Play. Incomplete or uncertain cleanup prevents deletion. An active task sharing its agent is rejected before cancellation: finish or explicitly stop that run first. A last-reference active task is cancelled safely before deletion. Shared agents and unrelated active work are preserved." : " Executable dangling references are rejected, not silently removed."}`)) return;
-    if (item.task) {
-      await mutate(`/api/tasks/${item.id}`, "DELETE", undefined, () => { S.tasks = S.tasks.filter((t) => t.id !== item.id); clearSelection(); });
-      await refresh();
-    }
-    else { const graph = definitionDraftFromHistory(saved().definition); graph.nodes = graph.nodes.filter((n) => n.id !== item.id); await mutate(`/api/workflows/${S.scope}`, "PUT", { expected_revision: saved().revision, definition: graph }, (w) => { upsert(S.workflows, w); S.selected = ""; }); }
+    if (!isNativeTask(item.task) && !confirm(`Delete “${item.title}”? Related unresolved routing decisions are cancelled without an answer, route choice or traversal; their history is retained. Deletion waits for matching owned routing cleanup. Cancelling related routing pauses ordinary playback until you press Play. Incomplete or uncertain cleanup prevents deletion. An active task sharing its agent is rejected before cancellation: finish or explicitly stop that run first. A last-reference active task is cancelled safely before deletion. Shared agents and unrelated active work are preserved.`)) return;
+    await mutate(`/api/tasks/${item.id}`, "DELETE", undefined, () => { S.tasks = S.tasks.filter((t) => t.id !== item.id); clearSelection(); });
+    await refresh();
   };
   const editSelected = () => {
     if (S.busy || S.uncertain || S.pick) return;
@@ -6758,16 +6865,20 @@
     animateProjectTabs(delta * .5 * (event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 24 : event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? strip.clientWidth : 1));
   }, { passive: false });
   $("project-tabs").addEventListener("keydown", (event) => {
-    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    if (!["Home", "End"].includes(event.key)) return;
     stopProjectTabMotion();
-    const tabs = [...$("project-tabs").children], index = tabs.indexOf(event.target.closest("button"));
-    const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : Math.max(0, Math.min(tabs.length - 1, index + (event.key === "ArrowLeft" ? -1 : 1)));
+    const tabs = [...$("project-tabs").children], next = event.key === "Home" ? 0 : tabs.length - 1;
     if (tabs[next]) { event.preventDefault(); tabs[next].focus(); }
   });
   $("project-tab").addEventListener("click", () => setProjectOpen(!S.projectOpen, true));
   $("project-close").addEventListener("click", () => setProjectOpen(false, true));
   $("project-create").addEventListener("click", projectAttempt(createProject, true));
-  $("project-add").addEventListener("click", projectAttempt(async () => { setProjectOpen(true); await createProject(); }, true));
+  $("project-create-source").addEventListener("change", renderProjectControls);
+  $("project-add").addEventListener("click", projectAttempt(async () => {
+    setProjectOpen(true);
+    if (projectDrafts.create.pending || $("project-create-source-field").hidden) await createProject();
+    else $("project-create-source").focus();
+  }, true));
   $("project-rename-name").addEventListener("input", projectAttempt(() => { const draft = projectDraft(); if (draft && !draft.pending) { draft.name = $("project-rename-name").value; persistProjectDrafts(); } }));
   $("project-rename").addEventListener("submit", projectAttempt(renameProject));
   $("project-delete").addEventListener("click", attempt(deleteProject, "project-message"));
@@ -6799,20 +6910,18 @@
     // focus, never the committed mode in place of a user's later navigation.
     if (focused && document.activeElement === document.body && !button.disabled && !document.querySelector("dialog[open]")) button.focus({ preventScroll: true });
   });
-  $("scope").addEventListener("change", () => { S.scope = $("scope").value; S.runId = ""; S.selected = ""; S.selectedEdge = ""; render(); });
-  $("run").addEventListener("change", () => { S.runId = $("run").value; S.selected = ""; S.selectedEdge = ""; render(); });
   $("refresh").addEventListener("click", () => refresh(true));
   $("screenshot-take").addEventListener("click", attempt(() => screenshotAction("take")));
   $("screenshot-prompt").addEventListener("click", attempt(() => screenshotAction("prompt")));
   $("screenshot-clear").addEventListener("click", attempt(() => screenshotAction("clear")));
   $("refresh").addEventListener("click", () => refreshScreenshots());
-  $("connect").addEventListener("click", attempt(() => { if (S.pick) cancelPick(); else { if (S.busy || S.uncertain || S.drag || connectionItems().length < 2) return; S.selectedEdge = ""; render(); S.pick = { source: null }; $("board-help").textContent = "Choose a source and destination. Observed prompts create managed replay copies only after explicit submission; original sessions stay untouched. Arrow keys move focus; Enter selects. Escape cancels without writes."; syncPick(); const cards = [...document.querySelectorAll(".node-card")]; (cards.find((card) => card.dataset.ref === S.selected) || cards[0])?.focus({ preventScroll: true }); } }));
+  $("connect").addEventListener("click", attempt(() => { if (S.pick) cancelPick(); else { if (S.busy || S.uncertain || S.drag || items().length < 2) return; S.selectedEdge = ""; render(); S.pick = { source: null }; $("board-help").textContent = "Choose a source and destination. Observed prompts create managed replay copies only after explicit submission; original sessions stay untouched. Arrow keys move focus; Enter selects. Escape cancels without writes."; syncPick(); const cards = [...document.querySelectorAll(".node-card")]; (cards.find((card) => card.dataset.ref === S.selected) || cards[0])?.focus({ preventScroll: true }); } }));
   $("new-task").addEventListener("click", attempt(() => openTask()));
   $("edit-task").addEventListener("click", attempt(editSelected));
   $("orchestrate").addEventListener("click", attempt(() => openTask(null, true)));
   $("delete-task").addEventListener("click", attempt(deleteSelected));
   $("duplicate-task").addEventListener("click", attempt(async () => {
-    const item = selected(); if (!item?.task || S.scope) return;
+    const item = selected(); if (!item?.task) return;
     await mutate(`/api/tasks/${item.id}/duplicate`, "POST", {}, (task) => { upsert(S.tasks, task); clearSelection(); S.selected = refKey({ kind: "task", task_id: task.id }); });
   }));
   $("task-status").addEventListener("change", controls);
@@ -6820,12 +6929,8 @@
     if (requiresConnectionEntry(selected()?.task) && $("task-status").value === "doing") throw new Error(connectionOnlyHelp);
     return mutate(`/api/tasks/${selected().id}/status`, "PATCH", { status: $("task-status").value }, (t) => upsert(S.tasks, t));
   }));
-  $("play").addEventListener("click", attempt(() => S.scope
-    ? run() ? runControl(run().paused ? "resume" : "pause") : startRun()
-    : controlProjectPlayback($("play"))));
+  $("play").addEventListener("click", attempt(() => controlProjectPlayback($("play"))));
   $("roster-project-playback").addEventListener("click", attempt(() => controlProjectPlayback($("roster-project-playback"), "roster-message"), "roster-message"));
-  $("start-run").addEventListener("click", attempt(startRun));
-  for (const b of document.querySelectorAll("[data-run-action]")) b.addEventListener("click", attempt(() => runControl(b.dataset.runAction)));
   const setBoardZoom = (zoom, anchor = null) => {
     if (S.drag) return;
     const board = $("board"), previous = S.zoom;
@@ -6836,7 +6941,7 @@
   };
   for (const [id, change] of [["zoom-out", -.15], ["zoom-in", .15], ["zoom-reset", 0]]) $(id).addEventListener("click", () => setBoardZoom(change ? S.zoom + change : 1));
   const toggleGraphDirection = () => {
-    if (S.view !== "dag" || S.scope || S.pick || S.drag || document.querySelector("dialog[open]")) return;
+    if (S.view !== "dag" || S.pick || S.drag || document.querySelector("dialog[open]")) return;
     S.graphDirection = graphHorizontal() ? "top_to_bottom" : "left_to_right";
     S.hover = null; S.geometry = null; S.boardKey = "";
     for (const ghost of visibleAfkGhosts()) ghost.priorPositions = {};
@@ -6877,26 +6982,26 @@
       event.preventDefault(); S.laneSelection = null; renderBoard(); return;
     }
     if (event.key.toLowerCase() === "u" && event.shiftKey && !event.repeat && !event.isComposing && !event.altKey && !event.ctrlKey && !event.metaKey
-      && !S.projectOpen && !S.scope && !focused?.closest('input, textarea, select, [contenteditable], button:not(.node-card), summary, [role="tab"]')) {
+      && !S.projectOpen && !focused?.closest('input, textarea, select, [contenteditable], button:not(.node-card), summary, [role="tab"]')) {
       event.preventDefault();
       const button = $(S.view === "dag" ? "graph-cleanup" : "done-cleanup");
       if (button && !button.disabled) button.click();
       return;
     }
     if (event.key.toLowerCase() === "b" && !event.repeat && !event.altKey && !event.ctrlKey && !event.metaKey && !event.isComposing && !S.projectOpen
-      && !S.scope && !S.drag
+      && !S.drag
       && !focused?.closest('input, textarea, select, [contenteditable], button:not(.node-card), summary, [role="tab"]')) {
       event.preventDefault(); cycleAgentFilter(event.shiftKey ? -1 : 1); $("board").focus({ preventScroll: true }); return;
     }
     if (event.key.toLowerCase() === "g" && !event.repeat && !event.altKey && !event.ctrlKey && !event.metaKey && !S.projectOpen
-      && S.view === "dag" && !S.scope && !S.pick && !S.drag
+      && S.view === "dag" && !S.pick && !S.drag
       && !focused?.closest('input, textarea, select, [contenteditable], button:not(.node-card), summary, [role="tab"]')) {
       event.preventDefault(); toggleGraphDirection(); return;
     }
     if (S.projectOpen && focused?.matches(".project-entry")) {
-      if (["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) {
-        const entries = [...$("project-list").querySelectorAll(".project-entry")], index = entries.indexOf(focused);
-        const next = event.key === "Home" ? 0 : event.key === "End" ? entries.length - 1 : Math.max(0, Math.min(entries.length - 1, index + (event.key === "ArrowUp" ? -1 : 1)));
+      if (["Home", "End"].includes(event.key)) {
+        const entries = [...$("project-list").querySelectorAll(".project-entry")];
+        const next = event.key === "Home" ? 0 : entries.length - 1;
         if (entries.length) { event.preventDefault(); entries[next]?.focus(); } return;
       }
     }
@@ -6904,60 +7009,35 @@
     if (focused?.closest(".checklist-disclosure, .loop-branch-label")) return;
     const checklist = focused?.closest(".todo-graph-item");
     if (checklist) {
-      if (checklist.scrollHeight > checklist.clientHeight && ["ArrowUp", "ArrowDown", "PageUp", "PageDown"].includes(event.key)) {
-        const down = ["ArrowDown", "PageDown"].includes(event.key), remaining = checklist.scrollHeight - checklist.clientHeight - checklist.scrollTop;
+      if (checklist.scrollHeight > checklist.clientHeight && ["PageUp", "PageDown"].includes(event.key)) {
+        const down = event.key === "PageDown", remaining = checklist.scrollHeight - checklist.clientHeight - checklist.scrollTop;
         if (down ? remaining > 1 : checklist.scrollTop > 0) {
-          event.preventDefault(); checklist.scrollTop += (down ? 1 : -1) * (event.key.startsWith("Page") ? checklist.clientHeight : 40); return;
+          event.preventDefault(); checklist.scrollTop += (down ? 1 : -1) * checklist.clientHeight; return;
         }
       }
       const owner = checklist.dataset.ownerRef, children = [...S.geometry.todoGroups.get(owner).querySelectorAll(".todo-graph-item")];
-      if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) {
-        let next;
-        if (event.key === "Home" || event.key === "End") next = event.key === "Home" ? children[0] : children.at(-1);
-        else {
-          const horizontal = ["ArrowLeft", "ArrowRight"].includes(event.key), sign = ["ArrowLeft", "ArrowUp"].includes(event.key) ? -1 : 1;
-          const coordinate = (child) => horizontal ? child.offsetLeft : child.parentElement.offsetTop + child.offsetTop;
-          const cross = (child) => horizontal ? child.parentElement.offsetTop + child.offsetTop : child.offsetLeft;
-          next = children.filter((child) => (coordinate(child) - coordinate(checklist)) * sign > 0).sort((a, b) => {
-            const score = (child) => Math.abs(coordinate(child) - coordinate(checklist)) + 3 * Math.abs(cross(child) - cross(checklist));
-            return score(a) - score(b);
-          })[0];
-        }
-        event.preventDefault(); next?.focus(); return;
+      if (event.key === "Home" || event.key === "End") {
+        event.preventDefault(); (event.key === "Home" ? children[0] : children.at(-1))?.focus(); return;
       }
       if (event.key === "Escape") {
         event.preventDefault(); [...S.geometry.canvas.querySelectorAll(".node-card")].find((node) => node.dataset.ref === owner)?.focus(); return;
       }
-      if (event.key.toLowerCase() === "e" || event.key === "Enter") {
+      if (event.key.toLowerCase() === "e") {
         event.preventDefault(); checklist.click(); return;
       }
       return;
     }
     const card = focused?.closest(".node-card");
-    if (card && event.key === (graphHorizontal() ? "ArrowDown" : "ArrowRight") && S.geometry.todoGroups.has(card.dataset.ref)) { event.preventDefault(); S.geometry.todoGroups.get(card.dataset.ref).querySelector(".todo-graph-item")?.focus(); return; }
     if (event.key.toLowerCase() === "e" && !event.altKey && !event.ctrlKey && !event.metaKey && !focused?.closest("input, textarea, select, [contenteditable]")) { event.preventDefault(); $("edit-task").click(); return; }
-    if (S.pick && event.key === "Enter") {
-      const item = items().find((i) => refKey(i.ref) === (card?.dataset.ref || S.selected));
-      if (item) { event.preventDefault(); selectCard(item); } return;
-    }
-    if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
+    if (!["Home", "End"].includes(event.key)) return;
     if (focused?.closest("#edge-list")) {
-      const chips = [...$("edge-list").querySelectorAll(".edge-chip")], index = chips.indexOf(focused);
-      const next = event.key === "Home" ? 0 : event.key === "End" ? chips.length - 1 : Math.max(0, Math.min(chips.length - 1, index + (["ArrowLeft", "ArrowUp"].includes(event.key) ? -1 : 1)));
+      const chips = [...$("edge-list").querySelectorAll(".edge-chip")];
+      const next = event.key === "Home" ? 0 : chips.length - 1;
       event.preventDefault(); chips[next]?.focus(); return;
     }
     if (!card && focused !== $("board") && !S.pick) return;
     const cards = [...document.querySelectorAll(".node-card")]; if (!cards.length) return;
-    const current = card || cards.find((c) => c.dataset.ref === S.selected) || cards[0], at = S.geometry.positions.get(current.dataset.ref);
-    let next;
-    if (event.key === "Home" || event.key === "End") next = event.key === "Home" ? cards[0] : cards.at(-1);
-    else {
-      const horizontal = ["ArrowLeft", "ArrowRight"].includes(event.key), sign = ["ArrowLeft", "ArrowUp"].includes(event.key) ? -1 : 1, axis = horizontal ? "x" : "y", other = horizontal ? "y" : "x";
-      next = cards.filter((c) => (S.geometry.positions.get(c.dataset.ref)[axis] - at[axis]) * sign > 0).sort((a, b) => {
-        const score = (c) => { const p = S.geometry.positions.get(c.dataset.ref); return Math.abs(p[axis] - at[axis]) + 3 * Math.abs(p[other] - at[other]); }; return score(a) - score(b);
-      })[0];
-    }
-    event.preventDefault(); next?.focus();
+    event.preventDefault(); (event.key === "Home" ? cards[0] : cards.at(-1))?.focus();
   });
   for (const b of document.querySelectorAll("[data-close]")) b.addEventListener("click", () => closeDialog(b.dataset.close));
   for (const d of document.querySelectorAll("dialog")) d.addEventListener("cancel", (event) => { event.preventDefault(); closeDialog(d.id); });
@@ -6980,8 +7060,989 @@
   $("roster-edit-selected").addEventListener("click", attempt(() => { if (S.rosterNativeId) openAgentEditor(S.rosterNativeId, true); else if (S.rosterDraft?.id) openAgentEditor(S.rosterDraft.id); }, "roster-message"));
   $("roster-delete-selected").addEventListener("click", attempt(deleteRoster, "roster-message"));
   $("roster-pause-selected").addEventListener("click", attempt(controlRosterPlayback, "roster-message"));
-  $("roster-details").addEventListener("toggle", () => $("roster-details-toggle").setAttribute("aria-expanded", String($("roster-details").open)));
-  $("roster-details-toggle").addEventListener("click", () => { $("roster-details").open = !$("roster-details").open; });
+  const contextGroups = ["System Prompt", "Instruction Files", "Skills", "Built-in Tools", "Custom Tools", "User Messages", "Assistant Messages", "Private Reasoning", "Tool Calls", "Tool Output", "Auto-Compact Buffer", "Free Space"];
+  const contextIcons = ["document","duplicate","connect","edit","orchestrate","message","person","hidden","layers","cube","refresh","empty"];
+  const contextSymbols = ["▤","▧","‹/›","⚒","◇","◌","✧","⊘","▱","⬡","⟳","□"];
+  const contextCategoryIcon = c => contextIcons[c.id] && c.symbol===contextSymbols[c.id]
+    ? menuActionIcon(contextIcons[c.id]) : el("span",c.symbol,"context-custom-symbol");
+  const styleContextCategory = (node,c) => {
+    node.dataset.group=String(c.id); node.style.setProperty("--context-segment",c.color || "");
+  };
+  const ownerSelect=$("context-owner"), ownerField=$("context-owner-field");
+  menuSelector(ownerSelect);
+  const contextOwnerOptions = () => {
+    const binding=projectBinding();
+    return [
+      ...projectManagedAgents().map(a=>({id:a.id,name:a.name,color:a.color,key:`managed:${a.id}`})),
+      ...projectNativeAgents().filter(a=>binding && a.liveAgent?.occupancy_id).map(a=>({
+        id:a.id,name:a.name || a.id,native:true,color:agentLaneColor(a.id),
+        key:json(["native",binding.endpoint,binding.server_incarnation,binding.durable_id,nativeRosterTarget(a)]),
+      })),
+    ];
+  };
+  ownerSelect.addEventListener("change",()=>{
+    const previous=inspection;
+    if (!previous || previous.pinned || !validateContextOwner(previous)) return;
+    const next=contextOwnerOptions().find(a=>a.key===ownerSelect.value);
+    if (!next || S.busy || S.uncertain || S.pick || S.drag || next.key===previous.ownerKey) {
+      ownerSelect.value=previous.ownerKey; return;
+    }
+    if(!discardBeforeLeaving(previous)){ownerSelect.value=previous.ownerKey;return;}
+    // Selecting an inspection target is local; never send a pane-focus request.
+    closeContextQuery(); inspection=null;
+    if (next.native) selectNativeRoster(next.id); else editRoster(next.id);
+    if (contextOwner()?.id!==next.id) { closeContextSnapshot(); return; }
+    ownerSelect.focus({preventScroll:true});
+    openContext();
+  });
+  for (const [keys, label] of [
+    [["↑","↓","←","→"],"Focus nearest control"], [["Tab","Shift+Tab"],"Focus"],
+    [["Enter"],"Activate"], [["Shift+Enter"],"Expand view"], [["C"],"Copy raw"], [["V"],"Copy formatted"],
+    [["<",">","Shift+←","Shift+→"],"Adjust focused selector"],
+    [["Ctrl+F"],"Find"], [["G"],"Go to line"], [["Esc"],"Exit full view / close"],
+  ]) {
+    const hint = el("span");
+    setMenuHint(hint, [...keys.map(key => ["key",key]), ["text",` ${label}`]]);
+    $("context-keys").append(hint);
+  }
+  let inspection = null;
+  const contextOwner = () => {
+    const draft=S.rosterDraft;
+    if(!S.rosterNativeId) return projectManagedAgents().find(a=>a.id===draft?.id);
+    const binding=projectBinding();
+    if(!draft?.native || draft.id!==S.rosterNativeId || !draft.target?.expected_occupancy_id ||
+       !binding || draft.endpoint!==binding.endpoint || draft.incarnation!==binding.server_incarnation) return;
+    return projectNativeAgents().find(a=>a.id===draft.id && json(nativeRosterTarget(a))===json(draft.target));
+  };
+  const nativeContextTaskMatches = (live,t,binding) => {
+    const src=t.native_source;
+    return binding?.endpoint && binding.durable_id && live?.occupancy_id && src && !src.agent_deleted && src.occupancy_id===live.occupancy_id && src.endpoint===binding.endpoint && src.workspace_durable_id===binding.durable_id && src.agent_id===live.id && src.agent_id===live.pane_id && src.tab_id===live.tab_id && !["archived","offline"].includes(src.activity);
+  };
+  const managedContextOwnerId = t => {
+    const id=t.agent_id || t.assigned_agent?.id;
+    return !t.native_source && (!t.assigned_agent || t.assigned_agent.id===id && t.assigned_agent.project_id===t.project_id) ? id : null;
+  };
+  const contextOwnerTasks = a => {
+    const binding=projectBinding();
+    return S.tasks.filter(t=>{
+      if(t.project_id!==S.selectedProjectId)return false;
+      if(!a.liveAgent)return a.id && managedContextOwnerId(t)===a.id;
+      return nativeContextTaskMatches(a.liveAgent,t,binding);
+    });
+  };
+  const openContext = () => {
+    const a=contextOwner();
+    if(!a){message("Select the current agent row again before opening Context.",false,"roster-message");return;}
+    const owned=contextOwnerTasks(a), t=(!S.rosterNativeId && owned.findLast(t=>t.execution_state==="running")) || owned.at(-1);
+    showTaskSnapshot(a,t,false);
+  };
+  const taskScope=t=>t.native_source
+    ? json(["native",t.native_source.endpoint,t.native_source.workspace_durable_id,t.native_source.tab_id,t.native_source.agent_id,t.native_source.occupancy_id,t.native_source.session_id,t.native_source.prompt_id])
+    : json(["managed",managedContextOwnerId(t)]);
+  $("task-inspect-context").onclick=()=>{
+    const t=selected()?.task;
+    if (!t || t.project_id!==S.selectedProjectId) return;
+    let owner;
+    if (t.native_source) {
+      const binding=projectBinding(), live=projectLiveAgents().find(a=>nativeContextTaskMatches(a,t,binding));
+      if (live) owner={...(projectDisplayOwner(live) || {id:live.id,name:live.name,color:agentLaneColor(live.id)}),liveAgent:live};
+    } else if (t.agent_id || t.assigned_agent?.id) owner=taskAgentLane(t);
+    showTaskSnapshot(owner || {id:t.native_source?.agent_id ?? t.agent_id,name:t.native_source?.agent_name ?? t.assigned_agent?.name ?? t.agent_id ?? "Unassigned"},t,true);
+  };
+  // The browser can inspect only these already-published fields. Find uses the
+  // same projection; it never enumerates arbitrary task properties or fetches.
+  const publicContextEntries = t => {
+    const phases=t?.native_source?.todo?.phases;
+    return [[5,"Task title",!t?.native_source && t?.title], [5,"Task request",t?.description],
+      [9,"Published checklist",Array.isArray(phases) && phases.length && JSON.stringify(phases,null,2),"todo","json"], [6,"Task result",t?.execution_output]]
+      .filter(([, ,raw]) => typeof raw==="string" && raw.trim()).map(([group,label,raw,tool,format]) => ({group,label,raw,tool,format}));
+  };
+  const showTaskSnapshot = (a,t,pinned) => {
+    const entries=publicContextEntries(t), encoder=new TextEncoder();
+    for (const entry of entries) entry.tokens=Math.ceil(encoder.encode(entry.raw).length/4);
+    inspection = {project:S.selectedProjectId, epoch:S.projectEpoch, owner:a.id, occupancy:a.liveAgent?.occupancy_id, agent:a.name, pinned, scope:t && taskScope(t),
+      title:t?.title, task:t?.native_source ? `Last observed: ${t.title}` : t?.title, id:t?.id, entries};
+    inspection.liveScope=a.liveAgent ? focusScope() : null;
+    inspection.ownerColor=a.color || (a.liveAgent ? agentLaneColor(a.id) : "");
+    if (!validateContextOwner(inspection)) return;
+    presentContext(inspection);
+    if (!$("context-query-row").hidden && $("context-query").dataset.mode==="f") refreshContextFind(inspection);
+    if (!$("context-dialog").open) { $("context-dialog").showModal(); inspection.focusRow?.button.focus(); }
+  };
+  const contextList = (target, pairs) => {
+    const summary = target === "context-strip";
+    const rows=pairs.map(([key, value, icon]) => {
+      const group=el("div"), dd=el("dd");
+      dd.tabIndex=0; dd.setAttribute("aria-label",`${key}: ${value}`);
+      if (icon) dd.append(menuActionIcon(icon));
+      dd.toggleAttribute("data-unknown", value==="—" || value==="Unavailable"); dd.title=String(value);
+      dd.append(el("span",String(value))); group.append(el("dt",summary ? `${key}:` : key),dd); return group;
+    });
+    if (summary) {
+      while (ownerField.nextElementSibling) ownerField.nextElementSibling.remove();
+      $(target).append(...rows);
+    } else $(target).replaceChildren(...rows);
+  };
+  const validateContextOwner = snapshot => {
+    if(snapshot!==inspection)return false;
+    if (snapshot.project===S.selectedProjectId && snapshot.epoch===S.projectEpoch) {
+      const current=snapshot.id && S.tasks.find(t=>t.id===snapshot.id && t.project_id===snapshot.project);
+      if (!snapshot.id || (current && taskScope(current)===snapshot.scope)) {
+        if (snapshot.pinned && selected()?.task?.id===snapshot.id) return true;
+        const owner=!snapshot.pinned && contextOwner();
+        if(owner && owner.id===snapshot.owner && owner.liveAgent?.occupancy_id===snapshot.occupancy &&
+           (!owner.liveAgent || snapshot.liveScope===focusScope() && (!current || nativeContextTaskMatches(owner.liveAgent,current,projectBinding())))) return true;
+      }
+    }
+    closeContextSnapshot();
+    return false;
+  };
+  const syncContextInspector = () => {
+    const s=inspection;
+    if (!s || !validateContextOwner(s)) return;
+    if (!s.pinned) renderContextStrip(s);
+    if (s.find) refreshContextFind(s);
+  };
+  // Presentation input only. The public task snapshot does not report a window.
+  // Partial coverage must not be normalized into a fictitious full window.
+  const contextWindowParts = input => {
+    const count = n => Number.isSafeInteger(n) && n >= 0;
+    if (!input || !count(input.capacity) || !input.capacity || !count(input.reserved) ||
+        !Array.isArray(input.occupied) || input.occupied.length !== contextGroups.length-2) return null;
+    let used=0;
+    for (const n of input.occupied) { if (!count(n)) return null; used+=n; }
+    if (used > input.capacity-input.reserved) return null;
+    const free=input.capacity-input.reserved-used;
+    return {capacity:input.capacity,used,free,counts:[...input.occupied,input.reserved,free]};
+  };
+  const contextCount = new Intl.NumberFormat();
+  const contextShare = (n,capacity) => {
+    if (n == null || !capacity) return "—";
+    const pct=n/capacity*100;
+    return pct>0 && pct<.1 ? "<0.1%" : `${Number(pct.toFixed(1))}%`;
+  };
+  const renderContextComposition = (usage,categories) => {
+    const bar=$("context-bar"), legend=$("context-legend");
+    bar.replaceChildren(); legend.replaceChildren();
+    bar.toggleAttribute("data-empty",!usage);
+    if (!usage) { bar.textContent="Window usage unavailable"; return; }
+    usage.counts.forEach((n,g)=>{
+      if (!n) return;
+      const category=categories[g], share=contextShare(n,usage.capacity), label=`${category.name} (${share})`;
+      const segment=el("span",undefined,"context-segment"), key=el("span",label);
+      key.tabIndex=0;
+      styleContextCategory(segment,category); styleContextCategory(key,category);
+      segment.style.width=`${n/usage.capacity*100}%`;
+      segment.title=label; segment.setAttribute("aria-hidden","true");
+      segment.append(el("span",share,"context-segment-label")); bar.append(segment); legend.append(key);
+    });
+  };
+  const contextRows = s => {
+    const make=(category,label,parent=null,entry=null)=>({category,label,parent,entry,items:[],children:[],tokens:null});
+    const groups=s.categories.map(c=>make(c,c.name)), chronological=[], tools=new Map();
+    const roots=new Map(groups.map(row=>[row.category,row]));
+    for (const group of groups) {
+      group.isCategory=true; group.directTokens=0;
+      if (group.category.parent) {
+        group.parent=roots.get(group.category.parent);
+        group.parent.children.push(group);
+      }
+    }
+    const include=(row,e)=>{ row.items.push(e); row.tokens=(row.tokens ?? 0)+e.tokens; };
+    for (const e of s.entries) {
+      const group=roots.get(s.entryCategories.get(e)); let parent=group;
+      group.directTokens+=e.tokens;
+      for (let ancestor=group;ancestor;ancestor=ancestor.parent) include(ancestor,e);
+      if (e.tool) {
+        const key=`${group.category.id}/${e.tool}`;
+        if (!tools.has(key)) { const tool=make(group.category,e.tool,group); group.children.push(tool); tools.set(key,tool); }
+        parent=tools.get(key); include(parent,e);
+      }
+      const leaf=make(group.category,e.label,parent,e);
+      include(leaf,e); parent.children.push(leaf); chronological.push(leaf);
+    }
+    // Keep every definition in s.categories for Move. The breakdown and Find
+    // share only evidenced groups, explicit custom groups, and their ancestors.
+    const visible=new Set();
+    for (const group of groups) {
+      if (!group.items.length && !group.category.custom && !(s.usage?.counts[group.category.id]>0)) continue;
+      for (let row=group;row && !visible.has(row);row=row.parent) visible.add(row);
+    }
+    for (const group of visible) group.children=group.children.filter(row=>!row.isCategory || visible.has(row));
+    return {groups:groups.filter(row=>visible.has(row)),chronological};
+  };
+  const contextRowMetric = (row,usage) => {
+    const actual=!row.parent && usage && row.category.id<contextGroups.length, n=actual ? usage.counts[row.category.id] : row.tokens;
+    const prefix=!actual && n!=null ? "~" : "";
+    return {count:n==null ? "—" : prefix+contextCount.format(n), share:usage && n!=null ? prefix+contextShare(n,usage.capacity) : "—"};
+  };
+  const contextBranchKey = row => row.isCategory ? String(row.category.id) : `${row.category.id}/${row.label}`;
+  const updateContextComposition = s => {
+    const counts=s.groups.map(g=>g.directTokens), visible=counts.reduce((a,b)=>a+b,0);
+    $("context-composition-heading").textContent=!s.usage && visible ? `Captured text composition · ${contextCount.format(visible)} estimated tokens · Window utilization unavailable` : "Context Composition · model window";
+    // Report a provider window by its original buckets; local organization only changes captured text.
+    if (s.usage) renderContextComposition(s.usage,contextGroups.map((name,id)=>({id,name})));
+    else renderContextComposition(visible ? {capacity:visible,counts} : null,s.groups.map(row=>row.category));
+  };
+  const renderContextStrip = (s) => {
+    const owners=s.pinned ? [{id:s.owner,name:s.agent,color:s.ownerColor,key:"task"}] : contextOwnerOptions();
+    const choices=s.pinned ? [] : contextOwnerTasks(contextOwner());
+    const key=json([owners,choices.map(({id,title})=>[id,id===s.id?s.title:title])]);
+    if (s.stripKey===key) return;
+    s.stripKey=key;
+    s.ownerKey=s.pinned ? "task" : owners.find(a=>a.id===s.owner && Boolean(a.native)===Boolean(S.rosterNativeId))?.key;
+    ownerSelect.disabled=s.pinned;
+    const names=new Map();
+    for (const {name} of owners) names.set(name,(names.get(name) || 0)+1);
+    ownerSelect.replaceChildren(...owners.map(a=>{
+      const label=names.get(a.name)>1 ? `${a.name} · ${a.native ? "Native" : "Managed"} ${a.id}` : a.name;
+      const option=new Option(label,a.key,false,a.key===s.ownerKey);
+      option.style.color=a.color || ""; return option;
+    }));
+    ownerSelect.style.color=owners.find(a=>a.key===s.ownerKey)?.color || "";
+    const strip=$("context-strip");
+    const focusIndex=[...strip.children].findIndex(field=>field.contains(document.activeElement));
+    const usage=s.usage, stat=key=>usage ? contextCount.format(usage[key]) : "Unavailable";
+    contextList("context-strip",[["Task",s.task || "Unavailable","calendar"],
+      ["Context used",stat("used"),"layers"],["Until compaction",stat("free"),"fastForward"],["Capacity",stat("capacity"),"database"]]);
+    if (choices.length>1 || choices.length && !s.id) {
+      const field=ownerField.nextElementSibling, select=el("select");
+      field.querySelector("dt").id="context-task-label";
+      select.setAttribute("aria-labelledby","context-task-label");
+      const options=choices.map(t=>new Option(t.id===s.id ? s.title : t.title,t.id,false,t.id===s.id));
+      if (!s.id) {
+        const unavailable=new Option("Unavailable","",false,true);
+        unavailable.disabled=true; options.unshift(unavailable);
+      }
+      select.replaceChildren(...options);
+      const cell=field.querySelector("dd"); cell.removeAttribute("tabindex"); cell.removeAttribute("aria-label");
+      cell.replaceChildren(select); menuSelector(select);
+      select.onchange=()=>{
+        if (!validateContextOwner(s)) return;
+        const a=contextOwner(), task=a && contextOwnerTasks(a).find(t=>t.id===select.value);
+        if (!task || task.id===s.id || !discardBeforeLeaving(s)) { select.value=s.id || ""; return; }
+        showTaskSnapshot(a,task,false);
+      };
+    }
+    if (focusIndex>0) {
+      const field=strip.children[focusIndex];
+      (field?.querySelector("select") || field?.querySelector("dd") || ownerSelect).focus({preventScroll:true});
+    }
+  };
+  const presentContext = (s,windowInput=null) => {
+    s.usage=contextWindowParts(windowInput);
+    $("context-dialog").toggleAttribute("data-unknown-capacity", !s.usage);
+    s.categories=contextGroups.map((name,id)=>({id,name,symbol:contextSymbols[id]}));
+    s.entryCategories=new Map(s.entries.map(e=>[e,s.categories[e.group]]));
+    if (s.id) {
+      s.uncategorized={id:contextGroups.length,name:"Uncategorized",symbol:"◇",color:"var(--muted)"};
+      s.categories.push(s.uncategorized);
+    }
+    s.nextCategory=s.categories.length;
+    Object.assign(s,contextRows(s));
+    s.selected=s.groups.find(row=>row.category.id===9 && row.items.length)
+      || s.chronological.find(row=>row.label==="Task request") || s.groups[0];
+    s.expanded=new Set(); s.chrono=false; s.tab=1; s.wrap=true;
+    const expand=row=>{if(row.children.length){s.expanded.add(contextBranchKey(row));row.children.forEach(expand);}};
+    s.groups.forEach(expand);
+    $("context-order-chronological").disabled=!s.entries.length;
+    renderContextStrip(s);
+    updateContextComposition(s); buildContextTree(s); renderContextSelection(s);
+    $("context-notice").textContent = s.id
+      ? "Public task snapshot. Live OMP context requires a delegated reader; this browser has none."
+      : "No task snapshot for this agent.";
+  };
+  const contextFocusRow = (s,row,focus=false) => {
+    if (s.focusRow?.button) s.focusRow.button.tabIndex=-1;
+    s.focusRow=row;
+    if (row) { row.button.tabIndex=0; if (focus) row.button.focus(); }
+  };
+  const contextBranchVisibility = s => {
+    s.visibleRows=[];
+    for (const row of s.rows) {
+      row.element.hidden=!s.chrono && !!row.parent && (row.parent.element.hidden || !s.expanded.has(contextBranchKey(row.parent)));
+      row.disclosure?.setAttribute("aria-expanded",String(s.expanded.has(contextBranchKey(row))));
+      if(!row.element.hidden) s.visibleRows.push(row);
+    }
+    let next=s.rows.includes(s.focusRow) ? s.focusRow : s.selected;
+    while (next && (!s.rows.includes(next) || next.element.hidden)) next=next.parent;
+    contextFocusRow(s,next || s.rows.find(row=>!row.element.hidden));
+  };
+  const toggleContextBranch = (s,row,open) => {
+    if (!s.chrono && row.children.length && validateContextOwner(s)) {
+      if (open) s.expanded.add(contextBranchKey(row)); else s.expanded.delete(contextBranchKey(row));
+      contextFocusRow(s,row); contextBranchVisibility(s);
+      if (document.activeElement!==row.disclosure) row.button.focus({preventScroll:true});
+    }
+  };
+  const selectContextRow = (s,row) => {
+    if (!validateContextOwner(s)) return;
+    contextFocusRow(s,row,true);
+    if (s.selected===row) return;
+    s.selected?.button?.setAttribute("aria-pressed","false"); s.selected=row;
+    row.button.setAttribute("aria-pressed","true"); renderContextSelection(s);
+  };
+  const buildContextTree = s => {
+    const tree=$("context-tree"), fragment=document.createDocumentFragment();
+    s.rows=[];
+    const add=(row,depth,continues=false)=>{
+      const wrapper=el("div",undefined,"context-row"), button=el("button",undefined,"context-row-button");
+      row.element=wrapper; row.button=button; row.disclosure=null; s.rows.push(row);
+      styleContextCategory(wrapper,row.category); wrapper.style.setProperty("--depth",String(depth));
+      wrapper.toggleAttribute("data-child",depth>0); wrapper.toggleAttribute("data-continues",depth>0 && continues);
+      button.type="button"; button.tabIndex=-1; button.setAttribute("aria-pressed",String(row===s.selected));
+      const identity=el("span",undefined,"context-row-identity"), name=el("span",row.label,"context-name");
+      name.title=row.label; identity.append(row.entry ? menuActionIcon("document") : contextCategoryIcon(row.category),name);
+      const metric=contextRowMetric(row,s.usage);
+      button.append(identity,el("span",metric.count),el("span",metric.share));
+      wrapper.append(button); fragment.append(wrapper);
+      button.onclick=()=>selectContextRow(s,row);
+      button.onfocus=()=>contextFocusRow(s,row);
+      const openCategoryMenu=e=>{
+        if (!row.isCategory || !s.id || !validateContextOwner(s)) return;
+        selectContextRow(s,row);
+        showContextMenu(e,{kind:"category",s,row});
+      };
+      if (row.isCategory && s.id) wrapper.oncontextmenu=openCategoryMenu;
+      if (!s.chrono && row.children.length) {
+        const toggle=el("button",undefined,"context-disclosure");
+        toggle.type="button"; toggle.tabIndex=-1; toggle.setAttribute("aria-label",`Expand or collapse ${row.label}`);
+        toggle.onclick=()=>toggleContextBranch(s,row,!s.expanded.has(contextBranchKey(row))); wrapper.append(toggle); row.disclosure=toggle;
+      }
+      button.onkeydown=e=>{
+        if (e.key==="ContextMenu" || e.shiftKey && e.key==="F10") { openCategoryMenu(e); return; }
+        if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+        if (e.key==="Delete" && !e.repeat) {
+          e.preventDefault(); selectContextRow(s,row); $("context-tree-delete").click(); return;
+        }
+        if (e.key==="Home" || e.key==="End") {
+          e.preventDefault(); contextFocusRow(s,e.key==="Home" ? s.visibleRows[0] : s.visibleRows.at(-1),true);
+        }
+      };
+      if (row.disclosure) row.disclosure.onkeydown=button.onkeydown;
+      if (!s.chrono) row.children.forEach((child,i)=>add(child,depth+1,i<row.children.length-1));
+    };
+    (s.chrono ? s.chronological : s.groups.filter(row=>!row.parent)).forEach(row=>add(row,0));
+    tree.replaceChildren(fragment); contextBranchVisibility(s);
+    const active=s.chrono ? "context-order-chronological" : "context-order-breakdown";
+    for (const tab of $("context-order").children) markFooterTab(tab,tab.id===active);
+    $("context-tree-panel").setAttribute("aria-labelledby",active);
+  };
+  const contextStats = (s,row) => {
+    const {items}=row, n=items.length, metric=contextRowMetric(row,s.usage);
+    const estimate=value=>`~${contextCount.format(value)}`;
+    return [["Tokens",metric.count],["% of capacity",metric.share],["Shown items",n],
+      ["Avg. size",n?estimate(Math.floor(row.tokens/n)):"N/A"],["Largest",n?estimate(items.reduce((m,e)=>Math.max(m,e.tokens),0)):"N/A"],["Pinned",[10,11].includes(row.category.id)?"N/A":"Unavailable"],["Compactable",[10,11].includes(row.category.id)?"N/A":"Unavailable"]];
+  };
+  const contextMetadata = (s,row) => {
+    const pairs=[["Category",row.category.name],["Agent",s.agent],["Task",s.task],["Task ID",s.id]];
+    const entry=row.items.length===1 ? row.items[0] : null;
+    if (entry) pairs.push(["Entry",entry.label],["Tool",entry.tool],["Format",entry.format]);
+    pairs.push(["Source","Public task snapshot"],...contextStats(s,row));
+    if (row.items.length) pairs.push(["Token estimate","UTF-8 bytes ÷ 4, rounded up per item; not provider usage"]);
+    return pairs.filter(([,value])=>value!=null);
+  };
+  const contextRaw = row => row.items.length===1 ? row.items[0].raw : row.items.map(e=>e.raw).join("\n\n");
+  const contextEmpty = row => row.category.id===7 ? "Private reasoning is not collected." : "No content available in this task snapshot.";
+  const contextBlockSelector = "p, pre, h4, h5, h6, li, blockquote, dt, dd";
+  const editableBlockSelector = `${contextBlockSelector}, .context-editable`;
+  const highlightContextCode = (pre,text,json=false) => {
+    // Lexical presentation only: content is never evaluated or interpreted as HTML.
+    const pattern=json ? /"(?:\\.|[^"\\])*"(?=\s*:)|"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|\b(?:true|false|null)\b/g :
+      /\/\/[^\n]*|#[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\\n])*`|\b(?:const|let|var|function|class|return|if|else|for|while|async|await|import|from|def|fn|struct|impl|pub|use|match|true|false|null|None|self|export|try|catch|throw)\b|\b\d+(?:\.\d+)?\b/g;
+    let start=0;
+    for (const token of text.matchAll(pattern)) {
+      const word=token[0], end=token.index+word.length;
+      if (token.index>start) pre.append(text.slice(start,token.index));
+      const kind=/^[/#]/.test(word) ? "comment" : /^["'`]/.test(word) ? json && /^\s*:/.test(text.slice(end,end+16)) ? "key" : "string" : /^[-\d]/.test(word) ? "number" : "word";
+      pre.append(el("span",word,`context-code-${kind}`)); start=end;
+    }
+    if(start<text.length) pre.append(text.slice(start));
+  };
+  const contextCodeBlock = (text,lang) => {
+    const pre=el("pre");
+    if (lang==="json") {
+      try { text=JSON.stringify(JSON.parse(text),null,2); } catch { /* Preserve incomplete JSON as received. */ }
+      highlightContextCode(pre,text,true);
+    } else if (/^(?:sh|bash|zsh|shell|console|terminal|text|plaintext)$/i.test(lang)) pre.textContent=text;
+    else highlightContextCode(pre,text);
+    return pre;
+  };
+  const contextInline = (node,text) => {
+    let start=0;
+    for (const m of text.matchAll(/`([^`\n]+)`|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*/g)) {
+      node.append(text.slice(start,m.index),el(m[1] ? "code" : m[2] ? "strong" : "em",m[1] || m[2] || m[3]));
+      start=m.index+m[0].length;
+    }
+    node.append(text.slice(start)); return node;
+  };
+  const contextMarkdown = (article,text) => {
+    const lines=text.split(/\r?\n/); let prose=[], list=null;
+    const flush=()=>{ if(prose.length) article.append(contextInline(el("p"),prose.join(" "))); prose=[]; list=null; };
+    for (let i=0;i<lines.length;i++) {
+      const line=lines[i], fence=/^\s*(`{3,}|~{3,})([\w+-]*)\s*$/.exec(line);
+      const heading=/^(#{1,6})\s+(.+)/.exec(line), item=/^\s*([-*+]|\d+[.)])\s+(.+)/.exec(line);
+      if (fence) {
+        flush(); const first=++i; while(i<lines.length && !(lines[i].trim().startsWith(fence[1]) && !lines[i].trim().replaceAll(fence[1][0],""))) i++;
+        article.append(contextCodeBlock(lines.slice(first,i).join("\n"),fence[2] || "text"));
+      } else if (heading) { flush(); article.append(contextInline(el(`h${Math.min(6,3+heading[1].length)}`),heading[2])); }
+      else if (item) {
+        const tag=/^\d/.test(item[1]) ? "ol" : "ul";
+        if (list?.localName!==tag) { flush(); list=el(tag); article.append(list); }
+        list.append(contextInline(el("li"),item[2]));
+      } else if (/^>\s?/.test(line)) { flush(); article.append(contextInline(el("blockquote"),line.replace(/^>\s?/,""))); }
+      else if (!line.trim()) flush();
+      else { if(list) flush(); prose.push(line.trim()); }
+    }
+    flush();
+  };
+  const formattedContext = row => {
+    const fragment=document.createDocumentFragment();
+    for (const entry of row.items) {
+      const article=el("article"), text=entry.raw;
+      if (row.items.length>1) article.append(el("h4",entry.label));
+      let format=entry.format;
+      if (!format && /^\s*(?:\[|\{)/.test(text)) { try { JSON.parse(text); format="json"; } catch { /* Could be prose. */ } }
+      if (!format && /^(?:#!.*\b(?:ba|z)?sh\b|\$ \S)/.test(text)) format="shell";
+      if (!format && /^(?:#{1,6}\s|[-*+]\s|\d+\.\s|>\s|```|~~~)/m.test(text)) format="markdown";
+      if (!format && /^(?:(?:export )?(?:async )?function\s+\w+\s*\(|(?:pub )?fn\s+\w+\s*\(|(?:async )?def\s+\w+\s*\(|(?:const|let)\s+\w+\s*=|class\s+\w+\s*[{: (]|(?:import\s+\w+\s+from|from\s+\S+\s+import)\s|use\s+\w+::|#include\s*[<"])/m.test(text)) format="source";
+      if (!format && /\*\*[^*\n]+\*\*|`[^`\n]+`/.test(text)) format="markdown";
+      if (format==="markdown") contextMarkdown(article,text);
+      else if (format && format!=="plain") article.append(contextCodeBlock(text,format));
+      else article.append(el("p",text,"context-plain"));
+      fragment.append(article);
+    }
+    return fragment;
+  };
+  // Only the selected inspector owns these public drafts. Never write into source entries.
+  // Measure the actual soft-wrapped ranges, never the character count. A wide
+  // glyph or a soft continuation must not acquire an extra logical number.
+  let gutterFrame=0;
+  const alignWrappedGutter=()=>{
+    if(gutterFrame) return;
+    gutterFrame=requestAnimationFrame(()=>{
+      gutterFrame=0;
+      const paper=$("context-paper");
+      if(!inspection || paper.dataset.view!=="raw" || paper.dataset.wrap!=="on") return;
+      const doc=$("context-document"), gutter=$("context-line-numbers"), range=document.createRange();
+      const nodes=document.createTreeWalker(doc,NodeFilter.SHOW_TEXT), tops=[];
+      let start=true;
+      for(let node=nodes.nextNode();node;node=nodes.nextNode()){
+        for(let i=0;i<node.length;){
+          if(start){range.setStart(node,i);range.setEnd(node,i+1);tops.push(range.getBoundingClientRect().top);}
+          const newline=node.data.indexOf("\n",i);
+          start=newline!==-1;
+          if(!start)break;
+          i=newline+1;
+        }
+      }
+      const labels=tops.map((top,i)=>{
+        const label=el("span",String(i+1));
+        if(i+1<tops.length)label.style.setProperty("--line-height",`${tops[i+1]-top}px`);
+        return label;
+      });
+      if(start)labels.push(el("span",String(labels.length+1)));
+      gutter.replaceChildren(...labels);
+    });
+  };
+  new ResizeObserver(alignWrappedGutter).observe($("context-document"));
+  const paperCopies=new WeakMap();
+  const paperCopiesFor=s=>{
+    if(!paperCopies.has(s)) paperCopies.set(s,new Map());
+    return paperCopies.get(s);
+  };
+  const renderWritablePaper=(s,row,doc,gutter)=>{
+    const drafts=paperCopiesFor(s), raw=s.tab===1;
+    const values=()=>row.items.map(source=>drafts.get(source)?.pending??drafts.get(source)?.saved??source.raw);
+    const number=()=>{if(raw){const count=values().join("\n\n").split("\n").length;
+      gutter.textContent=Array.from({length:count},(_,i)=>i+1).join("\n"); alignWrappedGutter();}};
+    const nodes=[];
+    for(const source of row.items){
+      const d=drafts.get(source)??{saved:source.raw}; drafts.set(source,d);
+      if(nodes.length && raw)nodes.push(document.createTextNode("\n\n"));
+      if(!raw && row.items.length>1)nodes.push(el("h4",source.label));
+      const body=el("span",undefined,"context-editable"), value=d.pending??d.saved;
+      body.setAttribute("contenteditable","plaintext-only");body.setAttribute("role","textbox");
+      body.setAttribute("aria-multiline","true");body.setAttribute("aria-label",source.label);
+      body.dataset.entry=String(s.entries.indexOf(source));
+      if(raw) body.textContent=value;
+      else if(source.format==="json" || source.format==="source") highlightContextCode(body,value,source.format==="json");
+      else {
+        // Keep source delimiters as text: styling must not rewrite editable Markdown.
+        let start=0;
+        for(const token of value.matchAll(/^#{1,6} .+$|\*\*[^*\n]+\*\*|`[^`\n]+`|\*[^*\n]+\*/gm)){
+          body.append(value.slice(start,token.index),el(token[0][0]==="`"?"code":token[0][0]==="#"||token[0].startsWith("**")?"strong":"em",token[0]));
+          start=token.index+token[0].length;
+        }
+        body.append(value.slice(start));
+      }
+      const valid=()=>inspection===s&&validateContextOwner(s);
+      const notice=msg=>{$("context-notice").textContent=msg;};
+      body.onfocus=()=>{if(valid())notice("Working text · Ctrl+S saves · original unchanged");};
+      body.oninput=()=>{if(valid()){
+        d.pending=body.innerText; number(); notice("Unsaved working text · Ctrl+S saves");
+        if(s.find)refreshContextFind(s,true);
+      }};
+      body.onkeydown=e=>{
+        e.stopPropagation();if(!valid())return;
+        if(e.key==="F8"){
+          e.preventDefault();if(!e.repeat)$("context-wrap").click();return;
+        }
+        if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="s"){
+          e.preventDefault();d.saved=d.pending??d.saved;delete d.pending;notice("Saved in this inspector only. Original unchanged.");
+        }else if(e.key==="Escape"){
+          e.preventDefault();if(d.pending===undefined||confirm("Discard unsaved changes to this entry?")){
+            body.textContent=d.saved;delete d.pending;number();$("context-paper").focus();
+            if(s.find)refreshContextFind(s,true);
+          }
+        }
+      };
+      if(raw)body.ondblclick=e=>{
+        const selection=window.getSelection();
+        if(!selection?.rangeCount || !body.contains(selection.anchorNode))return;
+        e.preventDefault();selection.collapseToStart();
+        selection.modify("move","backward","paragraphboundary");
+        selection.modify("extend","forward","paragraphboundary");
+        const line=selection.getRangeAt(0), limits=document.createRange();
+        limits.selectNodeContents(body);
+        if(line.compareBoundaryPoints(Range.START_TO_START,limits)<0)line.setStart(limits.startContainer,limits.startOffset);
+        if(line.compareBoundaryPoints(Range.END_TO_END,limits)>0)line.setEnd(limits.endContainer,limits.endOffset);
+      };
+      nodes.push(body);
+    }
+    doc.replaceChildren(...nodes);number();
+  };
+  const renderContextDocument = s => {
+    $("context-notice").textContent="";
+    const row=s.selected, paper=$("context-paper"), doc=$("context-document"), gutter=$("context-line-numbers");
+    // The checklist category, tool and sole response often share one document.
+    // Moving between them must not rebuild a large body or reset its scroll.
+    const contentKey=s.tab!==2 && row?.items.length===1 ? row.items[0] : row;
+    if (s.documentTab===s.tab && s.documentKey===contentKey) return;
+    s.documentTab=s.tab; s.documentKey=contentKey;
+    const raw=s.tab===1 && row?.items.length>0;
+    paper.dataset.view=raw ? "raw" : s.tab===2 ? "metadata" : "formatted";
+    paper.dataset.wrap=s.wrap && s.tab!==2?"on":"off";
+    $("context-wrap").disabled=s.tab===2;
+    $("context-wrap").setAttribute("aria-pressed",String(s.wrap && s.tab!==2));
+    gutter.hidden=!raw; gutter.textContent="";
+    if (!row) doc.replaceChildren(el("p","No disclosed context for this selection.","context-empty"));
+    else if (s.tab===2) {
+      const list=el("dl");
+      for (const [key,value] of contextMetadata(s,row)) list.append(el("dt",key),el("dd",String(value)));
+      doc.replaceChildren(list);
+    } else if (!row.items.length) doc.replaceChildren(el("p",contextEmpty(row),"context-empty"));
+    else if(s.id) renderWritablePaper(s,row,doc,gutter);
+    else if (raw) {
+      const content=contextRaw(row), numbers=["1"];
+      doc.textContent=content;
+      for(let i=content.indexOf("\n");i>=0;i=content.indexOf("\n",i+1)) numbers.push(String(numbers.length+1));
+      gutter.textContent=numbers.join("\n");
+    } else doc.replaceChildren(formattedContext(row));
+    alignWrappedGutter();
+    for (const button of $("context-tabs").children) {
+      const active=Number(button.dataset.segment)===s.tab;
+      markFooterTab(button,active);
+    }
+    paper.scrollTop=paper.scrollLeft=0;
+  };
+  const renderContextSelection = s => {
+    const row=s.selected, n=row?.items.length || 0;
+    const category=$("context-category"), crumb=$("context-crumb");
+    contextList("context-source",[["Type",s.id?"Public task snapshot":"Unavailable"],["Task",s.task||"Unavailable"]]);
+    $("context-copy").disabled=$("context-copy-formatted").disabled=!n;
+    $("context-tree-new").disabled=!s.id || s.categories.length>=32;
+    $("context-tree-edit").hidden=Boolean(row?.entry); $("context-tree-move").hidden=!row?.entry;
+    $("context-tree-edit").disabled=!s.id || !row?.isCategory;
+    $("context-tree-move").disabled=!s.id || !row?.entry;
+    $("context-tree-delete").disabled=!s.id || !row?.isCategory || row.category===s.uncategorized;
+    if (!row) {
+      for (const node of [category,crumb,$("context-stats"),$("context-properties")]) node.replaceChildren();
+      renderContextDocument(s); return;
+    }
+    styleContextCategory(category,row.category); styleContextCategory(crumb,row.category);
+    category.replaceChildren(contextCategoryIcon(row.category),el("span",row.label,"context-name"));
+    const stats=contextStats(s,row);
+    contextList("context-stats",[stats[0],...stats.slice(2,5)]);
+    contextList("context-properties",[stats[1],...stats.slice(5)]);
+    const path=[], identity=el("span",undefined,"context-crumb-name");
+    const displayed=n===1 && !row.entry ? s.chronological.find(leaf=>leaf.entry===row.items[0]) : row;
+    for(let current=displayed;current;current=current.parent) path.unshift(current.label);
+    const pathText=el("span",path.join("  /  "),"context-path"); pathText.title=pathText.textContent;
+    identity.append(contextCategoryIcon(row.category),pathText);
+    const docMetric=contextRowMetric(displayed,s.usage);
+    crumb.replaceChildren(identity,el("small",`${docMetric.count} tokens · ${docMetric.share} of capacity`));
+    renderContextDocument(s);
+  };
+  const copyContext = async tab => {
+    const s=inspection;
+    if(!s || !validateContextOwner(s) || !s.selected?.items.length)return;
+    const drafts=paperCopies.get(s);
+    const visible={items:s.selected.items.map(source=>({...source,raw:drafts?.get(source)?.pending??drafts?.get(source)?.saved??source.raw}))};
+    let text;
+    if (tab!==0) text=contextRaw(visible);
+    else if (s.id) {
+      // Editable formatting preserves source delimiters; copy those same
+      // characters regardless of which reader tab is currently mounted.
+      text=visible.items.map(entry=>visible.items.length===1 ? entry.raw : `${entry.label}\n${entry.raw}`).join("\n");
+    } else {
+      const display=formattedContext(visible);
+      text=Array.from(display.querySelectorAll(contextBlockSelector),block=>block.innerText??block.textContent).join("\n");
+    }
+    try {await navigator.clipboard.writeText(text); if(inspection===s) $("context-notice").textContent="Copied";}
+    catch {if(inspection===s) $("context-notice").textContent="Clipboard unavailable";}
+  };
+  const contextExpanded = expanded => {
+    $("context-dialog").classList.toggle("context-expanded",expanded);
+    if(expanded) $("context-paper").focus(); else inspection?.focusRow?.button.focus();
+  };
+  const closeContextSnapshot = () => {
+    const dialog=$("context-dialog");
+    if (contextTarget?.kind==="category" && $("owner-context-menu").open) $("owner-context-menu").close();
+    if ($("context-public-dialog").open) $("context-public-dialog").close();
+    if (dialog.open) dialog.close();
+    closeContextQuery(); inspection=null; $("context-dialog").classList.remove("context-expanded");
+    while (ownerField.nextElementSibling) ownerField.nextElementSibling.remove();
+    ownerSelect.replaceChildren();
+    for(const id of ["context-tree","context-stats","context-source","context-properties","context-document","context-line-numbers","context-category","context-crumb","context-bar","context-legend","context-notice"]) $(id).replaceChildren();
+  };
+  // The form overlays the inspector. Grouping belongs to this snapshot, never
+  // the task, the server, or a second tree with its own selection.
+  let openCategoryForm;
+  {
+    const box=$("context-public-dialog"), form=$("context-public-form");
+    const name=$("context-public-name"), symbol=$("context-public-symbol"), target=$("context-public-target");
+    const confirmation=$("context-public-confirm"), submit=$("context-public-submit");
+    const color=$("context-public-color"), picker=$("context-public-color-picker");
+    const nextColor = categories => {
+      const used=new Set(categories.map(c=>c.color));
+      for (const brightness of [100,88,76,64]) {
+        const available=rosterPastels.map(hex=>"#"+hex.slice(1).match(/../g).map(channel=>
+          Math.floor(parseInt(channel,16)*brightness/100).toString(16).padStart(2,"0")).join("")).find(ink=>!used.has(ink));
+        if (available) return available;
+      }
+      return rosterPastels[0];
+    };
+    symbol.replaceChildren(...contextSymbols.map(value=>new Option(value,value)));
+    menuSelector(symbol); menuSelector(target);
+    let operation=null;
+    openCategoryForm=(kind,s,row,parent=null,origin=null,returnFocus=row?.button)=>{
+        const c=row?.category, naming=kind==="new" || kind==="edit";
+        operation={s,row,kind,parent,returnFocus};
+        setMenuTitle("context-public-heading", null, kind==="move" ? "Move Entry" : kind==="new" && !parent ? "New Category" : categoryActionLabel(kind,c));
+        name.closest("label").hidden=symbol.closest("label").hidden=!naming;
+        name.required=naming; name.setCustomValidity("");
+        name.value=kind==="edit" ? c.name : ""; symbol.value=kind==="edit" ? c.symbol : "◇";
+        $("context-public-appearance").hidden=!naming;
+        color.disabled=!naming;
+        if (naming) color.value=picker.value=kind==="edit" ? getComputedStyle(row.element).getPropertyValue("--context-segment").trim() : nextColor(s.categories);
+        target.closest("label").hidden=kind!=="move";
+        if (kind==="move") {
+          target.replaceChildren(...s.categories.map(cat=>new Option(`${cat.symbol} ${cat.name}`,String(cat.id))));
+          target.value=String(c.id);
+        }
+        confirmation.hidden=kind!=="delete";
+        if (kind==="delete") {
+          const count=row.items.filter(e=>s.entryCategories.get(e)===c).length;
+          confirmation.textContent=`Delete “${c.name}”? Move ${count} direct ${count===1?"entry":"entries"} to “${s.uncategorized.name}”. Child categories move up one level. Text and original history are kept.`;
+        }
+        submit.textContent=kind==="delete" ? "Delete" : "Save";
+        showPointerPopup(box,origin);
+        (naming ? name : kind==="move" ? target : form.querySelector("[data-close]")).focus();
+    };
+    for (const kind of ["new","edit","move","delete"]) {
+      const button=$(`context-tree-${kind}`);
+      button.onclick=()=>{
+        const s=inspection;
+        if (s?.id && !button.disabled && validateContextOwner(s)) openCategoryForm(kind,s,s.selected,null,null,button);
+      };
+    }
+    name.oninput=()=>name.setCustomValidity("");
+    form.onkeydown=e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="s"){e.preventDefault();if(!e.repeat)form.requestSubmit();}};
+    form.onsubmit=e=>{
+      e.preventDefault(); if (!box.open || !operation) return;
+      const {s,row,kind,parent}=operation;
+      if (inspection!==s || !s.id || !validateContextOwner(s) || s.selected!==row || (row ? !s.categories.includes(row.category) : kind!=="new")
+        || (parent && (!s.categories.includes(parent) || parent.parent))) { box.close(); return; }
+      let category=row?.category;
+      if (kind==="move") {
+        category=s.categories.find(c=>String(c.id)===target.value);
+        if (!category) return;
+        s.entryCategories.set(row.entry,category);
+      } else if (kind==="delete") {
+        if (category===s.uncategorized) return;
+        for (const source of row.items) if (s.entryCategories.get(source)===category) s.entryCategories.set(source,s.uncategorized);
+        for (const child of s.categories) if (child.parent===category) child.parent=category.parent;
+        s.expanded.delete(contextBranchKey(row));
+        s.categories.splice(s.categories.indexOf(category),1);
+        category=category.parent || s.uncategorized;
+      } else {
+        if (!name.value.trim() || name.value!==name.value.trim() || new TextEncoder().encode(name.value).length>128) {
+          name.setCustomValidity("Enter a name of up to 128 UTF-8 bytes, without surrounding spaces."); name.reportValidity(); return;
+        }
+        if (kind==="new") {
+          if (s.categories.length>=32) return;
+          category={id:s.nextCategory++,custom:true};
+          if (parent) {
+            category.parent=parent;
+            // Keep the flat category order in preorder so promotion retains sibling order.
+            const last=s.categories.findLastIndex(c=>{
+              for (let ancestor=c;ancestor;ancestor=ancestor.parent) if (ancestor===parent) return true;
+              return false;
+            });
+            s.categories.splice(last+1,0,category);
+          } else s.categories.push(category);
+        }
+        Object.assign(category,{name:name.value,symbol:symbol.value,color:color.value.toLowerCase()});
+      }
+      Object.assign(s,contextRows(s));
+      // Categories are visible only in Breakdown; moved entries are also
+      // selectable in Chronological view. Preserve the active reader tab.
+      if (kind!=="move") s.chrono=false;
+      s.selected=(kind==="move" ? s.chronological.find(r=>r.entry===row.entry) : s.groups.find(r=>r.category===category)) || s.groups[0];
+      for (let branch=s.selected?.parent;branch;branch=branch.parent) {
+        if (branch.children.length) s.expanded.add(contextBranchKey(branch));
+      }
+      s.focusRow=s.selected;
+      operation=null;
+      box.close();
+      updateContextComposition(s); buildContextTree(s); renderContextSelection(s);
+      if(s.find)refreshContextFind(s,true);
+      (s.selected?.button || $("context-tree-new")).focus();
+    };
+    box.addEventListener("close",()=>{
+      if (box.open) return;
+      clearPointerPopup(box);
+      const returnFocus=operation?.returnFocus;
+      operation=null; form.reset(); target.replaceChildren(); confirmation.textContent="";
+      if ($("context-dialog").open && returnFocus?.isConnected && !returnFocus.disabled) returnFocus.focus({preventScroll:true});
+    });
+  }
+  $("context-wrap").onclick=()=>{
+    const s=inspection;
+    if(!s || s.tab===2 || !validateContextOwner(s))return;
+    s.wrap=!s.wrap;
+    $("context-paper").dataset.wrap=s.wrap?"on":"off";
+    $("context-wrap").setAttribute("aria-pressed",String(s.wrap));
+    if(s.wrap)alignWrappedGutter();
+    else {
+      const gutter=$("context-line-numbers");
+      if(gutter.children.length)gutter.textContent=Array.from(gutter.children,n=>n.textContent).join("\n");
+    }
+  };
+  const discardBeforeLeaving=s=>{
+    for(const copy of paperCopies.get(s)?.values()||[]) if(copy.pending!==undefined)
+      return confirm("Discard unsaved local edits? The original task stays unchanged.");
+    return true;
+  };
+  $("context-close").onclick=()=>{if(discardBeforeLeaving(inspection))closeContextSnapshot();};
+  const selectContextOrder = (tab,focus) => {
+    const s=inspection;
+    if (!s || tab.disabled || !validateContextOwner(s)) return;
+    const chrono=tab.id==="context-order-chronological";
+    if (s.chrono!==chrono) {
+      const previous=s.selected;
+      s.chrono=chrono;
+      if (chrono && !previous.entry) s.selected=s.chronological.find(row=>row.entry===previous.items[0]) || s.chronological[0];
+      if (!chrono) for (let parent=s.selected.parent;parent;parent=parent.parent) s.expanded.add(contextBranchKey(parent));
+      s.focusRow=s.selected; buildContextTree(s);
+      if (previous!==s.selected) renderContextSelection(s);
+    }
+    if (focus) tab.focus();
+  };
+  bindFooterTabs($("context-order"),selectContextOrder);
+  bindFooterTabs($("context-tabs"),(tab,focus)=>{
+    const s=inspection;
+    if (!s || !validateContextOwner(s)) return;
+    const index=Number(tab.dataset.segment);
+    if (index!==s.tab) { s.tab=index; renderContextDocument(s); }
+    if (focus) tab.focus();
+  });
+  // G is deliberately local to the reader, unlike agent-wide Find.
+  const locateContextLine = query => {
+    if (!/^[1-9]\d*$/.test(query)) return null;
+    const doc=$("context-document"), paper=$("context-paper");
+    const blocks=paper.dataset.view==="raw" ? [doc] : doc.querySelectorAll(editableBlockSelector);
+    let number=0;
+    for (const block of blocks) {
+      const text=block.textContent;
+      for (let start=0;start<=text.length;) {
+        const nl=text.indexOf("\n",start);
+        number++;
+        if (number===Number(query)) {
+          const walker=document.createTreeWalker(block,NodeFilter.SHOW_TEXT); let offset=start;
+          for(let node=walker.nextNode();node;node=walker.nextNode()) {
+            if (offset<node.length || offset===node.length && start===text.length) {
+              const range=document.createRange(); range.setStart(node,offset); range.setEnd(node,Math.min(node.length,offset+1));
+              const rect=range.getBoundingClientRect(), frame=paper.getBoundingClientRect();
+              paper.scrollTop+=rect.top-frame.top-paper.clientTop;
+              if (rect.left<frame.left || rect.right>frame.right) paper.scrollLeft+=rect.left-frame.left-paper.clientLeft;
+              break;
+            }
+            offset-=node.length;
+          }
+          return number;
+        }
+        if(nl<0) break; start=nl+1;
+      }
+    }
+    return null;
+  };
+  // Searching from a task inspector stays pinned, even if its owner is live.
+  // Only the roster's agent inspector may enumerate that owner's other tasks.
+  const contextFindTasks = s => s.pinned ? [selected().task].filter(Boolean) : contextOwnerTasks(contextOwner());
+  const collectContextFind = (s,tasks,query) => {
+    const find={query,tasks,docs:[],index:0,total:0};
+    if (!query) return find;
+    // Match the original string, not its lowercased copy (case conversion can
+    // change offsets). Only the literal query participates in the expression.
+    const pattern=new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g,"\\$&"),"giu");
+    const defaults=contextGroups.map((name,id)=>({id,name}));
+    const seenCategories=new Set();
+    const drafts=paperCopies.get(s);
+    for (const task of tasks) {
+      const active=task.id===s.id, entries=active ? s.entries : publicContextEntries(task);
+      const categories=active ? s.groups.map(row=>row.category) : new Set(entries.map(e=>defaults[e.group]));
+      const title=active ? s.title : task?.title;
+      const pathFor=category=>{
+        const path=[]; for(let c=category;c;c=c.parent)path.unshift(c.name);
+        return path.join(" / ");
+      };
+      const add=(key,path,text)=>{
+        if (!text) return;
+        const ranges=[];
+        for (const hit of text.matchAll(pattern)) ranges.push(hit.index,hit.index+hit[0].length);
+        if (!ranges.length) return;
+        find.docs.push({task:task?.id,key,path:[title,path].filter(Boolean).join(" / "),text,ranges,first:find.total});
+        find.total+=ranges.length/2;
+      };
+      for (const c of categories) {
+        const key=`category:${c.id}`, path=pathFor(c), identity=JSON.stringify([key,path]);
+        if (!seenCategories.has(identity)) { seenCategories.add(identity); add(key,path,c.name); }
+      }
+      if (task.native_source) add("title","Task title",title);
+      add("id","Task ID",task.id);
+      const tools=new Set();
+      for (const entry of entries) {
+        const c=active ? s.entryCategories.get(entry) : defaults[entry.group];
+        let path=pathFor(c);
+        if (entry.tool) {
+          const key=`tool:${c.id}:${entry.tool}`; path+=` / ${entry.tool}`;
+          if (!tools.has(key)) { tools.add(key); add(key,path,entry.tool); }
+        }
+        path+=` / ${entry.label}`;
+        add(`label:${entry.label}`,path,entry.label);
+        const draft=active && drafts?.get(entry);
+        const text=draft?.pending ?? draft?.saved ?? entry.raw;
+        add(`body:${entry.label}`,path,text);
+        if(entry.format)add(`format:${entry.label}`,`${path} / Format`,entry.format);
+        if (entry.label==="Task title" && text!==title) add("title","Task title",title);
+      }
+    }
+    return find;
+  };
+  const drawContextFind = find => {
+    const result=$("context-find-result"), passage=$("context-find-passage");
+    const doc=find.docs.findLast(d=>d.first<=find.index);
+    $("context-find-count").textContent=`${doc ? find.index+1 : 0}/${find.total}`;
+    $("context-find-prev").disabled=$("context-find-next").disabled=!doc;
+    result.hidden=!doc;
+    $("context-find-path").textContent=doc?.path || ""; passage.replaceChildren();
+    if (!doc) return;
+    // A read-only passage can cross task/branch boundaries without touching
+    // editable DOM, clipboard, current selection, collapse state or drafts.
+    const {text,ranges}=doc, current=(find.index-doc.first)*2;
+    let start=Math.max(0,ranges[current]-80), end=Math.min(text.length,ranges[current+1]+80);
+    if (/[\uDC00-\uDFFF]/.test(text.charAt(start))) start--;
+    if (/[\uDC00-\uDFFF]/.test(text.charAt(end))) end++;
+    let i=current;
+    while(i>=2 && ranges[i-1]>start)i-=2;
+    let pos=start, active;
+    if(start)passage.append(document.createTextNode("…"));
+    for(;i<ranges.length && ranges[i]<end;i+=2){
+      const left=Math.max(start,ranges[i]), right=Math.min(end,ranges[i+1]);
+      if(left>pos)passage.append(document.createTextNode(text.slice(pos,left)));
+      const mark=el("mark",text.slice(left,right));
+      if(i===current){ active=mark; mark.setAttribute("aria-current","true"); }
+      passage.append(mark); pos=right;
+    }
+    passage.append(document.createTextNode(text.slice(pos,end)+(end<text.length?"…":"")));
+    active.scrollIntoView({block:"nearest",inline:"nearest"});
+  };
+  const refreshContextFind = (s,force=false,step=0) => {
+    if (!s || !validateContextOwner(s)) return;
+    const tasks=contextFindTasks(s), query=$("context-query").value, old=s.find;
+    if (force || !old || old.query!==query || old.tasks.length!==tasks.length || tasks.some((t,i)=>t!==old.tasks[i])) {
+      const find=collectContextFind(s,tasks,query);
+      const prev=old?.query===query && old.docs.findLast(d=>d.first<=old.index);
+      if (prev) {
+        const doc=find.docs.find(d=>d.key===prev.key && d.task===prev.task);
+        const offset=prev.ranges[(old.index-prev.first)*2];
+        const i=doc?.ranges.findIndex((at,i)=>i%2===0 && at===offset);
+        if(i>=0)find.index=doc.first+i/2;
+      }
+      s.find=find;
+    } else if(!step) return;
+    if(s.find.total)s.find.index=(s.find.index+step+s.find.total)%s.find.total;
+    drawContextFind(s.find);
+  };
+  const closeContextQuery = () => {
+    if(inspection)delete inspection.find;
+    $("context-query-row").hidden=true; $("context-query").value="";
+    $("context-find-count").textContent="0/0";
+    $("context-find-prev").disabled=$("context-find-next").disabled=true;
+    $("context-find-result").hidden=true;
+    $("context-find-path").replaceChildren(); $("context-find-passage").replaceChildren();
+  };
+  const openContextQuery = mode => {
+    const input=$("context-query"), finding=mode==="f";
+    if($("context-query-row").hidden || input.dataset.mode!==mode)closeContextQuery();
+    input.dataset.mode=mode; $("context-query-row").hidden=false;
+    $("context-query-label").textContent=finding ? "⌕ Find:" : "Jump to line";
+    $("context-find-nav").hidden=!finding;
+    if(finding)refreshContextFind(inspection);
+    input.focus(); input.select();
+  };
+  $("context-query").oninput=()=>{if(inspection?.find)refreshContextFind(inspection);};
+  for(const [id,step] of [["context-find-prev",-1],["context-find-next",1]]) $(id).onclick=()=>{
+    if(!inspection?.find)return;
+    refreshContextFind(inspection,false,step);
+  };
+  // Capture before a writable paper handles its own editing keys. Do not
+  // intercept Ctrl+F outside this dialog, including in stacked category forms.
+  $("context-dialog").addEventListener("keydown",e=>{
+    if(e.defaultPrevented || e.isComposing || e.metaKey || e.altKey || !inspection || !$("context-dialog").open)return;
+    const open=e.ctrlKey && !e.shiftKey && e.key.toLowerCase()==="f";
+    const close=!e.ctrlKey && e.key==="Escape" && inspection.find;
+    if(!open && !close)return;
+    if(!validateContextOwner(inspection))return;
+    e.preventDefault(); e.stopPropagation();
+    if(open)openContextQuery("f"); else {closeContextQuery(); $("context-paper").focus();}
+  },true);
+  $("context-copy").onclick=()=>copyContext(1);
+  $("context-copy-formatted").onclick=()=>copyContext(0);
+  $("context-dialog").addEventListener("keydown",e=>{
+    if(e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey || !inspection || !validateContextOwner(inspection))return;
+    if(e.key==="F8" && e.target!==$("context-query") && inspection.tab!==2){e.preventDefault();if(!e.repeat)$("context-wrap").click();return;}
+    const paper=$("context-paper"), query=$("context-query");
+    if(inspection.find && e.key==="Enter" && $("context-find-nav").contains(e.target)){
+      e.preventDefault(); refreshContextFind(inspection,false,e.shiftKey || e.target===$("context-find-prev") ? -1 : 1);return;
+    }
+    if(e.target===query){
+      if(e.key!=="Enter" && e.key!=="Escape")return;
+      e.preventDefault();
+      if(e.key==="Enter" && inspection.find){refreshContextFind(inspection,false,e.shiftKey?-1:1);return;}
+      const number=e.key==="Enter" ? locateContextLine(query.value) : null;
+      closeContextQuery();paper.focus();
+      if(e.key==="Enter")$("context-notice").textContent=number==null ? "No matching line" : `Line ${number}`;
+      return;
+    }
+    if(e.key.toLowerCase()==="g"){e.preventDefault();openContextQuery("g");return;}
+    if(e.key==="Escape"){e.preventDefault();if($("context-dialog").classList.contains("context-expanded"))contextExpanded(false);else $("context-close").click();}
+    else if(e.key.toLowerCase()==="c"||e.key.toLowerCase()==="v"){e.preventDefault();$(e.key.toLowerCase()==="c"?"context-copy":"context-copy-formatted").click();}
+    else if(e.shiftKey&&e.key==="Enter"){e.preventDefault();contextExpanded(true);}
+  });
+  $("roster-details-toggle").addEventListener("click",openContext);
   $("roster-dialog").addEventListener("keydown", (event) => {
     if (event.defaultPrevented || event.isComposing || S.busy) return;
     const editing = !$("roster-form").hidden;
@@ -6993,9 +8054,9 @@
     }
     if (event.ctrlKey || event.metaKey || event.altKey || event.target.closest("input, textarea, select")) return;
     if (editing) return;
-    if (event.key.toLowerCase() === "i") {
+    if (event.key.toLowerCase() === "c") {
       event.preventDefault();
-      if (!event.repeat) $("roster-details").open = !$("roster-details").open;
+      if (!event.repeat) openContext();
       return;
     }
     if (event.key === " " && event.target.closest("button, summary")) return;
@@ -7007,8 +8068,13 @@
       $(action).click();
     }
   });
-  $("roster-color-prev").addEventListener("click", () => cycleRosterColor(-1));
-  $("roster-color-next").addEventListener("click", () => cycleRosterColor(1));
+  for (const [prefix,cycle] of [["roster-color",cycleRosterColor],["context-public-color",direction=>cycleColor("context-public-color",direction)]]) {
+    const field=$(prefix), picker=$(`${prefix}-picker`), prev=$(`${prefix}-prev`), next=$(`${prefix}-next`);
+    bindMenuSelector(prev.parentElement,prev,prev.nextElementSibling,next);
+    prev.onclick=()=>cycle(-1); next.onclick=()=>cycle(1);
+    picker.oninput=()=>{field.value=picker.value;};
+    field.oninput=()=>{if (/^#[0-9a-f]{6}$/i.test(field.value)) picker.value=field.value;};
+  }
   $("roster-form").addEventListener("submit", attempt(saveRoster, "roster-message"));
   $("roster-selection").addEventListener("change", attempt(() => { const value = $("roster-selection").value; if (value) chooseAgentOwner(value.startsWith("native:") ? value : `managed:${value}`, true); else editRoster(); }, "roster-message"));
   $("roster-delete").addEventListener("click", attempt(deleteRoster, "roster-message"));
@@ -7026,8 +8092,6 @@
     message(refreshed && hierarchyRead ? "Persisted state and exact hierarchy refreshed. Draft fields retained; select the exact native row again to accept changed identity guards." : "Refresh failed; previous roster and draft retained. Native mutations remain unavailable until exact hierarchy readback succeeds. See the workspace status for details.", !refreshed || !hierarchyRead, "roster-message");
   }, "roster-message"));
   $("roster-discovery-refresh").addEventListener("click", discover);
-  $("roster-color-picker").addEventListener("input", () => { $("roster-color").value = $("roster-color-picker").value; });
-  $("roster-color").addEventListener("input", () => { if (/^#[0-9a-f]{6}$/.test($("roster-color").value)) $("roster-color-picker").value = $("roster-color").value; });
   $("task-managed-agent").addEventListener("change", taskAssignmentControls);
   for (const id of ["task-kind", "loop-pattern"]) $(id).addEventListener("change", taskFields);
   $("standard-plan-mode").addEventListener("change", () => {
@@ -7035,10 +8099,6 @@
     taskFields();
   });
   $("subagent-add").addEventListener("click", () => { if (!$("subagent-add").disabled) subagentDefinitionRow().focus(); });
-  $("node-operation").addEventListener("change", () => {
-    if (S.taskDraft?.imagesReading) { taskImageComposer.invalidate(); message("The operation changed during image import. No images were added.", true, "task-message"); }
-    taskFields(); controls();
-  });
   $("task-tab").addEventListener("change", () => hierarchyOptions($("task-tab").value, ""));
   $("todo-phase-add").addEventListener("click", () => { if ($("todo-phase-add").disabled) return; const title = todoDefinitionPhase(); todoDefinitionCounts(); title.focus(); });
   for (const id of ["discovery-refresh", "connection-discovery-refresh"]) $(id).addEventListener("click", discover);
@@ -7057,16 +8117,6 @@
   $("usage-policy").closest("label").after(planningUsageHelp);
   $("task-title").addEventListener("input", taskMenuLabels);
   $("task-description").addEventListener("input", taskMenuLabels);
-  $("manual-attempt").addEventListener("change", () => {
-    const current = waitingManual().find((node) => node.attempt_id === $("manual-attempt").value), question = manualQuestion(current);
-    S.manualDraft = question ? { questionId: question.id, runId: S.runId, attemptId: current.attempt_id, nodeId: current.id, visit: current.visit } : null;
-    const draft = question && interventions.drafts.get(question.id);
-    $("manual-output").value = draft?.output ?? ""; $("manual-error").value = draft?.error ?? ""; renderManual(); controls();
-  });
-  $("manual-form").addEventListener("submit", attempt(async () => {
-    if (!currentManual()) throw new Error("This manual draft is stale. Select a current waiting question.");
-    await submitQuestion(S.manualDraft.questionId, { kind: "manual", output: parse("manual-output", "Manual output"), error: $("manual-error").value || null });
-  }));
   $("human-form").addEventListener("submit", attempt(() => submitHuman($("human-response").value)));
   $("decision-select").addEventListener("change", () => { bindDecision(S.decisions.find((decision) => decision.id === $("decision-select").value)); $("decision-evidence").value = ""; renderDecisions(); controls(); });
   $("decision-choice").addEventListener("change", () => {
@@ -7080,79 +8130,22 @@
     const button = event.target.closest("button[data-intervention-key]");
     if (button) return openInterventions(button.dataset.interventionKey);
   }, "intervention-message"));
-  const focusInterventionEditor = () => {
-    const editor = $("intervention-response");
-    if ($("intervention-composer").hidden || editor.disabled) return false;
-    editor.focus(); return true;
-  };
-  const focusInterventionFooter = () => {
-    const draft = interventions.drafts.get(interventions.selected?.key);
-    const remembered = $(draft?.footerChoice || "intervention-submit");
-    const target = !remembered.disabled && !remembered.hidden ? remembered : $("intervention-later");
-    if (target.disabled) return false;
-    target.focus(); return true;
-  };
   $("intervention-dialog").addEventListener("focusin", (event) => {
-    const entry = interventions.selected;
-    if (event.target.matches(interventionOptionSelector)) {
-      revealInterventionOption(event.target);
-      const fieldset = event.target.closest("[data-ask-question]");
-      if (entry?.kind === "omp" && fieldset) { saveAskEditor(); showAskEditor(entry, Number(fieldset.dataset.askQuestion)); }
-    }
-    if (entry && ["intervention-later", "intervention-submit"].includes(event.target.id)) interventions.drafts.get(entry.key).footerChoice = event.target.id;
+    if (event.target.matches(interventionOptionSelector)) revealInterventionOption(event.target);
   });
   $("intervention-dialog").addEventListener("keydown", (event) => {
     if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
-    const target = event.target, human = ["omp", "prompt_user_to_complete_task"].includes(interventions.selected?.kind);
-    if (interventionEditable(target)) {
-      // Only absolute text boundaries leave the editor. Multiline cursor motion,
-      // Shift selection and Enter/newlines remain ordinary textarea editing.
-      if (human && target.id === "intervention-response" && !event.shiftKey && target.selectionStart === target.selectionEnd) {
-        if (event.key === "ArrowUp" && target.selectionStart === 0) {
-          const last = interventionOptions($("intervention-questions")).at(-1);
-          if (last) { event.preventDefault(); last.focus(); }
-        } else if (event.key === "ArrowDown" && target.selectionEnd === target.value.length && focusInterventionFooter()) event.preventDefault();
-      }
-      if (event.key === "Enter" && target.matches("input")) event.preventDefault();
-      return;
-    }
-    if (human && target.closest(".intervention-actions")) {
-      if (event.key === "ArrowUp" && focusInterventionEditor()) event.preventDefault();
-      else if (["ArrowLeft", "ArrowRight"].includes(event.key)) {
-        const next = $(event.key === "ArrowLeft" ? "intervention-later" : "intervention-submit");
-        event.preventDefault(); if (!next.disabled) next.focus();
-      }
-      return;
-    }
-    const option = target.matches(interventionOptionSelector) ? target : null;
-    if (human && event.key === "ArrowDown") {
-      const options = interventionOptions($("intervention-questions"));
-      if ((!options.length || option === options.at(-1)) && focusInterventionEditor()) { event.preventDefault(); return; }
-    }
-    const direction = event.key === "ArrowUp" || (option?.type === "radio" && event.key === "ArrowLeft") ? -1
-      : event.key === "ArrowDown" || (option?.type === "radio" && event.key === "ArrowRight") ? 1 : 0;
-    if (direction && navigateInterventionOptions(target, direction)) event.preventDefault();
-    else if (option?.matches("input") && ["Enter", " "].includes(event.key)) {
-      event.preventDefault();
-      if (!event.repeat && !option.disabled) option.click();
-    }
+    if (event.key === "Enter" && event.target.matches("input") && interventionEditable(event.target)) event.preventDefault();
   });
   $("intervention-dialog").addEventListener("wheel", (event) => {
     if (event.defaultPrevented || event.ctrlKey || !event.deltaY || Math.abs(event.deltaX) > Math.abs(event.deltaY) || interventionEditable(event.target)) return;
     // Keep source/preview and recovery scrolling independent of answers.
     if (event.target.closest("pre, #intervention-info, .intervention-details, .intervention-content-heading")) return;
-    if (navigateInterventionOptions(event.target, Math.sign(event.deltaY), true)) event.preventDefault();
+    if (navigateInterventionOptions(event.target, Math.sign(event.deltaY))) event.preventDefault();
   }, { passive: false });
-  for (const id of ["intervention-response", "intervention-output", "intervention-manual-error"]) $(id).addEventListener("input", () => { saveInterventionDraft(); interventionControls(); });
+  $("intervention-response").addEventListener("input", () => { saveInterventionDraft(); interventionControls(); });
   $("intervention-response").addEventListener("input", interventionNoteLabel);
-  for (const tab of document.querySelectorAll("[data-inspector-tab]")) {
-    tab.addEventListener("click", () => selectInspectorTab(tab.dataset.inspectorTab));
-    tab.addEventListener("keydown", (event) => {
-      const tabs = [...document.querySelectorAll("[data-inspector-tab]")], index = tabs.indexOf(tab);
-      const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : event.key === "ArrowRight" ? (index + 1) % tabs.length : event.key === "ArrowLeft" ? (index + tabs.length - 1) % tabs.length : null;
-      if (next !== null) { event.preventDefault(); selectInspectorTab(tabs[next].dataset.inspectorTab, true); }
-    });
-  }
+  bindFooterTabs(document.querySelector("#inspector .inspector-tabs"),(tab,focus)=>selectInspectorTab(tab.dataset.inspectorTab,focus));
   $("open-todos").addEventListener("click", () => { selectInspectorTab("todos", true); $("inspector").scrollIntoView({ block: "start" }); });
   $("selected-todo-open").addEventListener("click", () => { const item = selected(), projection = taskTodoProjection(item); if (projection) inspectTaskTodo(item, projection); });
   $("todo-refresh").addEventListener("click", () => { void refreshTodos(true); });
@@ -7210,10 +8203,6 @@
     const binding = currentHuman();
     if (binding) interventions.drafts.set(binding.questionId, { ...interventions.drafts.get(binding.questionId), response: $("human-response").value });
   });
-  for (const id of ["manual-output", "manual-error"]) $(id).addEventListener("input", () => {
-    if (currentManual()) interventions.drafts.set(S.manualDraft.questionId, { ...interventions.drafts.get(S.manualDraft.questionId), output: $("manual-output").value, error: $("manual-error").value });
-    controls();
-  });
   $("intervention-choice").addEventListener("change", () => {
     saveInterventionDraft();
     if (S.decisionDraft?.questionId === interventions.selected?.key) $("decision-choice").value = interventionChoice();
@@ -7234,21 +8223,14 @@
     let target;
     if (entry.kind === "routing") {
       if (!entry.decision) throw new Error("The source decision is not in the current project snapshot. Refresh before inspecting.");
-      S.scope = entry.decision.source.kind === "node" ? entry.decision.source.workflow_id : "";
-      S.runId = entry.decision.run_id || ""; S.selected = refKey(entry.decision.source); bindDecision(entry.decision, draft.choice || "");
+      S.selected = refKey(entry.decision.source); bindDecision(entry.decision, draft.choice || "");
       target = $("decision-form");
-    } else if (entry.kind === "manual") {
-      if (!entry.workflowRun || !entry.node) throw new Error("The manual attempt is not in the current project snapshot. Refresh before inspecting.");
-      S.scope = entry.workflowRun.workflow_id; S.runId = source.run_id;
-      S.selected = refKey({ kind: "node", workflow_id: S.scope, node_id: entry.node.id });
-      S.manualDraft = { questionId: id, runId: source.run_id, attemptId: source.attempt_id, nodeId: entry.node.id, visit: entry.node.visit };
-      $("manual-output").value = draft.output ?? ""; $("manual-error").value = draft.error ?? ""; target = $("manual-form");
     } else {
-      S.scope = ""; S.runId = ""; S.selected = refKey({ kind: "task", task_id: source.task_id });
+      S.selected = refKey({ kind: "task", task_id: source.task_id });
       S.humanDraft = { questionId: id, taskId: source.task_id, attemptId: source.attempt_id, projectId: question.project_id, projectEpoch: S.projectEpoch };
       $("human-response").value = draft.response ?? ""; target = $("human-form");
     }
-    if (!S.scope && S.selected.startsWith("task:")) revealTaskResult(S.selected.slice(5));
+    if (S.selected.startsWith("task:")) revealTaskResult(S.selected.slice(5));
     render();
     for (let parent = target.parentElement; parent; parent = parent.parentElement) if (parent.tagName === "DETAILS") parent.open = true;
     target.scrollIntoView({ block: "center" }); target.querySelector("select, textarea, button")?.focus({ preventScroll: true });
@@ -7262,8 +8244,7 @@
       const choice = interventionChoice();
       if (!entry.question.choices.some((item) => item.id === choice)) throw new Error("Choose an allowed option for this exact decision.");
       answer = { kind: "routing", choice };
-    } else if (entry.kind === "manual") answer = { kind: "manual", output: parse("intervention-output", "Checkpoint output"), error: $("intervention-manual-error").value || null };
-    else if (entry.kind === "prompt_user_to_complete_task") answer = { kind: "prompt_user_to_complete_task", outcome: "finished", response: $("intervention-response").value || null };
+    } else if (entry.kind === "prompt_user_to_complete_task") answer = { kind: "prompt_user_to_complete_task", outcome: "finished", response: $("intervention-response").value || null };
     else {
       const results = readAskResults(entry);
       if (!askResultsReady(entry, results)) throw new Error("Each required question needs a selection or your own text before sending. A note alone is not an answer.");
@@ -7273,6 +8254,7 @@
   }, "intervention-message"));
   $("intervention-later").addEventListener("click", attempt(async () => {
     const entry = liveIntervention();
+    if (entry?.question.source.kind === "recovery") { closeDialog("intervention-dialog"); return; }
     if (!["prompt_user_to_complete_task", "omp"].includes(interventions.selected?.kind)) { closeDialog("intervention-dialog"); return; }
     if (!entry) throw new Error("This exact request is unavailable. Refresh shared questions; nothing was changed.");
     if (S.busy || interventions.opening) return;
@@ -7292,7 +8274,7 @@
   for (const action of ["retry", "cancel"]) $("decision-" + action).addEventListener("click", attempt(async () => {
     const d = currentDecision(); if (!d) throw new Error("Select an exact decision receipt.");
     const evidence = $("decision-evidence").value.trim(); if (action === "retry" && !evidence) throw new Error("Reconcile side effects before retrying.");
-    if (action === "cancel" && !confirm(d.run_id ? "Abandon this decision without selecting normal or traversing a route? The workflow gate fails and pauses; no successor is dispatched." : "Abandon this decision without selecting normal or traversing a route? The queue stays paused. A separate, deliberate Play continues the ordinary queue. Cancellation cannot be retried.")) return;
+    if (action === "cancel" && !confirm("Abandon this decision without selecting normal or traversing a route? The queue stays paused. A separate, deliberate Play continues the ordinary queue. Cancellation cannot be retried.")) return;
     await mutate(`/api/connection-decisions/${d.id}/control`, "POST", { action, evidence: evidence || null }, (result) => upsert(S.decisions, result)); await refresh();
   }));
   const editorKindButtons = (container, choices, attribute, activate) => {
@@ -7303,9 +8285,9 @@
       container.append(button);
     }
     container.addEventListener("keydown", (event) => {
-      if (!["ArrowLeft", "ArrowRight", "Home", "End", ...(attribute === "data-connection-kind" ? ["ArrowUp", "ArrowDown"] : [])].includes(event.key)) return;
-      const buttons = [...container.children], index = buttons.indexOf(document.activeElement);
-      const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : (index + (["ArrowLeft", "ArrowUp"].includes(event.key) ? -1 : 1) + buttons.length) % buttons.length;
+      if (!["Home", "End"].includes(event.key)) return;
+      const buttons = [...container.children].filter(button => !button.disabled);
+      const next = event.key === "Home" ? 0 : buttons.length - 1;
       event.preventDefault(); if (!buttons[next]?.disabled) buttons[next].focus();
     });
   };
@@ -7328,28 +8310,7 @@
   $("connection-form").addEventListener("submit", attempt(saveConnection, "connection-message"));
   $("generation-refresh").addEventListener("click", pollGeneration);
   $("generation-cancel").addEventListener("click", attempt(async () => { clearTimeout(S.generationTimer); const d = S.connectionDraft, id = d?.generation?.id; if (id) { d.saveIntent = ""; ++d.pollEpoch; await mutate(`/api/connection-generations/${id}/cancel`, "POST", {}, acceptGeneration, "connection-message"); } }, "connection-message"));
-  $("connection-delete").addEventListener("click", attempt(async () => { const id = S.connectionDraft?.id; if (!id || !confirm("Disable future routing for this source? Retained receipts and pinned workflow runs remain in history.")) return; await mutate(`/api/connections/${id}`, "DELETE", undefined, () => { S.connections = S.connections.filter((c) => c.id !== id); S.selectedEdge = ""; discardEditor("connection"); $("connection-dialog").close(); }, "connection-message"); await refresh(); }, "connection-message"));
-  $("scope-editor").addEventListener("click", () => { if (!S.definitionDraft) setDefinitionDraft(saved()); else definitionCapacity(); $("definition-dialog").showModal(); });
-  $("definition-load").addEventListener("click", () => { if (saved() && confirm("Replace the local definition draft with the latest saved revision?")) setDefinitionDraft(saved()); });
-  $("definition-new").addEventListener("click", () => { if (confirm("Replace the local definition draft with a new empty graph?")) setDefinitionDraft(null); });
-  for (const id of ["definition-name", "definition-steps", "definition-time"]) $(id).addEventListener("input", attempt(() => { const graph = definitionFromText(); graph[id === "definition-name" ? "name" : id === "definition-steps" ? "max_steps" : "time_limit_seconds"] = id === "definition-name" ? $(id).value : Number($(id).value); S.definitionDraft = graph; $("definition-json").value = json(graph); }, "definition-message"));
-  $("definition-json").addEventListener("input", definitionCapacity);
-  $("definition-apply-json").addEventListener("click", attempt(() => { S.definitionDraft = definitionFromText(); renderDefinition(); }, "definition-message"));
-  $("definition-add-node").addEventListener("click", attempt(() => { S.definitionDraft = definitionFromText(); openTask(null, false, true); }, "definition-message"));
-  $("definition-add-edge").addEventListener("click", attempt(() => { S.definitionDraft = definitionFromText(); S.definitionDraft.edges.push({ id: "edge-" + crypto.randomUUID(), sources: [], target: "", join: "all", condition: null, loop_back: false }); renderDefinition(); $("definition-edges").lastElementChild.open = true; }, "definition-message"));
-  $("definition-validate").addEventListener("click", attempt(async () => { const graph = definitionFromText(); assertDegrees(connectionDegrees(graph, S.definitionBase?.id || "")); await send("/api/workflows/validate", "POST", graph); message("Definition valid. Nothing was saved or executed.", false, "definition-message"); }, "definition-message"));
-  const saveDefinition = async (revise) => { const graph = definitionFromText(); assertDegrees(connectionDegrees(graph, S.definitionBase?.id || "")); if (revise && !S.definitionBase) throw new Error("Load a saved definition before saving a revision."); await mutate(revise ? `/api/workflows/${S.definitionBase.id}` : "/api/workflows", revise ? "PUT" : "POST", revise ? { expected_revision: S.definitionBase.revision, definition: graph } : graph, (w) => { upsert(S.workflows, w); S.scope = w.id; S.runId = ""; clearSelection(); setDefinitionDraft(w); }, "definition-message"); };
-  $("definition-create").addEventListener("click", attempt(() => saveDefinition(false), "definition-message")); $("definition-save").addEventListener("click", attempt(() => saveDefinition(true), "definition-message"));
-  $("definition-delete").addEventListener("click", attempt(async () => {
-    const id = definitionDeleteTarget();
-    if (!id) throw new Error("Select the workflow displayed in this draft, or load the selected workflow before deleting.");
-    if (!confirm(`Delete displayed workflow ${id}? The server rejects deletion with retained run references.`)) return;
-    await mutate(`/api/workflows/${encodeURIComponent(id)}`, "DELETE", undefined, () => {
-      S.workflows = S.workflows.filter((workflow) => workflow.id !== id);
-      S.scope = ""; S.runId = ""; clearSelection();
-      setDefinitionDraft(null);
-    }, "definition-message");
-  }, "definition-message"));
+  $("connection-delete").addEventListener("click", attempt(async () => { const id = S.connectionDraft?.id; if (!id || !confirm("Disable future routing for this source? Receipts remain in history.")) return; await mutate(`/api/connections/${id}`, "DELETE", undefined, () => { S.connections = S.connections.filter((c) => c.id !== id); S.selectedEdge = ""; discardEditor("connection"); $("connection-dialog").close(); }, "connection-message"); await refresh(); }, "connection-message"));
   const generationSelect = el("select"); generationSelect.id = "generation-select";
   field($("connection-generation-controls"), "Recover an exact generation after an unknown response", generationSelect);
   generationSelect.addEventListener("change", attempt(async () => {
@@ -7359,7 +8320,7 @@
   }, "connection-message"));
   const reconcile = el("button", "Refresh persisted state"); reconcile.id = "connection-reconcile"; reconcile.type = "button";
   reconcile.addEventListener("click", async () => { const d = S.connectionDraft; if (d) d.saveIntent = ""; await refresh(true); if (S.connectionDraft === d && d && !d.defaultsReady) await loadConnectionDefaults(d); }); $("connection-generation-controls").append(reconcile);
-  render(); discover();
+  render();
   void refreshQuestions();
   void refreshScreenshots();
   document.addEventListener("visibilitychange", () => { if (!document.hidden) void refreshQuestions(); });
@@ -7367,8 +8328,6 @@
     if (["task-title", "task-description", "task-model", "task-tab", "task-agent", "usage-policy"].includes(input.id) || input.dataset.conditionField === "description") continue;
     prepareMenuFieldLabel(input);
   }
-  const definitionJsonLabel = el("label", "Definition JSON (Required):");
-  $("definition-json").before(definitionJsonLabel); definitionJsonLabel.append($("definition-json")); prepareMenuFieldLabel($("definition-json"));
   prepareMultilineTree(document.body);
   multilineObserver.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["readonly", "disabled", "hidden", "inert", "open", "data-kind", "data-ask-entry", "data-ask-question", "data-ask-mode"] });
   const footerActions = [
@@ -7391,11 +8350,11 @@
     ["key", "F2"], ["text", " Projects · "], ["key", "E"], ["text", " Edit selected task/connection · "],
     ["key", "B"], ["text", "/"], ["key", "Shift+B"], ["text", " Next/previous agent · "],
     ["key", "Shift+U"], ["text", " Clean-up: delete all Done tasks in the active project, across owners. Herdr history is unchanged. · "],
-    ["key", "G"], ["text", " Rotate ordinary task graph · "], ["key", "Alt+↑"], ["text", "/"], ["key", "Alt+↓"], ["text", " Grow/shrink inspector (or drag its top grip; focused grip also uses ↑/↓) · "],
-    ["key", "↑"], ["key", "↓"], ["key", "←"], ["key", "→"], ["text", " Move between board cards or menu controls · "],
-    ["key", "Enter"], ["text", " Activate/connect · "], ["key", "Esc"], ["text", " Cancel connection selection · "],
+    ["key", "G"], ["text", " Rotate ordinary task graph · "], ["key", "Alt+↑/↓"], ["text", " Resize inspector · "],
+    ["key", "↑↓←→"], ["text", " Focus nearest control · "], ["key", "Shift+←/→"], ["text", " Adjust selector · "],
+    ["key", "Enter"], ["text", " Activate focused control / edit text · "], ["key", "Esc"], ["text", " Cancel connection selection · "],
     ["key", "Ctrl+E"], ["text", " Expand/retract the focused multiline editor · "],
-    ["key", "Alt+↑/↓"], ["text", " Resize multiline field (or ↑/↓ on its bottom grip) · "],
+    ["key", "Alt+↑/↓"], ["text", " Resize multiline field · "],
     ["key", "Ctrl/Cmd+S"], ["text", " Save task/connection/agent editor · "],
     ["key", "Alt+Shift+Z"], ["text", " Take screenshot · "], ["key", "Alt+Shift+X"], ["text", " Prompt selected agent with screenshots · "],
     ["key", "Alt+Shift+C"], ["text", " Clear screenshots. Text editing keeps its normal caret, selection and Enter/newline behavior."],

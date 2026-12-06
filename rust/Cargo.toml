@@ -24,7 +24,7 @@ include = [
 [features]
 default = []
 private-review = []
-openapi = ["dep:schemars"]
+openapi = []
 
 [[bin]]
 name = "herdr-trackr-openapi"
@@ -44,9 +44,10 @@ cosmic-text = "0.14.2"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled", "uuid"] }
 serde = { version = "1.0", features = ["derive"] }
-schemars = { version = "1.2.3", optional = true, features = ["uuid1"] }
+schemars = { version = "1.2.3", features = ["uuid1"] }
 serde_json = "1.0"
 sha2 = "0.10"
+socket2 = "0.6"
 thiserror = "2.0"
 tokio = { version = "1.43", features = ["io-std", "io-util", "macros", "rt-multi-thread", "process", "signal", "sync", "time"] }
 uuid = { version = "1.12", features = ["serde", "v4"] }
@@ -57,3 +58,4 @@ tempfile = "3.15"
 
 [dev-dependencies]
 assert_matches = "1.5"
+tokio = { version = "1.43", features = ["test-util"] }

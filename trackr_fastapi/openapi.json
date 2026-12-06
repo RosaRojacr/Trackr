@@ -1,18 +1,6 @@
 {
   "components": {
     "schemas": {
-      "Request_Action": {
-        "enum": [
-          "resume",
-          "pause",
-          "step",
-          "cancel",
-          "retry",
-          "invalidate",
-          "revise"
-        ],
-        "type": "string"
-      },
       "Request_AgenticLoopPattern": {
         "enum": [
           "autonomous",
@@ -205,28 +193,6 @@
               "task_id"
             ],
             "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "kind": {
-                "const": "node",
-                "type": "string"
-              },
-              "node_id": {
-                "type": "string"
-              },
-              "workflow_id": {
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "workflow_id",
-              "node_id"
-            ],
-            "type": "object"
           }
         ]
       },
@@ -353,27 +319,6 @@
         ],
         "type": "object"
       },
-      "Request_Completion": {
-        "additionalProperties": false,
-        "properties": {
-          "attempt_id": {
-            "format": "uuid",
-            "type": "string"
-          },
-          "error": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "output": true
-        },
-        "required": [
-          "attempt_id",
-          "output"
-        ],
-        "type": "object"
-      },
       "Request_Composition": {
         "additionalProperties": false,
         "properties": {
@@ -392,24 +337,6 @@
         "required": [
           "operator",
           "conditions"
-        ],
-        "type": "object"
-      },
-      "Request_Condition": {
-        "additionalProperties": false,
-        "properties": {
-          "equals": true,
-          "node": {
-            "type": "string"
-          },
-          "pointer": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "node",
-          "pointer",
-          "equals"
         ],
         "type": "object"
       },
@@ -507,35 +434,73 @@
         ],
         "type": "object"
       },
-      "Request_Control": {
+      "Request_ContextOwner": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "agent_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "const": "managed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "agent_id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "agent_id": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "native",
+                "type": "string"
+              },
+              "occupancy_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "prompt_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "agent_id",
+              "occupancy_id",
+              "prompt_id"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Request_ContextReadRequest": {
         "additionalProperties": false,
         "properties": {
-          "action": {
-            "$ref": "#/components/schemas/Request_Action"
+          "grant": {
+            "description": "Short-lived scoped bearer; never include in URLs, logs, or model inputs.",
+            "format": "password",
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string",
+            "writeOnly": true
           },
-          "evidence": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "node_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "revision": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
+          "owner": {
+            "$ref": "#/components/schemas/Request_ContextOwner"
           }
         },
         "required": [
-          "action"
+          "owner",
+          "grant"
         ],
         "type": "object"
       },
@@ -635,6 +600,23 @@
         "required": [
           "operation_id"
         ],
+        "type": "object"
+      },
+      "Request_CreateProjectQuery": {
+        "additionalProperties": false,
+        "properties": {
+          "native_source": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Request_NativeSourceChoice"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Omit to retain the historical primary. Private creation requires source coexistence."
+          }
+        },
         "type": "object"
       },
       "Request_CreateTab": {
@@ -844,44 +826,230 @@
         ],
         "type": "object"
       },
-      "Request_Edge": {
+      "Request_DraftChange": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "start",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "draft_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "edits": {
+                "items": {
+                  "$ref": "#/components/schemas/Request_DraftEdit"
+                },
+                "type": "array"
+              },
+              "expected_revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "kind": {
+                "const": "edit",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "draft_id",
+              "expected_revision",
+              "edits"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Request_DraftEdit": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "const": "add_category",
+                "type": "string"
+              },
+              "presentation": {
+                "$ref": "#/components/schemas/Request_DraftPresentation"
+              }
+            },
+            "required": [
+              "kind",
+              "id",
+              "presentation"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Create a child of a category that already exists at this point in the batch.",
+            "properties": {
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "const": "add_subcategory",
+                "type": "string"
+              },
+              "parent_id": {
+                "type": "string"
+              },
+              "presentation": {
+                "$ref": "#/components/schemas/Request_DraftPresentation"
+              }
+            },
+            "required": [
+              "kind",
+              "id",
+              "parent_id",
+              "presentation"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "edit_category",
+                "type": "string"
+              },
+              "presentation": {
+                "$ref": "#/components/schemas/Request_DraftPresentation"
+              }
+            },
+            "required": [
+              "kind",
+              "id",
+              "presentation"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "delete_category",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "category_id": {
+                "type": "string"
+              },
+              "entry_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "const": "move_entry",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "entry_id",
+              "category_id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "entry_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "const": "set_markdown",
+                "type": "string"
+              },
+              "markdown": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "entry_id",
+              "markdown"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Request_DraftPresentation": {
         "additionalProperties": false,
         "properties": {
-          "condition": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/Request_Condition"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "id": {
+          "color": {
             "type": "string"
           },
-          "join": {
-            "$ref": "#/components/schemas/Request_Join"
+          "name": {
+            "type": "string"
           },
-          "loop_back": {
-            "type": "boolean"
-          },
-          "sources": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "target": {
+          "symbol": {
             "type": "string"
           }
         },
         "required": [
-          "id",
-          "sources",
-          "target",
-          "join",
-          "loop_back"
+          "name",
+          "symbol",
+          "color"
+        ],
+        "type": "object"
+      },
+      "Request_DraftSaveRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "change": {
+            "$ref": "#/components/schemas/Request_DraftChange"
+          },
+          "grant": {
+            "format": "password",
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string",
+            "writeOnly": true
+          },
+          "owner": {
+            "$ref": "#/components/schemas/Request_ContextOwner"
+          }
+        },
+        "required": [
+          "owner",
+          "grant",
+          "change"
         ],
         "type": "object"
       },
@@ -1001,13 +1169,6 @@
         ],
         "type": "object"
       },
-      "Request_Join": {
-        "enum": [
-          "all",
-          "any"
-        ],
-        "type": "string"
-      },
       "Request_Kind": {
         "oneOf": [
           {
@@ -1043,35 +1204,6 @@
         ],
         "type": "object"
       },
-      "Request_LoopRegion": {
-        "additionalProperties": false,
-        "properties": {
-          "edge_id": {
-            "type": "string"
-          },
-          "id": {
-            "type": "string"
-          },
-          "max_iterations": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "nodes": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "id",
-          "edge_id",
-          "nodes",
-          "max_iterations"
-        ],
-        "type": "object"
-      },
       "Request_MaintenanceRequest": {
         "additionalProperties": false,
         "properties": {
@@ -1104,6 +1236,14 @@
           "expected_name"
         ],
         "type": "object"
+      },
+      "Request_NativeSourceChoice": {
+        "description": "Logical source of a *new* workspace; never an endpoint or authority over existing owners.",
+        "enum": [
+          "legacy",
+          "private_editor"
+        ],
+        "type": "string"
       },
       "Request_NativeTodoItem": {
         "additionalProperties": false,
@@ -1273,139 +1413,6 @@
         ],
         "type": "object"
       },
-      "Request_Node": {
-        "additionalProperties": false,
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "metadata": true,
-          "operation": {
-            "$ref": "#/components/schemas/Request_Operation"
-          },
-          "title": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "id",
-          "title",
-          "operation",
-          "metadata"
-        ],
-        "type": "object"
-      },
-      "Request_Operation": {
-        "oneOf": [
-          {
-            "additionalProperties": false,
-            "properties": {
-              "type": {
-                "const": "value",
-                "type": "string"
-              },
-              "value": true
-            },
-            "required": [
-              "type",
-              "value"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "args": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "program": {
-                "type": "string"
-              },
-              "timeout_seconds": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "type": {
-                "const": "command",
-                "type": "string"
-              }
-            },
-            "required": [
-              "type",
-              "program",
-              "args",
-              "timeout_seconds"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "prompt": {
-                "type": "string"
-              },
-              "type": {
-                "const": "manual",
-                "type": "string"
-              }
-            },
-            "required": [
-              "type",
-              "prompt"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "task": {
-                "$ref": "#/components/schemas/Request_CreateTask"
-              },
-              "type": {
-                "const": "task",
-                "type": "string"
-              }
-            },
-            "required": [
-              "type",
-              "task"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "connection_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "revision": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "source_node": {
-                "type": "string"
-              },
-              "type": {
-                "const": "connection_gate",
-                "type": "string"
-              }
-            },
-            "required": [
-              "type",
-              "connection_id",
-              "revision",
-              "source_node"
-            ],
-            "type": "object"
-          }
-        ]
-      },
       "Request_ProjectAgentLimit": {
         "additionalProperties": false,
         "properties": {
@@ -1551,27 +1558,6 @@
               "choice"
             ],
             "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "error": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "kind": {
-                "const": "manual",
-                "type": "string"
-              },
-              "output": true
-            },
-            "required": [
-              "kind",
-              "output"
-            ],
-            "type": "object"
           }
         ]
       },
@@ -1628,13 +1614,18 @@
             "minimum": 0,
             "type": "integer"
           },
+          "lane_move": {
+            "$ref": "#/components/schemas/Request_TaskLaneMove",
+            "description": "Omit for a pure reorder. Otherwise change only this inactive managed task's owner,\nexact model and position; all other managed IDs must retain their relative order."
+          },
           "task_ids": {
             "description": "Every Task ID exactly once. Native observations retain their current absolute indices;\nmanaged IDs may reorder only within the remaining managed slots.",
             "items": {
               "format": "uuid",
               "type": "string"
             },
-            "type": "array"
+            "type": "array",
+            "uniqueItems": true
           }
         },
         "required": [
@@ -1720,24 +1711,6 @@
         "required": [
           "value",
           "choice"
-        ],
-        "type": "object"
-      },
-      "Request_RevisionInput": {
-        "additionalProperties": false,
-        "properties": {
-          "definition": {
-            "$ref": "#/components/schemas/Request_WorkflowDefinition"
-          },
-          "expected_revision": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "expected_revision",
-          "definition"
         ],
         "type": "object"
       },
@@ -1879,16 +1852,6 @@
           "security_reviewer"
         ],
         "type": "string"
-      },
-      "Request_StartInput": {
-        "additionalProperties": false,
-        "properties": {
-          "inputs": true
-        },
-        "required": [
-          "inputs"
-        ],
-        "type": "object"
       },
       "Request_Status": {
         "enum": [
@@ -2144,6 +2107,39 @@
           "ask_user"
         ],
         "type": "string"
+      },
+      "Request_TaskLaneMove": {
+        "additionalProperties": false,
+        "properties": {
+          "agent_id": {
+            "description": "A different named managed agent in the same project.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_agent_id": {
+            "description": "Source owner from the dragged task snapshot. Explicit null means unassigned.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "description": "Exact credential-available selector of the destination agent.",
+            "type": "string"
+          },
+          "task_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id",
+          "expected_agent_id",
+          "agent_id",
+          "model"
+        ],
+        "type": "object"
       },
       "Request_TaskTriggerMode": {
         "description": "Ordinary routing policy. Omitted values intentionally use FIFO entry and exit.",
@@ -2672,53 +2668,6 @@
         ],
         "type": "object"
       },
-      "Request_WorkflowDefinition": {
-        "additionalProperties": false,
-        "properties": {
-          "edges": {
-            "items": {
-              "$ref": "#/components/schemas/Request_Edge"
-            },
-            "type": "array"
-          },
-          "loops": {
-            "items": {
-              "$ref": "#/components/schemas/Request_LoopRegion"
-            },
-            "type": "array"
-          },
-          "max_steps": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "metadata": true,
-          "name": {
-            "type": "string"
-          },
-          "nodes": {
-            "items": {
-              "$ref": "#/components/schemas/Request_Node"
-            },
-            "type": "array"
-          },
-          "time_limit_seconds": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "name",
-          "nodes",
-          "edges",
-          "loops",
-          "max_steps",
-          "time_limit_seconds",
-          "metadata"
-        ],
-        "type": "object"
-      },
       "Response_AfkTaskDeletion": {
         "properties": {
           "deleted_at_ms": {
@@ -2962,73 +2911,6 @@
         ],
         "type": "object"
       },
-      "Response_Attempt": {
-        "properties": {
-          "completion": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/Response_Completion"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "error": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "finished_at_ms": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "id": {
-            "format": "uuid",
-            "type": "string"
-          },
-          "node_id": {
-            "type": "string"
-          },
-          "output": true,
-          "revision": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "started_at_ms": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "status": {
-            "type": "string"
-          },
-          "visit": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "id",
-          "node_id",
-          "visit",
-          "revision",
-          "status",
-          "output",
-          "error",
-          "started_at_ms",
-          "finished_at_ms",
-          "completion"
-        ],
-        "type": "object"
-      },
       "Response_AvailableAgent": {
         "properties": {
           "id": {
@@ -3166,28 +3048,6 @@
             "required": [
               "kind",
               "task_id"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "kind": {
-                "const": "node",
-                "type": "string"
-              },
-              "node_id": {
-                "type": "string"
-              },
-              "workflow_id": {
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "workflow_id",
-              "node_id"
             ],
             "type": "object"
           }
@@ -3366,28 +3226,6 @@
         ],
         "type": "object"
       },
-      "Response_Completion": {
-        "additionalProperties": false,
-        "properties": {
-          "attempt_id": {
-            "format": "uuid",
-            "type": "string"
-          },
-          "error": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "output": true
-        },
-        "required": [
-          "attempt_id",
-          "output",
-          "error"
-        ],
-        "type": "object"
-      },
       "Response_Composition": {
         "additionalProperties": false,
         "properties": {
@@ -3406,24 +3244,6 @@
         "required": [
           "operator",
           "conditions"
-        ],
-        "type": "object"
-      },
-      "Response_Condition": {
-        "additionalProperties": false,
-        "properties": {
-          "equals": true,
-          "node": {
-            "type": "string"
-          },
-          "pointer": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "node",
-          "pointer",
-          "equals"
         ],
         "type": "object"
       },
@@ -3563,14 +3383,6 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
-          },
-          "workflow_revision": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
           }
         },
         "required": [
@@ -3579,7 +3391,6 @@
           "configuration",
           "code",
           "code_sha256",
-          "workflow_revision",
           "traversals"
         ],
         "type": "object"
@@ -3619,6 +3430,269 @@
         },
         "required": [
           "connections"
+        ],
+        "type": "object"
+      },
+      "Response_ContextBasis": {
+        "enum": [
+          "active_runtime",
+          "task_snapshot",
+          "unavailable"
+        ],
+        "type": "string"
+      },
+      "Response_ContextCategory": {
+        "additionalProperties": false,
+        "description": "Entry groups describe disclosed task entries. With entry permission, positive\n`system`, `system_context`, `instructions`, `skills`, and `tool_definitions`\nestimates describe non-message content in the selected session. An estimate\ndoes not disclose a body or identify a file or tool.",
+        "properties": {
+          "estimate": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "estimate"
+        ],
+        "type": "object"
+      },
+      "Response_ContextDraft": {
+        "additionalProperties": false,
+        "properties": {
+          "categories": {
+            "items": {
+              "$ref": "#/components/schemas/Response_DraftCategory"
+            },
+            "type": "array"
+          },
+          "entries": {
+            "description": "Immutable source order; an entry is present exactly once.",
+            "items": {
+              "$ref": "#/components/schemas/Response_DraftEntry"
+            },
+            "type": "array"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "owner": {
+            "$ref": "#/components/schemas/Response_ContextOwner"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "revision": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "source": {
+            "$ref": "#/components/schemas/Response_DraftSource"
+          },
+          "task_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "project_id",
+          "task_id",
+          "owner",
+          "revision",
+          "source",
+          "categories",
+          "entries"
+        ],
+        "type": "object"
+      },
+      "Response_ContextEntry": {
+        "additionalProperties": false,
+        "properties": {
+          "category": {
+            "type": "string"
+          },
+          "estimate": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "raw": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "timestamp_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "tool": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "category",
+          "label",
+          "raw",
+          "timestamp_ms",
+          "estimate",
+          "tool",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "Response_ContextOwner": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "agent_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "const": "managed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "agent_id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "agent_id": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "native",
+                "type": "string"
+              },
+              "occupancy_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "prompt_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "agent_id",
+              "occupancy_id",
+              "prompt_id"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Response_ContextReport": {
+        "additionalProperties": false,
+        "properties": {
+          "attempt": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "basis": {
+            "$ref": "#/components/schemas/Response_ContextBasis"
+          },
+          "categories": {
+            "items": {
+              "$ref": "#/components/schemas/Response_ContextCategory"
+            },
+            "type": "array"
+          },
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/Response_ContextEntry"
+            },
+            "type": "array"
+          },
+          "owner": {
+            "$ref": "#/components/schemas/Response_ContextOwner"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sampled_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "task_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "window": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Response_ContextWindow"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "basis",
+          "reason",
+          "project_id",
+          "task_id",
+          "owner",
+          "session_id",
+          "attempt",
+          "sampled_at_ms",
+          "window",
+          "categories",
+          "entries"
         ],
         "type": "object"
       },
@@ -3706,101 +3780,65 @@
         ],
         "type": "object"
       },
-      "Response_CreateTask": {
+      "Response_ContextWindow": {
         "additionalProperties": false,
         "properties": {
-          "agent_id": {
-            "default": null,
-            "description": "Durable managed-agent assignment. Omitted/null uses the existing shared\nmodel agent; an explicit ID must belong to this project and match the model.",
-            "format": "uuid",
+          "capacity": {
+            "format": "uint64",
+            "minimum": 0,
             "type": [
-              "string",
+              "integer",
               "null"
             ]
           },
-          "description": {
-            "default": null,
+          "free": {
+            "format": "uint64",
+            "minimum": 0,
             "type": [
-              "string",
+              "integer",
               "null"
             ]
           },
-          "images": {
-            "default": [],
-            "description": "Up to 20 images, each at most 10 MiB decoded and at most 32 MiB decoded total.\nOmission defaults to []; null is rejected.",
-            "items": {
-              "$ref": "#/components/schemas/Response_TaskImage"
-            },
-            "maxItems": 20,
-            "type": "array"
-          },
-          "model": {
-            "default": null,
-            "description": "Exact credential-available selector; explicit selections are never upgraded.\nOn ordinary task creation, omitted/null inherits an explicitly selected\nmanaged agent's exact model; otherwise it inherits TaskList.default_model:\nthe latest managed agent-backed task's selector, mapping only openai-codex\ngpt-5.6-luna to gpt-6-luna, gpt-5.6-sol/gpt-6-sol to gpt-6.1-sol,\nand gpt-5.6-terra/gpt-6-terra to gpt-6.1-terra. All others stay exact.\nThe first shared-model agent task requires an explicit model; unavailable\ndefaults fail visibly rather than substituting another model. Human-only tasks are unchanged.",
+          "headroom": {
+            "format": "uint64",
+            "minimum": 0,
             "type": [
-              "string",
+              "integer",
               "null"
             ]
           },
-          "prerequisite_ids": {
-            "default": [],
-            "description": "Ordinary tasks in this project that must be Done before new admission.\nOmission defaults to []; null, duplicates and more than 64 IDs are rejected.",
-            "items": {
-              "format": "uuid",
-              "type": "string"
-            },
-            "maxItems": 64,
-            "type": "array",
-            "uniqueItems": true
-          },
-          "space_id": {
-            "readOnly": true,
+          "reserve": {
+            "format": "uint64",
+            "minimum": 0,
             "type": [
-              "string",
+              "integer",
               "null"
             ]
           },
-          "space_name": {
-            "readOnly": true,
+          "threshold": {
+            "format": "uint64",
+            "minimum": 0,
             "type": [
-              "string",
+              "integer",
               "null"
             ]
           },
-          "task_config": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/Response_TaskConfig"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "task_kind": {
-            "$ref": "#/components/schemas/Response_TaskKind",
-            "default": "standard"
-          },
-          "title": {
-            "type": "string"
-          },
-          "trigger_mode": {
-            "$ref": "#/components/schemas/Response_TaskTriggerMode",
-            "default": "fifo",
-            "description": "Entry/exit policy: fifo (default), fifo_entry_connection_only_exit,\nconnection_only_entry_fifo_exit, or connection_only.\nNull is rejected."
+          "used": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
-          "title",
-          "description",
-          "images",
-          "prerequisite_ids",
-          "trigger_mode",
-          "model",
-          "agent_id",
-          "task_kind",
-          "task_config"
+          "capacity",
+          "used",
+          "threshold",
+          "headroom",
+          "reserve",
+          "free"
         ],
         "type": "object"
       },
@@ -3836,13 +3874,6 @@
             "minimum": 0,
             "type": "integer"
           },
-          "run_id": {
-            "format": "uuid",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "source": {
             "$ref": "#/components/schemas/Response_BoardRef"
           },
@@ -3862,7 +3893,6 @@
           "connection_id",
           "revision",
           "source",
-          "run_id",
           "source_attempt_id",
           "status",
           "message",
@@ -3887,45 +3917,142 @@
         ],
         "type": "object"
       },
-      "Response_Edge": {
+      "Response_DraftCategory": {
         "additionalProperties": false,
         "properties": {
-          "condition": {
+          "id": {
+            "type": "string"
+          },
+          "parent_id": {
+            "default": null,
+            "description": "ID of the immediate parent. Null or omitted (in older documents) means root.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "presentation": {
+            "$ref": "#/components/schemas/Response_DraftPresentation"
+          }
+        },
+        "required": [
+          "id",
+          "parent_id",
+          "presentation"
+        ],
+        "type": "object"
+      },
+      "Response_DraftEntry": {
+        "additionalProperties": false,
+        "properties": {
+          "category_id": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "markdown": {
+            "description": "Null until explicitly edited; empty string is an intentional empty document.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_category_id": {
+            "type": "string"
+          },
+          "source_label": {
+            "type": "string"
+          },
+          "source_timestamp_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "category_id",
+          "source_category_id",
+          "source_label",
+          "source_timestamp_ms",
+          "markdown"
+        ],
+        "type": "object"
+      },
+      "Response_DraftPresentation": {
+        "additionalProperties": false,
+        "properties": {
+          "color": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "symbol": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "symbol",
+          "color"
+        ],
+        "type": "object"
+      },
+      "Response_DraftSlot": {
+        "additionalProperties": false,
+        "properties": {
+          "draft": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/Response_Condition"
+                "$ref": "#/components/schemas/Response_ContextDraft"
               },
               {
                 "type": "null"
               }
             ]
+          }
+        },
+        "required": [
+          "draft"
+        ],
+        "type": "object"
+      },
+      "Response_DraftSource": {
+        "additionalProperties": false,
+        "properties": {
+          "attempt": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
           },
-          "id": {
-            "type": "string"
+          "basis": {
+            "$ref": "#/components/schemas/Response_ContextBasis"
           },
-          "join": {
-            "$ref": "#/components/schemas/Response_Join"
+          "sampled_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
-          "loop_back": {
-            "type": "boolean"
-          },
-          "sources": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "target": {
+          "session_id": {
             "type": "string"
           }
         },
         "required": [
-          "id",
-          "sources",
-          "target",
-          "join",
-          "condition",
-          "loop_back"
+          "basis",
+          "session_id",
+          "attempt",
+          "sampled_at_ms"
         ],
         "type": "object"
       },
@@ -4004,9 +4131,14 @@
           "project_save_not_found",
           "project_save_invalid",
           "project_save_conflict",
-          "workflow_validation",
-          "workflow_conflict",
-          "workflow_not_found"
+          "execution_validation",
+          "execution_conflict",
+          "execution_not_found",
+          "context_denied",
+          "context_not_found",
+          "context_internal",
+          "context_draft_conflict",
+          "context_draft_invalid"
         ],
         "type": "string"
       },
@@ -4019,32 +4151,6 @@
             "$ref": "#/components/schemas/Response_CodedError"
           }
         ]
-      },
-      "Response_Event": {
-        "properties": {
-          "detail": true,
-          "kind": {
-            "type": "string"
-          },
-          "node_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "sequence": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "sequence",
-          "kind",
-          "node_id",
-          "detail"
-        ],
-        "type": "object"
       },
       "Response_ExecutionState": {
         "enum": [
@@ -4151,6 +4257,93 @@
         },
         "required": [
           "generations"
+        ],
+        "type": "object"
+      },
+      "Response_GoalAttempt": {
+        "additionalProperties": false,
+        "properties": {
+          "attempt_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "disposition": {
+            "description": "achieved, retry_scheduled, escalated, or waiting.",
+            "type": "string"
+          },
+          "execution_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "execution_succeeded": {
+            "description": "Native execution/verification result, not the reported domain outcome.\nFalse includes preparation, verification, or interruption errors.",
+            "type": "boolean"
+          },
+          "report": {
+            "$ref": "#/components/schemas/Response_GoalReport"
+          }
+        },
+        "required": [
+          "attempt_id",
+          "execution_succeeded",
+          "execution_error",
+          "report",
+          "disposition"
+        ],
+        "type": "object"
+      },
+      "Response_GoalAttemptList": {
+        "properties": {
+          "attempts": {
+            "items": {
+              "$ref": "#/components/schemas/Response_GoalAttempt"
+            },
+            "type": "array"
+          },
+          "recoveries": {
+            "items": {
+              "$ref": "#/components/schemas/Response_WorkerRecovery"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "attempts"
+        ],
+        "type": "object"
+      },
+      "Response_GoalOutcome": {
+        "enum": [
+          "succeeded",
+          "partial",
+          "failed",
+          "needs_input"
+        ],
+        "type": "string"
+      },
+      "Response_GoalReport": {
+        "additionalProperties": false,
+        "properties": {
+          "evidence": {
+            "type": "string"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/Response_GoalOutcome"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "replay_safe": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "outcome",
+          "reason",
+          "evidence",
+          "replay_safe"
         ],
         "type": "object"
       },
@@ -4270,13 +4463,6 @@
         ],
         "type": "object"
       },
-      "Response_Join": {
-        "enum": [
-          "all",
-          "any"
-        ],
-        "type": "string"
-      },
       "Response_Kind": {
         "oneOf": [
           {
@@ -4340,35 +4526,6 @@
         "required": [
           "iteration",
           "elapsed_ms"
-        ],
-        "type": "object"
-      },
-      "Response_LoopRegion": {
-        "additionalProperties": false,
-        "properties": {
-          "edge_id": {
-            "type": "string"
-          },
-          "id": {
-            "type": "string"
-          },
-          "max_iterations": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "nodes": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "id",
-          "edge_id",
-          "nodes",
-          "max_iterations"
         ],
         "type": "object"
       },
@@ -4489,6 +4646,15 @@
           "endpoint": {
             "type": "string"
           },
+          "occupancy_id": {
+            "description": "Pane and agent occupancy witnessed together with this observation's session.\nNull for legacy or unverified observations; never use pane identity alone for Context.",
+            "format": "uuid",
+            "readOnly": true,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "parent_prompt_id": {
             "default": null,
             "description": "Native entry ID of the preceding non-steering prompt on this ancestry.\nThis is not a Trackr task ID and may identify an excluded managed prompt.\nLegacy saves and steering without an observed parent use null.",
@@ -4534,6 +4700,7 @@
         "required": [
           "endpoint",
           "workspace_durable_id",
+          "occupancy_id",
           "session_id",
           "prompt_id",
           "session_file",
@@ -4778,177 +4945,6 @@
         ],
         "type": "object"
       },
-      "Response_Node": {
-        "additionalProperties": false,
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "metadata": true,
-          "operation": {
-            "$ref": "#/components/schemas/Response_Operation"
-          },
-          "title": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "id",
-          "title",
-          "operation",
-          "metadata"
-        ],
-        "type": "object"
-      },
-      "Response_NodeState": {
-        "properties": {
-          "attempt_id": {
-            "format": "uuid",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "id": {
-            "type": "string"
-          },
-          "output": true,
-          "status": {
-            "type": "string"
-          },
-          "visit": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "id",
-          "status",
-          "visit",
-          "output",
-          "attempt_id"
-        ],
-        "type": "object"
-      },
-      "Response_Operation": {
-        "oneOf": [
-          {
-            "additionalProperties": false,
-            "properties": {
-              "type": {
-                "const": "value",
-                "type": "string"
-              },
-              "value": true
-            },
-            "required": [
-              "type",
-              "value"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "args": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "cwd": {
-                "readOnly": true,
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "program": {
-                "type": "string"
-              },
-              "timeout_seconds": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "type": {
-                "const": "command",
-                "type": "string"
-              }
-            },
-            "required": [
-              "type",
-              "program",
-              "args",
-              "timeout_seconds"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "prompt": {
-                "type": "string"
-              },
-              "type": {
-                "const": "manual",
-                "type": "string"
-              }
-            },
-            "required": [
-              "type",
-              "prompt"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "task": {
-                "$ref": "#/components/schemas/Response_CreateTask"
-              },
-              "type": {
-                "const": "task",
-                "type": "string"
-              }
-            },
-            "required": [
-              "type",
-              "task"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "connection_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "revision": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "source_node": {
-                "type": "string"
-              },
-              "type": {
-                "const": "connection_gate",
-                "type": "string"
-              }
-            },
-            "required": [
-              "type",
-              "connection_id",
-              "revision",
-              "source_node"
-            ],
-            "type": "object"
-          }
-        ]
-      },
       "Response_Project": {
         "properties": {
           "id": {
@@ -5010,6 +5006,13 @@
         ],
         "type": "object"
       },
+      "Response_ProjectEditorCapability": {
+        "enum": [
+          "not_instrumented",
+          "requires_live_attestation"
+        ],
+        "type": "string"
+      },
       "Response_ProjectList": {
         "properties": {
           "projects": {
@@ -5032,6 +5035,27 @@
         ],
         "type": "object"
       },
+      "Response_ProjectNativeSource": {
+        "additionalProperties": false,
+        "description": "Display information only; access always requires live owner/terminal attestation.",
+        "properties": {
+          "editor": {
+            "$ref": "#/components/schemas/Response_ProjectEditorCapability"
+          },
+          "private_creation_enabled": {
+            "type": "boolean"
+          },
+          "source": {
+            "$ref": "#/components/schemas/Response_ProjectSourceKind"
+          }
+        },
+        "required": [
+          "source",
+          "editor",
+          "private_creation_enabled"
+        ],
+        "type": "object"
+      },
       "Response_ProjectSaveList": {
         "additionalProperties": false,
         "properties": {
@@ -5050,6 +5074,14 @@
           "saves"
         ],
         "type": "object"
+      },
+      "Response_ProjectSourceKind": {
+        "enum": [
+          "legacy",
+          "private_editor",
+          "single"
+        ],
+        "type": "string"
       },
       "Response_Question": {
         "properties": {
@@ -5194,28 +5226,6 @@
               "choice"
             ],
             "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "error": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "kind": {
-                "const": "manual",
-                "type": "string"
-              },
-              "output": true
-            },
-            "required": [
-              "kind",
-              "output",
-              "error"
-            ],
-            "type": "object"
           }
         ]
       },
@@ -5330,6 +5340,34 @@
           {
             "additionalProperties": false,
             "properties": {
+              "attempt_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "const": "recovery",
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "task_id",
+              "attempt_id",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
               "decision_id": {
                 "format": "uuid",
                 "type": "string"
@@ -5344,29 +5382,6 @@
               "decision_id"
             ],
             "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "attempt_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "kind": {
-                "const": "manual",
-                "type": "string"
-              },
-              "run_id": {
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "run_id",
-              "attempt_id"
-            ],
-            "type": "object"
           }
         ]
       },
@@ -5377,6 +5392,40 @@
           "cancelled"
         ],
         "type": "string"
+      },
+      "Response_QueueIdleWait": {
+        "properties": {
+          "next_readback": {
+            "type": "string"
+          },
+          "owner_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "since_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stage": {
+            "type": "string"
+          },
+          "task_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id",
+          "owner_id",
+          "stage",
+          "since_ms",
+          "next_readback"
+        ],
+        "type": "object"
       },
       "Response_QueueState": {
         "properties": {
@@ -5419,6 +5468,17 @@
               "string",
               "null"
             ]
+          },
+          "idle_wait": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Response_QueueIdleWait"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Observed ordinary admission wait; omitted when paused, working, or empty."
           },
           "maintenance": {
             "$ref": "#/components/schemas/Response_MaintenanceState",
@@ -6610,29 +6670,6 @@
               "string",
               "null"
             ]
-          },
-          "workflow": {
-            "additionalProperties": false,
-            "default": null,
-            "properties": {
-              "attempt_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "node_id": {
-                "type": "string"
-              },
-              "run_id": {
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": [
-              "run_id",
-              "node_id",
-              "attempt_id"
-            ],
-            "type": "object"
           }
         },
         "required": [
@@ -6644,7 +6681,6 @@
           "task_id",
           "session_id",
           "source_instance_id",
-          "workflow",
           "branch_id",
           "generation_id",
           "native_revision",
@@ -7168,169 +7204,48 @@
         ],
         "type": "object"
       },
-      "Response_Workflow": {
+      "Response_WorkerRecovery": {
+        "description": "Read-only evidence; an incident never grants a task admission.",
         "properties": {
-          "definition": {
-            "$ref": "#/components/schemas/Response_WorkflowDefinition"
-          },
-          "id": {
+          "attempt_id": {
             "format": "uuid",
             "type": "string"
           },
-          "revision": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "id",
-          "revision",
-          "definition"
-        ],
-        "type": "object"
-      },
-      "Response_WorkflowDefinition": {
-        "additionalProperties": false,
-        "properties": {
-          "edges": {
+          "capabilities": {
+            "default": [],
             "items": {
-              "$ref": "#/components/schemas/Response_Edge"
+              "type": "string"
             },
             "type": "array"
           },
-          "loops": {
-            "items": {
-              "$ref": "#/components/schemas/Response_LoopRegion"
-            },
-            "type": "array"
-          },
-          "max_steps": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "metadata": true,
-          "name": {
-            "type": "string"
-          },
-          "nodes": {
-            "items": {
-              "$ref": "#/components/schemas/Response_Node"
-            },
-            "type": "array"
-          },
-          "time_limit_seconds": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "name",
-          "nodes",
-          "edges",
-          "loops",
-          "max_steps",
-          "time_limit_seconds",
-          "metadata"
-        ],
-        "type": "object"
-      },
-      "Response_WorkflowList": {
-        "additionalProperties": false,
-        "properties": {
-          "workflows": {
-            "items": {
-              "$ref": "#/components/schemas/Response_Workflow"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "workflows"
-        ],
-        "type": "object"
-      },
-      "Response_WorkflowRun": {
-        "properties": {
-          "attempts": {
-            "items": {
-              "$ref": "#/components/schemas/Response_Attempt"
-            },
-            "type": "array"
-          },
-          "created_at_ms": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "definition": {
-            "$ref": "#/components/schemas/Response_WorkflowDefinition"
-          },
-          "error": {
+          "cleanup_phase": {
             "type": [
               "string",
               "null"
             ]
           },
-          "events": {
-            "items": {
-              "$ref": "#/components/schemas/Response_Event"
-            },
-            "type": "array"
-          },
-          "id": {
-            "format": "uuid",
-            "type": "string"
-          },
-          "inputs": true,
-          "loop_iterations": {
-            "additionalProperties": {
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "type": "object"
-          },
-          "nodes": {
-            "items": {
-              "$ref": "#/components/schemas/Response_NodeState"
-            },
-            "type": "array"
-          },
-          "paused": {
-            "type": "boolean"
-          },
-          "revision": {
+          "deadline_ms": {
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
-          "started_at_ms": {
-            "format": "uint64",
-            "minimum": 0,
+          "detail": {
+            "type": "string"
+          },
+          "disposition": {
             "type": [
-              "integer",
+              "string",
               "null"
             ]
           },
-          "status": {
-            "type": "string"
-          },
-          "updated_at_ms": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "usage_wait_ms": {
+          "elapsed_ms": {
             "default": 0,
+            "description": "Observed interval, not inferred tool execution time.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
-          "usage_wait_started_at_ms": {
-            "default": null,
+          "escalated_ms": {
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -7338,57 +7253,97 @@
               "null"
             ]
           },
-          "workflow_id": {
-            "format": "uuid",
+          "first_failure": {
             "type": "string"
-          }
-        },
-        "required": [
-          "id",
-          "workflow_id",
-          "revision",
-          "definition",
-          "status",
-          "paused",
-          "inputs",
-          "nodes",
-          "attempts",
-          "events",
-          "loop_iterations",
-          "error",
-          "created_at_ms",
-          "updated_at_ms",
-          "started_at_ms",
-          "usage_wait_ms",
-          "usage_wait_started_at_ms"
-        ],
-        "type": "object"
-      },
-      "Response_WorkflowRunList": {
-        "additionalProperties": false,
-        "properties": {
-          "runs": {
+          },
+          "first_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "next_readback": {
+            "default": "",
+            "type": "string"
+          },
+          "observation": {
+            "type": "string"
+          },
+          "play_generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "progress": {
+            "type": "string"
+          },
+          "recent_actions": {
+            "default": [],
             "items": {
-              "$ref": "#/components/schemas/Response_WorkflowRun"
+              "type": "string"
             },
             "type": "array"
-          }
-        },
-        "required": [
-          "runs"
-        ],
-        "type": "object"
-      },
-      "Response_WorkflowValidation": {
-        "additionalProperties": false,
-        "properties": {
-          "valid": {
-            "const": true,
+          },
+          "resolved_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "retry_spent": {
             "type": "boolean"
+          },
+          "run_id": {
+            "default": null,
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "runtime_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stop_state": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
-          "valid"
+          "attempt_id",
+          "first_ms",
+          "last_ms",
+          "deadline_ms",
+          "first_failure",
+          "observation",
+          "detail",
+          "runtime_id",
+          "cleanup_phase",
+          "progress",
+          "play_generation",
+          "retry_spent",
+          "escalated_ms",
+          "resolved_ms",
+          "disposition",
+          "run_id",
+          "elapsed_ms",
+          "recent_actions",
+          "stop_state",
+          "capabilities",
+          "next_readback"
         ],
         "type": "object"
       },
@@ -9401,6 +9356,16 @@
             },
             "description": "Bad Request"
           },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
           "500": {
             "content": {
               "application/json": {
@@ -9433,6 +9398,9 @@
           "400": {
             "description": "Bad Request"
           },
+          "404": {
+            "description": "Not Found"
+          },
           "500": {
             "description": "Internal Server Error"
           },
@@ -9441,9 +9409,33 @@
           }
         },
         "summary": "Read live workspace/tab/pane/agent hierarchy independently of tasks. focused_agent_id is the exact focused agent or null; Trace Helper is excluded by workspace creation identity. Read-only nullable managed_agent_id identifies an exact named owned runtime. Read-only nullable occupancy_id identifies the exact live occupation of the pane; retain it from selection for rename/delete. native_mutable controls direct rename only. Force deletion independently queue-resolves exact owned managed/shared slots; these annotations never grant adoption"
-      }
+      },
+      "parameters": [
+        {
+          "description": "Select only this project's configured native source/workspace. Omit to read the historical primary.",
+          "in": "query",
+          "name": "project_id",
+          "required": false,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ]
     },
     "/api/hierarchy/agents": {
+      "parameters": [
+        {
+          "description": "Required in coexistence: overlapping native handles are not project identities. Single-source installations retain their historical unscoped behavior.",
+          "in": "query",
+          "name": "project_id",
+          "required": false,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ],
       "post": {
         "operationId": "create_agent",
         "requestBody": {
@@ -9548,7 +9540,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Start an OMP agent with the required exact credential-available model selector in a verified workspace pane; names preserve spaces, dots and case, contain 1..=512 characters, and reject surrounding whitespace/control characters"
+        "summary": "Start an OMP agent with the required exact credential-available model selector in a verified workspace pane. project_id is required in coexistence. Names preserve spaces, dots and case, contain 1..=512 characters, and reject surrounding whitespace/control characters"
       }
     },
     "/api/hierarchy/agents/{id}": {
@@ -9679,7 +9671,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Force-delete the exact native owner, including active work. Supply workspace_id, tab_id, expected_name and the originally selected expected_occupancy_id for live targets; optional project_id pins scope. Omit occupancy only for authenticated historical absence, never to close a live or returned shell. Queue-resolve/cancel exact owned managed/shared slots; native_mutable governs only rename. The receiver compares the original occupancy or exact returned owned shell at close. A final-pane close confirms an empty no-focus Terminal tab first. Keep past tasks, results, workflows and journals; rosters suppress only the exact scoped tombstone. Retained shared tasks do not automatically replace a deleted worker. No automatic replay; unreachable is not absent"
+        "summary": "Force-delete the exact native owner, including active work. Supply workspace_id, tab_id, expected_name and the originally selected expected_occupancy_id for live targets; project_id pins scope and is required in coexistence. Omit occupancy only for authenticated historical absence, never to close a live or returned shell. Queue-resolve/cancel exact owned managed/shared slots; native_mutable governs only rename. The receiver must compare the original occupancy or exact returned owned shell at close. A final-pane close confirms an empty no-focus Terminal tab first. Keep past tasks, results and journals; rosters suppress only the exact scoped tombstone. Retained shared tasks do not automatically replace a deleted worker. No automatic replay; unreachable is not absent"
       },
       "parameters": [
         {
@@ -9693,7 +9685,7 @@
           }
         },
         {
-          "description": "Optional persisted project scope; omitted requests use the selected project.",
+          "description": "Required in coexistence for native mutations. Single-source installations retain their historical optional project scope.",
           "in": "query",
           "name": "project_id",
           "required": false,
@@ -9807,7 +9799,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Rename the exact opaque native pane ID in place using required workspace_id, tab_id, expected_name and expected_occupancy_id retained from the originally selected hierarchy row. Optional project_id pins the project. Reject stale or foreign targets, unverified occupancy and managed/shared/quarantined roots. The pinned native receiver atomically rechecks occupancy and name. Name only: exactly 1..512 characters, no surrounding whitespace or controls. No adoption, restart, model/color/playback edit or automatic retry; unknown outcomes require readback"
+        "summary": "Rename the exact opaque native pane ID in place using required workspace_id, tab_id, expected_name and expected_occupancy_id retained from the originally selected hierarchy row. project_id pins scope and is required in coexistence. Reject stale or foreign targets, unverified occupancy and managed/shared/quarantined roots. The pinned native receiver must atomically recheck occupancy and name. Name only: exactly 1..512 characters, no surrounding whitespace or controls. No adoption, restart, model/color/playback edit or automatic retry; unknown outcomes require readback"
       }
     },
     "/api/hierarchy/agents/{id}/focus": {
@@ -9941,6 +9933,18 @@
       }
     },
     "/api/hierarchy/tabs": {
+      "parameters": [
+        {
+          "description": "Required in coexistence: overlapping native handles are not project identities. Single-source installations retain their historical unscoped behavior.",
+          "in": "query",
+          "name": "project_id",
+          "required": false,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ],
       "post": {
         "operationId": "create_tab",
         "requestBody": {
@@ -10045,7 +10049,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Create a no-focus tab only in a verified project workspace, inheriting its configured cwd"
+        "summary": "Create a no-focus tab only in a verified project workspace, inheriting its configured cwd. project_id is required in coexistence; absence never selects a project on another source"
       }
     },
     "/api/maintenance": {
@@ -10637,7 +10641,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Force-delete the exact managed owner in any permission/activity state: stop its admission, cancel/drain owned execution and remove exact owned native runtimes and roster projection. Tasks, results, workflows and conversations are retained, not blockers. A paused nonadmissible owner tombstone preserves historical identity while excluding it from lists, capacity, new assignments and automatic reconciliation; retained tasks require explicit reassignment before execution. Unrelated owners, panes and saved session history are untouched. Only confirmed cleanup succeeds; unreachable or unknown outcomes are errors"
+        "summary": "Force-delete the exact managed owner in any permission/activity state: stop its admission, cancel/drain owned execution and remove exact owned native runtimes and roster projection. Tasks, results and conversations are retained, not blockers. A paused nonadmissible owner tombstone preserves historical identity while excluding it from lists, capacity, new assignments and automatic reconciliation; retained tasks require explicit reassignment before execution. Unrelated owners, panes and saved session history are untouched. Only confirmed cleanup succeeds; unreachable or unknown outcomes are errors"
       },
       "get": {
         "operationId": "get_managed_agent",
@@ -11025,6 +11029,46 @@
             },
             "description": "Bad Request"
           },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
           "503": {
             "content": {
               "application/json": {
@@ -11036,7 +11080,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "List credential-available model selectors and provider metadata"
+        "summary": "List credential-available model selectors and provider metadata. An explicit project_id selects that project's source; omission uses the historical primary"
       },
       "head": {
         "operationId": "head_list_models",
@@ -11047,12 +11091,36 @@
           "400": {
             "description": "Bad Request"
           },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
+          },
           "503": {
             "description": "Service Unavailable"
           }
         },
-        "summary": "List credential-available model selectors and provider metadata"
-      }
+        "summary": "List credential-available model selectors and provider metadata. An explicit project_id selects that project's source; omission uses the historical primary"
+      },
+      "parameters": [
+        {
+          "description": "Select only this project's configured native source/workspace. Omit to read the historical primary.",
+          "in": "query",
+          "name": "project_id",
+          "required": false,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ]
     },
     "/api/presence": {
       "get": {
@@ -11496,8 +11564,125 @@
             "description": "Internal Server Error"
           }
         },
-        "summary": "Validate one save filename before workspace discovery or import writes. Import a fresh selected project with managed Doing paused and archives non-executable. Once committed, return 201 with its exact UUID, workspace_binding.status and warnings even if native provisioning fails or is uncertain. Read back this UUID via GET /api/projects; do not repeat Load. Only ready confirms a native workspace"
+        "summary": "Validate one save filename before workspace discovery or import writes. Import a fresh selected project on the historical primary, with managed Doing paused and archives non-executable. Query selectors reject; never restore a source grant from a file. Once committed, return 201 with its exact UUID, workspace_binding.status and warnings even if native provisioning fails or is uncertain. Read back this UUID via GET /api/projects; do not repeat Load. Only ready confirms a native workspace"
       }
+    },
+    "/api/project-native-source": {
+      "get": {
+        "operationId": "get_project_native_source",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ProjectNativeSource"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Read this project's configured native source and editor capability. Public display information, not a live owner attestation or edit grant. Never infer a project from current selection"
+      },
+      "head": {
+        "operationId": "head_get_project_native_source",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Read this project's configured native source and editor capability. Public display information, not a live owner attestation or edit grant. Never infer a project from current selection"
+      },
+      "parameters": [
+        {
+          "description": "Required persisted project UUID; never inferred from selection.",
+          "in": "query",
+          "name": "project_id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ]
     },
     "/api/project-saves": {
       "get": {
@@ -11740,6 +11925,17 @@
       },
       "post": {
         "operationId": "create_project",
+        "parameters": [
+          {
+            "description": "Omit for the historical primary. private_editor requires explicitly configured coexistence; no source fallback.",
+            "in": "query",
+            "name": "native_source",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Request_NativeSourceChoice"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -11820,9 +12016,22 @@
               }
             },
             "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Service Unavailable"
           }
         },
-        "summary": "Create one project and native workspace automatically; omitted/null name allocates Workspace N; preserve operation UUID for exact retries"
+        "summary": "Create one project and native workspace. Optional native_source selects legacy or private_editor; omission keeps the historical primary. A private project requires configured coexistence; never fall back after refusal. Omitted/null name allocates Workspace N. Preserve exact source choice, name and operation UUID for retries",
+        "x-query-schema": {
+          "$ref": "#/components/schemas/Request_CreateProjectQuery"
+        }
       }
     },
     "/api/projects/selected": {
@@ -11910,7 +12119,7 @@
             "description": "Internal Server Error"
           }
         },
-        "summary": "Persist the selected project; omitted board scope uses this selection"
+        "summary": "Persist the selected project; omitted board scope uses this selection. Query selectors reject"
       }
     },
     "/api/projects/{id}": {
@@ -11998,7 +12207,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Close the corresponding native workspace and remove its live project after scoped cleanup; preserve history separately, including when deleting the last workspace"
+        "summary": "Close the corresponding native workspace and remove its live project after scoped cleanup; preserve history separately, including when deleting the last workspace. Query selectors reject"
       },
       "parameters": [
         {
@@ -12106,7 +12315,7 @@
             "description": "Internal Server Error"
           }
         },
-        "summary": "Revision-checked no-focus rename of the bound workspace and project; operation UUID is replay-safe"
+        "summary": "Revision-checked no-focus rename of the bound workspace and project; operation UUID is replay-safe. Query selectors reject"
       }
     },
     "/api/projects/{id}/agent-limit": {
@@ -12336,7 +12545,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Set strict integer max_parallel_tasks in 1..16 (intentional default 1, serial), including while ordinary, workflow, routing, list or cleanup ownership is active. Path project only; query selectors reject. Raising admits eligible work in persisted priority order when same-owner, physical-agent, prerequisite and exclusive barriers permit. Lowering below active count only holds new admissions; running work is never cancelled or restarted. Does not press Play or clear Pause. Project identity, pending-write and unknown-outcome fences still apply"
+        "summary": "Set strict integer max_parallel_tasks in 1..16 (intentional default 1, serial), including while ordinary, routing, list or cleanup ownership is active. Path project only; query selectors reject. Raising admits eligible work in persisted priority order when same-owner, physical-agent, prerequisite and exclusive barriers permit. Lowering below active count only holds new admissions; running work is never cancelled or restarted. Does not press Play or clear Pause. Project identity, pending-write and unknown-outcome fences still apply"
       }
     },
     "/api/projects/{id}/reconcile": {
@@ -12456,7 +12665,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Read authoritative workspace snapshot; restore a cleanly closed queue paused only when its exact binding is Ready. Missing directories require restoring the configured path. Unknown creation or close outcomes remain quarantined and are never repeated; failed actor ownership is never replaced"
+        "summary": "Read the authoritative workspace binding; query selectors reject. After exact Ready readback, a safely closed queue can reopen paused; an existing actor wakes for guarded attempt reconciliation. The wake does not advance watchdog evidence, change Play/Pause intent or release holds. Restore a missing configured directory first. Unknown creation or close outcomes stay quarantined; failed actor ownership is never replaced."
       }
     },
     "/api/projects/{project_id}/todo-bindings": {
@@ -12834,7 +13043,7 @@
             "description": "Internal Server Error"
           }
         },
-        "summary": "Read current and historical native projections in persisted creation order (oldest first) for the explicit path project. Ordinary graph projection selects the last exact task_id match with workflow null, including absent or historical lists; never infer ownership from title or shared agent. Preserve presence, freshness and native status; closed includes abandoned, not execution success"
+        "summary": "Read current and historical native projections in persisted creation order (oldest first) for the explicit path project. Ordinary graph projection selects the last exact task_id match, including absent or historical lists; never infer ownership from title or shared agent. Preserve presence, freshness and native status; closed includes abandoned, not execution success"
       },
       "head": {
         "operationId": "head_list_todo_lists",
@@ -12858,7 +13067,7 @@
             "description": "Internal Server Error"
           }
         },
-        "summary": "Read current and historical native projections in persisted creation order (oldest first) for the explicit path project. Ordinary graph projection selects the last exact task_id match with workflow null, including absent or historical lists; never infer ownership from title or shared agent. Preserve presence, freshness and native status; closed includes abandoned, not execution success"
+        "summary": "Read current and historical native projections in persisted creation order (oldest first) for the explicit path project. Ordinary graph projection selects the last exact task_id match, including absent or historical lists; never infer ownership from title or shared agent. Preserve presence, freshness and native status; closed includes abandoned, not execution success"
       },
       "parameters": [
         {
@@ -13803,7 +14012,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Commit the first valid answer through the guarded source transition; identical replay is safe"
+        "summary": "Commit the first valid answer for the exact question. A recovery submit records scoped permission, not application or Play; the owning queue rechecks it. Identical replay is safe."
       }
     },
     "/api/questions/{id}/cancel": {
@@ -13961,7 +14170,7 @@
             "description": "Internal Server Error"
           }
         },
-        "summary": "Read all active_task_ids in deterministic admission order (empty when idle, no singular alias), desired playback, independent automatic usage hold and durable admission-only maintenance ownership. Maintenance lets current work finish while queued work waits; Play records intent and cannot bypass it. Outstanding completions take precedence over recovered persistence errors, which do not resume playback"
+        "summary": "Read active_task_ids in admission order, desired playback, quota, and admission-only maintenance. Managed cleanup and pending completion diagnostics can hold admissions without clearing Play intent. When Play is idle, idle_wait identifies the observed task, owner, stage, first-observed time and next readback; it does not grant admission. After exact settlement and with Play still intended, normal admission resumes if all gates permit"
       },
       "head": {
         "operationId": "head_queue_state",
@@ -13979,7 +14188,7 @@
             "description": "Internal Server Error"
           }
         },
-        "summary": "Read all active_task_ids in deterministic admission order (empty when idle, no singular alias), desired playback, independent automatic usage hold and durable admission-only maintenance ownership. Maintenance lets current work finish while queued work waits; Play records intent and cannot bypass it. Outstanding completions take precedence over recovered persistence errors, which do not resume playback"
+        "summary": "Read active_task_ids in admission order, desired playback, quota, and admission-only maintenance. Managed cleanup and pending completion diagnostics can hold admissions without clearing Play intent. When Play is idle, idle_wait identifies the observed task, owner, stage, first-observed time and next readback; it does not grant admission. After exact settlement and with Play still intended, normal admission resumes if all gates permit"
       },
       "parameters": [
         {
@@ -14097,7 +14306,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Set playback intent; Play cannot bypass admission-only maintenance and waits for its owning operation to release. Play during a quota hold arms automatic resumption, Pause prevents it. Unlike maintenance, ordinary Pause also pauses active managed turns at model/tool boundaries. On Linux the backend best-effort inhibits idle lock and sleep across all projects/workspaces while any ordinary QueueState.playing is true, any nonterminal workflow is resumed/stepping (including quota waits), or any orchestration/routing work is active and unpaused. Active/AFK and dashboard visibility do not affect inhibition. Pause, cancel, terminal completion, failure or project closure releases handles only when no other project/scope requests playback; backend shutdown releases them too. D-Bus failures log diagnostics without changing playback. No system timeout changes or forced unlock; explicit user lock remains allowed"
+        "summary": "Set playback intent. Startup restores previously recorded intent after reconciling owned attempts. Explicit Pause stays paused; shutdown disarms the current actor without recording a Pause. Play does not release waiting or escalated goals or grant a second automatic retry. It cannot bypass admission-only maintenance and waits for its owning operation to release. Play during a quota hold arms automatic resumption, Pause prevents it. Unlike maintenance, ordinary Pause also pauses active managed turns at model/tool boundaries. On Linux the backend best-effort inhibits idle lock and sleep across all projects/workspaces while any ordinary QueueState.playing is true or any orchestration/routing work is active and unpaused. Active/AFK and dashboard visibility do not affect inhibition. Pause, cancel, terminal completion, failure or project closure releases handles only when no other project/scope requests playback; backend shutdown releases them too. D-Bus failures log diagnostics without changing playback. No system timeout changes or forced unlock; explicit user lock remains allowed"
       }
     },
     "/api/screenshots": {
@@ -14497,6 +14706,46 @@
             },
             "description": "Bad Request"
           },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
           "503": {
             "content": {
               "application/json": {
@@ -14508,7 +14757,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "List available workspaces, excluding Trace Helper's independently owned workspace"
+        "summary": "List available workspaces on the historical primary; project_id restricts discovery to the addressed workspace. Excludes Trace Helper"
       },
       "head": {
         "operationId": "head_list_spaces",
@@ -14519,12 +14768,36 @@
           "400": {
             "description": "Bad Request"
           },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
+          },
           "503": {
             "description": "Service Unavailable"
           }
         },
-        "summary": "List available workspaces, excluding Trace Helper's independently owned workspace"
-      }
+        "summary": "List available workspaces on the historical primary; project_id restricts discovery to the addressed workspace. Excludes Trace Helper"
+      },
+      "parameters": [
+        {
+          "description": "Select only this project's configured native source/workspace. Omit to read the historical primary.",
+          "in": "query",
+          "name": "project_id",
+          "required": false,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ]
     },
     "/api/task-images/import": {
       "post": {
@@ -14769,7 +15042,7 @@
             "description": "Internal Server Error"
           }
         },
-        "summary": "UI task numbers start at 1 within each resolved agent's FIFO order across statuses, including native observations and connection-only tasks; ownerless tasks form a separate sequence. Numbers repeat across agents and are not identifiers. UUIDs and the complete persisted list remain authoritative for API identity and reorder requests. Confirmed native terminal errors, aborts and length limits return status=done with execution_state=failed and execution_error; this does not mark their work successful or change managed retry. Read the atomic snapshot in persisted mixed chronological order: managed tasks and read-only native Herdr prompt/steering observations with native_source provenance. New ordinary native prompts follow completed/history observations and precede unfinished managed work, preserving older observed prompt order. Steering follows its observed or corroborated managed parent and earlier steering for that parent, never becoming managed queued work. Every non-null source requires steering:boolean and parent_prompt_id:string|null; legacy missing fields load as false/null (absence of captured classification). Steering means a persisted user-attributed user message explicitly marked steering:true. Its parent is the nearest preceding non-steering native prompt entry ID on the same ancestry, including managed prompts, not a Task UUID; null if none or for ordinary prompts. Native titles use OMP Prompt - Nov 4, 14:32 or OMP Steering - Nov 4, 14:32 (ASCII hyphen): persisted native message creation time in the backend local timezone at projection, English short month, unpadded day, 24-hour HH:MM. Missing/invalid timestamps use the matching OMP Prompt/OMP Steering - time unavailable, never current time. Save/import preserves titles and classification; live observations refresh legacy labels. Managed titles are unchanged. Native descriptions retain exact persisted message text; images retains attachments. Steering is independently visible using existing observation boxes and follows its prompt group's evidence, not a new TaskKind or executable task. Active observations enter Doing directly, outside the managed queue. Nullable native_source.todo contains exact-prompt committed journal checklist phases and initializing/latest source entry IDs; it grants no Todo edit/source authority and never attaches by shared session. Observations never execute or own agents; explicit Duplicate/replay Connect creates separate managed copies. default_model ignores observations. Includes ordering version, exact managed agent bindings and read-only subagents: captured native child identity, role, assignment, status and nullable result, not roster membership or authority to dispatch. Read-only nullable loop_progress reports the current admitted Agentic Loop iteration and elapsed_ms counted by its existing deadline after existing usage-wait exclusion, never child count. Live snapshots advance; persisted iteration-boundary/final evidence freezes after terminal outcome or restart. Fresh attempts/duplicates reset progress; save/import retains historical evidence. Null means no captured progress, not proof of zero iterations. Read-only nullable execution_activity is fresh owned managed execution evidence: running means a model request, tool or owned verifier is in flight, including after Pause is requested; paused means a confirmed boundary hold with no such work; waiting means an active attempt without current work or a hold. It never replaces retained execution_state. Null means unavailable or stale live evidence, never inferred activity from permission, project Play or a historical Running row. Evidence is fenced to the current task/project/owner/admission and native run/session/process identities and is not persisted as execution authority. Save/import clears live activity to null, including historical Task snapshots, instead of reviving or rejecting that read-only evidence"
+        "summary": "For live Context, native_source.occupancy_id must be non-null and match the scoped hierarchy occupancy; an old or unverified observation cannot identify the selected occupant. UI task numbers start at 1 within each resolved agent's FIFO order across statuses, including native observations and connection-only tasks; ownerless tasks form a separate sequence. Numbers repeat across agents and are not identifiers. UUIDs and the complete persisted list remain authoritative for API identity and reorder requests. Confirmed native terminal errors, aborts and length limits return status=done with execution_state=failed and execution_error; this does not mark their work successful or change managed retry. Read the atomic snapshot in persisted mixed chronological order: managed tasks and read-only native Herdr prompt/steering observations with native_source provenance. New ordinary native prompts follow completed/history observations and precede unfinished managed work, preserving older observed prompt order. Steering follows its observed or corroborated managed parent and earlier steering for that parent, never becoming managed queued work. Every non-null source requires steering:boolean and parent_prompt_id:string|null; legacy missing fields load as false/null (absence of captured classification). Steering means a persisted user-attributed user message explicitly marked steering:true. Its parent is the nearest preceding non-steering native prompt entry ID on the same ancestry, including managed prompts, not a Task UUID; null if none or for ordinary prompts. Native titles use OMP Prompt - Nov 4, 14:32 or OMP Steering - Nov 4, 14:32 (ASCII hyphen): persisted native message creation time in the backend local timezone at projection, English short month, unpadded day, 24-hour HH:MM. Missing/invalid timestamps use the matching OMP Prompt/OMP Steering - time unavailable, never current time. Save/import preserves titles and classification; live observations refresh legacy labels. Managed titles are unchanged. Native descriptions retain exact persisted message text; images retains attachments. Steering is independently visible using existing observation boxes and follows its prompt group's evidence, not a new TaskKind or executable task. Active observations enter Doing directly, outside the managed queue. Nullable native_source.todo contains exact-prompt committed journal checklist phases and initializing/latest source entry IDs; it grants no Todo edit/source authority and never attaches by shared session. Observations never execute or own agents; explicit Duplicate/replay Connect creates separate managed copies. default_model ignores observations. Includes ordering version, exact managed agent bindings and read-only subagents: captured native child identity, role, assignment, status and nullable result, not roster membership or authority to dispatch. Read-only nullable loop_progress reports the current admitted Agentic Loop iteration and elapsed_ms counted by its existing deadline after existing usage-wait exclusion, never child count. Live snapshots advance; persisted iteration-boundary/final evidence freezes after terminal outcome or restart. Fresh attempts/duplicates reset progress; save/import retains historical evidence. Null means no captured progress, not proof of zero iterations. Read-only nullable execution_activity is fresh owned managed execution evidence: running means a model request, tool or owned verifier is in flight, including after Pause is requested; paused means a confirmed boundary hold with no such work; waiting means an active attempt without current work or a hold. It never replaces retained execution_state. Null means unavailable or stale live evidence, never inferred activity from permission, project Play or a historical Running row. Evidence is fenced to the current task/project/owner/admission and native run/session/process identities and is not persisted as execution authority. Save/import clears live activity to null, including historical Task snapshots, instead of reviving or rejecting that read-only evidence"
       },
       "head": {
         "operationId": "head_list_tasks",
@@ -14787,7 +15060,7 @@
             "description": "Internal Server Error"
           }
         },
-        "summary": "UI task numbers start at 1 within each resolved agent's FIFO order across statuses, including native observations and connection-only tasks; ownerless tasks form a separate sequence. Numbers repeat across agents and are not identifiers. UUIDs and the complete persisted list remain authoritative for API identity and reorder requests. Confirmed native terminal errors, aborts and length limits return status=done with execution_state=failed and execution_error; this does not mark their work successful or change managed retry. Read the atomic snapshot in persisted mixed chronological order: managed tasks and read-only native Herdr prompt/steering observations with native_source provenance. New ordinary native prompts follow completed/history observations and precede unfinished managed work, preserving older observed prompt order. Steering follows its observed or corroborated managed parent and earlier steering for that parent, never becoming managed queued work. Every non-null source requires steering:boolean and parent_prompt_id:string|null; legacy missing fields load as false/null (absence of captured classification). Steering means a persisted user-attributed user message explicitly marked steering:true. Its parent is the nearest preceding non-steering native prompt entry ID on the same ancestry, including managed prompts, not a Task UUID; null if none or for ordinary prompts. Native titles use OMP Prompt - Nov 4, 14:32 or OMP Steering - Nov 4, 14:32 (ASCII hyphen): persisted native message creation time in the backend local timezone at projection, English short month, unpadded day, 24-hour HH:MM. Missing/invalid timestamps use the matching OMP Prompt/OMP Steering - time unavailable, never current time. Save/import preserves titles and classification; live observations refresh legacy labels. Managed titles are unchanged. Native descriptions retain exact persisted message text; images retains attachments. Steering is independently visible using existing observation boxes and follows its prompt group's evidence, not a new TaskKind or executable task. Active observations enter Doing directly, outside the managed queue. Nullable native_source.todo contains exact-prompt committed journal checklist phases and initializing/latest source entry IDs; it grants no Todo edit/source authority and never attaches by shared session. Observations never execute or own agents; explicit Duplicate/replay Connect creates separate managed copies. default_model ignores observations. Includes ordering version, exact managed agent bindings and read-only subagents: captured native child identity, role, assignment, status and nullable result, not roster membership or authority to dispatch. Read-only nullable loop_progress reports the current admitted Agentic Loop iteration and elapsed_ms counted by its existing deadline after existing usage-wait exclusion, never child count. Live snapshots advance; persisted iteration-boundary/final evidence freezes after terminal outcome or restart. Fresh attempts/duplicates reset progress; save/import retains historical evidence. Null means no captured progress, not proof of zero iterations. Read-only nullable execution_activity is fresh owned managed execution evidence: running means a model request, tool or owned verifier is in flight, including after Pause is requested; paused means a confirmed boundary hold with no such work; waiting means an active attempt without current work or a hold. It never replaces retained execution_state. Null means unavailable or stale live evidence, never inferred activity from permission, project Play or a historical Running row. Evidence is fenced to the current task/project/owner/admission and native run/session/process identities and is not persisted as execution authority. Save/import clears live activity to null, including historical Task snapshots, instead of reviving or rejecting that read-only evidence"
+        "summary": "For live Context, native_source.occupancy_id must be non-null and match the scoped hierarchy occupancy; an old or unverified observation cannot identify the selected occupant. UI task numbers start at 1 within each resolved agent's FIFO order across statuses, including native observations and connection-only tasks; ownerless tasks form a separate sequence. Numbers repeat across agents and are not identifiers. UUIDs and the complete persisted list remain authoritative for API identity and reorder requests. Confirmed native terminal errors, aborts and length limits return status=done with execution_state=failed and execution_error; this does not mark their work successful or change managed retry. Read the atomic snapshot in persisted mixed chronological order: managed tasks and read-only native Herdr prompt/steering observations with native_source provenance. New ordinary native prompts follow completed/history observations and precede unfinished managed work, preserving older observed prompt order. Steering follows its observed or corroborated managed parent and earlier steering for that parent, never becoming managed queued work. Every non-null source requires steering:boolean and parent_prompt_id:string|null; legacy missing fields load as false/null (absence of captured classification). Steering means a persisted user-attributed user message explicitly marked steering:true. Its parent is the nearest preceding non-steering native prompt entry ID on the same ancestry, including managed prompts, not a Task UUID; null if none or for ordinary prompts. Native titles use OMP Prompt - Nov 4, 14:32 or OMP Steering - Nov 4, 14:32 (ASCII hyphen): persisted native message creation time in the backend local timezone at projection, English short month, unpadded day, 24-hour HH:MM. Missing/invalid timestamps use the matching OMP Prompt/OMP Steering - time unavailable, never current time. Save/import preserves titles and classification; live observations refresh legacy labels. Managed titles are unchanged. Native descriptions retain exact persisted message text; images retains attachments. Steering is independently visible using existing observation boxes and follows its prompt group's evidence, not a new TaskKind or executable task. Active observations enter Doing directly, outside the managed queue. Nullable native_source.todo contains exact-prompt committed journal checklist phases and initializing/latest source entry IDs; it grants no Todo edit/source authority and never attaches by shared session. Observations never execute or own agents; explicit Duplicate/replay Connect creates separate managed copies. default_model ignores observations. Includes ordering version, exact managed agent bindings and read-only subagents: captured native child identity, role, assignment, status and nullable result, not roster membership or authority to dispatch. Read-only nullable loop_progress reports the current admitted Agentic Loop iteration and elapsed_ms counted by its existing deadline after existing usage-wait exclusion, never child count. Live snapshots advance; persisted iteration-boundary/final evidence freezes after terminal outcome or restart. Fresh attempts/duplicates reset progress; save/import retains historical evidence. Null means no captured progress, not proof of zero iterations. Read-only nullable execution_activity is fresh owned managed execution evidence: running means a model request, tool or owned verifier is in flight, including after Pause is requested; paused means a confirmed boundary hold with no such work; waiting means an active attempt without current work or a hold. It never replaces retained execution_state. Null means unavailable or stale live evidence, never inferred activity from permission, project Play or a historical Running row. Evidence is fenced to the current task/project/owner/admission and native run/session/process identities and is not persisted as execution authority. Save/import clears live activity to null, including historical Task snapshots, instead of reviving or rejecting that read-only evidence"
       },
       "parameters": [
         {
@@ -14905,7 +15178,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Create a task and immediately provision or reuse its assigned workspace agent without executing. trigger_mode accepts fifo (default), fifo_entry_connection_only_exit, connection_only_entry_fifo_exit and connection_only. Null/unknown modes reject. Connection-only entry requires a fresh selected saved Connection per attempt, never manual Doing or FIFO retry. A completed Connection-only exit stops automatic continuation on that owner; an explicit manual FIFO-entry start or selected Connection starts a new segment. Selected targets still obey prerequisites, project playback, owner pause and capacity. Workflow task operations accept only fifo. Optional prerequisite_ids defaults to [], rejects null, and accepts at most 64 unique ordinary-task UUIDs in this project; self/cycles/unknown/foreign/native references reject with 422. blocked_by is read-only; only persisted Done satisfies prerequisites. Named agent_id selects an independent durable roster identity and inherits its exact current selected model when model is omitted/null; conflicting models reject. Change an owner's model through the managed-agent update route, preserving its existing native context. Omitted/null agent_id uses Shared model agent mode: omitted/null model inherits default_model, mapping only openai-codex gpt-5.6-luna to gpt-6-luna, gpt-5.6-sol/gpt-6-sol to gpt-6.1-sol and gpt-5.6-terra/gpt-6-terra to gpt-6.1-terra. Explicit selectors stay exact; unavailable preferences fail visibly. First shared-model agent task requires explicit selection. Human-only and Ask User tasks cannot have named assignment. Default (standard) accepts omitted/null task_config for ordinary work or a native configuration: type:todo_list for a checklist, or type:subagents with 1..16 uniquely named child assignments. Neither is a task kind. Configuring children does not dispatch them; admitted execution must prove their native completion. Configured checklists execute sequentially: null/omitted item execution means root-agent work, explicit assignments retain their specialist/model. Success requires all native items completed; explicit phases [] is zero-work native initialization. Optional images is an array of OMP objects with type:image, data:strict standard base64 and mimeType:image/png,image/jpeg,image/gif or image/webp; omitted means [], null rejects. Maximum 20 images, nonempty decoded content, 10 MiB each and 32 MiB total; HTTP body cap 48 MiB. Images persist through duplicate/save/load and managed execution"
+        "summary": "Create a task and immediately provision or reuse its assigned workspace agent without executing. trigger_mode accepts fifo (default), fifo_entry_connection_only_exit, connection_only_entry_fifo_exit and connection_only. Null/unknown modes reject. Connection-only entry needs a selected saved Connection, never manual Doing or FIFO retry. A single authorized goal retry may reuse that attempt's still-valid decision, choice and revision without another traversal. A completed Connection-only exit stops automatic continuation on that owner; an explicit manual FIFO-entry start or selected Connection starts a new segment. Selected targets still obey prerequisites, project playback, owner pause and capacity. Optional prerequisite_ids defaults to [], rejects null, and accepts at most 64 unique ordinary-task UUIDs in this project; self/cycles/unknown/foreign/native references reject with 422. blocked_by is read-only; prerequisites must be Done without failed execution and their latest goal disposition, if any, must be achieved. Named agent_id selects an independent durable roster identity and inherits its exact current selected model when model is omitted/null; conflicting models reject. Change an owner's model through the managed-agent update route, preserving its existing native context. Omitted/null agent_id uses Shared model agent mode: omitted/null model inherits default_model, mapping only openai-codex gpt-5.6-luna to gpt-6-luna, gpt-5.6-sol/gpt-6-sol to gpt-6.1-sol and gpt-5.6-terra/gpt-6-terra to gpt-6.1-terra. Explicit selectors stay exact; unavailable preferences fail visibly. First shared-model agent task requires explicit selection. Human-only and Ask User tasks cannot have named assignment. Default (standard) accepts omitted/null task_config for ordinary work or a native configuration: type:todo_list for a checklist, or type:subagents with 1..16 uniquely named child assignments. Neither is a task kind. Configuring children does not dispatch them; admitted execution must prove their native completion. Configured checklists execute sequentially: null/omitted item execution means root-agent work, explicit assignments retain their specialist/model. Success requires all native items completed; explicit phases [] is zero-work native initialization. Optional images is an array of OMP objects with type:image, data:strict standard base64 and mimeType:image/png,image/jpeg,image/gif or image/webp; omitted means [], null rejects. Maximum 20 images, nonempty decoded content, 10 MiB each and 32 MiB total; HTTP body cap 48 MiB. Images persist through duplicate/save/load and managed execution"
       }
     },
     "/api/tasks/completed": {
@@ -14993,7 +15266,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Atomically delete every persisted Done task in the explicitly addressed project, irrespective of owner, returning deleted_ids in board order. Empty boards succeed. Detach deleted Done prerequisites from surviving tasks in the deletion transaction, preserving their other prerequisites and status. Refuse unresolved routing and unconfirmed owned runtime cleanup; never cancel active work, alter playback, or prompt an agent. Native observations are removed and suppressed only in Trackr; Herdr history is unchanged"
+        "summary": "Atomically delete persisted Done tasks in the explicitly addressed project, irrespective of owner, returning deleted_ids in board order. Empty boards succeed. Detach satisfied prerequisite links from surviving tasks, preserving their other prerequisites and status. Reject with 409 rather than remove a surviving task's failed or unachieved prerequisite. Refuse unresolved routing and unconfirmed owned runtime cleanup; never cancel active work, alter playback, or prompt an agent. Native observations are removed and suppressed only in Trackr; Herdr history is unchanged"
       },
       "parameters": [
         {
@@ -15125,7 +15398,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Reorder managed IDs within the existing managed slots of the persisted mixed order using the snapshot's expected ordering version; include every task ID exactly once and keep every native observation at its current absolute index"
+        "summary": "Reorder using the snapshot's expected_version and complete task_ids; keep native observations at their absolute indices. Optional non-null lane_move atomically assigns one inactive managed agent task to a different named owner in the same project and positions it among the managed slots. Supply task_id, explicit expected_agent_id (null for unassigned), agent_id and the destination's exact credential-available model. Other managed IDs must retain their relative order. No task content or status is replaced; stale order/ownership or unsafe runtime state rejects the entire move"
       }
     },
     "/api/tasks/{id}": {
@@ -15206,7 +15479,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Bodyless task deletion. A Done task can be deleted even when referenced: atomically detach its prerequisite links and retain all dependent tasks. Referenced unfinished tasks reject with 409 before cancellation or cleanup. Native observations: remove only the Trackr row and durably suppress its exact source prompt, including Running/Doing observations; never cancel native work, alter Herdr session/history or pause managed playback. Archived observations can also be removed locally. Managed tasks: cancel unresolved routing decisions referencing this task without an answer, choice or traversal; retain history and await owned routing cleanup. Related routing cancellation pauses playback until Play. Uncertain cleanup retains ownership and rejects deletion. Active shared-agent tasks reject before cancellation; a last-reference active task retains safe cancellation. Release Shared model agents only after their last task reference; named roster base runtimes remain owned and idle until roster deletion. If active-task cancellation closes a named owner's root, restore its idle runtime before success without a prompt or Play; failed restoration is an error. Task-local context runtimes still close with their task"
+        "summary": "Bodyless task deletion. Deleting a satisfied Done prerequisite atomically detaches its links and retains all dependents. Referenced unfinished, failed or unachieved prerequisites reject with 409 before cancellation or cleanup. Native observations: remove only the Trackr row and durably suppress its exact source prompt, including Running/Doing observations; never cancel native work, alter Herdr session/history or pause managed playback. Archived observations can also be removed locally. Managed tasks: cancel unresolved routing decisions referencing this task without an answer, choice or traversal; retain history and await owned routing cleanup. Related routing cancellation pauses playback until Play. Uncertain cleanup retains ownership and rejects deletion. Active shared-agent tasks reject before cancellation; a last-reference active task retains safe cancellation. Release Shared model agents only after their last task reference; named roster base runtimes remain owned and idle until roster deletion. If active-task cancellation closes a named owner's root, restore its idle runtime before success without a prompt or Play; failed restoration is an error. Task-local context runtimes still close with their task"
       },
       "parameters": [
         {
@@ -15334,7 +15607,333 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Update a managed task; title is required, and omitted or null description clears it. trigger_mode accepts fifo, fifo_entry_connection_only_exit, connection_only_entry_fifo_exit or connection_only; omission preserves, null rejects, changing while active rejects. Mode edits grant nothing; Connection-only entry requires a selected saved Connection each attempt, not manual Doing or FIFO retry. Omitted prerequisite_ids preserves dependencies, [] clears, null rejects. Accept at most 64 unique ordinary-task IDs in this project; self/cycles/unknown/foreign/native IDs reject with 422. blocked_by is read-only; only persisted Done satisfies prerequisites. Admission obeys project capacity and same-owner exclusion. Omitted agent_id preserves assignment; null selects Shared model agent mode. Named assignment fixes model; conflicting mode/model and in-flight retargeting reject. Human-only and Ask User tasks cannot have named assignment. Changing assignment/model provisions or reuses the exact owned workspace agent, never an observation. Omitted images preserves, [] clears, nonempty replaces, null rejects; creation limits apply. Read-only native observations reject with 409"
+        "summary": "Update a managed task; title is required, and omitted or null description clears it. trigger_mode accepts fifo, fifo_entry_connection_only_exit, connection_only_entry_fifo_exit or connection_only; omission preserves, null rejects, changing while active rejects. Mode edits grant nothing; Connection-only entry requires a selected saved Connection, not manual Doing or FIFO retry. The one bounded goal retry requires its original unchanged routing authority; changing the task prompt, owner, model, config, prerequisites, entry policy or context assignments invalidates pending replay. Omitted prerequisite_ids preserves dependencies, [] clears, null rejects. Accept at most 64 unique ordinary-task IDs in this project; self/cycles/unknown/foreign/native IDs reject with 422. blocked_by is read-only; prerequisites must be Done without failed execution and their latest goal disposition, if any, must be achieved. Admission obeys project capacity and same-owner exclusion. Omitted agent_id preserves assignment; null selects Shared model agent mode. Named assignment fixes model; conflicting mode/model and in-flight retargeting reject. Human-only and Ask User tasks cannot have named assignment. Changing assignment/model provisions or reuses the exact owned workspace agent, never an observation. Omitted images preserves, [] clears, nonempty replaces, null rejects; creation limits apply. Read-only native observations reject with 409"
+      }
+    },
+    "/api/tasks/{id}/context": {
+      "parameters": [
+        {
+          "description": "UUID parsed and validated by Rust",
+          "in": "path",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        {
+          "description": "Required persisted project UUID; never inferred from selection.",
+          "in": "query",
+          "name": "project_id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "operationId": "read_task_context",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Request_ContextReadRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ContextReport"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "summary": "Read one scoped, read-only task context projection. Explicit project, exact managed or native owner and a short-lived private reader grant in the JSON body are required. Invalid or mismatched grants disclose no content. A confirmed active estimate, explicitly public task snapshot, or unavailable reason is returned; no live transcript, playback change, automatic retry or general token fallback."
+      }
+    },
+    "/api/tasks/{id}/context-draft": {
+      "parameters": [
+        {
+          "description": "UUID parsed and validated by Rust",
+          "in": "path",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        {
+          "description": "Required persisted project UUID; never inferred from selection.",
+          "in": "query",
+          "name": "project_id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "operationId": "open_task_context_draft",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Request_ContextReadRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_DraftSlot"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "summary": "Reopen the explicit selection's saved context draft, or return draft:null without creating one. Requires a dedicated operator draft grant for this project, task, owner and attempt; browser requests are refused. No immutable source text, metrics, or bearer is returned."
+      },
+      "put": {
+        "operationId": "save_task_context_draft",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Request_DraftSaveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ContextDraft"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "summary": "Explicitly start a working copy from one confirmed source selection, or atomically apply 1–64 edits to the exact draft_id and expected_revision. A stale revision or changed source rejects with 409. add_category creates a root; add_subcategory requires an existing parent_id. The 32-category limit includes all levels. delete_category promotes direct children to the deleted category's parent (or root) and moves only directly assigned entries to uncategorized. Markdown is explicitly authored draft content only; no source raw persistence, prompt delivery, estimates, or history changes."
       }
     },
     "/api/tasks/{id}/context-spaces": {
@@ -15781,6 +16380,107 @@
         "summary": "Duplicate as fresh To-do, immediately provisioning or reusing its exact-model managed agent without starting playback. Managed tasks copy configuration, images, contexts, prerequisite_ids and trigger_mode, not execution history, connections or connection admission grants; connection_only copies must receive their own selected Connection. blocked_by is recomputed. Native observations, including offline/archived saved prompts, create independent managed Standard fifo tasks from the exact persisted user-prompt description, images and model, without native_source, checklist/session state or authority over the original session"
       }
     },
+    "/api/tasks/{id}/goal-attempts": {
+      "get": {
+        "operationId": "list_task_goal_attempts",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_GoalAttemptList"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "summary": "Read native execution, goal status and scheduling dispositions, oldest first. Optional recoveries contains attempt-scoped incidents: evidence, actions already taken, remaining uncertainty, reported capabilities and next safe readback for the recovery owner. An open incident is not a user question. Timestamps and elapsed durations are in milliseconds (timestamps since Unix epoch). Read-only: no acknowledgment, stop, approval or retry. Missing or foreign task: 404."
+      },
+      "head": {
+        "operationId": "head_list_task_goal_attempts",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
+          }
+        },
+        "summary": "Read native execution, goal status and scheduling dispositions, oldest first. Optional recoveries contains attempt-scoped incidents: evidence, actions already taken, remaining uncertainty, reported capabilities and next safe readback for the recovery owner. An open incident is not a user question. Timestamps and elapsed durations are in milliseconds (timestamps since Unix epoch). Read-only: no acknowledgment, stop, approval or retry. Missing or foreign task: 404."
+      },
+      "parameters": [
+        {
+          "description": "UUID parsed and validated by Rust",
+          "in": "path",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        {
+          "description": "Optional persisted project scope; omitted requests use the selected project.",
+          "in": "query",
+          "name": "project_id",
+          "required": false,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ]
+    },
     "/api/tasks/{id}/status": {
       "parameters": [
         {
@@ -15908,7 +16608,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Change managed task status; explicit Todo/Doing requeue may authorize a replacement for a deleted shared worker, unlike project Play. Deleted named owners still require reassignment. Connection-only entry modes reject manual Doing/start with 409, because only a selected Connection authorizes its next attempt. New Doing admission rejects unresolved prerequisites with 409 before cancellation or cleanup. Only persisted Done, including explicit manual Done, satisfies prerequisites; skipped, failed, deleted, running and Todo do not. Already Running or Done work is not retroactively blocked. New admission also rejects during maintenance, and otherwise starts after safe cleanup and quota checks. Limit 1 preserves legacy preemption; parallel mode may preempt only a conflicting same-owner task, never unrelated owners. Capacity, paused-target and exclusive-barrier conflicts reject before cleanup or order changes. Read-only native observations reject with 409 before cancellation. While AFK, eligible user-interaction tasks return a confirmed deletion receipt instead of a Task"
+        "summary": "Change managed task status; explicit Todo/Doing requeue may authorize a replacement for a deleted shared worker, unlike project Play. Deleted named owners still require reassignment. Held goal reports cannot be cleared by marking Done. Only an explicit per-task Doing can start a fresh cycle after waiting or escalation, subject to normal entry rules. Connection-only entry rejects manual Doing/start with 409. Prerequisites must be Done without failed execution and their latest goal disposition, if any, must be achieved. Manual Done without a goal report does not create one. New Doing admission rejects unresolved prerequisites with 409 before cancellation or cleanup; already Running or Done work is not retroactively blocked. New admission also rejects during maintenance, and otherwise starts after safe cleanup and quota checks. Limit 1 preserves legacy preemption; parallel mode may preempt only a conflicting same-owner task, never unrelated owners. Capacity, paused-target and exclusive-barrier conflicts reject before cleanup or order changes. Read-only native observations reject with 409 before cancellation. While AFK, eligible user-interaction tasks return a confirmed deletion receipt instead of a Task"
       }
     },
     "/api/todo-sources": {
@@ -16542,1165 +17242,6 @@
           }
         },
         "summary": "Persist usage guard enablement and inclusive 5-hour/weekly thresholds without changing user playback intent"
-      }
-    },
-    "/api/workflow-runs": {
-      "get": {
-        "operationId": "list_workflow_runs",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_WorkflowRunList"
-                }
-              }
-            },
-            "description": "OK"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Bad Request"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Not Found"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Internal Server Error"
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Service Unavailable"
-          }
-        },
-        "summary": "List durable workflow runs"
-      },
-      "head": {
-        "operationId": "head_list_workflow_runs",
-        "responses": {
-          "200": {
-            "description": "OK"
-          },
-          "400": {
-            "description": "Bad Request"
-          },
-          "404": {
-            "description": "Not Found"
-          },
-          "500": {
-            "description": "Internal Server Error"
-          },
-          "503": {
-            "description": "Service Unavailable"
-          }
-        },
-        "summary": "List durable workflow runs"
-      },
-      "parameters": [
-        {
-          "description": "Optional persisted project scope; omitted requests use the selected project.",
-          "in": "query",
-          "name": "project_id",
-          "required": false,
-          "schema": {
-            "format": "uuid",
-            "type": "string"
-          }
-        }
-      ]
-    },
-    "/api/workflow-runs/{id}": {
-      "get": {
-        "operationId": "get_workflow_run",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_WorkflowRun"
-                }
-              }
-            },
-            "description": "OK"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Bad Request"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Not Found"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Unprocessable Entity"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Internal Server Error"
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Service Unavailable"
-          }
-        },
-        "summary": "Inspect a pinned graph, visits, attempts, outputs and history"
-      },
-      "head": {
-        "operationId": "head_get_workflow_run",
-        "responses": {
-          "200": {
-            "description": "OK"
-          },
-          "400": {
-            "description": "Bad Request"
-          },
-          "404": {
-            "description": "Not Found"
-          },
-          "422": {
-            "description": "Unprocessable Entity"
-          },
-          "500": {
-            "description": "Internal Server Error"
-          },
-          "503": {
-            "description": "Service Unavailable"
-          }
-        },
-        "summary": "Inspect a pinned graph, visits, attempts, outputs and history"
-      },
-      "parameters": [
-        {
-          "description": "UUID parsed and validated by Rust",
-          "in": "path",
-          "name": "id",
-          "required": true,
-          "schema": {
-            "format": "uuid",
-            "type": "string"
-          }
-        },
-        {
-          "description": "Optional persisted project scope; omitted requests use the selected project.",
-          "in": "query",
-          "name": "project_id",
-          "required": false,
-          "schema": {
-            "format": "uuid",
-            "type": "string"
-          }
-        }
-      ]
-    },
-    "/api/workflow-runs/{id}/complete": {
-      "parameters": [
-        {
-          "description": "UUID parsed and validated by Rust",
-          "in": "path",
-          "name": "id",
-          "required": true,
-          "schema": {
-            "format": "uuid",
-            "type": "string"
-          }
-        },
-        {
-          "description": "Optional persisted project scope; omitted requests use the selected project.",
-          "in": "query",
-          "name": "project_id",
-          "required": false,
-          "schema": {
-            "format": "uuid",
-            "type": "string"
-          }
-        }
-      ],
-      "post": {
-        "operationId": "complete_workflow",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/Request_Completion"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_WorkflowRun"
-                }
-              }
-            },
-            "description": "OK"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Bad Request"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Forbidden"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Not Found"
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Conflict"
-          },
-          "415": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Unsupported Media Type"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Unprocessable Entity"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Internal Server Error"
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Service Unavailable"
-          }
-        },
-        "summary": "Complete an exact waiting manual attempt; stale or conflicting receipts fail"
-      }
-    },
-    "/api/workflow-runs/{id}/control": {
-      "parameters": [
-        {
-          "description": "UUID parsed and validated by Rust",
-          "in": "path",
-          "name": "id",
-          "required": true,
-          "schema": {
-            "format": "uuid",
-            "type": "string"
-          }
-        },
-        {
-          "description": "Optional persisted project scope; omitted requests use the selected project.",
-          "in": "query",
-          "name": "project_id",
-          "required": false,
-          "schema": {
-            "format": "uuid",
-            "type": "string"
-          }
-        }
-      ],
-      "post": {
-        "operationId": "control_workflow",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/Request_Control"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_WorkflowRun"
-                }
-              }
-            },
-            "description": "OK"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Bad Request"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Forbidden"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Not Found"
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Conflict"
-          },
-          "415": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Unsupported Media Type"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Unprocessable Entity"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Internal Server Error"
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Service Unavailable"
-          }
-        },
-        "summary": "Control or reconcile a workflow run; new resume/step admission rejects during maintenance while already-active work can finish. Writes are never automatically retried. On Linux the backend best-effort inhibits idle lock and sleep for nonterminal resumed/stepping workflows, including quota waits, OR-aggregated with ordinary QueueState.playing and active unpaused orchestration/routing work across all projects/workspaces. Active/AFK and dashboard visibility do not affect inhibition. Pause, cancel, terminal completion, failure or project closure releases handles only when no other project/scope requests playback; backend shutdown releases them too. D-Bus failures log diagnostics without changing playback. No system timeout changes or forced unlock; explicit user lock remains allowed"
-      }
-    },
-    "/api/workflows": {
-      "get": {
-        "operationId": "list_workflows",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_WorkflowList"
-                }
-              }
-            },
-            "description": "OK"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Bad Request"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Not Found"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Internal Server Error"
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Service Unavailable"
-          }
-        },
-        "summary": "List versioned workflow definitions"
-      },
-      "head": {
-        "operationId": "head_list_workflows",
-        "responses": {
-          "200": {
-            "description": "OK"
-          },
-          "400": {
-            "description": "Bad Request"
-          },
-          "404": {
-            "description": "Not Found"
-          },
-          "500": {
-            "description": "Internal Server Error"
-          },
-          "503": {
-            "description": "Service Unavailable"
-          }
-        },
-        "summary": "List versioned workflow definitions"
-      },
-      "parameters": [
-        {
-          "description": "Optional persisted project scope; omitted requests use the selected project.",
-          "in": "query",
-          "name": "project_id",
-          "required": false,
-          "schema": {
-            "format": "uuid",
-            "type": "string"
-          }
-        }
-      ],
-      "post": {
-        "operationId": "create_workflow",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/Request_WorkflowDefinition"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_Workflow"
-                }
-              }
-            },
-            "description": "Created"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Bad Request"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Forbidden"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Not Found"
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Conflict"
-          },
-          "415": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Unsupported Media Type"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Unprocessable Entity"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Internal Server Error"
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Service Unavailable"
-          }
-        },
-        "summary": "Create a durable conditional workflow"
-      }
-    },
-    "/api/workflows/validate": {
-      "post": {
-        "operationId": "validate_workflow",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/Request_WorkflowDefinition"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_WorkflowValidation"
-                }
-              }
-            },
-            "description": "OK"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Bad Request"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Forbidden"
-          },
-          "415": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Unsupported Media Type"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Unprocessable Entity"
-          }
-        },
-        "summary": "Validate graph, conditions, bounded loops and logical arrow limits without writing"
-      }
-    },
-    "/api/workflows/{id}": {
-      "delete": {
-        "operationId": "delete_workflow",
-        "responses": {
-          "204": {
-            "description": "No Content"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Bad Request"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Forbidden"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Not Found"
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Conflict"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Unprocessable Entity"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Internal Server Error"
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Service Unavailable"
-          }
-        },
-        "summary": "Delete the exact workflow definition UUID in the path; retained run references prevent deletion"
-      },
-      "get": {
-        "operationId": "get_workflow",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_Workflow"
-                }
-              }
-            },
-            "description": "OK"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Bad Request"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Not Found"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Unprocessable Entity"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Internal Server Error"
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Service Unavailable"
-          }
-        },
-        "summary": "Read a current workflow revision"
-      },
-      "head": {
-        "operationId": "head_get_workflow",
-        "responses": {
-          "200": {
-            "description": "OK"
-          },
-          "400": {
-            "description": "Bad Request"
-          },
-          "404": {
-            "description": "Not Found"
-          },
-          "422": {
-            "description": "Unprocessable Entity"
-          },
-          "500": {
-            "description": "Internal Server Error"
-          },
-          "503": {
-            "description": "Service Unavailable"
-          }
-        },
-        "summary": "Read a current workflow revision"
-      },
-      "parameters": [
-        {
-          "description": "UUID parsed and validated by Rust",
-          "in": "path",
-          "name": "id",
-          "required": true,
-          "schema": {
-            "format": "uuid",
-            "type": "string"
-          }
-        },
-        {
-          "description": "Optional persisted project scope; omitted requests use the selected project.",
-          "in": "query",
-          "name": "project_id",
-          "required": false,
-          "schema": {
-            "format": "uuid",
-            "type": "string"
-          }
-        }
-      ],
-      "put": {
-        "operationId": "revise_workflow",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/Request_RevisionInput"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_Workflow"
-                }
-              }
-            },
-            "description": "OK"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Bad Request"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Forbidden"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Not Found"
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Conflict"
-          },
-          "415": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Unsupported Media Type"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Unprocessable Entity"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Internal Server Error"
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Service Unavailable"
-          }
-        },
-        "summary": "Publish an immutable revision; existing runs remain pinned"
-      }
-    },
-    "/api/workflows/{id}/runs": {
-      "parameters": [
-        {
-          "description": "UUID parsed and validated by Rust",
-          "in": "path",
-          "name": "id",
-          "required": true,
-          "schema": {
-            "format": "uuid",
-            "type": "string"
-          }
-        },
-        {
-          "description": "Optional persisted project scope; omitted requests use the selected project.",
-          "in": "query",
-          "name": "project_id",
-          "required": false,
-          "schema": {
-            "format": "uuid",
-            "type": "string"
-          }
-        }
-      ],
-      "post": {
-        "operationId": "start_workflow",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/Request_StartInput"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_WorkflowRun"
-                }
-              }
-            },
-            "description": "Created"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Bad Request"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Forbidden"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Not Found"
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Conflict"
-          },
-          "415": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Unsupported Media Type"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Unprocessable Entity"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Internal Server Error"
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Response_ErrorBody"
-                }
-              }
-            },
-            "description": "Service Unavailable"
-          }
-        },
-        "summary": "Create a paused run with explicit inputs; new workflow starts reject during admission-only maintenance"
       }
     }
   }

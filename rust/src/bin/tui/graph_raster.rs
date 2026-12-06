@@ -80,6 +80,7 @@ std::thread_local! {
 #[derive(Clone, PartialEq)]
 struct Snapshot {
     clip: Rect,
+    fixed_screen: bool,
     output_clip: Option<Rect>,
     transform: Option<GraphTransform>,
     cells: Vec<Cell>,
@@ -102,13 +103,34 @@ struct Snapshot {
     tab_baseline: Option<Color>,
     tab_exclusion: Rect,
 }
+// Only the focused textbox belongs to Ratatui's native cell diff. Any other
+// changed cell or primitive invalidates the retained opaque image.
+fn same_backing(old: &Option<Buffer>, scene: &Scene) -> bool {
+    let rect = scene.native_text;
+    if scene.fixed_screen && !rect.is_empty() && rect == scene.tab_exclusion
+        && let (Some(a), Some(b)) = (old, &scene.graph_buffer)
+        && a.area == b.area && a.area.intersection(rect) == rect
+    {
+        let w = usize::from(a.area.width);
+        let l = usize::from(rect.x - a.area.x);
+        let r = l + usize::from(rect.width);
+        return a.content.chunks_exact(w).zip(b.content.chunks_exact(w)).enumerate().all(|(i,(x,y))| {
+            if (rect.y..rect.bottom()).contains(&(a.area.y + i as u16)) {
+                x[..l] == y[..l] && x[r..] == y[r..]
+            } else { x == y }
+        });
+    }
+    old == &scene.graph_buffer
+}
+
 impl Snapshot {
     fn matches(&self, scene: &Scene) -> bool {
         self.clip == scene.clip
+            && self.fixed_screen == scene.fixed_screen
             && self.output_clip == scene.output_clip
             && self.transform == scene.transform
             && self.cells == scene.cells
-            && self.buffer == scene.graph_buffer
+            && same_backing(&self.buffer, scene)
             && self.graph_grid == scene.graph_grid
             && self.graph_boxes == scene.graph_boxes
             && self.graph_lanes == scene.graph_lanes
@@ -129,6 +151,7 @@ impl Snapshot {
     }
     fn update(&mut self, scene: &Scene) {
         self.clip = scene.clip;
+        self.fixed_screen = scene.fixed_screen;
         self.output_clip = scene.output_clip;
         self.transform = scene.transform;
         self.cells.clone_from(&scene.cells);
@@ -712,7 +735,7 @@ impl Palette {
             write!(
                 output,
                 "#{};{};{};{};{}",
-                slot + 1,
+                super::sixel_register(slot + 1),
                 mode,
                 channels[0],
                 channels[1],
@@ -1179,6 +1202,9 @@ pub(super) struct GraphRaster {
     metrics: Option<Metrics>,
     terminal_palette: Option<TerminalPalette>,
     clip: Rect,
+    fixed_extent: Option<(usize, usize)>,
+    konsole_truecolor: bool,
+    cell_fills: Vec<u8>,
     tabs: tab_raster::TabRaster,
     segment_masks: SegmentMasks,
     lane_header_pixels: Vec<u16>,
@@ -1200,6 +1226,14 @@ impl GraphRaster {
             metrics: None,
             terminal_palette: None,
             clip: Rect::default(),
+            fixed_extent: None,
+            // Konsole replaces exactly the addressed SIXEL cells when native
+            // text is written over them. Do not assume this of other decoders
+            // or of an intervening terminal multiplexer.
+            konsole_truecolor: std::env::var_os("KONSOLE_VERSION").is_some()
+                && matches!(std::env::var("COLORTERM").as_deref(), Ok("truecolor" | "24bit"))
+                && std::env::var_os("TMUX").is_none() && std::env::var_os("STY").is_none(),
+            cell_fills: Vec::new(),
             tabs: tab_raster::TabRaster::default(),
             segment_masks: SegmentMasks::default(),
             lane_header_pixels: Vec::new(),
@@ -1216,6 +1250,25 @@ impl GraphRaster {
         self.lane_drag = None;
     }
 
+    pub(super) fn retains_editor(&self, scene: &Scene, metrics: Metrics, palette: &TerminalPalette) -> bool {
+        scene.enabled && scene.fixed_screen && !scene.native_text.is_empty()
+            && scene.tab_exclusion == scene.native_text
+            && self.metrics == Some(metrics) && self.terminal_palette.as_ref() == Some(palette)
+            && matches!(self.previous.as_slice(), [old] if old.matches(scene))
+            && self.fixed_extent == Self::screen_extent(scene, metrics)
+    }
+
+    fn screen_extent(scene: &Scene, metrics: Metrics) -> Option<(usize, usize)> {
+        let grid = scene.physical_clip();
+        let tty = crossterm::terminal::window_size().ok()?;
+        let (w, h) = (i32::from(tty.width), i32::from(tty.height));
+        (grid == Rect::new(0, 0, tty.columns, tty.rows)
+            && w / metrics.width == i32::from(grid.width)
+            && h / metrics.height == i32::from(grid.height)
+            && (w as usize * h as usize) <= MAX_PIXELS)
+            .then_some((w as usize, h as usize))
+    }
+
     pub(super) fn paint(
         &mut self,
         output: &mut impl Write,
@@ -1223,6 +1276,14 @@ impl GraphRaster {
         metrics: Metrics,
         terminal_palette: &TerminalPalette,
     ) -> io::Result<bool> {
+        // A fixed-screen image may include a trailing partial cell. Only use
+        // the PTY's own pixel extent when it agrees with this frame's grid.
+        let extent = scenes.iter().find(|s| s.enabled && s.fixed_screen)
+            .and_then(|s| Self::screen_extent(s, metrics));
+        if self.fixed_extent != extent {
+            self.fixed_extent = extent;
+            self.invalidate();
+        }
         self.render(scenes, metrics, terminal_palette)?;
         if self.clip.is_empty() {
             return Ok(false);
@@ -1238,18 +1299,54 @@ impl GraphRaster {
             drag.strength = strength;
         }
 
+        let pinned = self.clip.x == 0 && self.clip.y == 0 && scenes.iter().any(|s| s.fixed_screen);
+        if pinned {
+            output.write_all(b"\x1b[?80h")?;
+        }
+        let (width, height) = self.fixed_extent.unwrap_or((
+            usize::from(self.clip.width) * metrics.width as usize,
+            usize::from(self.clip.height) * metrics.height as usize,
+        ));
         write!(
             output,
             "\x1b7\x1b[{};{}H\x1bP7;1;q\"1;1;{};{}",
             self.clip.y + 1,
             self.clip.x + 1,
-            usize::from(self.clip.width) * metrics.width as usize,
-            usize::from(self.clip.height) * metrics.height as usize
+            width, height
         )?;
 
         self.palette.write_definitions(output, strength)?;
 
         output.write_all(&self.encoded)?;
+        if pinned {
+            output.write_all(b"\x1b[?80l")?;
+            output.write_all(&self.cell_fills)?;
+            // SIXEL may erase even transparent cells. Restore native ink in
+            // z-order, never writing the underlying page over an opaque dialog.
+            use ratatui::backend::{Backend, CrosstermBackend};
+            let modal = scenes.iter().find(|s| s.enabled && s.native_overlay && !s.clip.is_empty())
+                .map_or(Rect::default(), |s| s.physical_clip());
+            for s in scenes.iter().filter(|s| s.enabled && (s.fixed_screen || s.native_overlay)) {
+                let Some(buffer) = &s.graph_buffer else { continue };
+                let area = if s.native_captions.is_empty() { s.native_text } else { s.native_captions }
+                    .intersection(buffer.area);
+                if area.is_empty() { continue; }
+                let cells = (area.y..area.bottom()).flat_map(|y| {
+                    let mut next = area.x;
+                    (area.x..area.right()).filter_map(move |x| {
+                        if x < next { return None; }
+                        let c = &buffer[(x,y)];
+                        next = x.saturating_add(c.symbol().width().max(1) as u16);
+                        if s.fixed_screen && modal.y <= y && y < modal.bottom() && x < modal.right() && next > modal.x {
+                            return None;
+                        }
+                        (c.symbol() != " " || c.modifier.contains(Modifier::REVERSED)
+                            || s.native_text.contains((x,y).into())).then_some((x,y,c))
+                    })
+                });
+                CrosstermBackend::new(&mut *output).draw(cells)?;
+            }
+        }
 
         output.write_all(b"\x1b8")?;
         Ok(true)
@@ -1302,6 +1399,7 @@ impl GraphRaster {
             self.previous.clear();
             self.pixels.clear();
             self.encoded.clear();
+            self.cell_fills.clear();
             return Ok(());
         }
         if !self.available() {
@@ -1406,6 +1504,18 @@ impl GraphRaster {
                     rgb(button.background, terminal_palette)
                 };
                 let stroke = rgb(button.border, terminal_palette);
+                if scene.fixed_screen {
+                    // Opaque panels occupy much of the screen. Keep the nearest
+                    // protocol color, not just the nearest whole RGB percentage.
+                    let index = self.palette.index(fill, false);
+                    let slot = usize::from(index - 1);
+                    if self.palette.colors[slot] == Palette::rgb_percent(fill)
+                        && self.palette.glow[slot] == [0; 3]
+                        && self.palette.definitions[slot].is_none()
+                    {
+                        self.palette.definitions[slot] = Some(sixel_color::panel_fill(fill));
+                    }
+                }
                 for under in [terminal_palette[DEFAULT_BACKGROUND], fill] {
                     for coverage in 0..=16_u16 {
                         self.palette.index(
@@ -1983,10 +2093,47 @@ impl GraphRaster {
             drag.finish_base(&mut self.pixels, &mut self.palette, terminal_palette);
         }
 
+        self.cell_fills.clear();
+        let fixed_surface = active.iter().find(|s| s.fixed_screen)
+            .and_then(|s| s.graph_buffer.as_ref());
+        let (mut wire_width, mut wire_height) = (width, height);
+        if let Some((w, h)) = self.fixed_extent
+            && (w, h) != (width, height) && w >= width && h >= height
+            && let Some(first) = fixed_surface.and_then(|surface| surface.content.first())
+        {
+            let ink = self.palette.index(cell_colors(first, terminal_palette).1, false);
+            self.pixels.resize(w * h, ink);
+            if w > width {
+                for row in (0..height).rev() {
+                    self.pixels.copy_within(row * width..(row + 1) * width, row * w);
+                    self.pixels[row * w + width..(row + 1) * w].fill(ink);
+                }
+            }
+            // Fixed Context pages reserve the last complete cell row for
+            // frame chrome. Anchor the closing band to the physical page;
+            // extend its straight sides through the fractional-row gutter.
+            // No content, glyph, corner or stroke is stretched.
+            let ch = metrics.height as usize;
+            let shift = (h - height).saturating_sub(ch / 7);
+            if shift != 0 && height >= 3 * ch {
+                let seam = (height - ch) * w;
+                self.pixels.copy_within(seam..height * w, seam + shift * w);
+                let side = seam + shift * w;
+                for row in 0..shift {
+                    self.pixels.copy_within(side..side + w, seam + row * w);
+                }
+            }
+            (wire_width, wire_height) = (w, h);
+        }
+        if self.konsole_truecolor && let Some(surface) = fixed_surface
+            && clip == surface.area && clip.x == 0 && clip.y == 0
+        {
+            encode_flat_cell_fills(&mut self.cell_fills, surface, &self.pixels, wire_width, metrics, &self.palette)?;
+        }
         self.encoder.encode(
             &mut self.pixels,
-            width,
-            height,
+            wire_width,
+            wire_height,
             self.palette.colors.len(),
             &mut self.encoded,
         );
@@ -2005,6 +2152,7 @@ impl GraphRaster {
             } else {
                 self.previous.push(Snapshot {
                     clip: scene.clip,
+                    fixed_screen: scene.fixed_screen,
                     output_clip: scene.output_clip,
                     transform: scene.transform,
                     cells: scene.cells.clone(),
@@ -2034,6 +2182,50 @@ impl GraphRaster {
         self.terminal_palette = Some(*terminal_palette);
         Ok(())
     }
+}
+
+/// A SIXEL register cannot represent every 24-bit RGB. Restore an authored
+/// cell background with SGR only if the complete final tile is that flat ink
+/// and the native text cell is blank. Never overwrite displaced text, a wide
+/// glyph's second cell, antialiasing, a separator, or an image-owned control.
+fn encode_flat_cell_fills(out: &mut Vec<u8>, surface: &Buffer, pixels: &[u16], stride: usize,
+    metrics: Metrics, palette: &Palette) -> io::Result<()> {
+    let (cw, ch) = (metrics.width as usize, metrics.height as usize);
+    let mut emitted = None;
+    for (y, row) in surface.content.chunks_exact(usize::from(surface.area.width)).enumerate() {
+        let mut next = 0;
+        let mut last = None;
+        for (x, cell) in row.iter().enumerate() {
+            if x < next { continue; }
+            if cell.symbol() != " " {
+                next = x + cell.symbol().width().max(1);
+                last = None;
+                continue;
+            }
+            let Color::Rgb(r, g, b) = cell.bg else { last = None; continue };
+            if cell.skip || !cell.modifier.is_empty() { last = None; continue; }
+            let percent = Palette::rgb_percent([r, g, b]);
+            let Some(&ink) = palette.indices.get(&Palette::mixed_key(percent, [0; 3])) else {
+                last = None; continue;
+            };
+            let i = usize::from(ink - 1);
+            if palette.colors[i] != percent || palette.glow[i] != [0; 3] ||
+                !(0..ch).all(|dy| {
+                    let at = (y * ch + dy) * stride + x * cw;
+                    pixels[at..at + cw].iter().all(|&p| p == ink)
+                }) {
+                last = None; continue;
+            }
+            if last != Some(x) { write!(out, "\x1b[{};{}H", y + 1, x + 1)?; }
+            if emitted != Some((r, g, b)) {
+                write!(out, "\x1b[0;48;2;{r};{g};{b}m")?;
+                emitted = Some((r, g, b));
+            }
+            out.push(b' ');
+            last = Some(x + 1);
+        }
+    }
+    Ok(())
 }
 
 fn transform_group(scene: &Scene) -> (GraphTransform, Rect, bool) {
@@ -2183,6 +2375,9 @@ fn paint_menu_labels(
         let top = (i32::from(label.rect.y) - canvas.origin.1) * metrics.height;
         let right = left + i32::from(label.rect.width) * metrics.width;
         let bottom = top + i32::from(label.rect.height) * metrics.height;
+        let (left, weight, advance) = if label.compact_heading {
+            (left + metrics.width / 2, Modifier::empty(), 89)
+        } else { (left, Modifier::empty(), 100) };
         let visible_left = left.max(canvas.clip.0.max(0) * density);
         let visible_top = top.max(canvas.clip.1.max(0) * density);
         let visible_right = right.min(canvas.clip.2.min(canvas.width) * density);
@@ -2195,8 +2390,9 @@ fn paint_menu_labels(
             &mut fonts.swash,
             &label.text,
             metrics,
-            Modifier::empty(),
+            weight,
             label.scale_percent,
+            advance,
             ((right - left) as usize, (bottom - top) as usize),
         );
         let glyph_top = top
@@ -2208,7 +2404,7 @@ fn paint_menu_labels(
             .is_some_and(|rect| rect.intersects(label.rect));
         let mut mask_colors = [0; 8];
         let mut mask_foreground = foreground;
-        let cell_width = metrics.width as f32 * f32::from(label.scale_percent) / 100.0;
+        let cell_width = metrics.width as f32 * f32::from(label.scale_percent) * f32::from(advance) / 10_000.0;
         for py in visible_top.max(glyph_top)..visible_bottom.min(glyph_top + bitmap.height as i32) {
             for px in visible_left..visible_right.min(left + bitmap.width as i32) {
                 if tab_raster::excluded(canvas, px / density, py / density, scene.tab_exclusion) {
@@ -4508,6 +4704,20 @@ mod tests {
         [11, 17, 23],
     ];
 
+    #[test]
+    fn typing_reuses_only_the_unchanged_area_outside_the_native_field() {
+        let mut scene = text_scene("draft", 1);
+        scene.fixed_screen = true;
+        scene.native_text = Rect::new(1, 1, 8, 1);
+        scene.tab_exclusion = scene.native_text;
+        let mut raster = GraphRaster::new();
+        raster.paint(&mut Vec::new(), &[&scene], METRICS, &TERMINAL).unwrap();
+        scene.graph_buffer.as_mut().unwrap()[(1,1)].set_symbol("X");
+        assert!(raster.retains_editor(&scene, METRICS, &TERMINAL));
+        scene.graph_buffer.as_mut().unwrap()[(1,0)].set_symbol("*");
+        assert!(!raster.retains_editor(&scene, METRICS, &TERMINAL), "a changed status must be painted");
+    }
+
     // Apply the real cursor-addressed DCS packets to the previously displayed
     // image. Comparing only the renderer's RAM would miss bad CUPs/strides.
     fn apply_lane_packets(wire: &[u8], screen: &mut [u16], area: Rect) -> usize {
@@ -4558,7 +4768,7 @@ mod tests {
         controls.overlay = true;
         controls.clip = Rect::new(10, 5, 9, 3);
         controls.buttons.push(super::super::HeaderButton {
-            rect: controls.clip, label: Rect::new(12, 6, 5, 1), pixel_offset_y: 0,
+            rect: controls.clip, label: Rect::new(12, 6, 5, 1), pixel_edges: [0; 4],
             center_contents: false, background: Color::Blue, border: Color::White,
             rounded_left: true, rounded_right: true,
         });
@@ -4617,6 +4827,7 @@ mod tests {
             column_colors: None,
             background: Color::Reset,
             scale_percent: 125,
+            compact_heading: false,
         });
         raster.render(&[&scene], METRICS, &TERMINAL).unwrap();
         let wide: Vec<_> = (0..raster.pixels.len())
@@ -5083,10 +5294,11 @@ mod tests {
                     panel = view::context_menu(frame, &mut view::Geometry::default(),
                         &mut popup, Rect::new(17, 5, 0, 0), 0, None, 0).0;
                 } else {
-                    panel = Rect::new(17, 5, if kind == 1 { 38 } else { 54 }, 10);
-                    view::compact_dialog_header(frame, &mut popup, panel,
-                        if kind == 1 { "Rename Agent" } else { "Delete Workspace?" },
-                        super::super::IconKind::Edit, 6);
+                    let width = if kind == 1 { 38 } else { 54 };
+                    let title = view::CompactTitle::new(
+                        if kind == 1 { "Rename Agent" } else { "Delete Workspace?" }, width, true);
+                    panel = Rect::new(17, 5, width, title.panel_height(6));
+                    view::compact_dialog_header(frame, &mut popup, panel, &title, super::super::IconKind::Edit, 6);
                 }
             }).unwrap();
             let inner = view::rounded().inner(panel);
@@ -5248,14 +5460,11 @@ mod tests {
                         &mut controls,
                         0,
                         &mut geometry,
+                        if index == 0 { crate::tui::view::Target::DagZoom }
+                        else { crate::tui::view::Target::DagDirection },
                         crate::tui::view::Segment {
                             rect,
                             label: if index == 0 { "88%" } else { "" },
-                            target: if index == 0 {
-                                crate::tui::view::Target::DagZoom
-                            } else {
-                                crate::tui::view::Target::DagDirection
-                            },
                             icon: (index == 0).then_some(super::super::IconKind::Search),
                             hovered: false,
                             state: crate::tui::menu::ButtonState::Idle,
@@ -5312,10 +5521,10 @@ mod tests {
                     ("100%", Target::DagZoom), ("Rotate", Target::DagDirection),
                     ("Clean-up", Target::CleanCompleted),
                 ].into_iter().enumerate() {
-                    view::segmented_button(frame, &mut scene, 0, &mut view::Geometry::default(),
+                    view::segmented_button(frame, &mut scene, 0, &mut view::Geometry::default(), target,
                         view::Segment {
                             rect: Rect::new(100 + index as u16 * 13, 5, 13, height),
-                            label, target, icon: None, hovered: false, state: ButtonState::Idle,
+                            label, icon: None, hovered: false, state: ButtonState::Idle,
                             available: true, rounded_left: true, rounded_right: true,
                         });
                 }
@@ -5402,7 +5611,7 @@ mod tests {
             offset_y: 0.0,
         });
         scene.buttons.push(super::super::HeaderButton {
-            pixel_offset_y: 0,
+            pixel_edges: [0; 4],
             rect: Rect::new(1, 0, 11, 3),
             label: Rect::new(2, 1, 9, 1),
             background: Color::Reset,
@@ -5412,7 +5621,7 @@ mod tests {
             center_contents: false,
         });
         scene.buttons.push(super::super::HeaderButton {
-            pixel_offset_y: 0,
+            pixel_edges: [0; 4],
             rect: Rect::new(15, 0, 11, 3),
             label: Rect::new(16, 1, 9, 1),
             background: Color::Rgb(98, 55, 133),
@@ -8474,7 +8683,7 @@ mod tests {
             scene.clip = area;
             scene.set_graph(buffer, transform);
             scene.buttons.push(super::super::HeaderButton {
-                pixel_offset_y: 0,
+                pixel_edges: [0; 4],
                 rect: Rect::new(2, 2, 20, 4),
                 label: Rect::new(3, 3, 18, 2),
                 background: Color::Black,

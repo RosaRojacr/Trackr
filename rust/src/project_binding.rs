@@ -69,6 +69,12 @@ pub(crate) fn archive_db(db: &Connection, project: Uuid) -> Result<Value> {
 }
 
 pub async fn discover(path: &Path, herdr: &Herdr) -> Result<Vec<Project>> {
+    Ok(discover_source(path, herdr).await?.1)
+}
+
+/// Return the authenticated socket whose complete snapshot was committed. A
+/// successful refresh is authority to reconcile membership on that socket only.
+pub(crate) async fn discover_source(path: &Path, herdr: &Herdr) -> Result<(String, Vec<Project>)> {
     let _sync = WORKSPACE_SYNC.lock().await;
     let mut source = herdr
         .binding_connection()
@@ -78,7 +84,8 @@ pub async fn discover(path: &Path, herdr: &Herdr) -> Result<Vec<Project>> {
         .request("workspace.list", json!({}))
         .await
         .map_err(|error| conflict(error.to_string()))?;
-    discover_snapshot(path, &source.endpoint, &source.incarnation, &snapshot)
+    let projects = discover_snapshot(path, &source.endpoint, &source.incarnation, &snapshot, herdr.is_coexistence())?;
+    Ok((source.endpoint, projects))
 }
 
 #[derive(serde::Deserialize)]
@@ -126,6 +133,7 @@ fn discover_snapshot(
     endpoint: &str,
     incarnation: &str,
     snapshot: &Value,
+    strict: bool,
 ) -> Result<Vec<Project>> {
     if snapshot.get("identity_version").and_then(Value::as_u64) != Some(1) {
         return Err(conflict(
@@ -160,9 +168,41 @@ fn discover_snapshot(
     drop(ids);
     let mut db = connect(path)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if strict && tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM project_workspace_bindings WHERE endpoint=?1 AND
+         (incarnation IS NOT ?2 OR (workspace_id IS NOT NULL AND json_extract(binding,'$.durable_id') IS NULL)))",
+        params![endpoint, incarnation], |row| row.get::<_, bool>(0),
+    )? {
+        return Err(conflict("This source has a different or unwitnessed enrollment. Its existing workspaces were not rebound or retired."));
+    }
     let mut discovered = Vec::new();
     let mut live_projects = BTreeSet::new();
     for (workspace, receipt) in native.into_iter().zip(entries) {
+        if strict {
+            let durable = workspace.durable_id.to_string();
+            let changed: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM project_workspace_bindings WHERE endpoint=?1 AND workspace_id IS NOT NULL AND
+                 ((workspace_id=?2 AND json_extract(binding,'$.durable_id') IS NOT ?3) OR
+                  (json_extract(binding,'$.durable_id')=?3 AND workspace_id<>?2)))",
+                params![endpoint, workspace.workspace_id, durable], |row| row.get(0),
+            )?;
+            if changed {
+                return Err(conflict("An enrolled workspace identity changed on this source; no workspace was rebound or retired."));
+            }
+            if let Some(operation) = workspace.creation_operation_id {
+                let foreign: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM project_workspace_operations o
+                     JOIN project_workspace_bindings b ON b.project_id=o.project_id WHERE o.operation_id=?1 AND
+                     (o.kind NOT IN ('create','provision') OR b.endpoint IS NOT ?2 OR b.incarnation IS NOT ?3 OR
+                      (json_extract(b.binding,'$.durable_id') IS NOT NULL AND json_extract(b.binding,'$.durable_id')<>?4)))
+                     OR EXISTS(SELECT 1 FROM retired_workspace_operations WHERE operation_id=?1)",
+                    params![operation.to_string(), endpoint, incarnation, durable], |row| row.get(0),
+                )?;
+                if foreign {
+                    return Err(conflict("Native creation receipt belongs to a different or retired workspace operation."));
+                }
+            }
+        }
         if crate::workspace_receipt::owns_workspace(receipt, endpoint, incarnation) {
             continue;
         }
@@ -179,9 +219,9 @@ fn discover_snapshot(
                 "SELECT o.project_id FROM project_workspace_operations o
                  JOIN project_workspace_bindings b ON b.project_id=o.project_id
                  WHERE o.operation_id=?1 AND o.kind IN ('create','provision')
-                 AND (b.endpoint IS NULL OR b.endpoint=?2)
+                 AND (b.endpoint=?2 OR (b.endpoint IS NULL AND NOT ?4))
                  AND (json_extract(b.binding,'$.durable_id') IS NULL OR json_extract(b.binding,'$.durable_id')=?3)",
-                params![operation.to_string(), endpoint, workspace.durable_id.to_string()], |row| row.get(0),
+                params![operation.to_string(), endpoint, workspace.durable_id.to_string(), strict], |row| row.get(0),
             ).optional()?,
             (None, None) => None,
         };
@@ -319,6 +359,36 @@ fn discover_snapshot(
     Ok(discovered)
 }
 
+/// A failed source supplies no evidence of absence. Withdraw only its cached
+/// Ready assertions; retain every binding, operation, owner and playback intent.
+pub(crate) fn source_unavailable(path: &Path, endpoint: &str, message: &str) -> Result<()> {
+    connect(path)?.execute(
+        "UPDATE project_workspace_bindings SET binding=json_set(binding,
+         '$.status','disconnected','$.error',?2,'$.revision',json_extract(binding,'$.revision')+1)
+         WHERE endpoint=?1 AND json_extract(binding,'$.status')='ready'",
+        params![endpoint, message],
+    )?;
+    Ok(())
+}
+
+/// Only the primary watcher may process a historical seed/import with no
+/// endpoint. Pending operations never become permission to create again.
+pub(crate) fn synchronization_candidates(path: &Path, endpoint: &str, primary: bool) -> Result<Vec<(Uuid, Status)>> {
+    let db = connect(path)?;
+    let mut statement = db.prepare(
+        "SELECT project_id,json_quote(json_extract(binding,'$.status')) FROM project_workspace_bindings
+         WHERE (endpoint=?1 AND json_extract(binding,'$.status') IN ('ready','missing')) OR
+         ((endpoint=?1 OR (?2 AND endpoint IS NULL)) AND workspace_id IS NULL AND
+          json_extract(binding,'$.operation') IS NULL AND json_extract(binding,'$.status') NOT IN ('ready','missing'))",
+    )?;
+    statement.query_map(params![endpoint, primary], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .map(|row| {
+            let (id, status) = row?;
+            Ok((Uuid::parse_str(&id).map_err(|e| conflict(e.to_string()))?, decode(&status)?))
+        })
+        .collect()
+}
+
 pub(crate) fn initialize(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS project_workspace_bindings (
@@ -339,6 +409,8 @@ pub(crate) fn initialize(db: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS project_managed_runtimes (
         project_id TEXT NOT NULL, slot_key TEXT NOT NULL, runtime_id TEXT UNIQUE NOT NULL,
         evidence TEXT NOT NULL, processes TEXT NOT NULL, PRIMARY KEY(project_id,slot_key));
+        CREATE UNIQUE INDEX IF NOT EXISTS installation_recovery_seat ON project_managed_runtimes(slot_key)
+            WHERE slot_key='recovery-owner';
         CREATE TABLE IF NOT EXISTS project_managed_prompt_sources (
         project_id TEXT NOT NULL, task_id TEXT NOT NULL, runtime_id TEXT NOT NULL,
         evidence TEXT NOT NULL, PRIMARY KEY(project_id,task_id,runtime_id));
@@ -387,14 +459,6 @@ pub(crate) fn initialize(db: &Connection) -> Result<()> {
             (
                 "tasks",
                 "SELECT json_object('id',id,'space_id',space_id,'space_name',space_name,'task_config',task_config_json,'execution_state',execution_state) FROM tasks WHERE project_id=?1",
-            ),
-            (
-                "workflows",
-                "SELECT definition FROM workflow_definitions WHERE project_id=?1 AND (id,revision) IN (SELECT id,MAX(revision) FROM workflow_definitions GROUP BY id)",
-            ),
-            (
-                "workflow_runs",
-                "SELECT snapshot FROM workflow_runs WHERE project_id=?1 AND status NOT IN ('succeeded','failed','cancelled')",
             ),
             (
                 "connections",
@@ -504,26 +568,13 @@ pub(crate) fn upgrade_saved(value: &mut Value) {
 }
 
 fn collect_workspace_ids(source: &str, value: &Value, ids: &mut BTreeSet<String>) {
-    fn task(value: &Value, ids: &mut BTreeSet<String>) {
-        if let Some(id) = value["space_id"].as_str().filter(|id| !id.is_empty()) {
-            ids.insert(id.into());
-        }
-    }
-    fn workflow(value: &Value, ids: &mut BTreeSet<String>) {
-        if let Some(nodes) = value["nodes"].as_array() {
-            for node in nodes {
-                if node["operation"]["type"] == "task" {
-                    task(&node["operation"]["task"], ids);
-                }
-            }
-        }
-    }
-    match source {
-        "tasks" => task(value, ids),
-        "workflows" => workflow(value, ids),
-        "workflow_runs" => workflow(&value["definition"], ids),
-        "connections" | "generations" => task(&value["configuration"], ids),
-        _ => {}
+    let target = match source {
+        "tasks" => value,
+        "connections" | "generations" => &value["configuration"],
+        _ => return,
+    };
+    if let Some(id) = target["space_id"].as_str().filter(|id| !id.is_empty()) {
+        ids.insert(id.into());
     }
 }
 
@@ -583,6 +634,8 @@ pub(crate) fn require_ready_db(db: &Connection, id: Uuid) -> Result<Project> {
     }
     require_workspace_cwd(b.cwd.as_deref().unwrap())?;
     let witness = b.server_incarnation.as_deref().unwrap();
+    crate::native_sources::verify_ready_endpoint(b.endpoint.as_deref().unwrap(), witness)
+        .map_err(|error| conflict(format!("Enrolled native source unavailable: {error}")))?;
     let pid = witness
         .split(':')
         .nth(1)
@@ -616,6 +669,7 @@ fn replay(
     operation_id: Uuid,
     request: &str,
     target: Option<Uuid>,
+    selected_endpoint: Option<&str>,
 ) -> Result<Option<Project>> {
     let old = db
         .query_row(
@@ -645,6 +699,9 @@ fn replay(
         ));
     }
     let mut project = project_db(db, id)?;
+    if selected_endpoint.is_some_and(|endpoint| project.workspace_binding.endpoint.as_deref() != Some(endpoint)) {
+        return Err(conflict("Operation UUID was already used on another native source."));
+    }
     project.workspace_binding.operation = Some(WorkspaceOperation {
         operation_id,
         kind,
@@ -689,7 +746,10 @@ pub async fn create(path: &Path, herdr: &Herdr, input: CreateProject) -> Result<
     let _sync = WORKSPACE_SYNC.lock().await;
     let input = input.normalize()?;
     let request = encode(&input)?;
-    if let Some(project) = replay(&connect(path)?, input.operation_id, &request, None)? {
+    if herdr.is_coexistence() && herdr.configured_endpoint().is_none() {
+        return Err(conflict("Invalid native source configuration; no workspace was created or replayed."));
+    }
+    if let Some(project) = replay(&connect(path)?, input.operation_id, &request, None, herdr.configured_endpoint())? {
         return Ok(project);
     }
     // Confirm native identity support before recording a creation intent.
@@ -701,7 +761,7 @@ pub async fn create(path: &Path, herdr: &Herdr, input: CreateProject) -> Result<
         .request("workspace.list", json!({}))
         .await
         .map_err(|error| conflict(error.to_string()))?;
-    discover_snapshot(path, &source.endpoint, &source.incarnation, &snapshot)?;
+    discover_snapshot(path, &source.endpoint, &source.incarnation, &snapshot, herdr.is_coexistence())?;
     let pinned = herdr.pinned(source.endpoint.clone(), source.incarnation.clone());
     let cwd = herdr
         .workdir()
@@ -712,7 +772,7 @@ pub async fn create(path: &Path, herdr: &Herdr, input: CreateProject) -> Result<
     let project = {
         let mut db = connect(path)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(project) = replay(&tx, input.operation_id, &request, None)? {
+        if let Some(project) = replay(&tx, input.operation_id, &request, None, Some(&source.endpoint))? {
             return Ok(project);
         }
         let name = input
@@ -765,14 +825,18 @@ pub(crate) fn is_empty_seed(path: &Path, id: Uuid) -> Result<bool> {
     if id != crate::types::DEFAULT_PROJECT_ID {
         return Ok(false);
     }
-    let db = connect(path)?;
+    is_empty_seed_db(&connect(path)?, id)
+}
+
+pub(crate) fn is_empty_seed_db(db: &Connection, id: Uuid) -> Result<bool> {
+    if id != crate::types::DEFAULT_PROJECT_ID {
+        return Ok(false);
+    }
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM projects p JOIN project_workspace_bindings b ON b.project_id=p.id
-         WHERE p.id=?1 AND p.name='Project 1' AND b.workspace_id IS NULL
+         WHERE p.id=?1 AND p.name='Project 1' AND b.endpoint IS NULL AND b.workspace_id IS NULL
          AND json_extract(b.binding,'$.operation') IS NULL
          AND NOT EXISTS(SELECT 1 FROM tasks WHERE project_id=p.id)
-         AND NOT EXISTS(SELECT 1 FROM workflow_definitions WHERE project_id=p.id)
-         AND NOT EXISTS(SELECT 1 FROM workflow_runs WHERE project_id=p.id)
          AND NOT EXISTS(SELECT 1 FROM connections WHERE project_id=p.id)
          AND NOT EXISTS(SELECT 1 FROM project_import_archives WHERE project_id=p.id)
          AND NOT EXISTS(SELECT 1 FROM project_session_provenance WHERE project_id=p.id)
@@ -785,6 +849,9 @@ pub(crate) fn is_empty_seed(path: &Path, id: Uuid) -> Result<bool> {
 pub(crate) async fn provision(path: &Path, herdr: &Herdr, id: Uuid) -> Result<Project> {
     let _sync = WORKSPACE_SYNC.lock().await;
     let before = project(path, id)?;
+    if herdr.is_private_editor() && before.workspace_binding.endpoint.is_none() {
+        return Err(conflict("An unbound project may only be provisioned on its historical primary source."));
+    }
     if before.workspace_binding.workspace_id.is_some()
         || before.workspace_binding.operation.is_some()
     {
@@ -794,11 +861,14 @@ pub(crate) async fn provision(path: &Path, herdr: &Herdr, id: Uuid) -> Result<Pr
         .binding_connection()
         .await
         .map_err(|error| conflict(error.to_string()))?;
+    if before.workspace_binding.endpoint.as_deref().is_some_and(|endpoint| endpoint != source.endpoint) {
+        return Err(conflict("Workspace provisioning source does not match the existing binding."));
+    }
     let snapshot = source
         .request("workspace.list", json!({}))
         .await
         .map_err(|error| conflict(error.to_string()))?;
-    discover_snapshot(path, &source.endpoint, &source.incarnation, &snapshot)?;
+    discover_snapshot(path, &source.endpoint, &source.incarnation, &snapshot, herdr.is_coexistence())?;
     let cwd = herdr
         .workdir()
         .to_str()
@@ -839,10 +909,22 @@ pub(crate) async fn provision(path: &Path, herdr: &Herdr, id: Uuid) -> Result<Pr
     complete(path, project, operation, result, Some(cwd))
 }
 
+/// In coexistence the DB names an enrollment, not a socket to connect to.
+/// Resolve only through the installation registry. In single mode leave the
+/// original discovery/pinning rules intact.
+pub(crate) fn source_for_binding(herdr: &Herdr, binding: &WorkspaceBinding) -> Result<Herdr> {
+    if herdr.is_coexistence() {
+        let endpoint = binding.endpoint.as_deref().ok_or_else(|| conflict("No native source is enrolled for this workspace."))?;
+        return herdr.for_endpoint(endpoint).map_err(|error| conflict(error.to_string()));
+    }
+    Ok(herdr.clone())
+}
+
 pub(crate) async fn close(path: &Path, herdr: &Herdr, id: Uuid) -> Result<()> {
     let _sync = WORKSPACE_SYNC.lock().await;
     let before = project(path, id)?;
-    if before.workspace_binding.status == Status::Missing {
+    let herdr = source_for_binding(herdr, &before.workspace_binding)?;
+    if before.workspace_binding.status == Status::Missing && !herdr.is_coexistence() {
         return Ok(());
     }
     let mut source = herdr
@@ -858,7 +940,7 @@ pub(crate) async fn close(path: &Path, herdr: &Herdr, id: Uuid) -> Result<()> {
         .request("workspace.list", json!({}))
         .await
         .map_err(|error| conflict(error.to_string()))?;
-    discover_snapshot(path, &source.endpoint, &source.incarnation, &snapshot)?;
+    discover_snapshot(path, &source.endpoint, &source.incarnation, &snapshot, herdr.is_coexistence())?;
     let mut project = project(path, id)?;
     if project.workspace_binding.status == Status::Missing {
         return Ok(());
@@ -944,10 +1026,11 @@ pub async fn rename(path: &Path, herdr: &Herdr, id: Uuid, input: UpdateProject) 
     let (project, pinned, workspace) = {
         let mut db = connect(path)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(project) = replay(&tx, input.operation_id, &request, Some(id))? {
+        let mut project = project_db(&tx, id)?;
+        let herdr = source_for_binding(herdr, &project.workspace_binding)?;
+        if let Some(project) = replay(&tx, input.operation_id, &request, Some(id), herdr.configured_endpoint())? {
             return Ok(project);
         }
-        let mut project = project_db(&tx, id)?;
         let binding = &project.workspace_binding;
         if !matches!(binding.status, Status::Ready | Status::Conflict)
             || binding.endpoint.is_none()
@@ -973,6 +1056,10 @@ pub async fn rename(path: &Path, herdr: &Herdr, id: Uuid, input: UpdateProject) 
     let result = async {
         let mut connection = pinned.binding_connection().await?;
         let snapshot = connection.request("workspace.list", json!({})).await?;
+        if pinned.is_coexistence() {
+            discover_snapshot(path, &connection.endpoint, &connection.incarnation, &snapshot, true)
+                .map_err(|error| HerdrError::BindingConflict(error.to_string()))?;
+        }
         let workspaces = snapshot
             .get("workspaces")
             .and_then(Value::as_array)
@@ -1141,6 +1228,8 @@ pub async fn reconcile(path: &Path, herdr: &Herdr, id: Uuid) -> Result<Project> 
     let _sync = WORKSPACE_SYNC.lock().await;
     let before = project(path, id)?;
     let result = async {
+        let herdr = source_for_binding(herdr, &before.workspace_binding)
+            .map_err(|error| HerdrError::BindingConflict(error.to_string()))?;
         let mut source = herdr.binding_connection().await?;
         if before
             .workspace_binding
@@ -1158,7 +1247,7 @@ pub async fn reconcile(path: &Path, herdr: &Herdr, id: Uuid) -> Result<Project> 
     .await;
     match result {
         Ok((endpoint, incarnation, snapshot)) => {
-            match discover_snapshot(path, &endpoint, &incarnation, &snapshot) {
+            match discover_snapshot(path, &endpoint, &incarnation, &snapshot, herdr.is_coexistence()) {
                 Ok(_) => project(path, id),
                 Err(error) => set_disconnected(path, before, &error.to_string()),
             }
@@ -1167,6 +1256,10 @@ pub async fn reconcile(path: &Path, herdr: &Herdr, id: Uuid) -> Result<Project> 
     }
 }
 fn set_disconnected(path: &Path, before: Project, error: &str) -> Result<Project> {
+    if before.workspace_binding.status == Status::Missing {
+        // A failed refresh cannot resurrect an authoritatively absent project.
+        return Ok(before);
+    }
     let mut updated = before.clone();
     updated.workspace_binding.status = Status::Disconnected;
     updated.workspace_binding.error = Some(error.into());
@@ -1652,6 +1745,10 @@ pub(crate) mod tests {
             }
         }
 
+        pub(crate) fn paired_with(&self, private: &Self) -> Herdr {
+            self.herdr.with_test_sources(&self.endpoint, &private.endpoint)
+        }
+
         pub(crate) fn directory(&self) -> &Path {
             self.directory.path()
         }
@@ -1928,6 +2025,70 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn coexistence_recovers_only_the_exact_source_operation_and_never_rebinds_an_epoch() {
+        let legacy = Server::start(false);
+        let private = Server::start(true);
+        let root = legacy.paired_with(&private);
+        let editor = root.private_editor().unwrap();
+        let db = legacy.database();
+        let old = discover(&db, &root).await.unwrap().remove(0);
+        let peer = discover(&db, &editor).await.unwrap().remove(0);
+        assert_eq!(old.workspace_binding.workspace_id, peer.workspace_binding.workspace_id);
+        assert_eq!(old.name, peer.name);
+        assert_ne!(old.id, peer.id);
+
+        let input = private.create_input("Unacknowledged private workspace");
+        let pending = create(&db, &editor, input.clone()).await.unwrap();
+        assert_eq!(pending.workspace_binding.status, Status::Uncertain);
+        assert!(create(&db, &root, input.clone()).await.is_err());
+        assert_eq!(legacy.creations.load(Ordering::SeqCst), 0);
+        assert_eq!(private.creations.load(Ordering::SeqCst), 1);
+
+        // A real receipt UUID on the *wrong* socket cannot acknowledge the
+        // private intent or change the graph, even with the same public handle.
+        let mut forged = legacy.snapshot().await;
+        forged["workspaces"][0]["creation_operation_id"] = json!(input.operation_id);
+        legacy.override_snapshot(Some(forged)).await;
+        assert!(discover(&db, &root).await.is_err());
+        assert_eq!(project(&db, pending.id).unwrap(), pending);
+        assert_eq!(project(&db, old.id).unwrap(), old);
+        legacy.override_snapshot(None).await;
+
+        crate::store::initialize(&db).unwrap();
+        discover(&db, &root).await.unwrap();
+        assert_eq!(project(&db, pending.id).unwrap().workspace_binding.status, Status::Uncertain);
+        assert!(require_ready(&db, peer.id).is_err());
+        discover(&db, &editor).await.unwrap();
+        let restored = authorize(&db, &root, pending.id).await.unwrap();
+        assert_eq!(restored.workspace_binding.operation.as_ref().unwrap().state, "completed");
+        assert_eq!(create(&db, &editor, input).await.unwrap(), restored);
+        assert_eq!(private.creations.load(Ordering::SeqCst), 1);
+
+        let before = crate::store::projects(&db).unwrap();
+        let snapshot = private.snapshot().await;
+        for snapshot in [snapshot.clone(), json!({"identity_version":1,"workspaces":[]})] {
+            assert!(discover_snapshot(&db, &private.endpoint, "changed-incarnation", &snapshot, true).is_err());
+        }
+        let mut wrong_identity = snapshot;
+        wrong_identity["workspaces"][0]["durable_id"] = json!(Uuid::new_v4());
+        private.override_snapshot(Some(wrong_identity)).await;
+        assert!(discover(&db, &editor).await.is_err());
+        assert_eq!(crate::store::projects(&db).unwrap(), before);
+        private.override_snapshot(None).await;
+
+        let renamed = rename(&db, &root, peer.id, UpdateProject {
+            name: "Private only".into(), expected_binding_revision: require_ready(&db, peer.id).unwrap().workspace_binding.revision,
+            operation_id: Uuid::new_v4(),
+        }).await.unwrap();
+        assert_eq!(renamed.name, "Private only");
+        assert_eq!(legacy.renames.load(Ordering::SeqCst), 0);
+        close(&db, &root, peer.id).await.unwrap();
+        assert_eq!(private.close_attempts().await, 1);
+        assert_eq!(legacy.close_attempts().await, 0);
+        assert_eq!(require_ready(&db, old.id).unwrap().name, old.name);
+    }
+
+    #[tokio::test]
     async fn uncertain_creation_recovers_by_operation_after_restart_without_recreating() {
         let server = Server::start(true);
         let database = server.database();
@@ -2065,6 +2226,7 @@ pub(crate) mod tests {
             &server.endpoint,
             "prior-server-incarnation",
             &server.snapshot().await,
+            false,
         )
         .unwrap()
         .remove(0);
@@ -2289,6 +2451,7 @@ pub(crate) mod tests {
             &server.endpoint,
             "prior-server-incarnation",
             &server.snapshot().await,
+            false,
         )
         .unwrap()
         .remove(0);
@@ -2350,23 +2513,18 @@ pub(crate) mod tests {
 
     #[test]
     fn legacy_audit_reads_owned_task_targets_not_authored_json_keys() {
-        let definition = json!({"nodes":[
-            {"operation":{"type":"task","task":{"space_id":"w1"}}},
-            {"operation":{"type":"value","value":{"workspace_id":"example-w2","space_id":"example-w3"}}}
-        ],"metadata":{"workspace_id":"example-w4"}});
         let mut ids = BTreeSet::new();
-        collect_workspace_ids("workflows", &definition, &mut ids);
         collect_workspace_ids(
-            "workflow_runs",
-            &json!({"definition":definition,"inputs":{"space_id":"example-w5"},"outputs":{"workspace_id":"example-w6"}}),
+            "tasks",
+            &json!({"space_id":"w1","task_config":{"space_id":"example-w2"}}),
             &mut ids,
         );
         collect_workspace_ids(
             "generations",
-            &json!({"configuration":{"space_id":"w1"},"repair":{"workspace_id":"example-w7"}}),
+            &json!({"configuration":{"space_id":"w3"},"repair":{"workspace_id":"example-w4"}}),
             &mut ids,
         );
-        assert_eq!(ids, BTreeSet::from(["w1".into()]));
+        assert_eq!(ids, BTreeSet::from(["w1".into(), "w3".into()]));
     }
 
     #[test]

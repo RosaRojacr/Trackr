@@ -494,6 +494,8 @@ fn configure(
             listen: "127.0.0.1:8000".parse()?,
             herdr_session: None,
             title: "Trackr".into(),
+            native_editor: None,
+            source_coexistence: None,
         }
     };
     if options.bin_dir.is_some() {
@@ -567,30 +569,30 @@ fn existing_config(path: &Path, workdir: Option<&Path>) -> Result<(Option<Launch
     if !regular_file(path)? {
         return Ok((None, false));
     }
+    // Deserialize modern profiles directly: a Value round-trip discards duplicate
+    // fields and cannot authenticate the inode from which the profile was read.
+    let invalid = match LaunchConfig::load(path) {
+        Ok(config) => return Ok((Some(config), false)),
+        Err(error) => error,
+    };
     let mut value: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
     let object = value
         .as_object_mut()
         .context("Launch configuration must be an object")?;
-    let migrated = !object.contains_key("save_directory");
-    if migrated {
-        // Only configurations without an explicit location inherit the effective
-        // project workdir. Existing custom save locations remain authoritative.
-        let project = match workdir {
-            Some(directory) => absolute(directory)?,
-            None => PathBuf::from(
-                object
-                    .get("workdir")
-                    .and_then(serde_json::Value::as_str)
-                    .context("Legacy launch configuration must name its workdir")?,
-            ),
-        };
-        ensure!(project.is_absolute(), "Legacy workdir must be absolute");
-        object.insert(
-            "save_directory".into(),
-            serde_json::to_value(project.join("saves"))?,
-        );
+    if ["save_directory", "native_editor", "source_coexistence"].iter().any(|key| object.contains_key(*key)) {
+        return Err(invalid);
     }
-    Ok((Some(serde_json::from_value(value)?), migrated))
+    // Only the historical, pre-profile format inherits the effective project workdir.
+    let project = match workdir {
+        Some(directory) => absolute(directory)?,
+        None => PathBuf::from(
+            object.get("workdir").and_then(serde_json::Value::as_str)
+                .context("Legacy launch configuration must name its workdir")?,
+        ),
+    };
+    ensure!(project.is_absolute(), "Legacy workdir must be absolute");
+    object.insert("save_directory".into(), serde_json::to_value(project.join("saves"))?);
+    Ok((Some(serde_json::from_value(value)?), true))
 }
 
 /// Install the built sibling executables and a discoverable OMP extension.

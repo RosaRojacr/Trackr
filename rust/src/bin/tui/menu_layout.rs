@@ -2,17 +2,12 @@ use ratatui::layout::Rect;
 
 use super::{menu, view};
 
-pub(super) const POLICY_CONTROL_OFFSET: u16 = 1 + menu::LABEL_CONTROL_BLANK_ROWS;
-
 /// Half-row measurements retain the graphic divider's sub-cell position.
 /// Label top through selector border bottom, not just the box, is centered.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct BandGeometry {
-    pub(super) upper_rule: u32,
     pub(super) label_top: u32,
-    pub(super) group_bottom: u32,
     pub(super) lower_rule: u32,
-    pub(super) clearance: u32,
     pub(super) headings_top: u16,
 }
 
@@ -25,12 +20,10 @@ pub(super) fn band_geometry(upper_rule: u32, group_half_rows: u32) -> BandGeomet
     // The group midpoint may round by at most half a half-row.
     let divider_clearance = 2 * (u32::from(menu::CONTROL_DIVIDER_BLANK_ROWS) + 1);
     let lower_rule = (group_bottom + divider_clearance) | 1;
+    debug_assert!(group_half_rows % 2 == 0 || (label_top + group_bottom).abs_diff(upper_rule + lower_rule) <= 1);
     BandGeometry {
-        upper_rule,
         label_top,
-        group_bottom,
         lower_rule,
-        clearance,
         headings_top: ((lower_rule + clearance).div_ceil(2)).min(u32::from(u16::MAX)) as u16,
     }
 }

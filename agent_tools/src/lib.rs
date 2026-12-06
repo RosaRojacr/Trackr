@@ -62,6 +62,15 @@ pub fn parse_id(value: &str) -> Result<String, String> {
     }
 }
 
+/// Uninterpreted API origin setting. Each transport must validate it before use.
+pub fn configured_api_url() -> anyhow::Result<String> {
+    match env::var(API_URL_ENV) {
+        Ok(value) => Ok(value),
+        Err(env::VarError::NotPresent) => Ok(DEFAULT_API_URL.to_owned()),
+        Err(env::VarError::NotUnicode(_)) => anyhow::bail!("{API_URL_ENV} must be valid UTF-8"),
+    }
+}
+
 /// A synchronous client for Trackr's local JSON API.
 #[derive(Debug, Clone)]
 pub struct ApiClient {
@@ -81,14 +90,7 @@ impl ApiClient {
 
     /// Builds a global client without reading or attaching `TASK_TRACKER_PROJECT_ID`.
     pub fn global_from_env() -> anyhow::Result<Self> {
-        let value = match env::var(API_URL_ENV) {
-            Ok(value) => value,
-            Err(env::VarError::NotPresent) => DEFAULT_API_URL.to_owned(),
-            Err(env::VarError::NotUnicode(_)) => {
-                anyhow::bail!("{API_URL_ENV} must be valid UTF-8")
-            }
-        };
-        Self::new(&value)
+        Self::new(&configured_api_url()?)
     }
 
     /// Builds a client for a loopback-only HTTP origin.
@@ -371,11 +373,14 @@ fn project_scoped(method: &Method, path: &str) -> bool {
     matches!(
         path.split('?').next().unwrap_or(path),
         "/api/queue"
+            | "/api/hierarchy"
+            | "/api/hierarchy/tabs"
+            | "/api/hierarchy/agents"
+            | "/api/spaces"
+            | "/api/models"
             | "/api/tasks"
             | "/api/task-lists"
             | "/api/managed-agents"
-            | "/api/workflows"
-            | "/api/workflow-runs"
             | "/api/connections"
             | "/api/connection-generations"
             | "/api/connection-decisions"
@@ -383,8 +388,6 @@ fn project_scoped(method: &Method, path: &str) -> bool {
     ) || (method == Method::POST && path.split('?').next() == Some("/api/project-saves"))
         || path.starts_with("/api/tasks/")
         || path.starts_with("/api/managed-agents/")
-        || path.starts_with("/api/workflows/")
-        || path.starts_with("/api/workflow-runs/")
         || path.starts_with("/api/connections/")
         || path.starts_with("/api/connection-generations/")
         || path.starts_with("/api/connection-decisions/")

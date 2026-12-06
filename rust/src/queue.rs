@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
+    os::unix::fs::MetadataExt,
     path::PathBuf,
     pin::Pin,
     sync::{
@@ -11,12 +12,13 @@ use std::{
 };
 
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{Notify, mpsc, oneshot, watch},
     task::JoinHandle,
 };
 use uuid::Uuid;
 
 use crate::{
+    execution_support::{ExecutionError, now_ms},
     herdr::{Herdr, HerdrError},
     maintenance::{self, MaintenanceError, MaintenanceState},
     presence,
@@ -29,15 +31,11 @@ use crate::{
     types::{
         AfkTaskDeletion, AgenticLoopPattern, AskUserMessage, AskUserPrompt, AssignContextSpace,
         CleanupCompletedResponse, ControlManagedAgent, CreateManagedAgent, CreateTask, CreateTaskList, ExecutionState,
-        HumanOutcome, LoopProgress, ManagedAgent, ManagedAgentList, Project, ProjectParallelism,
+        GoalReport, HumanOutcome, LoopProgress, ManagedAgent, ManagedAgentList, Project, ProjectParallelism,
         QueueState, ReorderTasks, Status, Task, TaskConfig, TaskExecutionActivity, TaskKind,
         TaskList, TaskStatusResult, UpdateManagedAgent, UpdateTask, UserMode, UserPresence,
     },
     usage::UsageGuard,
-    workflow::{
-        self, Action, Completion, Control, Operation, RevisionInput, StartInput, Workflow,
-        WorkflowDefinition, WorkflowError, WorkflowRun,
-    },
 };
 
 pub type ExecutionFuture = Pin<Box<dyn Future<Output = ExecutionResult> + Send>>;
@@ -45,6 +43,19 @@ pub type CloseFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 pub type ModelChangeFuture = Pin<Box<dyn Future<Output = Result<(), QueueError>> + Send>>;
 /// Some(revision) is an authenticated observation of an absent, unenrolled root.
 pub type RosterFuture = Pin<Box<dyn Future<Output = Result<Option<u64>, String>> + Send>>;
+pub type WorkerObservationFuture = Pin<Box<dyn Future<Output = WorkerObservation> + Send>>;
+pub type WatchFuture = Pin<Box<dyn Future<Output = Result<Option<crate::watchdog::WatchSample>, String>> + Send>>;
+pub type WatchStopFuture = Pin<Box<dyn Future<Output = Result<bool, String>> + Send>>;
+
+#[derive(Clone)]
+pub enum WorkerObservation {
+    Running,
+    Finished(ExecutionResult),
+    Gone { before_dispatch: bool },
+    Cleanup { runtime: Uuid, phase: &'static str, reason: String },
+    Unknown(String),
+    Waiting,
+}
 
 #[derive(Clone)]
 pub struct Cancellation(watch::Receiver<bool>);
@@ -96,9 +107,9 @@ pub(crate) async fn execution_timeout<F: Future>(
 }
 
 pub trait TaskExecutor: Send + Sync {
-    fn ready(&self) -> CloseFuture;
-    fn verify_project(&self, _project: Uuid) -> CloseFuture {
-        self.ready()
+    fn ready(&self, project: Uuid) -> CloseFuture;
+    fn verify_project(&self, project: Uuid) -> CloseFuture {
+        self.ready(project)
     }
     fn provision(&self, _task: Task) -> CloseFuture {
         Box::pin(async { Ok(()) })
@@ -110,6 +121,29 @@ pub trait TaskExecutor: Send + Sync {
     /// no native runtime ledger have no external exits to synchronize.
     fn observe_native_exits(&self, _project: Uuid) -> CloseFuture {
         Box::pin(async { Ok(()) })
+    }
+    /// Called only when the queue no longer has a local execution future.
+    /// Missing observations are never permission to reclaim a slot.
+    fn observe_expected_worker(
+        &self, _task: Task, _attempt: Uuid, _dispatch: Option<String>,
+    ) -> WorkerObservationFuture {
+        Box::pin(async { WorkerObservation::Unknown("No exact worker observation is available.".into()) })
+    }
+    /// Only native executors can provision a scoped recovery seat. This future
+    /// belongs to the existing project actor, not to a new task or scheduler.
+    fn recovery_turn(&self, _task: &Task, _attempt: Uuid, _wake: Arc<Notify>, _cancel: Cancellation) -> Result<Option<CloseFuture>, String> {
+        Ok(None)
+    }
+    /// Read-only probe. Unsupported adapters supply no affirmative evidence.
+    fn watch_sample(&self, _task: Task, _attempt: Uuid, _dispatch: String) -> WatchFuture {
+        Box::pin(async { Ok(None) })
+    }
+    /// The durable reservation precedes this single guarded native operation.
+    fn watch_stop(&self, _task: Task, _attempt: Uuid, _dispatch: String, _sample: crate::watchdog::WatchSample) -> WatchStopFuture {
+        Box::pin(async { Err("Guarded native turn retirement is unavailable.".into()) })
+    }
+    fn expected_completion_path(&self, _dispatch: Option<&str>) -> Option<PathBuf> {
+        None
     }
     fn reconcile_managed_agent(&self, _agent: ManagedAgent) -> RosterFuture {
         // Executors without a native inventory cannot declare an owner absent.
@@ -188,15 +222,16 @@ pub trait TaskExecutor: Send + Sync {
 pub type Executor = Arc<dyn TaskExecutor>;
 
 /// Classification is assigned at the operation boundary, never inferred from diagnostics.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub enum FailureKind {
     Task,
     Operational,
+    WatchdogStopped,
     Budget,
     HumanDeferred,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct ExecutionResult {
     pub success: bool,
     pub output: String,
@@ -208,8 +243,22 @@ pub struct ExecutionResult {
     pub retry: bool,
     pub failure_kind: FailureKind,
     pub loop_complete: Option<bool>,
+    /// Authenticated goal evidence, independent of native process completion.
+    pub goal_report: Option<GoalReport>,
 }
 impl ExecutionResult {
+    #[cfg(test)]
+    pub(crate) fn verified_fixture(output: impl Into<String>) -> Self {
+        Self {
+            goal_report: Some(GoalReport {
+                outcome: crate::types::GoalOutcome::Succeeded,
+                reason: "Controlled test executor reached its completion boundary.".into(),
+                evidence: "The test fixture released and acknowledged this turn.".into(),
+                replay_safe: false,
+            }),
+            ..Self::success(output)
+        }
+    }
     pub fn success(output: impl Into<String>) -> Self {
         Self {
             success: true,
@@ -221,6 +270,7 @@ impl ExecutionResult {
             retry: false,
             failure_kind: FailureKind::Task,
             loop_complete: None,
+            goal_report: None,
         }
     }
     pub fn failure(error: impl Into<String>) -> Self {
@@ -234,6 +284,7 @@ impl ExecutionResult {
             retry: false,
             failure_kind: FailureKind::Task,
             loop_complete: None,
+            goal_report: None,
         }
     }
     pub fn operational_failure(error: impl Into<String>) -> Self {
@@ -289,7 +340,7 @@ pub enum QueueError {
     #[error(transparent)]
     Herdr(#[from] HerdrError),
     #[error(transparent)]
-    Workflow(#[from] WorkflowError),
+    Execution(#[from] ExecutionError),
     #[error(transparent)]
     Maintenance(#[from] MaintenanceError),
     #[error("{0}")]
@@ -321,16 +372,6 @@ enum Request {
     DeleteManagedAgent(Uuid, Reply<()>),
     DeleteOwnedRuntime(String, Uuid, Reply<()>),
     Shutdown(Reply<()>),
-    Workflows(Reply<Vec<Workflow>>),
-    Workflow(Uuid, Reply<Workflow>),
-    CreateWorkflow(WorkflowDefinition, Reply<Workflow>),
-    ReviseWorkflow(Uuid, RevisionInput, Reply<Workflow>),
-    DeleteWorkflow(Uuid, Reply<()>),
-    StartWorkflow(Uuid, StartInput, Reply<WorkflowRun>),
-    WorkflowRuns(Reply<Vec<WorkflowRun>>),
-    WorkflowRun(Uuid, Reply<WorkflowRun>),
-    ControlWorkflow(Uuid, Control, Reply<WorkflowRun>),
-    CompleteWorkflow(Uuid, Completion, Reply<WorkflowRun>),
     Connections(Reply<Vec<Connection>>),
     Connection(Uuid, Reply<Connection>),
     SaveConnection(Option<Uuid>, SaveBody, Reply<Connection>),
@@ -367,7 +408,6 @@ impl Request {
             | Self::DeleteManagedAgent(_, r)
             | Self::DeleteOwnedRuntime(_, _, r)
             | Self::Shutdown(r)
-            | Self::DeleteWorkflow(_, r)
             | Self::DeleteConnection(_, r) => {
                 reply!(r);
             }
@@ -394,21 +434,6 @@ impl Request {
             | Self::CreateManagedAgent(_, _, r)
             | Self::UpdateManagedAgent(_, _, r)
             | Self::ControlManagedAgent(_, _, r) => {
-                reply!(r);
-            }
-            Self::Workflows(r) => {
-                reply!(r);
-            }
-            Self::Workflow(_, r) | Self::CreateWorkflow(_, r) | Self::ReviseWorkflow(_, _, r) => {
-                reply!(r);
-            }
-            Self::StartWorkflow(_, _, r)
-            | Self::WorkflowRun(_, r)
-            | Self::ControlWorkflow(_, _, r)
-            | Self::CompleteWorkflow(_, _, r) => {
-                reply!(r);
-            }
-            Self::WorkflowRuns(r) => {
                 reply!(r);
             }
             Self::Connections(r) => {
@@ -440,6 +465,7 @@ pub struct QueueRunner {
     state: watch::Receiver<QueueState>,
     executor: Executor,
     shutdown_ack: Arc<AtomicBool>,
+    wake: Arc<Notify>,
 }
 
 #[derive(Clone)]
@@ -469,18 +495,13 @@ struct Active {
     kind: ActiveKind,
     cancellation: watch::Sender<bool>,
     handle: Option<JoinHandle<ExecutionResult>>,
-}
-struct ActiveWorkflow {
-    run_id: Uuid,
-    attempt_id: Uuid,
-    cancellation: watch::Sender<bool>,
-    handle: Option<JoinHandle<ExecutionResult>>,
-    task: Option<Task>,
-    cleanup_incomplete: bool,
+    /// Terminal evidence observed while draining; never itself confirms cleanup.
+    interrupted: Option<ExecutionResult>,
 }
 struct ActiveRouting {
     id: Uuid,
-    generation: bool,
+    /// None for a code-generation request; otherwise the exact evaluation event.
+    evaluation_event: Option<i64>,
     cancellation: watch::Sender<bool>,
     handle: Option<JoinHandle<ExecutionResult>>,
     cancelled: bool,
@@ -495,7 +516,6 @@ struct ActiveList {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum CompletionOwner {
     Task(Uuid),
-    Workflow(Uuid),
     Routing(Uuid),
 }
 
@@ -504,6 +524,7 @@ struct PendingCompletion {
     received_at_ms: u64,
     retry_at: Option<tokio::time::Instant>,
     persistence_error: Option<String>,
+    settlement: store::WorkerSettlement,
 }
 
 struct Worker {
@@ -512,22 +533,28 @@ struct Worker {
     close_executor: bool,
     stopping: Arc<AtomicBool>,
     executor: Executor,
+    wake: Arc<Notify>,
     state: QueueState,
     active: HashMap<Uuid, Active>,
     pending_completions: HashMap<CompletionOwner, PendingCompletion>,
     reconciled_completion_error: Option<String>,
-    workflow_active: Option<ActiveWorkflow>,
-    workflow_run: Option<Uuid>,
-    deferred_workflow_wait: Option<ActiveWorkflow>,
     published: watch::Sender<QueueState>,
     shutdown_ack: Arc<AtomicBool>,
     playback: Option<crate::idle_inhibit::Lease>,
     routing_active: Option<ActiveRouting>,
     list_active: Option<ActiveList>,
+    recovery_turn: Option<(watch::Sender<bool>, JoinHandle<Result<(), String>>)>,
     usage: UsageGuard,
     retry_tasks: HashSet<Uuid>,
-    workflow_step_pending: bool,
-    workflow_usage_completed: Duration,
+    reconciling: bool,
+    ownership_error: Option<String>,
+    roster_error: Option<String>,
+    receipt_watches: Vec<(PathBuf, Option<(u64, u64, i64, i64)>)>,
+}
+
+fn receipt_stamp(path: &std::path::Path) -> Option<(u64, u64, i64, i64)> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    Some((metadata.ino(), metadata.len(), metadata.mtime(), metadata.mtime_nsec()))
 }
 
 impl QueueRunner {
@@ -588,6 +615,7 @@ impl QueueRunner {
             maintenance,
             active_task_ids: Vec::new(),
             error,
+            idle_wait: None,
             ask_user_prompt: None,
             ask_user_messages: Vec::new(),
             ask_user_status: None,
@@ -596,6 +624,7 @@ impl QueueRunner {
         let (published, state) = watch::channel(initial.clone());
         let (requests, receiver) = mpsc::channel(64);
         let shutdown_ack = Arc::<AtomicBool>::default();
+        let wake = Arc::new(Notify::new());
         tokio::spawn(
             Worker {
                 database,
@@ -603,22 +632,23 @@ impl QueueRunner {
                 close_executor,
                 stopping,
                 executor: executor.clone(),
+                wake: wake.clone(),
                 state: initial,
                 active: HashMap::new(),
                 pending_completions: HashMap::new(),
                 reconciled_completion_error: None,
-                workflow_active: None,
-                workflow_run: None,
-                deferred_workflow_wait: None,
                 routing_active: None,
                 list_active: None,
+                recovery_turn: None,
                 published,
                 shutdown_ack: shutdown_ack.clone(),
                 playback,
                 usage,
                 retry_tasks: HashSet::new(),
-                workflow_step_pending: false,
-                workflow_usage_completed: Duration::ZERO,
+                reconciling: false,
+                ownership_error: None,
+                roster_error: None,
+                receipt_watches: Vec::new(),
             }
             .run(receiver, recover),
         );
@@ -627,6 +657,7 @@ impl QueueRunner {
             state,
             executor,
             shutdown_ack,
+            wake,
         }
     }
     pub async fn state(&self) -> QueueState {
@@ -802,61 +833,6 @@ impl QueueRunner {
         runtime: Uuid,
     ) -> Result<(), QueueError> {
         self.request(|reply| Request::DeleteOwnedRuntime(slot, runtime, reply))
-            .await
-    }
-    pub async fn workflows(&self) -> Result<Vec<Workflow>, QueueError> {
-        self.request(Request::Workflows).await
-    }
-    pub async fn workflow(&self, id: Uuid) -> Result<Workflow, QueueError> {
-        self.request(|reply| Request::Workflow(id, reply)).await
-    }
-    pub async fn create_workflow(
-        &self,
-        definition: WorkflowDefinition,
-    ) -> Result<Workflow, QueueError> {
-        self.request(|reply| Request::CreateWorkflow(definition, reply))
-            .await
-    }
-    pub async fn revise_workflow(
-        &self,
-        id: Uuid,
-        input: RevisionInput,
-    ) -> Result<Workflow, QueueError> {
-        self.request(|reply| Request::ReviseWorkflow(id, input, reply))
-            .await
-    }
-    pub async fn delete_workflow(&self, id: Uuid) -> Result<(), QueueError> {
-        self.request(|reply| Request::DeleteWorkflow(id, reply))
-            .await
-    }
-    pub async fn start_workflow(
-        &self,
-        id: Uuid,
-        input: StartInput,
-    ) -> Result<WorkflowRun, QueueError> {
-        self.request(|reply| Request::StartWorkflow(id, input, reply))
-            .await
-    }
-    pub async fn workflow_runs(&self) -> Result<Vec<WorkflowRun>, QueueError> {
-        self.request(Request::WorkflowRuns).await
-    }
-    pub async fn workflow_run(&self, id: Uuid) -> Result<WorkflowRun, QueueError> {
-        self.request(|reply| Request::WorkflowRun(id, reply)).await
-    }
-    pub async fn control_workflow(
-        &self,
-        id: Uuid,
-        control: Control,
-    ) -> Result<WorkflowRun, QueueError> {
-        self.request(|reply| Request::ControlWorkflow(id, control, reply))
-            .await
-    }
-    pub async fn complete_workflow(
-        &self,
-        id: Uuid,
-        completion: Completion,
-    ) -> Result<WorkflowRun, QueueError> {
-        self.request(|reply| Request::CompleteWorkflow(id, completion, reply))
             .await
     }
     pub async fn connections(&self) -> Result<Vec<Connection>, QueueError> {
@@ -1153,9 +1129,16 @@ impl ProjectQueues {
             Some(Some(queue)) if queue.requests.is_closed() => {
                 return Err(queue.unavailable());
             }
+            Some(Some(queue)) => queue.wake.notify_one(),
             _ => {}
         }
         Ok(())
+    }
+
+    pub(crate) fn wake_workspace_reconciliation(&self, project: Uuid) {
+        if let Some(Some(queue)) = self.queues.lock().expect("project queue lock").get(&project) {
+            queue.wake.notify_one();
+        }
     }
 
     pub fn begin_shutdown(&self) {
@@ -1219,6 +1202,15 @@ impl Worker {
         self.active.remove(&id)
     }
 
+    fn remember_active(
+        &mut self, task: Task, kind: ActiveKind, cancellation: watch::Sender<bool>,
+        handle: Option<JoinHandle<ExecutionResult>>,
+    ) {
+        let id = task.id;
+        self.state.active_task_ids.push(id);
+        self.active.insert(id, Active { id, task, kind, cancellation, handle, interrupted: None });
+    }
+
     fn control_parallelism(&mut self, input: ProjectParallelism) -> Result<Project, QueueError> {
         let project = store::control_parallelism_in(&self.database, self.project_id, input)?;
         if let Err(error) = self.launch() {
@@ -1249,11 +1241,14 @@ impl Worker {
         Ok(())
     }
 
-    fn maintenance_changed(&mut self) -> Result<(), QueueError> {
+    async fn maintenance_changed(&mut self) -> Result<(), QueueError> {
         let held = self.maintenance_held()?;
         // Neither a maintenance release nor restored Play intent retries failures.
         self.retry_tasks.clear();
-        let result = if held { Ok(()) } else { self.launch() };
+        let result = if held { self.interrupt_active_watches() } else {
+            self.reconcile_expected_workers().await?;
+            self.launch()
+        };
         self.publish();
         result
     }
@@ -1303,12 +1298,6 @@ impl Worker {
                     self.state.playing = playing;
                 }
             }
-            self.defer_workflow_human_wait()?;
-        } else if self.workflow_active.is_none() {
-            self.workflow_active = self.deferred_workflow_wait.take();
-            if let Some(id) = self.workflow_run {
-                self.launch_workflow(id, false)?;
-            }
         }
         self.launch()?;
         self.publish();
@@ -1335,96 +1324,9 @@ impl Worker {
         Ok(deleted)
     }
 
-    fn defer_workflow_human_wait(&mut self) -> Result<(), QueueError> {
-        if self.routing_active.is_some() || self.deferred_workflow_wait.is_some() {
-            return Ok(());
-        }
-        let Some(active) = self
-            .workflow_active
-            .as_ref()
-            .filter(|a| a.handle.is_none() && a.task.is_none() && !a.cleanup_incomplete)
-        else {
-            return Ok(());
-        };
-        let run = workflow::get_run_in(&self.database, self.project_id, active.run_id)?;
-        let human = run
-            .attempts
-            .iter()
-            .find(|a| a.id == active.attempt_id)
-            .is_some_and(|attempt| {
-                attempt.status == "waiting"
-                    && run.definition.nodes.iter().any(|node| {
-                        node.id == attempt.node_id && node.human_checkpoint()
-                    })
-            });
-        if human {
-            self.deferred_workflow_wait = self.workflow_active.take();
-            if let Some(id) = self.workflow_run {
-                self.launch_workflow(id, false)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn workflow_usage_task(&self) -> Option<Uuid> {
-        let active = self.workflow_active.as_ref()?;
-        active.task.as_ref().map(|task| task.id).or_else(|| {
-            self.routing_active
-                .as_ref()
-                .filter(|active| !active.generation)
-                .map(|active| active.id)
-        })
-    }
-
-    fn sync_workflow_usage(&mut self) -> Result<(), QueueError> {
-        let Some(task) = self.workflow_usage_task() else {
-            return Ok(());
-        };
-        let active = self.workflow_active.as_ref().unwrap();
-        let wait = self.executor.usage_wait(task);
-        let mut run = workflow::get_run_in(&self.database, self.project_id, active.run_id)?;
-        let completed = wait.completed.saturating_sub(self.workflow_usage_completed);
-        if completed.is_zero() && wait.started.is_some() == run.usage_wait_started_at_ms.is_some() {
-            return Ok(());
-        }
-        run.usage_wait_ms = run
-            .usage_wait_ms
-            .saturating_add(completed.as_millis().min(u64::MAX as u128) as u64);
-        run.usage_wait_started_at_ms = wait.started.map(|since| {
-            workflow::now_ms()
-                .saturating_sub(since.elapsed().as_millis().min(u64::MAX as u128) as u64)
-        });
-        workflow::save_run_in(&self.database, self.project_id, &run)?;
-        self.workflow_usage_completed = wait.completed;
-        Ok(())
-    }
-
-    fn usage_changed(&mut self) -> Result<(), QueueError> {
-        self.publish();
-        self.sync_workflow_usage()?;
-        if let Some(id) = self.workflow_run {
-            if self.workflow_active.is_none() {
-                self.launch_workflow(id, self.workflow_step_pending)?;
-            } else if self.routing_active.is_none() && !self.usage.snapshot().paused {
-                let run = workflow::get_run_in(&self.database, self.project_id, id)?;
-                if !run.paused || self.workflow_step_pending {
-                    if let Some(decision) = routing::decisions_in(&self.database, self.project_id)?
-                        .into_iter()
-                        .find(|decision| {
-                            decision.run_id == Some(id) && decision.status == "evaluating"
-                        })
-                    {
-                        self.launch_decision(decision)?;
-                    }
-                }
-            }
-        }
-        self.launch()
-    }
-
     fn require_usage_available(&self) -> Result<(), QueueError> {
         if self.usage.snapshot().paused {
-            return Err(WorkflowError::Conflict(
+            return Err(ExecutionError::Conflict(
                 "Provider usage guard is holding new work. Playback resumes automatically when quota is available; manual starts must wait for release.".into(),
             ).into());
         }
@@ -1437,15 +1339,12 @@ impl Worker {
         self.require_usage_available()?;
         if self.state.playing
             || !self.active.is_empty()
-            || self.workflow_active.is_some()
-            || self.workflow_run.is_some()
             || self.routing_active.is_some()
             || self.list_active.is_some()
             || routing::pending_plain_in(&self.database, self.project_id)?.is_some()
         {
-            return Err(WorkflowError::Conflict("Pause playback and finish its owned task/workflow/decision before generating connection code.".into()).into());
+            return Err(ExecutionError::Conflict("Pause playback and finish the owned task or connection operation before generating connection code.".into()).into());
         }
-        workflow::require_reconciled_in(&self.database, self.project_id)?;
         let generation = routing::create_generation_in(&self.database, self.project_id, config)?;
         self.executor.set_dispatch_paused(self.project_id, false);
         let (cancellation, receiver) = watch::channel(false);
@@ -1458,7 +1357,7 @@ impl Worker {
         ));
         self.routing_active = Some(ActiveRouting {
             id: generation.id,
-            generation: true,
+            evaluation_event: None,
             cancellation,
             handle: Some(handle),
             cancelled: false,
@@ -1477,9 +1376,9 @@ impl Worker {
         let active = self
             .routing_active
             .as_mut()
-            .filter(|a| a.generation && a.id == id)
+            .filter(|a| a.evaluation_event.is_none() && a.id == id)
             .ok_or_else(|| {
-                WorkflowError::Conflict(
+                ExecutionError::Conflict(
                     "Generation is not owned by this backend; reconcile after restart.".into(),
                 )
             })?;
@@ -1507,54 +1406,51 @@ impl Worker {
         if presence::get(&self.database)?.mode == UserMode::Afk
             && routing::human_wait_in(&self.database, self.project_id, &d)?
         {
-            self.defer_workflow_human_wait()?;
             return Ok(());
         }
         if self.usage.snapshot().paused && d.status == "evaluating" {
-            if let Some(id) = d.run_id {
-                let mut run = workflow::get_run_in(&self.database, self.project_id, id)?;
-                if !run.expired() && (!run.paused || self.workflow_step_pending) {
-                    run.begin_usage_wait();
-                    workflow::save_run_in(&self.database, self.project_id, &run)?;
-                }
-            }
             return Ok(());
         }
         if self.routing_active.is_some() {
             return Ok(());
         }
-        if d.status != "evaluating" {
-            if d.run_id.is_none() {
-                if d.status != "waiting" || d.error.is_some() {
-                    self.state.playing = false;
-                }
-                self.state.error = d.error;
-                self.publish();
+        // pending_plain selects a nonterminal index. A terminal snapshot here
+        // is a structural conflict, not an instruction to evaluate or Pause.
+        if d.status == "resolved" {
+            self.ownership_error = Some(format!("Decision {} has conflicting terminal and lookup state. Admission held for revision-checked recovery.", d.id));
+            if let Some((source, attempt)) = routing::recovery::observe(&self.database,self.project_id,d.id)? {
+                self.offer_recovery(&source,attempt)?;
             }
+            self.publish();
             return Ok(());
         }
-        if let Some(id) = d.run_id {
-            let mut run = workflow::get_run_in(&self.database, self.project_id, id)?;
-            run.finish_usage_wait();
-            workflow::save_run_in(&self.database, self.project_id, &run)?;
+        if d.status != "evaluating" {
+            if d.status != "waiting" || d.error.is_some() {
+                self.state.playing = false;
+            }
+            self.state.error = d.error;
+            self.publish();
+            return Ok(());
         }
         let c = routing::revision_in(&self.database, self.project_id, d.connection_id, d.revision)?;
         let (cancellation, receiver) = watch::channel(false);
         let id = d.id;
-        let handle = tokio::spawn(routing::evaluate_in(
-            self.executor.clone(),
-            self.project_id,
-            crate::project_binding::require_ready(&self.database, self.project_id)?
-                .workspace_binding
-                .cwd
-                .expect("ready project cwd"),
-            c,
-            d,
-            Cancellation(receiver),
-        ));
+        let (event, returned) = routing::evaluation_owner(&self.database, self.project_id, id)?;
+        let handle = if let Some(result) = returned {
+            // The actor will apply the retained return through its normal
+            // completion path. Never invoke the evaluator to recover a write.
+            tokio::spawn(async move { result })
+        } else {
+            tokio::spawn(routing::evaluate_in(
+                self.executor.clone(), self.project_id,
+                crate::project_binding::require_ready(&self.database, self.project_id)?
+                    .workspace_binding.cwd.expect("ready project cwd"),
+                c, d, Cancellation(receiver),
+            ))
+        };
         self.routing_active = Some(ActiveRouting {
             id,
-            generation: false,
+            evaluation_event: Some(event),
             cancellation,
             handle: Some(handle),
             cancelled: false,
@@ -1563,28 +1459,24 @@ impl Worker {
         Ok(())
     }
     fn finish_routing(&mut self, result: ExecutionResult) -> Result<(), QueueError> {
-        self.finish_routing_result(&result, None)
+        self.finish_routing_result(&result)
     }
 
     fn finish_routing_result(
         &mut self,
         result: &ExecutionResult,
-        receipt: Option<(u64, bool)>,
     ) -> Result<(), QueueError> {
-        if let Some(active) = self.routing_active.as_mut() {
-            active.handle = None;
-        }
-        self.sync_workflow_usage()?;
         let Some(active) = self.routing_active.as_mut() else {
             return Ok(());
         };
-        let (id, generation, cancelled) = (active.id, active.generation, active.cancelled);
+        active.handle = None;
+        let (id, event, cancelled) = (active.id, active.evaluation_event, active.cancelled);
         if !result.cleanup_complete {
             active.cleanup_incomplete = true;
             let error = result.error.clone().unwrap_or_else(|| {
                 "Connection process cleanup incomplete; ownership retained".into()
             });
-            if generation {
+            if event.is_none() {
                 let mut g = routing::generation_in(&self.database, self.project_id, id)?;
                 g.status = "failed".into();
                 g.error = Some(error.clone());
@@ -1596,7 +1488,7 @@ impl Worker {
             }
             return Err(QueueError::Unavailable(error));
         }
-        if generation {
+        let Some(event) = event else {
             let mut g = routing::generation_in(&self.database, self.project_id, id)?;
             if cancelled {
                 g.status = "cancelled".into();
@@ -1614,88 +1506,33 @@ impl Worker {
             self.executor.clear_task(id, None);
             self.routing_active = None;
             return Ok(());
+        };
+        if !cancelled {
+            routing::retain_evaluation(&self.database, self.project_id, id, event, result)?;
         }
-        let decision = routing::complete_owned_evaluation_in(
+        let decision = routing::complete_evaluation_in(
             &self.database,
             self.project_id,
             id,
             result,
             cancelled,
-            receipt,
         )?;
         self.executor.clear_task(id, None);
         self.routing_active = None;
-        if decision.status == "cancelled" {
-            self.release_cancelled_decision(&decision);
-        }
-        if decision.status == "resolved" {
-            self.after_decision(&decision)?;
-        } else if decision.run_id.is_none() {
+        let resolved = decision.status == "resolved";
+        if !resolved {
             if decision.status != "waiting" || decision.error.is_some() {
                 self.state.playing = false;
             }
             self.state.error = decision.error;
-            self.publish();
         }
-        if !receipt.is_some_and(|(_, recovering)| recovering)
-            && presence::get(&self.database)?.mode == UserMode::Afk
+        if self.state.playing
+            && (resolved || presence::get(&self.database)?.mode == UserMode::Afk)
         {
-            self.defer_workflow_human_wait()?;
             self.launch()?;
         }
+        self.publish();
         Ok(())
-    }
-    fn after_decision(&mut self, d: &ConnectionDecision) -> Result<(), QueueError> {
-        if let Some(run_id) = d.run_id {
-            let run = workflow::get_run_in(&self.database, self.project_id, run_id)?;
-            if d.status == "evaluating" {
-                // A composite answer commits one condition, not the gate.
-                // Keep the pinned workflow attempt while automation evaluates.
-                if !run.paused || self.workflow_step_pending {
-                    self.launch_decision(d.clone())?;
-                }
-                return Ok(());
-            }
-            if self.deferred_workflow_wait.as_ref().is_some_and(|a| {
-                a.run_id == run_id
-                    && run.attempts.iter().any(|attempt| {
-                        attempt.id == a.attempt_id && attempt.finished_at_ms.is_some()
-                    })
-            }) {
-                self.deferred_workflow_wait = None;
-            }
-            if self
-                .workflow_active
-                .as_ref()
-                .is_some_and(|a| a.run_id == run_id && a.handle.is_none() && a.task.is_none())
-            {
-                self.workflow_active = None;
-            }
-            if run.paused || run.terminal() {
-                self.workflow_run = None;
-            } else {
-                self.launch_workflow(run_id, false)?;
-            }
-        } else {
-            self.launch()?;
-            self.publish();
-        }
-        Ok(())
-    }
-    fn release_cancelled_decision(&mut self, d: &ConnectionDecision) {
-        if self.routing_active.is_some() {
-            return;
-        }
-        if let Some(id) = d.run_id {
-            if self
-                .workflow_active
-                .as_ref()
-                .is_some_and(|a| a.run_id == id && a.handle.is_none() && a.task.is_none())
-            {
-                self.workflow_active = None;
-                self.workflow_run = None;
-            }
-        }
     }
     fn control_decision(
         &mut self,
@@ -1714,7 +1551,7 @@ impl Worker {
                     || !self.active.is_empty()
                     || self.list_active.is_some()
                 {
-                    return Err(WorkflowError::Conflict(
+                    return Err(ExecutionError::Conflict(
                         "Execution cleanup/operation still owns the queue".into(),
                     )
                     .into());
@@ -1731,7 +1568,7 @@ impl Worker {
             }
             "cancel" => {
                 if control.evidence.is_some() {
-                    return Err(WorkflowError::Validation(
+                    return Err(ExecutionError::Validation(
                         "evidence is only valid for retry".into(),
                     )
                     .into());
@@ -1739,7 +1576,7 @@ impl Worker {
                 if let Some(active) = self
                     .routing_active
                     .as_mut()
-                    .filter(|a| !a.generation && a.id == id)
+                    .filter(|a| a.evaluation_event.is_some() && a.id == id)
                 {
                     active.cancelled = true;
                     active.cancellation.send_replace(true);
@@ -1754,24 +1591,16 @@ impl Worker {
                     "Decision cancelled; no choice or traversal; the ordinary queue remains paused until deliberate Play",
                 )?;
                 questions::refresh(&self.database)?;
-                self.release_cancelled_decision(&d);
                 Ok(d)
             }
             _ => Err(
-                WorkflowError::Validation("decision action must be retry or cancel".into()).into(),
+                ExecutionError::Validation("decision action must be retry or cancel".into()).into(),
             ),
         }
     }
-    fn sync_playback_inhibition(&mut self) -> Result<(), QueueError> {
-        if self.playback.is_none() {
-            return Ok(());
-        }
-        let workflow_playing = match self.workflow_run {
-            Some(id) => {
-                let run = workflow::get_run_in(&self.database, self.project_id, id)?;
-                !run.terminal() && (!run.paused || self.workflow_step_pending)
-            }
-            None => false,
+    fn sync_playback_inhibition(&mut self) {
+        let Some(playback) = &mut self.playback else {
+            return;
         };
         let orchestration_playing = !self.executor.dispatch_paused(self.project_id)
             && (self
@@ -1782,26 +1611,31 @@ impl Worker {
                     .routing_active
                     .as_ref()
                     .is_some_and(|active| !active.cancelled && active.handle.is_some()));
-        if let Some(playback) = &mut self.playback {
-            playback.set_playing(self.state.playing || workflow_playing || orchestration_playing);
-        }
-        Ok(())
+        playback.set_playing(self.state.playing || orchestration_playing);
     }
 
     fn state_snapshot(&self) -> QueueState {
         let mut state = self.state.clone();
+        if !state.playing || !self.active.is_empty() || self.routing_active.is_some() || self.list_active.is_some()
+            || state.maintenance.operation_id.is_some() || self.usage.snapshot().paused {
+            state.idle_wait = None;
+        }
         let pending = self.pending_completions.iter().min_by_key(|(owner, receipt)| {
             (receipt.retry_at.is_some(), receipt.received_at_ms, **owner)
         });
         if let Some((_, receipt)) = pending {
             state.error = receipt.persistence_error.as_ref().map(|error| {
-                format!("Execution completion not durable; playback paused ({} pending): {error}",
+                format!("Execution completion not durable; admissions held ({} pending): {error}",
                     self.pending_completions.len())
             });
         } else if state.error.is_none() && !state.playing {
             state.error = self.reconciled_completion_error.as_ref().map(|error| {
                 format!("Execution completion committed after a persistence error; playback remains paused: {error}")
             });
+        }
+        // Ownership diagnostics do not toggle the user's playback intent.
+        if state.error.is_none() {
+            state.error = self.ownership_error.as_ref().or(self.roster_error.as_ref()).cloned();
         }
         state
     }
@@ -1833,9 +1667,26 @@ impl Worker {
     async fn reconcile_native_exits(&mut self) -> Result<(), QueueError> {
         let observed = self.executor.observe_native_exits(self.project_id).await;
         let mut errors: Vec<_> = observed.err().into_iter().collect();
+        let pending = store::pending_native_exits(&self.database, self.project_id)?;
+        let mut orphaned = HashSet::new();
+        if !pending.is_empty() {
+            for worker in store::expected_workers(&self.database, self.project_id)? {
+                if self.active.get(&worker.task.id).and_then(|active| active.handle.as_ref())
+                    .is_none_or(JoinHandle::is_finished)
+                {
+                    orphaned.insert(worker.task.agent_slot());
+                    if let Some(owner) = worker.task.agent_id {
+                        orphaned.insert(format!("agent:{owner}"));
+                    }
+                }
+            }
+        }
         // The receipt survives a turn failure, cleanup, or backend restart.
         // The actor (not the observer) owns cancellation, history and admission.
-        for (slot, runtime) in store::pending_native_exits(&self.database, self.project_id)? {
+        for (slot, runtime) in pending {
+            if orphaned.contains(&slot) {
+                continue; // Recover the attempt before processing deletion.
+            }
             if let Err(error) = self.delete_owned_runtime(slot, runtime).await {
                 errors.push(error.to_string());
             }
@@ -1847,6 +1698,244 @@ impl Worker {
         }
     }
 
+    async fn reconcile_expected_workers(&mut self) -> Result<(), QueueError> {
+        self.reconciling = true;
+        self.receipt_watches.clear();
+        // Recommit completed results through the original owner; never invoke
+        // the worker/evaluator again. Unconfirmed cleanup is not a result.
+        let mut pending: Vec<_> = self.pending_completions.iter()
+            .filter(|(_, receipt)| receipt.result.cleanup_complete && receipt.retry_at.is_none())
+            .map(|(&owner, _)| owner).collect();
+        pending.sort_unstable();
+        for owner in pending {
+            let receipt = self.pending_completions.remove(&owner).expect("retained completion");
+            self.persist_completion(owner, receipt).await;
+        }
+        let result = self.reconcile_expected_workers_inner().await;
+        self.reconciling = false;
+        result
+    }
+
+    fn interrupt_active_watches(&self) -> Result<(), QueueError> {
+        for worker in store::expected_workers(&self.database, self.project_id)? {
+            store::interrupt_watch(&self.database, &worker.task, worker.attempt)?;
+        }
+        Ok(())
+    }
+
+    /// Runs only from the existing reconciliation actor. A sample is evidence,
+    /// never an admission, a replacement execution future or a completion.
+    async fn check_live_attempt(
+        &self, task: &Task, attempt: Uuid, dispatch: Option<&str>,
+    ) -> Result<Option<String>, QueueError> {
+        let Some(dispatch) = dispatch.filter(|d| *d != "null" && task.supports_goal_report()) else {
+            return Ok(None);
+        };
+        if !self.state.playing || self.executor.dispatch_paused(self.project_id)
+            || self.usage.snapshot().paused || maintenance::get(&self.database)?.operation_id.is_some()
+            || task.assigned_agent.as_ref().is_some_and(|agent| agent.paused)
+        {
+            store::interrupt_watch(&self.database, task, attempt)?;
+            return Ok(None);
+        }
+        let sample = match self.executor.watch_sample(task.clone(), attempt, dispatch.into()).await {
+            Ok(Some(sample)) => sample,
+            Ok(None) => {
+                store::interrupt_watch(&self.database, task, attempt)?;
+                return Ok(None);
+            }
+            Err(detail) => {
+                store::interrupt_watch(&self.database, task, attempt)?;
+                return Ok(store::record_worker_incident(&self.database, task, attempt,
+                    store::WorkerIssue::ObservationUnknown, &detail, None, now_ms())?);
+            }
+        };
+        if matches!(store::sample_watchdog(&self.database, task, attempt, &sample, now_ms())?,
+                crate::watchdog::WatchDecision::Stop) {
+            let response = self.executor.watch_stop(task.clone(), attempt, dispatch.into(), sample.clone()).await;
+            store::watch_stop_readback(&self.database, task, attempt, &sample,
+                matches!(response, Ok(true)), now_ms())?;
+            if let Err(detail) = response {
+                return Ok(store::record_worker_incident(&self.database, task, attempt,
+                    store::WorkerIssue::ObservationUnknown, &detail, None, now_ms())?);
+            }
+        }
+        Ok(None)
+    }
+
+    async fn reconcile_expected_workers_inner(&mut self) -> Result<(), QueueError> {
+        use store::WorkerSettlement::{Cancelled, GoneWithUnknownEffects, LostBeforeDispatch, Recovered};
+        let mut diagnostic = None;
+        for store::ExpectedWorker { mut task, attempt, dispatch, result, cancelled, cleanup_verified } in
+            store::expected_workers(&self.database, self.project_id)?
+        {
+            if self.stopping.load(Ordering::Acquire) {
+                break;
+            }
+            let id = task.id;
+            if self.pending_completions.contains_key(&CompletionOwner::Task(id)) {
+                continue;
+            }
+            if let Some(active) = self.active.get(&id) {
+                // A future (including a ready but not yet joined future) is
+                // the owner. A slow run, quota wait or human wait isn't loss.
+                if active.task.execution_attempt != Some(attempt) || active.kind == ActiveKind::PromptUserToCompleteTask {
+                    continue;
+                }
+                if let Some(handle) = &active.handle {
+                    if !cancelled && !handle.is_finished() && result.is_none() && !cleanup_verified
+                        && let Some(message) = self.check_live_attempt(&task, attempt, dispatch.as_deref()).await?
+                    {
+                        diagnostic.get_or_insert(message);
+                        self.offer_recovery(&task, attempt)?;
+                    }
+                    continue;
+                }
+            }
+            if task.task_kind == TaskKind::PromptUserToCompleteTask && !cancelled {
+                task.execution_attempt = Some(attempt);
+                let (cancellation, _) = watch::channel(false);
+                self.remember_active(task, ActiveKind::PromptUserToCompleteTask, cancellation, None);
+                continue;
+            }
+            let mut terminal_published = false;
+            if task.supports_goal_report()
+                && let Some(path) = self.executor.expected_completion_path(dispatch.as_deref())
+            {
+                let stamp = receipt_stamp(&path);
+                terminal_published = stamp.is_some();
+                self.receipt_watches.push((path, stamp));
+            }
+            let observation = match result {
+                Some(stopped) if stopped.failure_kind == FailureKind::WatchdogStopped && terminal_published =>
+                    self.executor.observe_expected_worker(task.clone(), attempt, dispatch.clone()).await,
+                Some(result) if result.cleanup_complete => WorkerObservation::Finished(result),
+                _ if cleanup_verified => WorkerObservation::Gone { before_dispatch: false },
+                _ => self.executor.observe_expected_worker(task.clone(), attempt, dispatch.clone()).await,
+            };
+            let (result, settlement) = match observation {
+                WorkerObservation::Running => {
+                    if !cancelled && let Some(message) = self.check_live_attempt(&task, attempt, dispatch.as_deref()).await? {
+                        diagnostic.get_or_insert(message);
+                        self.offer_recovery(&task, attempt)?;
+                    }
+                    diagnostic.get_or_insert_with(|| format!(
+                        "Task {id}: original worker still exists; waiting for its receipt without adopting it."));
+                    continue;
+                }
+                WorkerObservation::Waiting => {
+                    store::interrupt_watch(&self.database, &task, attempt)?;
+                    diagnostic.get_or_insert_with(|| format!(
+                        "Task {id}, attempt {attempt}: intentionally waiting for the original human interaction; no new session will be opened."));
+                    continue;
+                }
+                WorkerObservation::Unknown(reason) => {
+                    store::interrupt_watch(&self.database, &task, attempt)?;
+                    if let Some(reason) = store::record_worker_incident(&self.database, &task, attempt,
+                        store::WorkerIssue::ObservationUnknown, &reason, None, now_ms())?
+                    {
+                        diagnostic.get_or_insert(reason);
+                        self.offer_recovery(&task, attempt)?;
+                    }
+                    continue;
+                }
+                WorkerObservation::Cleanup { runtime, phase, reason } => {
+                    store::interrupt_watch(&self.database, &task, attempt)?;
+                    if let Some(reason) = store::record_worker_incident(&self.database, &task, attempt,
+                        store::WorkerIssue::CleanupReadback, &reason, Some((runtime, phase)), now_ms())?
+                    {
+                        diagnostic.get_or_insert(reason);
+                        self.offer_recovery(&task, attempt)?;
+                    }
+                    continue;
+                }
+                WorkerObservation::Finished(mut result) if cancelled => {
+                    result.success = false;
+                    result.retry = false;
+                    result.error = Some("Execution cancelled before reconciliation; completion is evidence only.".into());
+                    (result, Cancelled)
+                }
+                WorkerObservation::Finished(result) => (result, Recovered),
+                WorkerObservation::Gone { before_dispatch } => {
+                    if !cancelled && store::requested_watch_stop(&self.database, &task, attempt)?.is_some() {
+                        if let Some(message) = store::record_worker_incident(&self.database, &task, attempt,
+                            store::WorkerIssue::ObservationUnknown, "Original worker absent after a guarded stop request; retirement and prior effects are not confirmed.", None, now_ms())?
+                        {
+                            diagnostic.get_or_insert(message);
+                        }
+                        continue;
+                    }
+                    let lost = before_dispatch && !cancelled && task.supports_goal_report();
+                    let reason = if cancelled {
+                        "Execution cancelled; the original worker is gone."
+                    } else if lost {
+                        "Worker lost before prompt publication."
+                    } else {
+                        "Original worker is gone; no verified completion and effects are unknown."
+                    };
+                    let mut result = ExecutionResult::operational_failure(reason);
+                    result.subtasks.clone_from(&task.subtasks);
+                    if task.supports_goal_report() {
+                        result.goal_report = Some(if lost {
+                            GoalReport {
+                                outcome: crate::types::GoalOutcome::Partial,
+                                reason: reason.into(),
+                                evidence: format!("Attempt {attempt}: no managed prompt published; {} recorded subtasks.",
+                                    task.subtasks.len()),
+                                replay_safe: true,
+                            }
+                        } else {
+                            GoalReport::missing(reason)
+                        });
+                    }
+                    (result, if cancelled { Cancelled } else if lost { LostBeforeDispatch } else { GoneWithUnknownEffects })
+                }
+            };
+            // Install no executor future, lease renewal or native session ownership.
+            // The temporary entry lets ordinary completion handle durable settlement
+            // and SQLite backpressure with the same actor-side machinery.
+            if !self.active.contains_key(&id) {
+                task.execution_attempt = Some(attempt);
+                let (cancellation, _) = watch::channel(cancelled);
+                self.remember_active(task, ActiveKind::Automated, cancellation, None);
+            }
+            self.persist_completion(CompletionOwner::Task(id), PendingCompletion {
+                result, received_at_ms: now_ms(), retry_at: None, persistence_error: None, settlement,
+            }).await;
+        }
+        self.ownership_error = diagnostic;
+        self.publish();
+        Ok(())
+    }
+
+    fn offer_recovery(&mut self, task: &Task, attempt: Uuid) -> Result<(), QueueError> {
+        if self.recovery_turn.is_none() && self.state.playing && !self.stopping.load(Ordering::Acquire) {
+            let (cancel, receiver) = watch::channel(false);
+            if let Some(turn) = self.executor.recovery_turn(task, attempt, self.wake.clone(), Cancellation(receiver))
+                .map_err(QueueError::Unavailable)? {
+                self.recovery_turn = Some((cancel, tokio::spawn(turn)));
+            }
+        }
+        Ok(())
+    }
+
+    async fn reconcile_workers_and_admissions(&mut self) {
+        let result = async {
+            self.reconcile_expected_workers().await?;
+            if self.state.playing && !self.maintenance_held()? && !self.usage.snapshot().paused {
+                self.executor.ready(self.project_id).await.map_err(QueueError::Unavailable)?;
+                self.launch()?;
+                if self.recovery_turn.is_none() && let Some((task,attempt))=store::goal_recovery::candidate(&self.database,self.project_id)? {
+                    self.offer_recovery(&task,attempt)?;
+                }
+            }
+            Ok::<(), QueueError>(())
+        }.await;
+        if let Err(error) = result {
+            self.ownership_error = Some(error.to_string());
+        }
+        self.publish();
+    }
     async fn reconcile_task_agents(&mut self) -> Result<(), QueueError> {
         let mut slots = HashSet::new();
         let mut owners = HashSet::new();
@@ -1864,6 +1953,9 @@ impl Worker {
                 || store::native_runtime_task_deleted_in(&self.database, self.project_id, task.id)?
                 || !slots.insert(task.agent_slot())
             {
+                continue;
+            }
+            if task.execution_state == ExecutionState::Running {
                 continue;
             }
             // Reuse verified ownership without claiming a task or sending its prompt.
@@ -1918,16 +2010,21 @@ impl Worker {
         if playing && !self.pending_completions.is_empty() {
             return Err(Self::completion_pending());
         }
+        if !playing {
+            store::set_playback_intent(&self.database, self.project_id, false)?;
+        }
         if self.maintenance_held()? {
             self.state.playing = playing;
             if playing {
                 self.reconciled_completion_error = None;
             }
             self.retry_tasks.clear();
+            store::set_playback_intent(&self.database, self.project_id, playing)?;
             return Ok(());
         }
         if playing {
             crate::project_binding::require_ready(&self.database, self.project_id)?;
+            self.reconcile_expected_workers().await?;
             // A valid running bridge can outlive its runtime row. Restore that
             // exact owner before project-wide recovery evaluates its provenance.
             self.reconcile_managed_agents().await?;
@@ -1936,6 +2033,8 @@ impl Worker {
                 .await
                 .map_err(QueueError::Unavailable)?;
             self.reconcile_task_agents().await?;
+            self.roster_error = None;
+            store::set_playback_intent(&self.database, self.project_id, true)?;
         }
         self.state.playing = playing;
         if !playing {
@@ -1944,7 +2043,6 @@ impl Worker {
         }
         self.state.error = None;
         self.reconciled_completion_error = None;
-        workflow::require_reconciled_in(&self.database, self.project_id)?;
         if self
             .list_active
             .as_ref()
@@ -1960,15 +2058,14 @@ impl Worker {
             .routing_active
             .as_ref()
             .is_some_and(|active| active.handle.is_some())
-            && self.workflow_run.is_none()
             && self.executor.dispatch_paused(self.project_id)
         {
             self.executor.set_dispatch_paused(self.project_id, false);
             return Ok(());
         }
         if self.routing_active.is_some() || self.list_active.is_some() {
-            return Err(WorkflowError::Conflict(
-                "Connection evaluation/generation owns the execution slot.".into(),
+            return Err(ExecutionError::Conflict(
+                "A connection operation or task list owns the execution slot.".into(),
             )
             .into());
         }
@@ -1977,15 +2074,8 @@ impl Worker {
             decision.status != "evaluating"
                 && (decision.status != "waiting" || decision.error.is_some())
         }) {
-            return Err(WorkflowError::Conflict(
+            return Err(ExecutionError::Conflict(
                 "Resolve or reconcile the outstanding connection decision before Play.".into(),
-            )
-            .into());
-        }
-        if self.workflow_run.is_some() || self.workflow_active.is_some() {
-            return Err(WorkflowError::Conflict(
-                "A workflow is executing or waiting; pause/complete/cancel it before plain Play."
-                    .into(),
             )
             .into());
         }
@@ -2028,21 +2118,19 @@ impl Worker {
             return Ok(());
         }
         self.executor
-            .ready()
+            .ready(self.project_id)
             .await
             .map_err(QueueError::Unavailable)?;
         self.launch()
     }
 
     fn launch(&mut self) -> Result<(), QueueError> {
-        if self.stopping.load(Ordering::Acquire) || !self.pending_completions.is_empty() {
+        if self.reconciling || self.stopping.load(Ordering::Acquire) || !self.pending_completions.is_empty() {
             return Ok(());
         }
         let held = self.maintenance_held()?;
         self.state.user_presence = presence::get(&self.database)?;
         if !self.state.playing
-            || self.workflow_run.is_some()
-            || self.workflow_active.is_some()
             || self.routing_active.is_some()
             || self.list_active.is_some()
             || self.usage.snapshot().paused
@@ -2068,14 +2156,24 @@ impl Worker {
         // The transaction is the capacity/owner/barrier authority. Claim exactly
         // one new attempt at a time, preserving every previously spawned handle.
         while !self.stopping.load(Ordering::Acquire) {
-            let Some(task) = store::claim_queue_task_in(
-                &self.database,
-                self.project_id,
-                &self.retry_tasks,
-            )? else {
-                break;
+            let task = match store::claim_queue_task_in(&self.database, self.project_id, &self.retry_tasks) {
+                Ok(Some(task)) => task,
+                Ok(None) => {
+                    self.state.idle_wait = if self.active.is_empty() {
+                        store::idle::observe(&self.database,self.project_id)?
+                    } else { None };
+                    break
+                }
+                Err(error @ (store::StoreError::Sql(_) | store::StoreError::Io(_))) => {
+                    // No dispatch without a committed claim. A store refusal
+                    // inhibits admission; it is not a user Pause or a failed goal.
+                    self.ownership_error = Some(format!("Claim not confirmed; waiting for reconciliation: {error}"));
+                    break;
+                }
+                Err(error) => return Err(error.into()),
             };
             self.retry_tasks.remove(&task.id);
+            self.state.idle_wait = None;
             self.launch_claimed(task)?;
         }
         Ok(())
@@ -2099,24 +2197,14 @@ impl Worker {
                 (ActiveKind::Automated, Some(tokio::spawn(future)))
             }
         };
-        self.state.active_task_ids.push(task.id);
-        self.active.insert(
-            task.id,
-            Active {
-                id: task.id,
-                task,
-                kind,
-                cancellation,
-                handle,
-            },
-        );
+        self.remember_active(task, kind, cancellation, handle);
         self.publish();
         Ok(())
     }
 
-    async fn finish_worker(&mut self, id: Uuid, result: &ExecutionResult) -> Result<(), QueueError> {
+    async fn finish_worker(&mut self, id: Uuid, result: &ExecutionResult, settlement: store::WorkerSettlement) -> Result<(), QueueError> {
         let active = self.active.get(&id).expect("admitted active worker");
-        if !result.success {
+        if !result.success && settlement == store::WorkerSettlement::Returned {
             let slot = active.task.agent_slot();
             let owner = active.task.agent_id.map(|id| format!("agent:{id}"));
             if let Some((slot, runtime)) = store::pending_native_exits(&self.database, self.project_id)?
@@ -2130,10 +2218,32 @@ impl Worker {
                 });
             }
         }
-        self.finish(id, result)
+        self.finish_with_settlement(id, result, settlement)
     }
 
     fn finish(&mut self, id: Uuid, result: &ExecutionResult) -> Result<(), QueueError> {
+        self.finish_with_settlement(id, result, store::WorkerSettlement::Returned)
+    }
+
+    fn defer_stop_settlement(&mut self, id: Uuid, attempt: Uuid) -> Result<(), QueueError> {
+        let current = store::expected_workers(&self.database, self.project_id)?
+            .into_iter().find(|w| w.task.id == id && w.attempt == attempt);
+        match current {
+            None => { self.remove_active(id); }
+            Some(owner) if owner.result.as_ref().is_some_and(|r| r.cleanup_complete && r.failure_kind != FailureKind::WatchdogStopped) => {
+                // Reconcile newly available terminal proof, not the denied stop.
+                self.wake.notify_one();
+            }
+            Some(owner) => {
+                self.ownership_error = store::record_worker_incident(&self.database, &owner.task, attempt,
+                    store::WorkerIssue::ObservationUnknown, "Guarded retirement cannot settle this attempt; awaiting authoritative receipt and exact custody readback.", None, now_ms())?;
+            }
+        }
+        self.publish();
+        Ok(())
+    }
+
+    fn finish_with_settlement(&mut self, id: Uuid, result: &ExecutionResult, settlement: store::WorkerSettlement) -> Result<(), QueueError> {
         self.state.user_presence = presence::get(&self.database)?;
         if !result.success || result.retry {
             self.retry_tasks.clear();
@@ -2142,18 +2252,22 @@ impl Worker {
             && !result.retry
             && result.cleanup_complete
             && result.failure_kind == FailureKind::Task
+            && result.goal_report.is_none()
             && self.state.user_presence.mode == UserMode::Afk;
         let Some(active) = self.active.get_mut(&id) else {
             return Ok(());
         };
         active.handle = None;
         if !result.cleanup_complete {
-            self.state.playing = false;
-            self.state.error = result.error.clone();
+            if active.task.supports_goal_report() && active.interrupted.is_none() {
+                active.interrupted = Some(result.clone());
+            }
+            let attempt = active.task.execution_attempt.ok_or(store::StoreError::RunningConflict)?;
+            let reason = result.error.as_deref().unwrap_or("The original cleanup was not acknowledged.");
+            self.ownership_error = store::record_worker_incident(&self.database, &active.task, attempt,
+                store::WorkerIssue::CleanupIncomplete, reason, None, now_ms())?;
             self.publish();
-            return Err(QueueError::Unavailable(
-                "Task process cleanup is incomplete; the running claim is retained.".into(),
-            ));
+            return Err(QueueError::Unavailable(self.ownership_error.clone().unwrap_or_else(|| reason.into())));
         }
         let expected_attempt = active
             .task
@@ -2190,7 +2304,7 @@ impl Worker {
             self.publish();
             return launched;
         }
-        if result.retry {
+        if result.retry && result.goal_report.is_none() {
             self.state.playing = false;
             let error = result
                 .error
@@ -2209,7 +2323,22 @@ impl Worker {
             self.publish();
             return Ok(());
         }
-        if !result.success {
+        let watchdog_report;
+        let mut settlement = settlement;
+        let reported_goal = if result.failure_kind == FailureKind::WatchdogStopped
+            && settlement != store::WorkerSettlement::Cancelled
+        {
+            let Some(report) = store::watch_stop_report(&self.database, &active.task, expected_attempt)? else {
+                return self.defer_stop_settlement(id, expected_attempt);
+            };
+            watchdog_report = report;
+            settlement = store::WorkerSettlement::WatchdogStopped;
+            Some(&watchdog_report)
+        } else {
+            result.goal_report.as_ref()
+        };
+        if !result.success && reported_goal.is_none()
+            && settlement != store::WorkerSettlement::LostBeforeDispatch {
             if !continue_failure {
                 self.state.playing = false;
             }
@@ -2219,7 +2348,16 @@ impl Worker {
                 .or_else(|| Some("Task execution failed.".into()));
         }
         // Claim, finish, pause and every mutation are serialized by this single owner.
-        let finished = store::finish_queue_execution_in(
+        let missing;
+        let goal = if active.task.supports_goal_report() {
+            if result.success && reported_goal.is_none() {
+                missing = GoalReport::missing("Native execution ended without an authenticated attempt-bound goal report.");
+                Some(&missing)
+            } else {
+                reported_goal
+            }
+        } else { None };
+        let finished = store::settle_worker_in(
             &self.database,
             self.project_id,
             active.id,
@@ -2230,14 +2368,31 @@ impl Worker {
             &result.subtasks,
             self.state.playing && !self.stopping.load(Ordering::Acquire) && !self.usage.snapshot().paused,
             continue_failure,
+            goal,
+            settlement,
         )?;
-        if finished.is_none() {
+        let Some(finished) = finished else {
+            if settlement == store::WorkerSettlement::WatchdogStopped {
+                // New terminal evidence can win between native readback and
+                // settlement. Do not release custody, Pause, or repeat a stop.
+                return self.defer_stop_settlement(id, expected_attempt);
+            }
             // Cleanup is confirmed, but this admission no longer owns the row.
             // Do not clear task-keyed executor state belonging to a newer claim.
             self.remove_active(id);
             let error = QueueError::from(store::StoreError::RunningConflict);
             self.record_error(&error);
             return Err(error);
+        };
+        if finished.execution_state == ExecutionState::Failed && !continue_failure
+            && !matches!(settlement, store::WorkerSettlement::GoneWithUnknownEffects | store::WorkerSettlement::WatchdogStopped) {
+            if !result.success || goal.is_none() {
+                self.state.playing = false;
+            } else {
+                self.wake.notify_one();
+            }
+            self.state.error.clone_from(&finished.execution_error);
+            self.retry_tasks.clear();
         }
         self.executor.clear_task(active.id, Some(expected_attempt));
         self.remove_active(id);
@@ -2252,46 +2407,48 @@ impl Worker {
         )
     }
 
-    fn workflow_completion_pending(&self) -> bool {
-        self.pending_completions
-            .keys()
-            .any(|owner| !matches!(owner, CompletionOwner::Task(_)))
-    }
-
     async fn persist_completion(
         &mut self,
         owner: CompletionOwner,
         mut receipt: PendingCompletion,
-        recovering: bool,
     ) {
+        if let (CompletionOwner::Task(id), Some(detail)) = (owner, receipt.persistence_error.as_deref())
+            && let Some(active) = self.active.get(&id)
+            && let Some(attempt) = active.task.execution_attempt
+        {
+            // A still-unavailable store leaves the first diagnostic and
+            // accepted result retained by the actor.
+            let _ = store::record_worker_incident(&self.database, &active.task, attempt,
+                store::WorkerIssue::Persistence, detail, None, now_ms());
+        }
         let result = &receipt.result;
-        let timing = Some((receipt.received_at_ms, recovering));
         let outcome = match owner {
-            CompletionOwner::Task(id) => self.finish_worker(id, result).await,
-            CompletionOwner::Workflow(_) => self.finish_workflow_result(result, timing),
-            CompletionOwner::Routing(_) => self.finish_routing_result(result, timing),
+            CompletionOwner::Task(id) => self.finish_worker(id, result, receipt.settlement).await,
+            CompletionOwner::Routing(_) => self.finish_routing_result(result),
         };
         if let Err(error) = outcome {
             let still_owned = match owner {
                 CompletionOwner::Task(id) => self.active.contains_key(&id),
-                CompletionOwner::Workflow(id) => self.workflow_active.as_ref().is_some_and(|a| a.attempt_id == id),
                 CompletionOwner::Routing(id) => self.routing_active.as_ref().is_some_and(|a| a.id == id),
             };
             let sql = match &error {
                 QueueError::Store(store::StoreError::Sql(sql))
-                | QueueError::Store(store::StoreError::Routing(WorkflowError::Sql(sql)))
-                | QueueError::Workflow(WorkflowError::Sql(sql)) => Some(sql),
+                | QueueError::Store(store::StoreError::Routing(ExecutionError::Sql(sql)))
+                | QueueError::Execution(ExecutionError::Sql(sql)) => Some(sql),
                 _ => None,
             };
             // SQLITE_BUSY leaves the write uncommitted even at COMMIT; dropping
             // the transaction rolls it back. Never replay other errors.
             let busy = sql.and_then(rusqlite::Error::sqlite_error_code)
                 == Some(rusqlite::ErrorCode::DatabaseBusy);
-            if still_owned && (result.cleanup_complete || busy) {
+            if still_owned && !result.cleanup_complete && !busy && matches!(owner, CompletionOwner::Task(_)) {
+                // The durable running claim fences this lane; never renew its
+                // lease, replay cancellation or turn this into a manual Pause.
+                self.wake.notify_one();
+            } else if still_owned && (result.cleanup_complete || busy) {
                 receipt.retry_at = busy.then(|| tokio::time::Instant::now() + Duration::from_millis(250));
-                receipt.persistence_error = Some(error.to_string());
+                receipt.persistence_error.get_or_insert_with(|| error.to_string());
                 self.pending_completions.insert(owner, receipt);
-                self.pause_after_error();
                 self.publish();
             } else {
                 self.record_error(&error);
@@ -2306,9 +2463,9 @@ impl Worker {
         self.persist_completion(
             owner,
             PendingCompletion {
-                result, received_at_ms: workflow::now_ms(), retry_at: None, persistence_error: None,
+                result, received_at_ms: now_ms(), retry_at: None, persistence_error: None,
+                settlement: store::WorkerSettlement::Returned,
             },
-            false,
         ).await;
     }
 
@@ -2316,7 +2473,7 @@ impl Worker {
         self.state.playing = false;
         self.retry_tasks.clear();
         // A failed owner stops new admission, not the remaining owners' turns.
-        if self.workflow_run.is_none() && self.active.is_empty() {
+        if self.active.is_empty() {
             self.executor.set_dispatch_paused(self.project_id, true);
         }
     }
@@ -2343,11 +2500,13 @@ impl Worker {
             return Err(Self::completion_pending());
         }
         let kind = active.kind;
+        let attempt = active.task.execution_attempt.ok_or(store::StoreError::RunningConflict)?;
+        store::request_worker_cancel(&self.database, &active.task, attempt)?;
         active.cancellation.send_replace(true);
         let task = active.task.clone();
         if let Some(handle) = active.handle.take() {
             // Observe completion, but never treat completion racing cancellation as cleanup.
-            let _ = handle.await;
+            active.interrupted = handle.await.ok();
         }
         let cleanup = match kind {
             ActiveKind::Automated => self.executor.cancel(task).await,
@@ -2357,6 +2516,11 @@ impl Worker {
         if let Err(error) = cleanup {
             return self.finish(id, &ExecutionResult::cleanup_failure(error));
         }
+        let active = self.active.get_mut(&id).expect("retained until cleanup commits");
+        let observed = active.interrupted.get_or_insert_with(|| ExecutionResult::failure("Execution interrupted."));
+        if let Some(subtasks) = self.executor.subtask_snapshot(id) {
+            observed.subtasks = subtasks;
+        }
         Ok(())
     }
 
@@ -2365,19 +2529,30 @@ impl Worker {
             return Ok(());
         }
         self.cleanup_active(id).await?;
-        let subtasks = self.executor.subtask_snapshot(id).unwrap_or_default();
-        self.finish(
-            id,
-            &ExecutionResult::failure(
-                "Execution cancelled; inspect interrupted work before retrying.",
-            )
-            .with_subtasks(subtasks),
-        )
+        let active = self.active.get_mut(&id).expect("retained until settlement");
+        let mut observed = active.interrupted.take().expect("confirmed cleanup");
+        // A turn racing cancellation is evidence, not proof the effects were
+        // completed safely. Keep its first report/output but never replay it.
+        observed.success = false;
+        observed.cleanup_complete = true;
+        observed.retry = false;
+        observed.failure_kind = FailureKind::Task;
+        let error = observed.error.get_or_insert_with(|| "Execution cancelled; inspect interrupted work before retrying.".into());
+        if active.task.supports_goal_report() && observed.goal_report.is_none() {
+            observed.goal_report = Some(GoalReport::missing(error));
+        }
+        let finished = self.finish(id, &observed);
+        if finished.is_err() && let Some(active) = self.active.get_mut(&id) {
+            active.interrupted = Some(observed);
+        }
+        finished
     }
 
     async fn delete_task(&mut self, id: Uuid) -> Result<(), QueueError> {
         let task = store::get_in(&self.database, self.project_id, id)?;
-        if task.status != Status::Done {
+        if task.status == Status::Done {
+            store::require_done_detachable_in(&self.database, &task)?;
+        } else {
             store::require_not_prerequisite_in(&self.database, self.project_id, id)?;
         }
         if task.native_source.is_some() {
@@ -2412,7 +2587,7 @@ impl Worker {
         // A cancelled receipt can still own a process whose cleanup has not completed.
         // Only drain the matching decision; unrelated routing/generation stays owned.
         if let Some(active) = self.routing_active.as_mut() {
-            if !active.generation
+            if active.evaluation_event.is_some()
                 && routing::decision_references_task(
                     &routing::decision_in(&self.database, self.project_id, active.id)?,
                     id,
@@ -2460,17 +2635,15 @@ impl Worker {
     async fn cleanup_completed(&mut self) -> Result<CleanupCompletedResponse, QueueError> {
         let cleanup = || store::cleanup_completed_in(
             &self.database, self.project_id, self.active.keys().copied(),
-            self.routing_active.as_ref().map(|worker| (worker.id, worker.generation)),
+            self.routing_active.as_ref().map(|worker| (worker.id, worker.evaluation_event.is_none())),
         );
         let deleted_ids = match cleanup()? {
             store::CompletedCleanup::Deleted(ids) => ids,
             store::CompletedCleanup::NeedsRelease(releases) => {
-                // Synthetic workflow/list tasks are not ordinary persisted board
-                // rows. Never drain an active consumer in order to clean its slot.
+                // Connection and list operations are not persisted board tasks.
+                // Never drain an active consumer in order to clean its slot.
                 let used = |key: &str| {
                     self.active.values().map(|active| &active.task)
-                        .chain(self.workflow_active.iter().chain(&self.deferred_workflow_wait)
-                            .filter_map(|active| active.task.as_ref()))
                         .any(|task| task.owns_agent() && task.agent_slot() == key)
                         || serde_json::from_str::<(Option<String>, Option<Uuid>)>(key)
                             .is_ok_and(|(model, operation)| match operation {
@@ -2543,21 +2716,16 @@ impl Worker {
         if current.task_kind == TaskKind::AskUser {
             store::require_dialog_rebound_in(&self.database, self.project_id, current.id)?;
         }
-        workflow::require_reconciled_in(&self.database, self.project_id)?;
-        if self.workflow_run.is_some()
-            || self.workflow_active.is_some()
-            || self.list_active.is_some()
-        {
-            return Err(WorkflowError::Conflict(
-                "A workflow owns the execution slot; complete or cancel it before starting a task."
-                    .into(),
+        if self.list_active.is_some() {
+            return Err(ExecutionError::Conflict(
+                "A task list is being generated; wait for it to finish before starting a task.".into(),
             )
             .into());
         }
         if self.routing_active.is_some()
             || routing::pending_plain_in(&self.database, self.project_id)?.is_some()
         {
-            return Err(WorkflowError::Conflict(
+            return Err(ExecutionError::Conflict(
                 "A connection operation or unresolved decision owns the execution slot.".into(),
             )
             .into());
@@ -2606,14 +2774,14 @@ impl Worker {
         }
         self.require_usage_available()?;
         self.executor
-            .ready()
+            .ready(self.project_id)
             .await
             .map_err(QueueError::Unavailable)?;
         self.require_usage_available()?;
         if let Some(id) = owned {
             self.cleanup_active(id).await?;
         }
-        let subtasks = owned.map(|id| self.executor.subtask_snapshot(id).unwrap_or_default());
+        let interrupted = owned.and_then(|id| self.active.get(&id)?.interrupted.as_ref());
         // Cleanup and the durable claim are a single serialized request: completion cannot
         // race ahead to promote a different successor, even if the HTTP client disconnects.
         let task = match store::start_task_in(
@@ -2622,7 +2790,7 @@ impl Worker {
             current.id,
             predecessor.map(|task| task.id),
             expected_attempt,
-            subtasks.as_deref(),
+            interrupted,
         ) {
             Ok(task) => task,
             Err(error) => {
@@ -2637,6 +2805,7 @@ impl Worker {
         }
         self.state.error = None;
         self.reconciled_completion_error = None;
+        store::set_playback_intent(&self.database, self.project_id, true)?;
         self.state.playing = true;
         self.executor.set_dispatch_paused(self.project_id, false);
         match &task {
@@ -2659,7 +2828,7 @@ impl Worker {
         let question = questions::get(&self.database, id)?;
         if question.project_id != Some(self.project_id) {
             return Err(
-                WorkflowError::Conflict("Question belongs to a different project".into()).into(),
+                ExecutionError::Conflict("Question belongs to a different project".into()).into(),
             );
         }
         if question.status == QuestionStatus::Answered {
@@ -2667,11 +2836,16 @@ impl Worker {
         }
         answer.validate(&question)?;
         match &question.source {
+            QuestionSource::Recovery { .. } => {
+                let reply=questions::reserve(&self.database,id,&answer)?;
+                self.wake.notify_one();
+                return Ok(reply);
+            }
             QuestionSource::PromptUserToCompleteTask { task_id, .. } => {
                 if !self.active.values().any(|active| {
                     active.id == *task_id && active.kind == ActiveKind::PromptUserToCompleteTask
                 }) {
-                    return Err(WorkflowError::Conflict(
+                    return Err(ExecutionError::Conflict(
                         "Human activation is not owned by this backend".into(),
                     )
                     .into());
@@ -2686,38 +2860,18 @@ impl Worker {
                         && (matches!(active.kind, ActiveKind::AskUser)
                             || is_human_checkpoint(&active.task))
                 }) {
-                    return Err(WorkflowError::Conflict(
+                    return Err(ExecutionError::Conflict(
                         "Bound OMP task is no longer active".into(),
                     )
                     .into());
                 }
             }
-            QuestionSource::Manual { run_id, attempt_id } => {
-                if !self.workflow_active.as_ref().is_some_and(|active| {
-                    active.run_id == *run_id
-                        && active.attempt_id == *attempt_id
-                        && !active.cleanup_incomplete
-                        && active.handle.is_none()
-                        && active.task.is_none()
-                }) {
-                    return Err(WorkflowError::Conflict(
-                        "Manual attempt is not owned by this backend".into(),
-                    )
-                    .into());
-                }
-            }
             QuestionSource::Routing { .. } => {
-                if self.workflow_completion_pending() {
+                if self.pending_completions.keys().any(|owner| matches!(owner, CompletionOwner::Routing(_))) {
                     return Err(Self::completion_pending());
                 }
-                if !self.active.is_empty()
-                    || self.routing_active.is_some()
-                    || self
-                        .workflow_active
-                        .as_ref()
-                        .is_some_and(|a| a.handle.is_some() || a.task.is_some())
-                {
-                    return Err(WorkflowError::Conflict("Wait for the owned execution to finish before resolving this deferred decision.".into()).into());
+                if !self.active.is_empty() || self.routing_active.is_some() {
+                    return Err(ExecutionError::Conflict("Wait for the owned execution to finish before resolving this deferred decision.".into()).into());
                 }
             }
         }
@@ -2730,19 +2884,6 @@ impl Worker {
                 QuestionSource::PromptUserToCompleteTask { task_id, .. },
                 QuestionAnswer::PromptUserToCompleteTask { outcome, response },
             ) => self.finish_human_answer(task_id, outcome, response),
-            (
-                QuestionSource::Manual { run_id, attempt_id },
-                QuestionAnswer::Manual { output, error },
-            ) => self
-                .complete_workflow(
-                    run_id,
-                    Completion {
-                        attempt_id,
-                        output,
-                        error,
-                    },
-                )
-                .map(|_| ()),
             (QuestionSource::Routing { decision_id }, QuestionAnswer::Routing { choice }) => {
                 match routing::resolve_in(
                     &self.database,
@@ -2751,11 +2892,15 @@ impl Worker {
                     &choice,
                     false,
                 ) {
-                    Ok(decision) => self.after_decision(&decision),
+                    Ok(_) => {
+                        let result = self.launch();
+                        self.publish();
+                        result
+                    }
                     Err(error) => Err(error.into()),
                 }
             }
-            _ => Err(WorkflowError::Validation("Answer kind does not match source".into()).into()),
+            _ => Err(ExecutionError::Validation("Answer kind does not match source".into()).into()),
         };
         // A successor launch may fail after the source receipt committed. Never report that
         // as failure of the already-winning answer or permit another answer to replace it.
@@ -2771,7 +2916,7 @@ impl Worker {
         }
         result?;
         Err(
-            WorkflowError::Conflict("Source transition did not commit its question receipt".into())
+            ExecutionError::Conflict("Source transition did not commit its question receipt".into())
                 .into(),
         )
     }
@@ -2787,7 +2932,7 @@ impl Worker {
             .any(|active| active.id == id && active.kind == ActiveKind::PromptUserToCompleteTask)
         {
             return Err(
-                WorkflowError::Conflict("Human activation is no longer active".into()).into(),
+                ExecutionError::Conflict("Human activation is no longer active".into()).into(),
             );
         }
         let result = match outcome {
@@ -2809,6 +2954,23 @@ impl Worker {
         self.finish(id, &result)
     }
 
+    async fn require_live_model(project: &Project, selector: &str) -> Result<(), QueueError> {
+        let cwd = std::path::Path::new(project.workspace_binding.cwd.as_deref().expect("ready cwd"));
+        let source = Herdr::new(cwd.to_owned()).for_endpoint(
+            project.workspace_binding.endpoint.as_deref().expect("ready endpoint"))?;
+        let catalog = crate::model_catalog::discover_for(&source, Some(cwd), None)
+            .await
+            .map_err(QueueError::Unavailable)?;
+        if !catalog["models"].as_array().is_some_and(|models|
+            models.iter().any(|model| model["selector"].as_str() == Some(selector)))
+        {
+            return Err(store::StoreError::from(crate::types::ValidationError::new(
+                "model must be an exact credential-available selector from /api/models",
+            )).into());
+        }
+        Ok(())
+    }
+
     async fn create_managed_agent(
         &self,
         input: CreateManagedAgent,
@@ -2821,21 +2983,7 @@ impl Worker {
         // Refuse a full roster even when the external model catalog is offline.
         // The insert rechecks under BEGIN IMMEDIATE after discovery.
         store::require_agent_capacity_in(&self.database, self.project_id)?;
-        let cwd =
-            std::path::Path::new(project.workspace_binding.cwd.as_deref().expect("ready cwd"));
-        let catalog = crate::model_catalog::discover(Some(cwd))
-            .await
-            .map_err(QueueError::Unavailable)?;
-        if !catalog["models"].as_array().is_some_and(|models| {
-            models
-                .iter()
-                .any(|model| model["selector"].as_str() == Some(input.model.as_str()))
-        }) {
-            return Err(store::StoreError::from(crate::types::ValidationError::new(
-                "model must be an exact credential-available selector from /api/models",
-            ))
-            .into());
-        }
+        Self::require_live_model(&project, &input.model).await?;
         let agent = store::create_managed_agent_in(&self.database, self.project_id, input)?;
         if let Err(error) = self.executor.provision_managed_agent(agent.clone()).await {
             // A failed acquisition may still own an uncertain native effect.
@@ -2880,24 +3028,6 @@ impl Worker {
             self.cancel(task).await?;
             self.retry_tasks.remove(&task);
         }
-        if let Some(run) = self
-            .workflow_active
-            .as_ref()
-            .filter(|active| {
-                active
-                    .task
-                    .as_ref()
-                    .is_some_and(|task| task.agent_id == Some(id))
-            })
-            .map(|active| active.run_id)
-        {
-            self.stop_workflow(
-                run,
-                "Assigned agent deleted; interrupted work is retained.",
-                false,
-            )
-            .await?;
-        }
         self.executor
             .release_managed_agent(self.project_id, id)
             .await
@@ -2931,24 +3061,6 @@ impl Worker {
         for task in &tasks {
             self.cancel(task.id).await?;
             self.retry_tasks.remove(&task.id);
-        }
-        if let Some(run) = self
-            .workflow_active
-            .as_ref()
-            .filter(|active| {
-                active
-                    .task
-                    .as_ref()
-                    .is_some_and(|task| task.agent_slot() == slot)
-            })
-            .map(|active| active.run_id)
-        {
-            self.stop_workflow(
-                run,
-                "Native runtime deleted; interrupted work is retained.",
-                false,
-            )
-            .await?;
         }
         if let Ok((model, task_id)) = serde_json::from_str::<(Option<String>, Option<Uuid>)>(&slot)
         {
@@ -3135,38 +3247,31 @@ impl Worker {
         crate::project_binding::authorize(&self.database, &herdr, self.project_id).await?;
         self.require_usage_available()?;
         self.state.playing = false;
-        if self.workflow_run.is_none()
-            && !self.active.values().any(|active| {
-                matches!(
-                    active.kind,
-                    ActiveKind::PromptUserToCompleteTask | ActiveKind::AskUser
-                )
-            })
-        {
+        if !self.active.values().any(|active| {
+            matches!(
+                active.kind,
+                ActiveKind::PromptUserToCompleteTask | ActiveKind::AskUser
+            )
+        }) {
             self.executor.set_dispatch_paused(self.project_id, true);
         }
         self.publish();
-        if !self.active.is_empty()
-            || self.workflow_run.is_some()
-            || self.workflow_active.is_some()
-            || self.list_active.is_some()
-        {
+        if !self.active.is_empty() || self.list_active.is_some() {
             return Err(QueueError::Unavailable(
                 "Playback is paused. Wait for the active task to finish before creating a list."
                     .into(),
             ));
         }
-        workflow::require_reconciled_in(&self.database, self.project_id)?;
         if self.routing_active.is_some()
             || routing::pending_plain_in(&self.database, self.project_id)?.is_some()
         {
-            return Err(WorkflowError::Conflict(
+            return Err(ExecutionError::Conflict(
                 "A connection operation or decision owns the queue.".into(),
             )
             .into());
         }
         self.executor
-            .ready()
+            .ready(self.project_id)
             .await
             .map_err(QueueError::Unavailable)?;
         let mut input = input.normalize().map_err(store::StoreError::from)?;
@@ -3243,6 +3348,28 @@ impl Worker {
         if cleanup_complete {
             self.list_active = None;
         }
+    }
+
+    async fn reorder(&mut self, input: ReorderTasks) -> Result<TaskList, QueueError> {
+        let revision = if let Some(mv) = &input.lane_move {
+            self.require_admission()?;
+            if self.active.values().any(|active| active.id == mv.task_id) {
+                return Err(store::StoreError::RunningConflict.into());
+            }
+            let project = store::lane_move_scope_in(&self.database, self.project_id, &input, mv)?;
+            Self::require_live_model(&project, &mv.model).await?;
+            // No native provisioning or release here. Nothing on the board or in
+            // an agent session has changed while the catalog lookup was in flight.
+            self.require_admission()?;
+            Some(project.workspace_binding.revision)
+        } else {
+            None
+        };
+        let snapshot = store::reorder_in(&self.database, self.project_id, revision, input)?;
+        if let Err(error) = self.launch() {
+            self.record_error(&error);
+        }
+        Ok(snapshot)
     }
 
     async fn update(
@@ -3371,495 +3498,27 @@ impl Worker {
         }
     }
 
-    fn workflow_exclusive(&self, run: Option<Uuid>) -> Result<(), QueueError> {
-        if self.routing_active.is_some()
-            || routing::pending_plain_in(&self.database, self.project_id)?.is_some()
-        {
-            return Err(WorkflowError::Conflict(
-                "A connection operation or unresolved ordinary decision owns the execution queue."
-                    .into(),
-            )
-            .into());
-        }
-        if self.workflow_run.is_none() && self.workflow_active.is_none() {
-            workflow::require_reconciled_in(&self.database, self.project_id)?;
-        }
-        if self.state.playing
-            || !self.active.is_empty()
-            || self.list_active.is_some()
-            || self.workflow_run.is_some_and(|id| Some(id) != run)
-            || self
-                .workflow_active
-                .as_ref()
-                .is_some_and(|active| Some(active.run_id) != run)
-        {
-            return Err(WorkflowError::Conflict("Pause the plain queue and finish its active work; only one workflow may execute or wait at a time.".into()).into());
-        }
-        Ok(())
-    }
-
-    fn launch_workflow(&mut self, id: Uuid, step: bool) -> Result<(), QueueError> {
-        if self.stopping.load(Ordering::Acquire) || self.workflow_completion_pending() {
-            return Ok(());
-        }
-        let project = crate::project_binding::require_ready(&self.database, self.project_id)?;
-        self.workflow_exclusive(Some(id))?;
-        let afk = presence::get(&self.database)?.mode == UserMode::Afk;
-        if !afk && self.workflow_active.is_none() {
-            self.workflow_active = self.deferred_workflow_wait.take();
-        }
-        if self.workflow_active.is_some() {
-            return Ok(());
-        }
-        let mut run = workflow::get_run_in(&self.database, self.project_id, id)?;
-        if self.usage.snapshot().paused
-            && !run.expired()
-            && (!run.paused || step)
-            && !run.terminal()
-        {
-            self.workflow_step_pending |= step;
-            run.begin_usage_wait();
-            workflow::save_run_in(&self.database, self.project_id, &run)?;
-            return Ok(());
-        }
-        run.finish_usage_wait();
-        let claimed = run.claim_with_presence(step, afk)?;
-        // The durable claim is committed before spawning any external operation.
-        let decision =
-            routing::save_run_with_gate_in(&self.database, self.project_id, &run, &claimed)?;
-        let Some((attempt_id, operation)) = claimed else {
-            if run.paused || run.terminal() {
-                self.workflow_run = None;
-            }
-            return Ok(());
-        };
-        self.workflow_run = Some(id);
-        self.workflow_usage_completed = Duration::ZERO;
-        let (cancellation, receiver) = watch::channel(false);
-        let context = run.context(attempt_id);
-        let mut task = None;
-        let handle = match (operation, context) {
-            (_, Err(error)) => Some(tokio::spawn(async move {
-                ExecutionResult::failure(error.to_string())
-            })),
-            (Operation::Manual { .. }, Ok(_)) => None,
-            (Operation::ConnectionGate { .. }, Ok(_)) => None,
-            (Operation::Value { value }, Ok(_)) => Some(tokio::spawn(async move {
-                ExecutionResult::success(value.to_string())
-            })),
-            (
-                Operation::Command {
-                    program,
-                    args,
-                    cwd: _,
-                    timeout_seconds,
-                },
-                Ok(context),
-            ) => {
-                let executor = self.executor.clone();
-                let project_id = self.project_id;
-                let cwd = project.workspace_binding.cwd.clone();
-                Some(tokio::spawn(async move {
-                    if let Err(error) = executor.verify_project(project_id).await {
-                        return ExecutionResult::operational_failure(error);
-                    }
-                    workflow::execute_command(
-                        program,
-                        args,
-                        cwd,
-                        timeout_seconds,
-                        context,
-                        Cancellation(receiver),
-                    )
-                    .await
-                }))
-            }
-            (Operation::Task { task: input }, Ok(context)) => {
-                let mut native =
-                    workflow::native_task(self.project_id, input, attempt_id, &context);
-                native.space_id = project.workspace_binding.workspace_id.clone();
-                native.space_name = project.workspace_binding.observed_name.clone();
-                // Published/run snapshots retain their original model. The named
-                // owner's current policy controls its live root, not a stale copy.
-                if native.agent_id.is_some() {
-                    native.model = None;
-                }
-                match store::resolve_managed_agent_in(&self.database, &mut native) {
-                    Ok(()) => {
-                        let future = self
-                            .executor
-                            .execute(native.clone(), Cancellation(receiver));
-                        task = Some(native);
-                        Some(tokio::spawn(future))
-                    }
-                    Err(error) => Some(tokio::spawn(async move {
-                        ExecutionResult::operational_failure(error.to_string())
-                    })),
-                }
-            }
-        };
-        self.workflow_active = Some(ActiveWorkflow {
-            run_id: id,
-            attempt_id,
-            cancellation,
-            handle,
-            task,
-            cleanup_incomplete: false,
-        });
-        if let Some(decision) = decision {
-            self.launch_decision(decision)?;
-        }
-        Ok(())
-    }
-
-    fn finish_workflow(&mut self, result: ExecutionResult) -> Result<(), QueueError> {
-        self.finish_workflow_result(&result, None)
-    }
-
-    fn finish_workflow_result(
-        &mut self,
-        result: &ExecutionResult,
-        receipt: Option<(u64, bool)>,
-    ) -> Result<(), QueueError> {
-        if let Some(active) = self.workflow_active.as_mut() {
-            active.handle = None;
-        }
-        self.sync_workflow_usage()?;
-        self.workflow_step_pending = false;
-        let Some(active) = self.workflow_active.as_mut() else {
-            return Ok(());
-        };
-        let mut run = workflow::get_run_in(&self.database, self.project_id, active.run_id)?;
-        let (finished_at, recovering) = receipt.unwrap_or_else(|| (workflow::now_ms(), false));
-        run.paused |= recovering || self.stopping.load(Ordering::Acquire);
-        let expired = run.deadline_ms().is_some_and(|deadline| deadline <= finished_at);
-        if !result.cleanup_complete {
-            active.cleanup_incomplete = true;
-            run.paused = true;
-            run.error = Some(
-                result
-                    .error.clone()
-                    .unwrap_or_else(|| "Workflow cleanup incomplete; ownership retained".into()),
-            );
-            run.event(
-                "cleanup_incomplete",
-                None,
-                serde_json::json!({"attempt_id":active.attempt_id}),
-            );
-            workflow::save_run_in(&self.database, self.project_id, &run)?;
-            return Err(WorkflowError::Conflict(
-                "Workflow process cleanup incomplete; ownership retained.".into(),
-            )
-            .into());
-        }
-        let continue_task_failure = presence::get(&self.database)?.mode == UserMode::Afk
-            && result.failure_kind == FailureKind::Task
-            && !result.retry
-            && !expired;
-        let (output, error) = if expired {
-            (None, Some("workflow time limit exhausted".into()))
-        } else if !result.success || result.retry {
-            (
-                None,
-                Some(result.error.clone().unwrap_or_else(|| {
-                    "Native workflow task failed or requested reconciliation".into()
-                })),
-            )
-        } else if result.output.len() > workflow::MAX_JSON_BYTES {
-            (None, Some("Operation output exceeds 65536 bytes".into()))
-        } else {
-            match serde_json::from_str::<serde_json::Value>(&result.output) {
-                Ok(output) => (Some(output), None),
-                Err(error) => (
-                    None,
-                    Some(format!(
-                        "Operation must return exactly one typed JSON value, not prose: {error}"
-                    )),
-                ),
-            }
-        };
-        run.finish_with_policy(active.attempt_id, output, error, continue_task_failure)?;
-        // Completion commits before either releasing ownership or claiming the next node.
-        workflow::save_run_in(&self.database, self.project_id, &run)?;
-        if active.task.is_some() {
-            self.executor.clear_task(active.attempt_id, None);
-        }
-        self.workflow_active = None;
-        if run.paused || run.terminal() {
-            self.workflow_run = None;
-        } else {
-            self.launch_workflow(run.id, false)?;
-        }
-        Ok(())
-    }
-
-    async fn stop_workflow(
-        &mut self,
-        id: Uuid,
-        reason: &str,
-        interrupted: bool,
-    ) -> Result<(), QueueError> {
-        if self.workflow_completion_pending() {
-            return Err(Self::completion_pending());
-        }
-        if self.workflow_active.is_none()
-            && self
-                .deferred_workflow_wait
-                .as_ref()
-                .is_some_and(|a| a.run_id == id)
-        {
-            self.workflow_active = self.deferred_workflow_wait.take();
-        }
-        if let Some(active) = self.routing_active.as_mut() {
-            if !active.generation
-                && routing::decision_in(&self.database, self.project_id, active.id)?.run_id
-                    == Some(id)
-            {
-                active.cancelled = true;
-                active.cancellation.send_replace(true);
-                if let Some(handle) = active.handle.take() {
-                    let result = handle.await.unwrap_or_else(|_| {
-                        ExecutionResult::cleanup_failure(
-                            "Connection worker stopped during workflow cancellation",
-                        )
-                    });
-                    self.finish_routing(result)?;
-                }
-                if self.routing_active.is_some() {
-                    return Err(WorkflowError::Conflict(
-                        "Connection process cleanup incomplete; workflow ownership retained".into(),
-                    )
-                    .into());
-                }
-            }
-        }
-        if !interrupted {
-            for decision in routing::decisions_in(&self.database, self.project_id)?
-                .into_iter()
-                .filter(|d| d.run_id == Some(id) && routing::blocking(d))
-            {
-                let d = routing::fail_decision_in(
-                    &self.database,
-                    self.project_id,
-                    decision.id,
-                    "cancelled",
-                    reason,
-                )?;
-                self.release_cancelled_decision(&d);
-            }
-        }
-        if !self
-            .workflow_active
-            .as_ref()
-            .is_some_and(|active| active.run_id == id)
-        {
-            return Ok(());
-        }
-        let active = self.workflow_active.as_mut().unwrap();
-        if active.cleanup_incomplete && active.task.is_none() {
-            return Err(WorkflowError::Conflict("Uncertain command cleanup retains ownership; reconcile owned processes before restarting the backend.".into()).into());
-        }
-        active.cancellation.send_replace(true);
-        let result = if let Some(handle) = active.handle.take() {
-            handle.await.unwrap_or_else(|_| {
-                ExecutionResult::cleanup_failure("Workflow worker stopped unexpectedly")
-            })
-        } else {
-            ExecutionResult::failure(reason)
-        };
-        if let Some(task) = active.task.clone() {
-            if let Err(error) = self.executor.cancel(task).await {
-                return self.finish_workflow(ExecutionResult::cleanup_failure(error));
-            }
-        } else if !result.cleanup_complete {
-            return self.finish_workflow(result);
-        }
-        // Prevent completion processing from dispatching another node during cancellation.
-        let mut run = workflow::get_run_in(&self.database, self.project_id, id)?;
-        run.paused = true;
-        if interrupted {
-            let waiting = run.interrupt_unfinished(reason)?;
-            run.event("shutdown", None, serde_json::json!({}));
-            workflow::save_run_in(&self.database, self.project_id, &run)?;
-            if waiting.is_none() {
-                if active.task.is_some() {
-                    self.executor.clear_task(active.attempt_id, None);
-                }
-                self.workflow_active = None;
-                self.workflow_run = None;
-            }
-            return Ok(());
-        }
-        workflow::save_run_in(&self.database, self.project_id, &run)?;
-        self.finish_workflow(ExecutionResult::operational_failure(reason))?;
-        if let Some(wait) = self.deferred_workflow_wait.take() {
-            let mut run = workflow::get_run_in(&self.database, self.project_id, wait.run_id)?;
-            if run
-                .attempts
-                .iter()
-                .any(|a| a.id == wait.attempt_id && a.finished_at_ms.is_none())
-            {
-                run.finish(wait.attempt_id, None, Some(reason.into()))?;
-                workflow::save_run_in(&self.database, self.project_id, &run)?;
-            }
-        }
-        Ok(())
-    }
-
-    async fn control_workflow(
-        &mut self,
-        id: Uuid,
-        control: Control,
-    ) -> Result<WorkflowRun, QueueError> {
-        if matches!(control.action, Action::Resume | Action::Step) {
-            self.require_admission()?;
-            crate::project_binding::require_ready(&self.database, self.project_id)?;
-            self.executor
-                .verify_project(self.project_id)
-                .await
-                .map_err(QueueError::Unavailable)?;
-        }
-        self.sync_workflow_usage()?;
-        let mut run = workflow::get_run_in(&self.database, self.project_id, id)?;
-        let revision = control
-            .revision
-            .map(|revision| {
-                workflow::get_in(
-                    &self.database,
-                    self.project_id,
-                    run.workflow_id,
-                    Some(revision),
-                )
-            })
-            .transpose()?;
-        // Validate the complete mutation before cancelling any owned effect.
-        let deferred_decision = self.workflow_run == Some(id)
-            && self.routing_active.is_none()
-            && routing::decisions_in(&self.database, self.project_id)?
-                .iter()
-                .any(|decision| decision.run_id == Some(id) && decision.status == "evaluating");
-        let resume_owned = run.paused
-            && self.executor.dispatch_paused(self.project_id)
-            && self.workflow_active.as_ref().is_some_and(|active| {
-                active.run_id == id
-                    && !active.cleanup_incomplete
-                    && (deferred_decision
-                        || active.handle.is_some()
-                        || self
-                            .routing_active
-                            .as_ref()
-                            .is_some_and(|routing| !routing.generation && routing.handle.is_some()))
-            });
-        run.control_owned(&control, revision, resume_owned)?;
-        if matches!(control.action, Action::Resume | Action::Step) && !resume_owned {
-            self.workflow_exclusive(Some(id))?;
-        }
-        if control.action == Action::Cancel {
-            self.stop_workflow(
-                id,
-                "Workflow cancelled; reconcile external effects before any new run",
-                false,
-            )
-            .await?;
-            // Cancellation may have completed an attempt. Keep that immutable history.
-            run = workflow::get_run_in(&self.database, self.project_id, id)?;
-            run.status = "cancelled".into();
-            run.paused = true;
-            run.event("control", None, serde_json::json!({"action":"cancel"}));
-        }
-        if matches!(control.action, Action::Pause | Action::Cancel)
-            && (self.workflow_active.is_none() || deferred_decision)
-        {
-            run.finish_usage_wait();
-        }
-        workflow::save_run_in(&self.database, self.project_id, &run)?;
-        match control.action {
-            Action::Resume | Action::Step => {
-                self.executor.set_dispatch_paused(self.project_id, false);
-                self.workflow_step_pending = control.action == Action::Step;
-                self.workflow_run = Some(id);
-                if !resume_owned {
-                    self.launch_workflow(id, control.action == Action::Step)?;
-                } else if deferred_decision {
-                    self.usage_changed()?;
-                }
-            }
-            Action::Pause | Action::Cancel => {
-                if self.workflow_run == Some(id) {
-                    self.executor.set_dispatch_paused(self.project_id, true);
-                }
-                self.workflow_step_pending = false;
-                if self.workflow_run == Some(id) && self.workflow_active.is_none() {
-                    self.workflow_run = None;
-                }
-            }
-            _ => {}
-        }
-        Ok(workflow::get_run_in(&self.database, self.project_id, id)?)
-    }
-
-    fn complete_workflow(
-        &mut self,
-        id: Uuid,
-        completion: Completion,
-    ) -> Result<WorkflowRun, QueueError> {
-        let mut run = workflow::get_run_in(&self.database, self.project_id, id)?;
-        let attempt = completion.attempt_id;
-        if !run.complete(completion)? {
-            return Ok(run);
-        }
-        if !self.workflow_active.as_ref().is_some_and(|active| {
-            active.run_id == id
-                && active.attempt_id == attempt
-                && active.handle.is_none()
-                && active.task.is_none()
-        }) {
-            return Err(WorkflowError::Conflict(
-                "Manual attempt is not currently owned by this backend".into(),
-            )
-            .into());
-        }
-        workflow::save_run_in(&self.database, self.project_id, &run)?;
-        self.workflow_active = None;
-        if run.paused || run.terminal() {
-            self.workflow_run = None;
-        } else {
-            self.launch_workflow(id, false)?;
-        }
-        Ok(workflow::get_run_in(&self.database, self.project_id, id)?)
-    }
-
-    async fn workflow_deadlines(&mut self) -> Result<(), QueueError> {
-        if self.workflow_completion_pending() {
-            return Ok(());
-        }
-        self.sync_workflow_usage()?;
-        for id in workflow::expired_runs_in(&self.database, self.project_id)? {
-            self.stop_workflow(id, "workflow time limit exhausted", false)
-                .await?;
-            let mut run = workflow::get_run_in(&self.database, self.project_id, id)?;
-            if !run.terminal() {
-                run.fail("workflow time limit exhausted");
-                workflow::save_run_in(&self.database, self.project_id, &run)?;
-            }
-            if self.workflow_run == Some(id) {
-                self.workflow_run = None;
-            }
-        }
-        Ok(())
-    }
-
     async fn shutdown(&mut self) -> Result<(), QueueError> {
+        // Shutdown disarms this actor, not the user's durable Play intent.
         self.state.playing = false;
         if let Some(playback) = &mut self.playback {
             playback.set_playing(false);
         }
         self.publish();
+        let recovery = self.recovery_turn.take().map(|(cancel, owner)| {
+            cancel.send_replace(true);
+            owner
+        });
         // Signal every owner before awaiting any one cleanup, so an unresponsive
         // task cannot leave its independent peers running during shutdown.
         for active in self.active.values() {
+            let attempt = active.task.execution_attempt.ok_or(store::StoreError::RunningConflict)?;
+            if !self.pending_completions.contains_key(&CompletionOwner::Task(active.id)) {
+                store::request_worker_cancel(&self.database, &active.task, attempt)?;
+            }
             active.cancellation.send_replace(true);
         }
+        if let Some(owner) = recovery { let _ = owner.await; }
         // Drain accepted results, not a second execution. A still-blocked
         // write fails shutdown rather than pretending the attempt was cancelled.
         let retryable: Vec<_> = self.pending_completions.iter()
@@ -3868,7 +3527,7 @@ impl Worker {
         for (owner, when) in retryable {
             tokio::time::sleep_until(when).await;
             let receipt = self.pending_completions.remove(&owner).expect("shutdown receipt");
-            self.persist_completion(owner, receipt, true).await;
+            self.persist_completion(owner, receipt).await;
         }
         if let Some(active) = self.list_active.as_mut() {
             active.cancellation.send_replace(true);
@@ -3904,17 +3563,6 @@ impl Worker {
                     "Connection process cleanup is incomplete; shutdown ownership retained.".into(),
                 ));
             }
-        }
-        if let Some(id) = self.workflow_run {
-            self.stop_workflow(
-                id,
-                "Workflow interrupted by backend shutdown; reconcile before retrying",
-                true,
-            )
-            .await?;
-        }
-        for active in self.active.values() {
-            active.cancellation.send_replace(true);
         }
         let mut cleanup_error = None;
         for id in self.state.active_task_ids.clone() {
@@ -3981,65 +3629,74 @@ impl Worker {
         }
     }
 
+    fn restore_admission_authority(&mut self, recover: bool) -> Result<bool, QueueError> {
+        let roster = store::list_managed_agents_in(&self.database, self.project_id)?;
+        let held = self.maintenance_held()?;
+        self.state.user_presence = presence::get(&self.database)?;
+        if self.ownership_error.is_some() || self.state.error.is_some() {
+            self.state.error = store::list_in(&self.database, self.project_id)?.into_iter()
+                .find(|t| t.native_source.is_none() && t.status == Status::Doing && t.execution_state == ExecutionState::Failed)
+                .and_then(|t| t.execution_error);
+        }
+        if recover {
+            routing::recover_in(&self.database, self.project_id)?;
+            self.state.playing = store::playback_intent(&self.database, self.project_id)?;
+        }
+        for agent in roster.agents {
+            self.executor.set_agent_paused(self.project_id, agent.id, agent.paused);
+        }
+        Ok(held)
+    }
+
     async fn run(mut self, mut receiver: mpsc::Receiver<Request>, recover: bool) {
-        match store::list_managed_agents_in(&self.database, self.project_id) {
-            Ok(roster) => {
-                for agent in roster.agents {
-                    self.executor
-                        .set_agent_paused(self.project_id, agent.id, agent.paused);
+        let period = Duration::from_secs(5 * 60);
+        let mut worker_check = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        worker_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let wake = self.wake.clone();
+        // A temporary startup read failure must not orphan an actor in the
+        // project registry. No worker operations until durable gates reload.
+        let held = loop {
+            match self.restore_admission_authority(recover) {
+                Ok(held) => break held,
+                Err(error) => {
+                    self.state.error = None;
+                    self.ownership_error = Some(format!("Startup admission held; waiting for authority readback: {error}"));
+                    self.publish();
                 }
             }
-            Err(error) => {
-                self.record_error(&error.into());
-                return;
-            }
-        }
-        // Failure to read durable admission authority is fail-closed.
-        let held = match self.maintenance_held() {
-            Ok(held) => held,
-            Err(error) => {
-                self.state.error = Some(error.to_string());
-                self.publish();
-                return;
+            loop {
+                tokio::select! {
+                    _ = worker_check.tick() => break,
+                    _ = wake.notified() => break,
+                    request = receiver.recv() => match request {
+                        None => return,
+                        Some(Request::Playing(false, reply)) => {
+                            // Pause may be durable even when another authority (e.g. routing) is unreadable.
+                            let result = store::set_playback_intent(&self.database, self.project_id, false);
+                            self.executor.set_dispatch_paused(self.project_id, true);
+                            let _ = reply.send(result.map(|()| self.state_snapshot()).map_err(Into::into));
+                        }
+                        Some(request) => request.reject(QueueError::Unavailable(
+                            self.ownership_error.clone().expect("startup held"))),
+                    }
+                }
             }
         };
-        // A cleanly closed queue needs no crash recovery or replay of external
-        // effects. Reconciliation restores a paused actor, not playback intent.
+        self.ownership_error = None;
+        self.publish();
         if recover {
-            if let Err(error) = routing::recover_in(&self.database, self.project_id) {
-                self.record_error(&error.into());
-                return;
-            }
-            match workflow::recover_in(&self.database, self.project_id) {
-                Ok(Some((run_id, attempt_id))) => {
-                    let (cancellation, _) = watch::channel(false);
-                    self.workflow_run = Some(run_id);
-                    self.workflow_active = Some(ActiveWorkflow {
-                        run_id,
-                        attempt_id,
-                        cancellation,
-                        handle: None,
-                        task: None,
-                        cleanup_incomplete: false,
-                    });
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    self.record_error(&error.into());
-                    return;
-                }
+            self.executor.set_dispatch_paused(self.project_id, !self.state.playing);
+            if let Err(error) = self.reconcile_expected_workers().await {
+                self.ownership_error = Some(error.to_string());
             }
             if !held && !self.stopping.load(Ordering::Acquire) {
                 // Maintenance restart does not recreate agents or replay reservations.
-                if let Err(error) = self.executor.ready().await {
-                    if self.state.error.is_none() {
-                        self.state.error = Some(error);
-                        self.publish();
-                    }
+                if let Err(error) = self.executor.ready(self.project_id).await {
+                    self.roster_error = Some(error);
                 } else if let Err(error) = self.reconcile_managed_agents().await {
-                    self.record_error(&error);
+                    self.roster_error = Some(error.to_string());
                 } else if let Err(error) = self.reconcile_task_agents().await {
-                    self.record_error(&error);
+                    self.roster_error = Some(error.to_string());
                 }
                 // Replay reservations only through the recovered owner/source guard.
                 match questions::reservations(&self.database, self.project_id) {
@@ -4058,46 +3715,16 @@ impl Worker {
                     self.record_error(&error);
                 }
             }
+            self.reconcile_workers_and_admissions().await;
         }
-        let mut next_deadline = None;
-        let mut refresh_deadline = true;
-        let mut deadline_retry = None;
-        let mut usage_check = None;
         let mut usage_changes = self.usage.subscribe();
         let mut usage_open = true;
         let mut roster_check = tokio::time::interval(Duration::from_secs(5));
         roster_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut receipt_check = tokio::time::interval(Duration::from_millis(250));
+        receipt_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            if let Err(error) = self.sync_playback_inhibition() {
-                if let Some(playback) = &mut self.playback {
-                    playback.set_playing(false);
-                }
-                self.record_error(&error);
-            }
-            if refresh_deadline {
-                match workflow::next_deadline_in(&self.database, self.project_id) {
-                    Ok(deadline) => {
-                        next_deadline = deadline;
-                        deadline_retry = None;
-                    }
-                    Err(error) => {
-                        self.record_error(&error.into());
-                        deadline_retry =
-                            Some(tokio::time::Instant::now() + Duration::from_millis(100));
-                    }
-                }
-            }
-            let now = tokio::time::Instant::now();
-            if self.workflow_usage_task().is_some() {
-                usage_check.get_or_insert(now + Duration::from_millis(100));
-            } else {
-                usage_check = None;
-            }
-            // SQLite deadlines use wall time. Recheck that clock only while a
-            // deadline exists; these checks do not open the database.
-            let deadline_check = next_deadline.filter(|_| !self.workflow_completion_pending()).map(|deadline| {
-                now + Duration::from_millis(deadline.saturating_sub(workflow::now_ms()).min(100))
-            });
+            self.sync_playback_inhibition();
             let pending = self.pending_completions.iter()
                 .filter_map(|(&owner, receipt)| Some((owner, receipt.retry_at?)))
                 .min_by_key(|&(_, when)| when);
@@ -4110,17 +3737,6 @@ impl Worker {
                     None => std::future::pending().await,
                 }
             };
-            let wake_at =
-                deadline_retry.or_else(|| deadline_check.into_iter().chain(usage_check).min());
-            let deadline_wake = async {
-                match wake_at {
-                    Some(at) => tokio::time::sleep_until(at).await,
-                    None => std::future::pending().await,
-                }
-            };
-            // Every actor event may commit a workflow transition, including a
-            // failed request after partial cleanup. Reload before sleeping again.
-            refresh_deadline = true;
             let finished = std::future::poll_fn(|context| {
                 // Poll borrowed handles only: losing a select race must not drop
                 // any task's JoinHandle or completion authority.
@@ -4133,16 +3749,6 @@ impl Worker {
                 }
                 std::task::Poll::Pending
             });
-            let workflow_finished = async {
-                match self
-                    .workflow_active
-                    .as_mut()
-                    .and_then(|active| active.handle.as_mut())
-                {
-                    Some(handle) => handle.await,
-                    None => std::future::pending().await,
-                }
-            };
             let routing_finished = async {
                 match self
                     .routing_active
@@ -4163,18 +3769,43 @@ impl Worker {
                     None => std::future::pending().await,
                 }
             };
-            tokio::select! {
-                owner = completion_wake => {
-                    let receipt = self.pending_completions.remove(&owner).expect("scheduled receipt");
-                    self.persist_completion(owner, receipt, true).await;
+            let owner_finished = async {
+                match self.recovery_turn.as_mut() {
+                    Some((_, handle)) => handle.await,
+                    None => std::future::pending().await,
                 }
-                _ = roster_check.tick(), if !self.stopping.load(Ordering::Acquire) => {
-                    if let Err(error) = self.reconcile_managed_agents().await {
-                        // Repair is not Play/Pause and must not launch or replay work.
-                        self.state.error = Some(error.to_string());
+            };
+            tokio::select! {
+                result = owner_finished => {
+                    self.recovery_turn = None;
+                    if let Err(error) = result.unwrap_or_else(|_| Err("Recovery owner interrupted; original incident retained.".into())) {
+                        self.ownership_error = Some(error);
                         self.publish();
                     }
-                    refresh_deadline = false;
+                    self.wake.notify_one();
+                }
+                owner = completion_wake => {
+                    let receipt = self.pending_completions.remove(&owner).expect("scheduled receipt");
+                    self.persist_completion(owner, receipt).await;
+                }
+                _ = worker_check.tick(), if !self.stopping.load(Ordering::Acquire) => {
+                    self.reconcile_workers_and_admissions().await;
+                }
+                _ = wake.notified(), if !self.stopping.load(Ordering::Acquire) => {
+                    self.reconcile_workers_and_admissions().await;
+                }
+                _ = receipt_check.tick(), if !self.receipt_watches.is_empty() && !self.stopping.load(Ordering::Acquire) => {
+                    if self.receipt_watches.iter().any(|(path, stamp)| receipt_stamp(path) != *stamp) {
+                        self.reconcile_workers_and_admissions().await;
+                    }
+                }
+                _ = roster_check.tick(), if !self.stopping.load(Ordering::Acquire) => {
+                    // Repair diagnoses native membership without toggling Play.
+                    let error = self.reconcile_managed_agents().await.err().map(|error| error.to_string());
+                    if error != self.roster_error {
+                        self.roster_error = error;
+                        self.publish();
+                    }
                 }
                 result = list_finished => {
                     self.finish_list_operation(result.unwrap_or_else(|_| {
@@ -4182,14 +3813,19 @@ impl Worker {
                     }), None).await;
                 }
                 changed = usage_changes.changed(), if usage_open => {
+                    let quota_released = self.state.usage.paused && !self.usage.snapshot().paused;
+                    if !self.state.usage.paused && self.usage.snapshot().paused
+                        && let Err(error) = self.interrupt_active_watches()
+                    {
+                        self.ownership_error = Some(error.to_string());
+                    }
                     usage_open = changed.is_ok();
-                    if self.state.playing || self.workflow_run.is_some() || self.workflow_active.is_some() {
-                        if let Err(error) = self.usage_changed() { self.record_error(&error); }
-                    } else {
-                        // A usage telemetry sample cannot launch an idle, paused
-                        // project. Publish it without opening a database connection.
-                        self.publish();
-                        refresh_deadline = false;
+                    self.publish();
+                    // A usage telemetry sample cannot launch an idle, paused project.
+                    if quota_released {
+                        self.reconcile_workers_and_admissions().await;
+                    } else if self.state.playing {
+                        if let Err(error) = self.launch() { self.record_error(&error); }
                     }
                 }
                 result = routing_finished => {
@@ -4199,54 +3835,23 @@ impl Worker {
                     let owner = CompletionOwner::Routing(active.id);
                     self.accept_completion(owner, result).await;
                 }
-                result = workflow_finished => {
-                    let result = result.unwrap_or_else(|_| ExecutionResult::cleanup_failure("Workflow executor stopped unexpectedly; ownership retained"));
-                    let active = self.workflow_active.as_mut().expect("polled workflow");
-                    active.handle = None;
-                    let owner = CompletionOwner::Workflow(active.attempt_id);
-                    self.accept_completion(owner, result).await;
-                }
-                _ = deadline_wake => {
-                    let usage_due = usage_check.is_some_and(|at| at <= tokio::time::Instant::now());
-                    if usage_due {
-                        usage_check = Some(tokio::time::Instant::now() + Duration::from_millis(100));
-                    }
-                    if deadline_retry.is_some() {
-                        // Retry the failed read on the next loop, not in a hot spin.
-                    } else if usage_due || next_deadline.is_some_and(|deadline| deadline <= workflow::now_ms()) {
-                        if let Err(error) = self.workflow_deadlines().await {
-                            self.record_error(&error);
-                            deadline_retry = Some(tokio::time::Instant::now() + Duration::from_millis(100));
-                            refresh_deadline = false;
-                        }
-                    } else {
-                        refresh_deadline = false;
-                    }
-                }
                 (id, result) = finished => {
-                    let result = result.unwrap_or_else(|_| ExecutionResult::cleanup_failure("The task executor stopped unexpectedly; process cleanup is required."));
+                    let worker_lost = result.is_err();
+                    let result = result.unwrap_or_else(|_| ExecutionResult::cleanup_failure("The task executor stopped unexpectedly; awaiting exact worker evidence."));
                     self.active.get_mut(&id).expect("polled task").handle = None;
-                    self.accept_completion(CompletionOwner::Task(id), result).await;
+                    if worker_lost {
+                        self.active.get_mut(&id).expect("polled task").interrupted = Some(result);
+                        self.reconcile_workers_and_admissions().await;
+                    } else {
+                        self.accept_completion(CompletionOwner::Task(id), result).await;
+                    }
                 }
                 request = receiver.recv() => {
-                    if matches!(
-                        request.as_ref(),
-                        Some(
-                            Request::Workflows(_) | Request::Workflow(..)
-                            | Request::WorkflowRuns(_) | Request::WorkflowRun(..)
-                            | Request::ManagedAgents(_) | Request::ManagedAgent(..)
-                            | Request::Connections(_) | Request::Connection(..)
-                            | Request::ConnectionGeneration(..) | Request::ConnectionGenerations(_)
-                            | Request::ConnectionDecisions(_)
-                        )
-                    ) {
-                        refresh_deadline = false;
-                    }
                     match request {
                         Some(request) if self.stopping.load(Ordering::Acquire)
                             && !matches!(&request, Request::Shutdown(_)) => request.reject(stopped()),
                         Some(Request::MaintenanceChanged(reply)) => {
-                            let result = self.maintenance_changed();
+                            let result = self.maintenance_changed().await;
                             let _ = reply.send(result);
                         }
                         Some(Request::PresenceChanged(reply)) => {
@@ -4266,7 +3871,7 @@ impl Worker {
                             {
                                 self.record_error(error);
                             }
-                            if result.is_ok() && self.workflow_run.is_none() && !human_waiting {
+                            if result.is_ok() && !human_waiting {
                                 self.executor.set_dispatch_paused(self.project_id, !playing);
                             }
                             self.publish();
@@ -4279,10 +3884,7 @@ impl Worker {
                         Some(Request::Create(input, herdr, reply)) => { let result = self.create(input, herdr).await; let _ = reply.send(result); }
                         Some(Request::Duplicate(id, reply)) => { let result = self.duplicate(id).await; let _ = reply.send(result); }
                         Some(Request::Reorder(input, reply)) => {
-                            let result = store::reorder_in(&self.database, self.project_id, input).map_err(Into::into);
-                            if result.is_ok() {
-                                if let Err(error) = self.launch() { self.record_error(&error); }
-                            }
+                            let result = self.reorder(input).await;
                             let _ = reply.send(result);
                         }
                         Some(Request::Update(id, input, herdr, reply)) => { let result = self.update(id, input, herdr).await; let _ = reply.send(result); }
@@ -4328,26 +3930,6 @@ impl Worker {
                         Some(Request::ControlManagedAgent(id, input, reply)) => { let result = self.control_managed_agent(id, input); let _ = reply.send(result); }
                         Some(Request::DeleteManagedAgent(id, reply)) => { let result = self.delete_managed_agent(id).await; let _ = reply.send(result); }
                         Some(Request::DeleteOwnedRuntime(slot, runtime, reply)) => { let result = self.delete_owned_runtime(slot, runtime).await; let _ = reply.send(result); }
-                        Some(Request::Workflows(reply)) => { let _ = reply.send(workflow::list_in(&self.database, self.project_id).map_err(Into::into)); }
-                        Some(Request::Workflow(id, reply)) => { let _ = reply.send(workflow::get_in(&self.database, self.project_id, id, None).map_err(Into::into)); }
-                        Some(Request::CreateWorkflow(definition, reply)) => { let _ = reply.send(workflow::create_in(&self.database, self.project_id, definition).map_err(Into::into)); }
-                        Some(Request::ReviseWorkflow(id, input, reply)) => { let _ = reply.send(workflow::revise_in(&self.database, self.project_id, id, input).map_err(Into::into)); }
-                        Some(Request::DeleteWorkflow(id, reply)) => { let _ = reply.send(workflow::delete_in(&self.database, self.project_id, id).map_err(Into::into)); }
-                        Some(Request::StartWorkflow(id, input, reply)) => {
-                            let result = self.require_admission().and_then(|()| self.workflow_exclusive(None)).and_then(|()| workflow::start_in(&self.database, self.project_id, id, input).map_err(Into::into));
-                            let _ = reply.send(result);
-                        }
-                        Some(Request::WorkflowRuns(reply)) => { let _ = reply.send(workflow::list_runs_in(&self.database, self.project_id).map_err(Into::into)); }
-                        Some(Request::WorkflowRun(id, reply)) => { let _ = reply.send(workflow::get_run_in(&self.database, self.project_id, id).map_err(Into::into)); }
-                        Some(Request::ControlWorkflow(id, control, reply)) => { let result = self.control_workflow(id, control).await; let _ = reply.send(result); }
-                        Some(Request::CompleteWorkflow(id, completion, reply)) => {
-                            let result = async {
-                                let question = questions::for_source(&self.database, &QuestionSource::Manual { run_id: id, attempt_id: completion.attempt_id })?;
-                                self.answer_question(question.id, QuestionAnswer::Manual { output: completion.output, error: completion.error }).await?;
-                                Ok(workflow::get_run_in(&self.database, self.project_id, id)?)
-                            }.await;
-                            let _ = reply.send(result);
-                        }
                         Some(Request::Connections(reply)) => { let _ = reply.send(routing::list_in(&self.database, self.project_id).map_err(Into::into)); }
                         Some(Request::Connection(id,reply)) => { let _ = reply.send(routing::get_in(&self.database, self.project_id, id).map_err(Into::into)); }
                         Some(Request::SaveConnection(id,input,reply)) => { let result = self.save_connection(id, input).await; let _ = reply.send(result); }
@@ -4395,7 +3977,7 @@ mod tests {
     struct NativeOwnershipTripwire;
 
     impl TaskExecutor for NativeOwnershipTripwire {
-        fn ready(&self) -> CloseFuture {
+        fn ready(&self, _: Uuid) -> CloseFuture {
             Box::pin(async { Ok(()) })
         }
         fn provision(&self, _task: Task) -> CloseFuture {
@@ -4486,7 +4068,7 @@ mod tests {
     }
 
     impl TaskExecutor for ExistingAgentObserver {
-        fn ready(&self) -> CloseFuture {
+        fn ready(&self, _: Uuid) -> CloseFuture {
             Box::pin(async { Ok(()) })
         }
         fn provision(&self, task: Task) -> CloseFuture {
@@ -4598,7 +4180,7 @@ mod tests {
     }
 
     impl TaskExecutor for ProvisionObserver {
-        fn ready(&self) -> CloseFuture {
+        fn ready(&self, _: Uuid) -> CloseFuture {
             Box::pin(async { Ok(()) })
         }
         fn provision(&self, task: Task) -> CloseFuture {
@@ -4683,10 +4265,7 @@ mod tests {
             .unwrap();
         let routing::BoardRef::Task {
             task_id: replay_target,
-        } = saved.configuration.options[0].target
-        else {
-            panic!("expected a replay task")
-        };
+        } = saved.configuration.options[0].target;
         assert_ne!(replay_target, originals[1].id);
         assert!(!runner.state().await.playing);
         assert!(attempts.try_recv().is_err());
@@ -4920,7 +4499,7 @@ mod tests {
         answer: QuestionAnswer,
     ) -> Result<Task, QueueError> {
         let question = questions::list(database)?.questions.into_iter().find(|q| matches!(q.source, QuestionSource::PromptUserToCompleteTask { task_id, .. } if task_id == task))
-            .ok_or_else(|| WorkflowError::Conflict("No active human question".into()))?;
+            .ok_or_else(|| ExecutionError::Conflict("No active human question".into()))?;
         queue.answer_question(question.id, answer).await?;
         Ok(store::get_in(database, question.project_id.unwrap(), task)?)
     }
@@ -4930,14 +4509,14 @@ mod tests {
         stopped: Arc<Notify>,
     }
     impl TaskExecutor for Controlled {
-        fn ready(&self) -> CloseFuture {
+        fn ready(&self, _: Uuid) -> CloseFuture {
             Box::pin(async { Ok(()) })
         }
         fn execute(&self, _task: Task, mut cancellation: Cancellation) -> ExecutionFuture {
             let release = self.release.clone();
             let stopped = self.stopped.clone();
             Box::pin(async move {
-                tokio::select! { _ = release.notified() => ExecutionResult::success("done"), _ = cancellation.cancelled() => {
+                tokio::select! { _ = release.notified() => ExecutionResult::verified_fixture("done"), _ = cancellation.cancelled() => {
                     tokio::time::sleep(Duration::from_millis(30)).await;
                     stopped.notify_one();
                     ExecutionResult::failure("cancelled")
@@ -4965,7 +4544,7 @@ mod tests {
         release: Arc<Notify>,
     }
     impl TaskExecutor for DialogAnswerer {
-        fn ready(&self) -> CloseFuture {
+        fn ready(&self, _: Uuid) -> CloseFuture {
             Box::pin(async { Ok(()) })
         }
         fn execute(&self, _task: Task, mut cancellation: Cancellation) -> ExecutionFuture {
@@ -5031,23 +4610,32 @@ mod tests {
         cancellations: std::sync::atomic::AtomicUsize,
         closes: std::sync::atomic::AtomicUsize,
         missing_root: std::sync::Mutex<Option<(Uuid, u64)>>,
+        worker_observations: std::sync::Mutex<HashMap<(Uuid, Uuid, Uuid), WorkerObservation>>,
+        worker_reads: std::sync::atomic::AtomicUsize,
     }
 
     impl TaskExecutor for ObservedExecutor {
+        fn observe_expected_worker(&self, task: Task, attempt: Uuid, _dispatch: Option<String>) -> WorkerObservationFuture {
+            self.worker_reads.fetch_add(1, Ordering::Relaxed);
+            let observation = self.worker_observations.lock().unwrap()
+                .get(&(task.project_id, task.id, attempt)).cloned()
+                .unwrap_or_else(|| WorkerObservation::Unknown("Injected unavailable worker source".into()));
+            Box::pin(async move { observation })
+        }
         fn reconcile_managed_agent(&self, agent: ManagedAgent) -> RosterFuture {
             let observation = *self.missing_root.lock().unwrap();
             Box::pin(async move { Ok(observation.filter(|(owner, _)| *owner == agent.id).map(|(_, rev)| rev)) })
         }
         fn force_release_slot(&self, _project: Uuid, _slot: String, _runtime: Uuid) -> CloseFuture {
-            self.ready()
+            self.ready(_project)
         }
         fn provision_managed_agent(&self, _agent: ManagedAgent) -> CloseFuture {
-            self.ready()
+            self.ready(_agent.project_id)
         }
         fn release_managed_agent(&self, _project: Uuid, _owner: Uuid) -> CloseFuture {
-            self.ready()
+            self.ready(_project)
         }
-        fn ready(&self) -> CloseFuture {
+        fn ready(&self, _: Uuid) -> CloseFuture {
             let unavailable = self.unavailable.load(std::sync::atomic::Ordering::SeqCst);
             Box::pin(async move {
                 if unavailable {
@@ -5063,9 +4651,9 @@ mod tests {
             Box::pin(async move {
                 attempts.send((task.id, release)).unwrap();
                 tokio::select! {
-                    _ = released => ExecutionResult::success("completed"),
+                    _ = released => ExecutionResult::verified_fixture("completed"),
                     // A successful result racing cancellation must not advance the queue.
-                    _ = cancellation.cancelled() => ExecutionResult::success("racing completion"),
+                    _ = cancellation.cancelled() => ExecutionResult::verified_fixture("racing completion"),
                 }
             })
         }
@@ -5479,9 +5067,261 @@ mod tests {
                 cancellations: std::sync::atomic::AtomicUsize::new(0),
                 closes: Default::default(),
                 missing_root: Default::default(),
+                worker_observations: Default::default(),
+                worker_reads: Default::default(),
             }),
             receiver,
         )
+    }
+
+    #[tokio::test]
+    async fn expected_worker_missing_wake_recovers_once_under_maintenance_and_quota() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("expected.sqlite");
+        store::test_initialize(&db).unwrap();
+        let task = store::create(&db, input("Claim lost before dispatch")).unwrap();
+        let next = store::create(&db, input("Exactly one next")).unwrap();
+        let later = store::create(&db, input("Later")).unwrap();
+        let other = store::test_create_project(&db, "Manual board".into()).unwrap();
+        let manual = store::create_in(&db, other.id, input("Manual Doing")).unwrap();
+        store::set_status_in(&db, other.id, manual.id, Status::Doing).unwrap();
+        let third = store::test_create_project(&db, "Independent worker".into()).unwrap();
+        let healthy = store::create_in(&db, third.id, input("Healthy slow worker")).unwrap();
+        let old = store::claim_task(&db, false).unwrap().unwrap().execution_attempt.unwrap();
+        store::set_playback_intent(&db, task.project_id, true).unwrap();
+        let hold = Uuid::new_v4();
+        crate::maintenance::set(&db, hold, true).unwrap();
+        let (quota, receiver) = watch::channel(crate::usage::UsageStatus {
+            paused: true, ..Default::default()
+        });
+        let (executor, mut attempts) = observed_executor();
+        let queues = ProjectQueues::new(db.clone(), executor.clone(), UsageGuard::from_receiver(receiver));
+        let runner = queues.for_project(task.project_id).unwrap();
+        wait_queue(&runner, |state| state.error.as_deref().is_some_and(|error|
+            error.contains("Injected unavailable"))).await;
+        assert!(runner.state().await.playing);
+        assert_eq!(store::get(&db, task.id).unwrap().execution_state, ExecutionState::Running);
+        assert!(store::goal_attempts_in(&db, task.project_id, task.id).unwrap().is_empty());
+        assert!(store::expected_workers(&db, other.id).unwrap().is_empty());
+        assert!(attempts.try_recv().is_err());
+
+        // The first disconnected observation caused no mutation. Drop the
+        // reconnect wake; advance only the production five-minute timer.
+        executor.worker_observations.lock().unwrap()
+            .insert((task.project_id, task.id, old), WorkerObservation::Gone { before_dispatch: true });
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(300)).await;
+        wait_queue(&runner, |state| state.error.is_none()).await;
+        let history = store::goal_attempts_in(&db, task.project_id, task.id).unwrap();
+        assert_eq!(history[0].attempt_id, old);
+        assert_eq!(history[0].disposition, "retry_scheduled");
+        assert!(!history[0].execution_succeeded);
+        assert!(history[0].report.evidence.contains("no managed prompt published"));
+        assert!(attempts.try_recv().is_err());
+        queues.release_maintenance(hold).await.unwrap();
+        assert!(attempts.try_recv().is_err());
+        quota.send_modify(|status| status.paused = false);
+        let (id, release) = next_attempt(&mut attempts).await;
+        assert_eq!(id, task.id);
+        let resumed = store::expected_workers(&db, task.project_id).unwrap().pop().unwrap().attempt;
+        assert_ne!(resumed, old);
+        assert!(!store::record_worker_result(&db, task.project_id, task.id, old,
+            &ExecutionResult::verified_fixture("late first result")).unwrap());
+
+        let peer = queues.for_project(third.id).unwrap();
+        peer.set_playing(true).await.unwrap();
+        let (id, healthy_release) = next_attempt(&mut attempts).await;
+        assert_eq!(id, healthy.id);
+        let peer_attempt = store::expected_workers(&db, third.id).unwrap().pop().unwrap().attempt;
+        // Even a scoped false negative cannot overrule an owned local future.
+        executor.worker_observations.lock().unwrap().insert(
+            (third.id, healthy.id, peer_attempt), WorkerObservation::Gone { before_dispatch: true });
+        queues.wake_workspace_reconciliation(third.id);
+        tokio::time::advance(Duration::from_secs(300)).await;
+        assert!(store::goal_attempts_in(&db, third.id, healthy.id).unwrap().is_empty());
+        assert_eq!(store::expected_workers(&db, third.id).unwrap()[0].attempt, peer_attempt);
+        assert_eq!(store::get_in(&db, other.id, manual.id).unwrap().execution_state, ExecutionState::Idle);
+        assert!(attempts.try_recv().is_err());
+        release.send(()).unwrap();
+        let (id, next_release) = next_attempt(&mut attempts).await;
+        assert_eq!(id, next.id);
+        assert_eq!(store::get(&db, later.id).unwrap().status, Status::Todo);
+        assert!(attempts.try_recv().is_err());
+        healthy_release.send(()).unwrap();
+        wait_queue(&peer, |state| state.active_task_ids.is_empty()).await;
+        assert_eq!(store::get_in(&db, third.id, healthy.id).unwrap().execution_state, ExecutionState::Succeeded);
+        drop(next_release);
+        queues.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn expected_worker_recovers_finished_first_and_cancel_fences_late_result() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("finish-race.sqlite");
+        store::test_initialize(&db).unwrap();
+        let task = store::create(&db, input("Verified before crash")).unwrap();
+        let next = store::create(&db, input("Successor")).unwrap();
+        let other = store::test_create_project(&db, "Cancelled project".into()).unwrap();
+        let cancelled = store::create_in(&db, other.id, input("Cancelled with late receipt")).unwrap();
+        let held = store::create_in(&db, other.id, input("Not admitted after cancel")).unwrap();
+        let claim = store::claim_task(&db, false).unwrap().unwrap();
+        let lost = store::claim_task_in(&db, other.id, false).unwrap().unwrap();
+        let attempt = claim.execution_attempt.unwrap();
+        let cancelled_attempt = lost.execution_attempt.unwrap();
+        let result = ExecutionResult::verified_fixture("completion survived restart");
+        assert!(store::record_worker_result(&db, task.project_id, task.id, attempt, &result).unwrap());
+        assert!(!store::record_worker_result(&db, task.project_id, task.id, attempt,
+            &ExecutionResult::verified_fixture("conflicting completed evidence")).unwrap());
+        store::request_worker_cancel(&db, &lost, cancelled_attempt).unwrap();
+        assert!(!store::record_worker_result(&db, other.id, cancelled.id, cancelled_attempt, &result).unwrap());
+        for id in [task.project_id, other.id] {
+            store::set_playback_intent(&db, id, true).unwrap();
+        }
+        let (executor, mut attempts) = observed_executor();
+        executor.worker_observations.lock().unwrap().insert(
+            (other.id, cancelled.id, cancelled_attempt), WorkerObservation::Finished(result));
+        let queues = ProjectQueues::new(db.clone(), executor, UsageGuard::disabled());
+        let cancelled_runner = queues.for_project(other.id).unwrap();
+        let (id, release) = next_attempt(&mut attempts).await;
+        assert_eq!(id, next.id);
+        wait_queue(&cancelled_runner, |state| !state.playing && state.error.is_some()).await;
+        assert_eq!(store::get(&db, task.id).unwrap().execution_output.as_deref(), Some("completion survived restart"));
+        assert_eq!(store::goal_attempts_in(&db, task.project_id, task.id).unwrap()[0].disposition, "achieved");
+        let history = store::goal_attempts_in(&db, other.id, cancelled.id).unwrap();
+        assert_eq!(history[0].disposition, "waiting");
+        assert!(!history[0].execution_succeeded);
+        assert!(!store::playback_intent(&db, other.id).unwrap());
+        assert_eq!(store::get_in(&db, other.id, held.id).unwrap().status, Status::Todo);
+        assert!(attempts.try_recv().is_err());
+        release.send(()).unwrap();
+        queues.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn expected_worker_escalates_once_and_late_proof_respects_explicit_pause() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("retained-cleanup.sqlite");
+        store::test_initialize(&db).unwrap();
+        let task = store::create(&db, input("Retained cleanup")).unwrap();
+        let mut successor = input("Requires verified terminal success");
+        successor.prerequisite_ids = vec![task.id];
+        let next = store::create(&db, successor).unwrap();
+        let attempt = store::claim_task(&db, false).unwrap().unwrap().execution_attempt.unwrap();
+        let runtime = Uuid::new_v4();
+        store::set_playback_intent(&db, task.project_id, true).unwrap();
+        // Inject the first observation's age, not its disposition.
+        let first = now_ms() - store::WORKER_RECOVERY_DEADLINE_MS;
+        store::record_worker_incident(&db, &task, attempt, store::WorkerIssue::CleanupIncomplete,
+            "Guarded close response lost", Some((runtime, "closing_pane")), first).unwrap();
+        let (executor, mut admissions) = observed_executor();
+        let key = (task.project_id, task.id, attempt);
+        executor.worker_observations.lock().unwrap().insert(key, WorkerObservation::Cleanup {
+            runtime, phase: "closing_pane", reason: "Root gone; live enrolled shell".into(),
+        });
+        let queues = ProjectQueues::new(db.clone(), executor.clone(), UsageGuard::disabled());
+        let queue = queues.for_project(task.project_id).unwrap();
+        wait_queue(&queue, |state| state.error.as_deref().is_some_and(|e| e.contains("Needs attention"))).await;
+        assert!(queue.state().await.playing);
+        let readback = rusqlite::Connection::open(&db).unwrap();
+        let audit = || readback.query_row(
+            "SELECT first_failure,escalated_ms,resolved_ms,cleanup_phase,disposition FROM task_worker_incidents WHERE attempt_id=?1",
+            [attempt.to_string()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?,
+                 r.get::<_, Option<u64>>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?)),
+        ).unwrap();
+        let initial = audit();
+        assert_eq!(initial.0, "Guarded close response lost");
+        assert_eq!(initial.3, "closing_pane");
+        assert!(initial.2.is_none());
+        // The shell-alone field incident is not a stranded managed turn.
+        // Tick twice with identical evidence, then disconnect and reconnect.
+        tokio::time::pause();
+        for _ in 0..2 {
+            let before = executor.worker_reads.load(Ordering::Relaxed);
+            tokio::time::advance(Duration::from_secs(300)).await;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while executor.worker_reads.load(Ordering::Relaxed) == before {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }).await.unwrap();
+            assert_eq!(audit(), initial);
+            assert_eq!(executor.cancellations.load(Ordering::Relaxed), 0);
+            assert_eq!(executor.closes.load(Ordering::Relaxed), 0);
+            assert!(admissions.try_recv().is_err());
+        }
+        executor.worker_observations.lock().unwrap().insert(key,
+            WorkerObservation::Unknown("Original native transport disconnected".into()));
+        queues.wake_workspace_reconciliation(task.project_id);
+        wait_queue(&queue, |state| state.error.as_deref().is_some_and(|e| e.contains("transport disconnected"))).await;
+        assert_eq!(initial, audit(), "a new observation is not a new alert or deadline");
+        executor.worker_observations.lock().unwrap().insert(key, WorkerObservation::Cleanup {
+            runtime, phase: "closing_pane", reason: "Root gone; live enrolled shell".into(),
+        });
+        queues.wake_workspace_reconciliation(task.project_id);
+        wait_queue(&queue, |state| state.error.as_deref().is_some_and(|e| e.contains("live enrolled shell"))).await;
+        assert_eq!(audit(), initial);
+        assert_eq!(executor.closes.load(Ordering::Relaxed), 0);
+        assert!(admissions.try_recv().is_err());
+        assert_eq!(store::get(&db, next.id).unwrap().blocked_by, [task.id]);
+        let retained = store::get(&db, task.id).unwrap();
+        assert_eq!(retained.execution_state, ExecutionState::Running);
+        assert!(retained.execution_error.unwrap().contains("closing_pane"));
+        queue.set_playing(false).await.unwrap();
+        executor.worker_observations.lock().unwrap().insert(key,
+            WorkerObservation::Finished(ExecutionResult::verified_fixture("verified cleanup and terminal receipt")));
+        queues.wake_workspace_reconciliation(task.project_id);
+        wait_queue(&queue, |state| state.error.is_none()).await;
+        assert_eq!(store::get(&db, task.id).unwrap().execution_state, ExecutionState::Succeeded);
+        assert_eq!(audit().4.as_deref(), Some("achieved"));
+        assert_eq!(audit().1, initial.1);
+        assert!(audit().2.is_some());
+        assert!(admissions.try_recv().is_err());
+        assert!(!store::playback_intent(&db, task.project_id).unwrap());
+        queue.set_playing(true).await.unwrap();
+        let (id, release) = next_attempt(&mut admissions).await;
+        assert_eq!(id, next.id);
+        assert!(admissions.try_recv().is_err());
+        release.send(()).unwrap();
+        queues.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_and_claim_refusals_keep_the_actor_and_latest_intent() {
+        for pause in [false, true] {
+            let dir = tempdir().unwrap();
+            let db = dir.path().join("authority.sqlite");
+            store::test_initialize(&db).unwrap();
+            let task = store::create(&db, input("One durable admission")).unwrap();
+            store::set_playback_intent(&db, task.project_id, true).unwrap();
+            let sql = rusqlite::Connection::open(&db).unwrap();
+            sql.execute_batch("ALTER TABLE connection_generations RENAME TO unavailable_generations;
+                CREATE TRIGGER refuse_claim BEFORE INSERT ON connection_task_attempts
+                BEGIN SELECT RAISE(ABORT,'fixture claim refusal'); END;").unwrap();
+            let (executor, mut attempts) = observed_executor();
+            let runner = QueueRunner::new_in(db.clone(), executor, task.project_id, UsageGuard::disabled());
+            wait_queue(&runner, |s| s.error.as_deref().is_some_and(|e| e.contains("Startup admission held"))).await;
+            assert!(attempts.try_recv().is_err());
+            if pause { runner.set_playing(false).await.unwrap(); }
+            sql.execute_batch("ALTER TABLE unavailable_generations RENAME TO connection_generations;").unwrap();
+            runner.wake.notify_one();
+            if pause {
+                wait_queue(&runner, |s| !s.playing && s.error.is_none()).await;
+                assert!(attempts.try_recv().is_err());
+                runner.set_playing(true).await.unwrap();
+            }
+            wait_queue(&runner, |s| s.playing && s.error.as_deref().is_some_and(|e| e.contains("fixture claim refusal"))).await;
+            assert!(store::playback_intent(&db, task.project_id).unwrap());
+            assert!(store::expected_workers(&db, task.project_id).unwrap().is_empty());
+            assert!(attempts.try_recv().is_err());
+            sql.execute_batch("DROP TRIGGER refuse_claim;").unwrap();
+            runner.wake.notify_one();
+            let (id, release) = next_attempt(&mut attempts).await;
+            assert_eq!(id, task.id);
+            release.send(()).unwrap();
+            wait_queue(&runner, |s| s.active_task_ids.is_empty() && s.error.is_none()).await;
+            assert_eq!(store::goal_attempts_in(&db, task.project_id, id).unwrap()[0].disposition, "achieved");
+            assert!(attempts.try_recv().is_err());
+            runner.shutdown().await.unwrap();
+        }
     }
 
     async fn next_attempt(attempts: &mut mpsc::UnboundedReceiver<Attempt>) -> Attempt {
@@ -5769,6 +5609,11 @@ mod tests {
         assert!(!state.playing && state.active_task_ids.is_empty());
         assert!(attempts.try_recv().is_err());
         reopened.set_playing(true).await.unwrap();
+        assert!(reopened.state().await.active_task_ids.is_empty());
+        for id in [first.id, peer.id] {
+            assert_eq!(store::goal_attempts_in(&database, first.project_id, id).unwrap()[0].disposition, "waiting");
+            reopened.set_status(id, Status::Doing).await.unwrap();
+        }
         let mut resumed = HashMap::new();
         for _ in 0..2 {
             let (id, release) = next_attempt(&mut attempts).await;
@@ -6140,9 +5985,14 @@ mod tests {
         std::fs::write(
             &code,
             format!(
-                "# trackr-returns: [true,false]\nimport os,time\n\
-             def choose(context):\n    open({:?}, 'w').write(os.getcwd())\n    \
-             while True:\n        time.sleep(0.01)\n",
+                concat!(
+                    "# trackr-returns: [true,false]\nimport os,time\n",
+                    "def choose(context):\n",
+                    "    with open({0:?}, 'w') as ready:\n        ready.write(os.getcwd())\n",
+                    "    os.replace({0:?}, {1:?})\n",
+                    "    while True:\n        time.sleep(0.01)\n",
+                ),
+                started.with_extension("tmp").to_string_lossy(),
                 started.to_string_lossy(),
             ),
         )
@@ -6362,8 +6212,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_recovery_failure_stays_diagnostic_and_is_not_restarted_by_reconcile() {
-        for table in ["connection_generations", "workflow_runs"] {
+    async fn startup_recovery_refuses_play_until_both_ledgers_are_readable() {
+        for table in ["connection_generations", "connection_decisions"] {
             let directory = tempdir().unwrap();
             let database = directory.path().join("startup-failure.sqlite3");
             store::test_initialize(&database).unwrap();
@@ -6376,9 +6226,7 @@ mod tests {
             let queues = ProjectQueues::new(database.clone(), executor, UsageGuard::disabled());
             let id = crate::types::DEFAULT_PROJECT_ID;
             let queue = queues.for_project(id).unwrap();
-            tokio::time::timeout(Duration::from_secs(2), queue.requests.closed())
-                .await
-                .unwrap();
+            wait_queue(&queue, |s| s.error.as_deref().is_some_and(|e| e.contains("Startup admission held"))).await;
             let diagnostic = queue.state().await.error.unwrap();
             assert_eq!(
                 queue.set_playing(true).await.unwrap_err().to_string(),
@@ -6388,20 +6236,10 @@ mod tests {
                 "ALTER TABLE unavailable_history RENAME TO {table}"
             ))
             .unwrap();
-            assert_eq!(
-                queues.reconcile_project(id).unwrap_err().to_string(),
-                diagnostic
-            );
-            assert_eq!(
-                queues
-                    .for_project(id)
-                    .unwrap()
-                    .set_playing(true)
-                    .await
-                    .unwrap_err()
-                    .to_string(),
-                diagnostic
-            );
+            queues.reconcile_project(id).unwrap();
+            wait_queue(&queue, |s| !s.playing && s.error.is_none()).await;
+            assert!(!store::playback_intent(&database, id).unwrap());
+            queues.shutdown().await.unwrap();
             assert!(attempts.try_recv().is_err());
         }
     }
@@ -6917,7 +6755,7 @@ mod tests {
         let before = store::snapshot_in(&database, crate::types::DEFAULT_PROJECT_ID).unwrap();
         assert!(matches!(
             default.set_status(first_next.id, Status::Doing).await,
-            Err(QueueError::Workflow(WorkflowError::Conflict(_)))
+            Err(QueueError::Execution(ExecutionError::Conflict(_)))
         ));
         assert_eq!(
             store::snapshot_in(&database, crate::types::DEFAULT_PROJECT_ID).unwrap(),
@@ -7001,7 +6839,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn doing_preempts_and_runs_interrupted_task_before_earlier_todo_entries() {
+    async fn doing_preempts_but_never_replays_interrupted_goal_automatically() {
         let directory = tempdir().unwrap();
         let database = directory.path().join("preempt.sqlite3");
         store::test_initialize(&database).unwrap();
@@ -7034,8 +6872,8 @@ mod tests {
         assert!(runner.state().await.playing);
         let interrupted = store::get(&database, previous.id).unwrap();
         assert_eq!(interrupted.status, Status::Todo);
-        assert_eq!(interrupted.execution_state, ExecutionState::Idle);
-        assert_eq!(interrupted.execution_error, None);
+        assert_eq!(interrupted.execution_state, ExecutionState::Failed);
+        assert!(interrupted.execution_error.as_deref().unwrap().contains("interrupted"));
         let after = store::snapshot_in(&database, crate::types::DEFAULT_PROJECT_ID).unwrap();
         assert_eq!(
             after.tasks.iter().map(|task| task.id).collect::<Vec<_>>(),
@@ -7046,11 +6884,12 @@ mod tests {
                 .reorder(ReorderTasks {
                     expected_version: before.ordering_version,
                     task_ids: before.tasks.iter().map(|task| task.id).collect(),
+                    lane_move: None,
                 })
                 .await,
             Err(QueueError::Store(store::StoreError::OrderingConflict))
         ));
-        for expected in [selected.id, previous.id, earlier.id, remaining.id] {
+        for expected in [selected.id, earlier.id, remaining.id] {
             let (id, release) = next_attempt(&mut attempts).await;
             assert_eq!(id, expected);
             release.send(()).unwrap();
@@ -7157,10 +6996,11 @@ mod tests {
             response.await.unwrap(),
             Err(QueueError::Unavailable(_))
         ));
-        assert_eq!(
-            store::snapshot_in(&database, crate::types::DEFAULT_PROJECT_ID).unwrap(),
-            before
-        );
+        let mut retained = store::get(&database, previous.id).unwrap();
+        assert!(retained.execution_error.take().unwrap().contains("owned descendant still alive"));
+        assert_eq!(retained, before.tasks[0]);
+        assert_eq!(store::get(&database, selected.id).unwrap(), before.tasks[1]);
+        assert!(store::playback_intent(&database, previous.project_id).unwrap());
         let state = runner.state().await;
         assert_eq!(state.active_task_ids, vec![previous.id]);
         assert!(!state.playing);
@@ -7441,7 +7281,7 @@ mod tests {
             panic!("queued task was deleted")
         };
         assert_eq!(todo.status, Status::Todo);
-        assert_eq!(todo.execution_state, ExecutionState::Idle);
+        assert_eq!(todo.execution_state, ExecutionState::Failed);
         assert!(!runner.state().await.playing);
         assert!(runner.state().await.active_task_ids.is_empty());
         assert!(attempts.try_recv().is_err());
@@ -7511,178 +7351,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn doing_rejects_a_waiting_workflow_without_releasing_its_attempt() {
-        let directory = tempdir().unwrap();
-        let database = directory.path().join("workflow-owner.sqlite3");
-        store::test_initialize(&database).unwrap();
-        let selected = store::create(&database, input("Ordinary task")).unwrap();
-        let (executor, mut attempts) = observed_executor();
-        let runner = QueueRunner::new(
-            database.clone(),
-            executor.clone(),
-            crate::usage::UsageGuard::disabled(),
-        );
-        let workflow = runner
-            .create_workflow(WorkflowDefinition {
-                name: "Waiting workflow".into(),
-                nodes: vec![workflow::Node {
-                    id: "review".into(),
-                    title: "Review".into(),
-                    operation: Operation::Manual {
-                        prompt: "Approve".into(),
-                    },
-                    metadata: serde_json::json!({}),
-                }],
-                edges: vec![],
-                loops: vec![],
-                max_steps: 10,
-                time_limit_seconds: 60,
-                metadata: serde_json::json!({}),
-            })
-            .await
-            .unwrap();
-        let run = runner
-            .start_workflow(
-                workflow.id,
-                StartInput {
-                    inputs: serde_json::json!({}),
-                },
-            )
-            .await
-            .unwrap();
-        let waiting = runner
-            .control_workflow(
-                run.id,
-                Control {
-                    action: Action::Resume,
-                    node_id: None,
-                    evidence: None,
-                    revision: None,
-                },
-            )
-            .await
-            .unwrap();
-        assert!(matches!(
-            runner.set_status(selected.id, Status::Doing).await,
-            Err(QueueError::Workflow(WorkflowError::Conflict(_)))
-        ));
-        assert_eq!(
-            serde_json::to_value(runner.workflow_run(run.id).await.unwrap()).unwrap(),
-            serde_json::to_value(waiting).unwrap()
-        );
-        assert_eq!(store::get(&database, selected.id).unwrap(), selected);
-        assert_eq!(
-            executor
-                .cancellations
-                .load(std::sync::atomic::Ordering::SeqCst),
-            0
-        );
-        assert!(attempts.try_recv().is_err());
-        runner.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn reserved_manual_answer_recovers_once_without_resuming_paused_successor() {
-        let directory = tempdir().unwrap();
-        let database = directory.path().join("manual-recovery.sqlite3");
-        store::test_initialize(&database).unwrap();
-        let definition: WorkflowDefinition = serde_json::from_value(serde_json::json!({
-            "name":"Manual recovery",
-            "nodes":[
-                {"id":"review","title":"Review","operation":{"type":"manual","prompt":"Literal\nreview prompt"},"metadata":{}},
-                {"id":"next","title":"Next","operation":{"type":"manual","prompt":"Separate wait"},"metadata":{}}
-            ],
-            "edges":[{"id":"edge","sources":["review"],"target":"next","join":"all","condition":null,"loop_back":false}],
-            "loops":[],"max_steps":10,"time_limit_seconds":60,"metadata":{}
-        })).unwrap();
-        let definition = workflow::create(&database, definition).unwrap();
-        let mut run = workflow::start(
-            &database,
-            definition.id,
-            StartInput {
-                inputs: serde_json::json!({}),
-            },
-        )
-        .unwrap();
-        run.control(
-            &Control {
-                action: Action::Resume,
-                node_id: None,
-                evidence: None,
-                revision: None,
-            },
-            None,
-        )
-        .unwrap();
-        let (attempt, _) = run.claim(false).unwrap().unwrap();
-        workflow::save_run(&database, &run).unwrap();
-        let question = questions::for_source(
-            &database,
-            &QuestionSource::Manual {
-                run_id: run.id,
-                attempt_id: attempt,
-            },
-        )
-        .unwrap();
-        let output = serde_json::json!({"record":"line one\nline two","approved":true});
-        let answer = QuestionAnswer::Manual {
-            output: output.clone(),
-            error: None,
-        };
-        questions::reserve(&database, question.id, &answer).unwrap();
-        assert_eq!(
-            questions::get(&database, question.id).unwrap().status,
-            QuestionStatus::Pending
-        );
-        // Persisted state models a process exit after reservation, before source application.
-        let (executor, mut dispatched) = observed_executor();
-        let runner = QueueRunner::new(database.clone(), executor, UsageGuard::disabled());
-        let recovered = runner.workflow_run(run.id).await.unwrap();
-        assert!(recovered.paused);
-        assert_eq!(
-            recovered
-                .nodes
-                .iter()
-                .find(|node| node.id == "review")
-                .unwrap()
-                .output,
-            Some(output.clone())
-        );
-        assert_eq!(recovered.attempts.len(), 1);
-        assert_eq!(
-            questions::get(&database, question.id).unwrap().answer,
-            Some(answer.clone())
-        );
-        runner.answer_question(question.id, answer).await.unwrap();
-        let replayed = runner
-            .complete_workflow(
-                run.id,
-                Completion {
-                    attempt_id: attempt,
-                    output,
-                    error: None,
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(replayed.attempts.len(), 1);
-        assert!(
-            runner
-                .answer_question(
-                    question.id,
-                    QuestionAnswer::Manual {
-                        output: serde_json::json!(false),
-                        error: None
-                    }
-                )
-                .await
-                .is_err()
-        );
-        assert!(dispatched.try_recv().is_err());
-        runner.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
     async fn doing_never_reclaims_an_unowned_running_task() {
         let directory = tempdir().unwrap();
         let database = directory.path().join("unowned.sqlite3");
@@ -7703,10 +7371,10 @@ mod tests {
                 Err(QueueError::Store(store::StoreError::RunningConflict))
             ));
         }
-        assert_eq!(
-            store::snapshot_in(&database, crate::types::DEFAULT_PROJECT_ID).unwrap(),
-            before
-        );
+        let mut retained = store::get(&database, unowned.id).unwrap();
+        assert!(retained.execution_error.take().unwrap().contains("Injected unavailable worker source"));
+        assert_eq!(retained, before.tasks[0]);
+        assert_eq!(store::get(&database, selected.id).unwrap(), before.tasks[1]);
         assert_eq!(
             executor
                 .cancellations
@@ -7804,6 +7472,7 @@ mod tests {
             .reorder(ReorderTasks {
                 expected_version: snapshot.ordering_version,
                 task_ids: vec![first.id, third.id, duplicate.id, second.id],
+                lane_move: None,
             })
             .await
             .unwrap();
@@ -7914,7 +7583,7 @@ mod tests {
         first: std::sync::atomic::AtomicBool,
     }
     impl TaskExecutor for FailOnce {
-        fn ready(&self) -> CloseFuture {
+        fn ready(&self, _: Uuid) -> CloseFuture {
             Box::pin(async { Ok(()) })
         }
         fn execute(&self, task: Task, _cancellation: Cancellation) -> ExecutionFuture {
@@ -7924,7 +7593,7 @@ mod tests {
                 if fail {
                     ExecutionResult::failure("model failure")
                 } else {
-                    ExecutionResult::success("done")
+                    ExecutionResult::verified_fixture("done")
                 }
             })
         }
@@ -8222,7 +7891,7 @@ mod tests {
 
     struct RetryImmediately;
     impl TaskExecutor for RetryImmediately {
-        fn ready(&self) -> CloseFuture {
+        fn ready(&self, _: Uuid) -> CloseFuture {
             Box::pin(async { Ok(()) })
         }
         fn execute(&self, _task: Task, _cancellation: Cancellation) -> ExecutionFuture {
@@ -8289,7 +7958,7 @@ mod tests {
     async fn project_queues_run_concurrently_and_pause_independently() {
         struct ReleasedTask(mpsc::UnboundedSender<(Uuid, oneshot::Sender<()>)>);
         impl TaskExecutor for ReleasedTask {
-            fn ready(&self) -> CloseFuture {
+            fn ready(&self, _: Uuid) -> CloseFuture {
                 Box::pin(async { Ok(()) })
             }
             fn execute(&self, task: Task, mut cancellation: Cancellation) -> ExecutionFuture {
@@ -8297,7 +7966,7 @@ mod tests {
                 self.0.send((task.id, release)).unwrap();
                 Box::pin(async move {
                     tokio::select! {
-                        _ = released => ExecutionResult::success(task.id.to_string()),
+                        _ = released => ExecutionResult::verified_fixture(task.id.to_string()),
                         _ = cancellation.cancelled() => ExecutionResult::failure("cancelled"),
                     }
                 })
@@ -8601,9 +8270,9 @@ mod tests {
     struct OutcomeExecutor(mpsc::UnboundedSender<(Uuid, oneshot::Sender<ExecutionResult>)>);
     impl TaskExecutor for OutcomeExecutor {
         fn provision_managed_agent(&self, _agent: ManagedAgent) -> CloseFuture {
-            self.ready()
+            self.ready(_agent.project_id)
         }
-        fn ready(&self) -> CloseFuture {
+        fn ready(&self, _: Uuid) -> CloseFuture {
             Box::pin(async { Ok(()) })
         }
         fn execute(&self, task: Task, mut cancellation: Cancellation) -> ExecutionFuture {
@@ -8623,6 +8292,65 @@ mod tests {
         fn close(&self) -> CloseFuture {
             Box::pin(async { Ok(()) })
         }
+    }
+
+    #[tokio::test]
+    async fn bare_native_success_never_completes_an_ordinary_goal() {
+        let dir = tempdir().unwrap();
+        let database = dir.path().join("missing.sqlite");
+        store::test_initialize(&database).unwrap();
+        let task = store::create(&database, input("Goal")).unwrap();
+        let mut dependent = input("Requires success");
+        dependent.prerequisite_ids.push(task.id);
+        let dependent = store::create(&database, dependent).unwrap();
+        let independent = independent_task(&database, "Independent work", "independent");
+        let (started, mut attempts) = mpsc::unbounded_channel();
+        let runner = QueueRunner::new(database.clone(), Arc::new(OutcomeExecutor(started)), UsageGuard::disabled());
+        runner.set_playing(true).await.unwrap();
+        let (_, finish) = tokio::time::timeout(Duration::from_secs(2), attempts.recv()).await.unwrap().unwrap();
+        finish.send(ExecutionResult::success("Everything succeeded, says the transcript.")).unwrap();
+        let (next, finish) = tokio::time::timeout(Duration::from_secs(2), attempts.recv()).await.unwrap().unwrap();
+        assert_eq!(next, independent.id);
+        finish.send(ExecutionResult::verified_fixture("Independent work complete")).unwrap();
+        wait_queue(&runner, |state| state.playing && state.active_task_ids.is_empty()).await;
+        let history = store::goal_attempts_in(&database, task.project_id, task.id).unwrap();
+        assert_eq!(history.len(), 1);
+        assert!(history[0].execution_succeeded);
+        assert_eq!(history[0].report.outcome, crate::types::GoalOutcome::NeedsInput);
+        assert_eq!(history[0].disposition, "waiting");
+        assert_eq!(store::get(&database, task.id).unwrap().execution_state, ExecutionState::Failed);
+        assert_eq!(store::get(&database, dependent.id).unwrap().blocked_by, [task.id]);
+        assert!(attempts.try_recv().is_err());
+        runner.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn clean_process_with_partial_goal_retries_once_then_waits_for_individual_admission() {
+        let dir = tempdir().unwrap();
+        let database = dir.path().join("partial.sqlite");
+        store::test_initialize(&database).unwrap();
+        let task = store::create(&database, input("Goal")).unwrap();
+        let (started, mut attempts) = mpsc::unbounded_channel();
+        let runner = QueueRunner::new(database.clone(), Arc::new(OutcomeExecutor(started)), UsageGuard::disabled());
+        runner.set_playing(true).await.unwrap();
+        for _ in 0..2 {
+            let (id, finish) = tokio::time::timeout(Duration::from_secs(2), attempts.recv()).await.unwrap().unwrap();
+            assert_eq!(id, task.id);
+            finish.send(ExecutionResult {
+                goal_report: Some(GoalReport { outcome: crate::types::GoalOutcome::Partial,
+                    reason: "One check still fails".into(), evidence: "Observed result 2 of 3".into(), replay_safe: true }),
+                ..ExecutionResult::success("native exit zero")
+            }).unwrap();
+        }
+        wait_queue(&runner, |s| s.playing && s.active_task_ids.is_empty()).await;
+        assert!(runner.state().await.error.as_deref().unwrap().contains("escalated"));
+        runner.set_playing(true).await.unwrap();
+        assert!(runner.state().await.active_task_ids.is_empty() && attempts.try_recv().is_err());
+        let history = store::goal_attempts_in(&database, task.project_id, task.id).unwrap();
+        assert_eq!(history.len(), 2);
+        assert!(history.iter().all(|a| a.execution_succeeded));
+        assert_eq!(history[1].disposition, "escalated");
+        runner.shutdown().await.unwrap();
     }
 
     async fn engine_lane_writer(
@@ -8682,7 +8410,7 @@ mod tests {
         runner.set_playing(false).await.unwrap();
         let (unlock, writer) = engine_lane_writer(&database).await;
         releases.remove(&source.id).unwrap().send(
-            ExecutionResult::success("original source output").with_subtasks(vec!["original subtask".into()])
+            ExecutionResult::verified_fixture("original source output").with_subtasks(vec!["original subtask".into()])
         ).unwrap();
         engine_lane_observe_busy(&runner).await;
         assert!(runner.set_playing(true).await.unwrap_err().to_string().contains("not yet durable"));
@@ -8704,7 +8432,7 @@ mod tests {
         assert_eq!(decisions[0].source_attempt_id.unwrap().to_string(), source_attempt);
         assert!(decisions[0].choice.is_none());
         let (unlock, writer) = engine_lane_writer(&database).await;
-        releases.remove(&peer.id).unwrap().send(ExecutionResult::success("peer output")).unwrap();
+        releases.remove(&peer.id).unwrap().send(ExecutionResult::verified_fixture("peer output")).unwrap();
         engine_lane_observe_busy(&runner).await;
         assert_eq!(store::get(&database, peer.id).unwrap().execution_state, ExecutionState::Running);
         unlock.send(()).unwrap();
@@ -8749,11 +8477,11 @@ mod tests {
              BEGIN SELECT RAISE(ABORT,'peer write refused'); END;",
             hard.id
         )).unwrap();
-        releases.remove(&hard.id).unwrap().send(ExecutionResult::success("peer original")).unwrap();
+        releases.remove(&hard.id).unwrap().send(ExecutionResult::verified_fixture("peer original")).unwrap();
         wait_queue(&runner, |state| state.error.as_ref().is_some_and(|error| error.contains("peer write refused"))).await;
 
         let (unlock, writer) = engine_lane_writer(&database).await;
-        releases.remove(&transient.id).unwrap().send(ExecutionResult::success("first result")).unwrap();
+        releases.remove(&transient.id).unwrap().send(ExecutionResult::verified_fixture("first result")).unwrap();
         let mut observed = runner.state.clone();
         tokio::time::timeout(Duration::from_secs(14), observed.wait_for(|state| {
             state.error.as_ref().is_some_and(|error| error.contains("2 pending") && error.contains("peer write refused"))
@@ -8763,7 +8491,7 @@ mod tests {
         wait_queue(&runner, |state| state.active_task_ids == [hard.id]).await;
 
         let state = runner.state().await;
-        assert!(!state.playing);
+        assert!(state.playing, "the pending receipt holds admission, not Play intent");
         assert!(state.error.is_some_and(|error| error.contains("1 pending")
             && error.contains("peer write refused")));
         assert!(runner.set_playing(true).await.is_err());
@@ -8777,7 +8505,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn engine_lane_nonbusy_completion_error_does_not_retry_or_replace_result() {
+    async fn engine_lane_nonbusy_completion_waits_for_reconciliation_without_redispatch() {
         let directory = tempdir().unwrap();
         let database = directory.path().join("rejected-completion.sqlite");
         store::test_initialize(&database).unwrap();
@@ -8792,7 +8520,7 @@ mod tests {
              WHEN NEW.execution_state='succeeded'
              BEGIN SELECT RAISE(ABORT,'fixture refuses result'); END;"
         ).unwrap();
-        original.send(ExecutionResult::success("result kept in memory")).unwrap();
+        original.send(ExecutionResult::verified_fixture("result kept in memory")).unwrap();
         wait_queue(&runner, |state| state.error.as_ref().is_some_and(|error| {
             error.contains("completion not durable") && error.contains("fixture refuses result")
         })).await;
@@ -8803,80 +8531,56 @@ mod tests {
         ).await.is_err());
         assert!(runner.set_playing(true).await.unwrap_err().to_string().contains("completion is not yet durable"));
         assert_eq!(store::get(&database, task.id).unwrap().execution_state, ExecutionState::Running);
-        assert!(attempts.try_recv().is_err());
-        assert!(runner.shutdown().await.is_err());
-    }
-
-    struct UsageOutcomeExecutor {
-        executor: OutcomeExecutor,
-        finished: Arc<AtomicBool>,
-    }
-    impl TaskExecutor for UsageOutcomeExecutor {
-        fn ready(&self) -> CloseFuture { self.executor.ready() }
-        fn close(&self) -> CloseFuture { self.executor.close() }
-        fn execute(&self, task: Task, cancel: Cancellation) -> ExecutionFuture {
-            let next = self.executor.execute(task, cancel);
-            let finished = self.finished.clone();
-            Box::pin(async move {
-                let result = next.await;
-                finished.store(true, Ordering::Release);
-                result
-            })
-        }
-        fn cancel(&self, task: Task) -> CloseFuture { self.executor.cancel(task) }
-        fn usage_wait(&self, _: Uuid) -> UsageWait {
-            UsageWait {
-                completed: if self.finished.load(Ordering::Acquire) { Duration::from_millis(73) } else { Duration::ZERO },
-                started: None,
-            }
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-    async fn engine_lane_busy_workflow_usage_commit_never_repolls_worker() {
-        let directory = tempdir().unwrap();
-        let database = directory.path().join("busy-workflow.sqlite");
-        store::test_initialize(&database).unwrap();
-        let (started, mut attempts) = mpsc::unbounded_channel();
-        let runner = QueueRunner::new(database.clone(), Arc::new(UsageOutcomeExecutor {
-            executor: OutcomeExecutor(started),
-            finished: Arc::default(),
-        }), UsageGuard::disabled());
-        let graph = serde_json::from_value(serde_json::json!({
-            "name":"Usage contention", "nodes":[
-                {"id":"source","title":"Source","operation":{"type":"task","task":input("Native")},"metadata":{}},
-                {"id":"next","title":"Dependent","operation":{"type":"value","value":true},"metadata":{}}
-            ],
-            "edges":[{"id":"edge","sources":["source"],"target":"next","join":"all","condition":null,"loop_back":false}],
-            "loops":[],"max_steps":2,"time_limit_seconds":90,"metadata":{}
-        })).unwrap();
-        let workflow = runner.create_workflow(graph).await.unwrap();
-        let run = runner.start_workflow(workflow.id, StartInput { inputs: serde_json::json!({}) }).await.unwrap();
-        runner.control_workflow(run.id, Control { action: Action::Resume, node_id: None, evidence: None, revision: None }).await.unwrap();
-        let (attempt_id, release) = tokio::time::timeout(Duration::from_secs(2), attempts.recv()).await.unwrap().unwrap();
-        let (unlock, writer) = engine_lane_writer(&database).await;
-        release.send(ExecutionResult::success(r#"{"original":true}"#)).unwrap();
-        engine_lane_observe_busy(&runner).await;
-        let blocked = workflow::get_run(&database, run.id).unwrap();
-        assert_eq!(blocked.usage_wait_ms, 0);
-        assert_eq!(blocked.attempts[0].id, attempt_id);
-        assert!(blocked.attempts[0].finished_at_ms.is_none());
-        unlock.send(()).unwrap();
-        writer.join().unwrap();
-        let persisted = tokio::time::timeout(Duration::from_secs(4), async {
-            loop {
-                let persisted = runner.workflow_run(run.id).await.unwrap();
-                if persisted.attempts[0].finished_at_ms.is_some() { break persisted; }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        }).await.unwrap();
-        assert!(persisted.paused);
-        assert_eq!(persisted.usage_wait_ms, 73);
-        assert_eq!(persisted.attempts.len(), 1);
-        assert_eq!(persisted.attempts[0].id, attempt_id);
-        assert_eq!(persisted.attempts[0].output, Some(serde_json::json!({"original":true})));
+        runner.wake.notify_one();
+        wait_queue(&runner, |state| state.active_task_ids.is_empty()).await;
+        assert_eq!(store::get(&database, task.id).unwrap().execution_output.as_deref(), Some("result kept in memory"));
         assert!(attempts.try_recv().is_err());
         runner.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_routing_commit_recovers_without_another_evaluation_or_play() {
+        for pause in [false, true] {
+            let dir = tempdir().unwrap();
+            let db = dir.path().join("routing-commit.sqlite");
+            store::test_initialize(&db).unwrap();
+            let source = store::create(&db, input("Source")).unwrap();
+            let target = store::create(&db, input("Destination")).unwrap();
+            let edge = judge_route(&db, source.id, target.id);
+            let (send, mut starts) = mpsc::unbounded_channel();
+            let queue = QueueRunner::new(db.clone(), Arc::new(OutcomeExecutor(send)), UsageGuard::disabled());
+            queue.set_playing(true).await.unwrap();
+            let (id, finish) = starts.recv().await.unwrap();
+            assert_eq!(id, source.id);
+            finish.send(ExecutionResult::verified_fixture("source finished")).unwrap();
+            let (decision, vote) = starts.recv().await.unwrap();
+            let sql = rusqlite::Connection::open(&db).unwrap();
+            sql.execute_batch("CREATE TRIGGER offline BEFORE INSERT ON connection_task_admissions
+                BEGIN SELECT RAISE(ABORT,'grant store unavailable'); END").unwrap();
+            vote.send(ExecutionResult::success(serde_json::json!({
+                "choice": edge.configuration.options[0].id
+            }).to_string())).unwrap();
+            wait_queue(&queue, |s| s.error.as_deref().is_some_and(|e| e.contains("grant store unavailable"))).await;
+            assert!(queue.state().await.playing);
+            assert_eq!(routing::decision(&db, decision).unwrap().status, "evaluating");
+            assert_eq!(routing::get(&db, edge.id).unwrap().traversals, 0);
+            if pause { queue.set_playing(false).await.unwrap(); }
+            sql.execute_batch("DROP TRIGGER offline").unwrap();
+            queue.wake.notify_one();
+            wait_queue(&queue, |_| routing::decision(&db, decision).unwrap().status == "resolved").await;
+            assert_eq!(routing::get(&db, edge.id).unwrap().traversals, 1);
+            assert_eq!(store::playback_intent(&db, source.project_id).unwrap(), !pause);
+            if !pause {
+                let (id, finish) = tokio::time::timeout(Duration::from_secs(2), starts.recv()).await.unwrap().unwrap();
+                assert_eq!(id, target.id);
+                finish.send(ExecutionResult::verified_fixture("destination finished")).unwrap();
+                wait_queue(&queue, |s| s.active_task_ids.is_empty()).await;
+            } else {
+                assert_eq!(store::get(&db, target.id).unwrap().execution_state, ExecutionState::Idle);
+            }
+            assert!(starts.try_recv().is_err());
+            queue.shutdown().await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -8983,7 +8687,7 @@ mod tests {
             releases
                 .remove(&peer.id)
                 .unwrap()
-                .send(ExecutionResult::success("peer completed"))
+                .send(ExecutionResult::verified_fixture("peer completed"))
                 .unwrap();
             wait_queue(&runner, |state| state.active_task_ids.is_empty()).await;
             let completed = store::get(&database, peer.id).unwrap();
@@ -9053,7 +8757,7 @@ mod tests {
         releases
             .remove(&source.id)
             .unwrap()
-            .send(ExecutionResult::success("source completed"))
+            .send(ExecutionResult::verified_fixture("source completed"))
             .unwrap();
         wait_queue(&runner, |state| state.active_task_ids == vec![earlier.id]).await;
         let decision = routing::decisions(&database).unwrap().pop().unwrap();
@@ -9066,7 +8770,7 @@ mod tests {
         releases
             .remove(&earlier.id)
             .unwrap()
-            .send(ExecutionResult::success("earlier completed"))
+            .send(ExecutionResult::verified_fixture("earlier completed"))
             .unwrap();
         let (decision_id, evaluate) = tokio::time::timeout(Duration::from_secs(2), attempts.recv())
             .await
@@ -9104,12 +8808,22 @@ mod tests {
                 .unwrap();
         assert_eq!(unrelated_id, unrelated.id);
         finish_unrelated
-            .send(ExecutionResult::success("unrelated lane completed"))
+            .send(ExecutionResult::verified_fixture("unrelated lane completed"))
             .unwrap();
+        complete.send(ExecutionResult {
+            goal_report: Some(GoalReport { outcome: crate::types::GoalOutcome::Partial,
+                reason: "One target check remains".into(), evidence: "First target check passed".into(), replay_safe: true }),
+            ..ExecutionResult::success("target process completed")
+        }).unwrap();
+        let (retry_id, complete) = tokio::time::timeout(Duration::from_secs(2), attempts.recv())
+            .await.unwrap().unwrap();
+        assert_eq!(retry_id, target.id, "Only the same selected branch may spend the scoped retry");
         complete
-            .send(ExecutionResult::success("target completed"))
+            .send(ExecutionResult::verified_fixture("target completed"))
             .unwrap();
         wait_queue(&runner, |state| state.active_task_ids.is_empty()).await;
+        let goals = store::goal_attempts_in(&database, target.project_id, target.id).unwrap();
+        assert_eq!(goals.iter().map(|row| row.disposition.as_str()).collect::<Vec<_>>(), ["retry_scheduled", "achieved"]);
         runner.set_playing(true).await.unwrap();
         assert!(attempts.try_recv().is_err());
         assert_eq!(
@@ -9131,7 +8845,7 @@ mod tests {
     }
 
     impl TaskExecutor for CompletionAuthorityExecutor {
-        fn ready(&self) -> CloseFuture {
+        fn ready(&self, _: Uuid) -> CloseFuture {
             Box::pin(async { Ok(()) })
         }
         fn execute(&self, task: Task, _cancellation: Cancellation) -> ExecutionFuture {
@@ -9278,7 +8992,7 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 assert_eq!(id, next.id);
-                finish.send(ExecutionResult::success("done")).unwrap();
+                finish.send(ExecutionResult::verified_fixture("done")).unwrap();
             }
             tokio::time::timeout(Duration::from_secs(2), async {
                 while queue
@@ -9488,7 +9202,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn afk_explicit_start_deletion_resumes_interrupted_task_before_earlier_todo() {
+    async fn afk_explicit_start_deletion_skips_interrupted_goal() {
         let directory = tempdir().unwrap();
         let database = directory.path().join("afk-preempt-order.sqlite3");
         store::test_initialize(&database).unwrap();
@@ -9533,18 +9247,17 @@ mod tests {
         );
         assert_eq!(deleted.position, 0);
         assert_eq!(snapshot.afk_deletions, vec![deleted]);
-        let resumed = store::get(&database, previous.id).unwrap();
-        assert_eq!(resumed.status, Status::Doing);
-        assert_eq!(resumed.execution_state, ExecutionState::Running);
-        assert!(resumed.execution_output.is_none());
-        assert_eq!(queue.state().await.active_task_ids, vec![previous.id]);
+        let held = store::get(&database, previous.id).unwrap();
+        assert_eq!(held.status, Status::Todo);
+        assert_eq!(held.execution_state, ExecutionState::Failed);
+        assert_eq!(queue.state().await.active_task_ids, vec![earlier.id]);
         assert_eq!(
             executor
                 .cancellations
                 .load(std::sync::atomic::Ordering::SeqCst),
             1
         );
-        for expected in [previous.id, earlier.id, remaining.id] {
+        for expected in [earlier.id, remaining.id] {
             let (id, release) = next_attempt(&mut attempts).await;
             assert_eq!(id, expected);
             release.send(()).unwrap();
@@ -9623,9 +9336,9 @@ mod tests {
         assert!(state.error.is_none());
         let interrupted = store::get(&database, previous.id).unwrap();
         assert_eq!(interrupted.status, Status::Todo);
-        assert_eq!(interrupted.execution_state, ExecutionState::Idle);
-        assert!(interrupted.execution_output.is_none());
-        assert!(interrupted.execution_error.is_none());
+        assert_eq!(interrupted.execution_state, ExecutionState::Failed);
+        assert_eq!(interrupted.execution_output.as_deref(), Some("racing completion"));
+        assert!(interrupted.execution_error.as_deref().unwrap().contains("interrupted"));
         assert!(matches!(
             store::get(&database, human.id),
             Err(store::StoreError::NotFound)
@@ -9783,12 +9496,18 @@ mod tests {
     /// Models the executor's live dispatch pause gate, not just queue claims.
     struct MaintenanceExecutor {
         attempts: mpsc::UnboundedSender<Attempt>,
-        pause: watch::Sender<bool>,
+        pause: std::sync::Mutex<std::collections::HashMap<Uuid, watch::Sender<bool>>>,
         provision_gate: Arc<Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>>,
     }
 
+    impl MaintenanceExecutor {
+        fn pause_gate(&self, project: Uuid) -> watch::Sender<bool> {
+            self.pause.lock().unwrap().entry(project).or_insert_with(|| watch::channel(false).0).clone()
+        }
+    }
+
     impl TaskExecutor for MaintenanceExecutor {
-        fn ready(&self) -> CloseFuture {
+        fn ready(&self, _: Uuid) -> CloseFuture {
             Box::pin(async { Ok(()) })
         }
         fn provision(&self, _task: Task) -> CloseFuture {
@@ -9802,7 +9521,7 @@ mod tests {
             })
         }
         fn execute(&self, task: Task, mut cancellation: Cancellation) -> ExecutionFuture {
-            let mut pause = self.pause.subscribe();
+            let mut pause = self.pause_gate(task.project_id).subscribe();
             let attempts = self.attempts.clone();
             Box::pin(async move {
                 let (finish, completed) = oneshot::channel();
@@ -9812,16 +9531,16 @@ mod tests {
                     _ = async {
                         completed.await.unwrap();
                         pause.wait_for(|paused| !paused).await.unwrap();
-                    } => ExecutionResult::success("completed without interruption"),
+                    } => ExecutionResult::verified_fixture("completed without interruption"),
                     _ = cancellation.cancelled() => ExecutionResult::failure("unexpected cancellation"),
                 }
             })
         }
-        fn set_dispatch_paused(&self, _project: Uuid, paused: bool) {
-            self.pause.send_replace(paused);
+        fn set_dispatch_paused(&self, project: Uuid, paused: bool) {
+            self.pause_gate(project).send_replace(paused);
         }
-        fn dispatch_paused(&self, _project: Uuid) -> bool {
-            *self.pause.borrow()
+        fn dispatch_paused(&self, project: Uuid) -> bool {
+            *self.pause_gate(project).borrow()
         }
         fn cancel(&self, _task: Task) -> CloseFuture {
             panic!("Maintenance must not cancel owned turns")
@@ -9836,7 +9555,7 @@ mod tests {
         (
             Arc::new(MaintenanceExecutor {
                 attempts,
-                pause: watch::channel(false).0,
+                pause: Default::default(),
                 provision_gate: Arc::new(Mutex::new(None)),
             }),
             receiver,
@@ -9906,8 +9625,7 @@ mod tests {
         let paused = reopened.for_project(paused_project.id).unwrap();
         assert_eq!(reopened.acquire_maintenance(owner).await.unwrap(), held);
         assert_eq!(queue.state().await.maintenance, held);
-        assert!(!queue.state().await.playing);
-        queue.set_playing(true).await.unwrap();
+        assert!(queue.state().await.playing);
         assert!(queue.state().await.active_task_ids.is_empty());
         assert!(attempts.try_recv().is_err());
 
@@ -9943,7 +9661,7 @@ mod tests {
             .for_project(crate::types::DEFAULT_PROJECT_ID)
             .unwrap();
         // Fence startup before installing the deliberate provision stall.
-        queue.workflows().await.unwrap();
+        queue.connections().await.unwrap();
         let (started, provision_started) = oneshot::channel();
         let (finish, provisioning) = oneshot::channel();
         *executor.provision_gate.lock().await = Some((started, provisioning));
@@ -9989,7 +9707,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn maintenance_rejects_explicit_workflow_list_and_generation_admissions() {
+    async fn maintenance_rejects_explicit_task_list_and_generation_admissions() {
         let directory = tempdir().unwrap();
         let database = directory.path().join("maintenance-admissions.sqlite3");
         store::test_initialize(&database).unwrap();
@@ -9999,50 +9717,9 @@ mod tests {
         let (executor, mut attempts) = observed_executor();
         let queues = ProjectQueues::new(database.clone(), executor, UsageGuard::disabled());
         let queue = queues.for_project(source.project_id).unwrap();
-        let definition = queue.create_workflow(serde_json::from_value(serde_json::json!({
-            "name":"Held workflow",
-            "nodes":[{"id":"review","title":"Review","operation":{"type":"manual","prompt":"Review"},"metadata":{}}],
-            "edges":[],"loops":[],"max_steps":10,"time_limit_seconds":60,"metadata":{}
-        })).unwrap()).await.unwrap();
-        let run = queue
-            .start_workflow(
-                definition.id,
-                StartInput {
-                    inputs: serde_json::json!({}),
-                },
-            )
-            .await
-            .unwrap();
         let owner = Uuid::new_v4();
         queues.acquire_maintenance(owner).await.unwrap();
 
-        assert!(matches!(
-            queue
-                .start_workflow(
-                    definition.id,
-                    StartInput {
-                        inputs: serde_json::json!({})
-                    }
-                )
-                .await,
-            Err(QueueError::Maintenance(MaintenanceError::Conflict(_)))
-        ));
-        for action in [Action::Resume, Action::Step] {
-            assert!(matches!(
-                queue
-                    .control_workflow(
-                        run.id,
-                        Control {
-                            action,
-                            node_id: None,
-                            evidence: None,
-                            revision: None
-                        }
-                    )
-                    .await,
-                Err(QueueError::Maintenance(MaintenanceError::Conflict(_)))
-            ));
-        }
         assert!(matches!(
             queue.generate_connection(connection.configuration).await,
             Err(QueueError::Maintenance(MaintenanceError::Conflict(_)))
@@ -10063,10 +9740,6 @@ mod tests {
             Err(store::StoreError::Conflict(_))
         ));
         assert!(store::claim_task(&database, true).unwrap().is_none());
-        assert_eq!(
-            serde_json::to_value(queue.workflow_run(run.id).await.unwrap()).unwrap(),
-            serde_json::to_value(run).unwrap()
-        );
         assert_eq!(store::get(&database, source.id).unwrap(), source);
         assert!(!queue.state().await.playing);
         assert!(attempts.try_recv().is_err());
@@ -10114,7 +9787,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(id, task.id);
-            complete.send(ExecutionResult::success("done")).unwrap();
+            complete.send(ExecutionResult::verified_fixture("done")).unwrap();
             wait_queue(&queue, |state| state.active_task_ids.is_empty()).await;
             queues.shutdown().await.unwrap();
         }
@@ -10144,7 +9817,7 @@ mod tests {
         let owner = Uuid::new_v4();
         queues.acquire_maintenance(owner).await.unwrap();
         complete
-            .send(ExecutionResult::success("source finished"))
+            .send(ExecutionResult::verified_fixture("source finished"))
             .unwrap();
 
         let (decision_id, complete) = tokio::time::timeout(Duration::from_secs(2), attempts.recv())
@@ -10189,203 +9862,9 @@ mod tests {
             .unwrap();
         assert_eq!(id, target.id);
         complete
-            .send(ExecutionResult::success("target finished"))
+            .send(ExecutionResult::verified_fixture("target finished"))
             .unwrap();
         wait_queue(&queue, |state| state.active_task_ids.is_empty()).await;
-        queues.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn named_model_edit_between_workflow_steps_preserves_frozen_definition() {
-        let directory = tempdir().unwrap();
-        let database = directory.path().join("workflow-owner-model.sqlite3");
-        store::test_initialize(&database).unwrap();
-        let owner = store::create_managed_agent_in(
-            &database,
-            crate::types::DEFAULT_PROJECT_ID,
-            serde_json::from_value(serde_json::json!({
-                "name":"Owner", "model":"provider/old", "color":"#123abc"
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let (send, mut attempts) = mpsc::unbounded_channel();
-        let queues = ProjectQueues::new(
-            database.clone(),
-            Arc::new(OutcomeExecutor(send)),
-            UsageGuard::disabled(),
-        );
-        let queue = queues
-            .for_project(crate::types::DEFAULT_PROJECT_ID)
-            .unwrap();
-        let definition = queue.create_workflow(serde_json::from_value(serde_json::json!({
-            "name":"Owner policy across steps",
-            "nodes":[
-                {"id":"first","title":"First","operation":{"type":"task","task":{"title":"First","agent_id":owner.id}},"metadata":{}},
-                {"id":"second","title":"Second","operation":{"type":"task","task":{"title":"Second","agent_id":owner.id}},"metadata":{}}
-            ],
-            "edges":[{"id":"next","sources":["first"],"target":"second","join":"all","condition":null,"loop_back":false}],
-            "loops":[],"max_steps":10,"time_limit_seconds":60,"metadata":{}
-        })).unwrap()).await.unwrap();
-        let frozen = serde_json::to_value(&definition.definition).unwrap();
-        let run = queue
-            .start_workflow(
-                definition.id,
-                StartInput {
-                    inputs: serde_json::json!({}),
-                },
-            )
-            .await
-            .unwrap();
-        queue
-            .control_workflow(
-                run.id,
-                Control {
-                    action: Action::Resume,
-                    node_id: None,
-                    evidence: None,
-                    revision: None,
-                },
-            )
-            .await
-            .unwrap();
-        let (_, finish_first) = tokio::time::timeout(Duration::from_secs(2), attempts.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        store::update_managed_agent_in(
-            &database,
-            crate::types::DEFAULT_PROJECT_ID,
-            owner.id,
-            UpdateManagedAgent {
-                name: owner.name,
-                color: owner.color,
-                model: "provider/new".into(),
-            },
-        )
-        .unwrap();
-        finish_first.send(ExecutionResult::success("true")).unwrap();
-        let (_, finish_second) = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if let Ok(attempt) = attempts.try_recv() {
-                    break attempt;
-                }
-                let state = queue.workflow_run(run.id).await.unwrap();
-                assert!(
-                    !state.terminal(),
-                    "owner model edit rejected the next workflow step: {:?}",
-                    state.error
-                );
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        finish_second
-            .send(ExecutionResult::success("true"))
-            .unwrap();
-        let completed = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let state = queue.workflow_run(run.id).await.unwrap();
-                if state.terminal() {
-                    break state;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(completed.status, "succeeded");
-        assert_eq!(serde_json::to_value(completed.definition).unwrap(), frozen);
-        assert_eq!(
-            serde_json::to_value(queue.workflow(definition.id).await.unwrap().definition).unwrap(),
-            frozen
-        );
-        queues.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn maintenance_allows_owned_workflow_to_reach_natural_completion() {
-        let directory = tempdir().unwrap();
-        let database = directory.path().join("maintenance-workflow.sqlite3");
-        store::test_initialize(&database).unwrap();
-        let (send, mut attempts) = mpsc::unbounded_channel();
-        let queues = ProjectQueues::new(
-            database,
-            Arc::new(OutcomeExecutor(send)),
-            UsageGuard::disabled(),
-        );
-        let queue = queues
-            .for_project(crate::types::DEFAULT_PROJECT_ID)
-            .unwrap();
-        let definition = queue.create_workflow(serde_json::from_value(serde_json::json!({
-            "name":"Drain owned workflow",
-            "nodes":[
-                {"id":"first","title":"First","operation":{"type":"task","task":input("First")},"metadata":{}},
-                {"id":"second","title":"Second","operation":{"type":"task","task":input("Second")},"metadata":{}}
-            ],
-            "edges":[{"id":"edge","sources":["first"],"target":"second","join":"all","condition":null,"loop_back":false}],
-            "loops":[],"max_steps":10,"time_limit_seconds":60,"metadata":{}
-        })).unwrap()).await.unwrap();
-        let run = queue
-            .start_workflow(
-                definition.id,
-                StartInput {
-                    inputs: serde_json::json!({}),
-                },
-            )
-            .await
-            .unwrap();
-        queue
-            .control_workflow(
-                run.id,
-                Control {
-                    action: Action::Resume,
-                    node_id: None,
-                    evidence: None,
-                    revision: None,
-                },
-            )
-            .await
-            .unwrap();
-        let (first, complete) = tokio::time::timeout(Duration::from_secs(2), attempts.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let owner = Uuid::new_v4();
-        queues.acquire_maintenance(owner).await.unwrap();
-        complete.send(ExecutionResult::success("true")).unwrap();
-        let (second, complete) = tokio::time::timeout(Duration::from_secs(2), attempts.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_ne!(first, second);
-        complete.send(ExecutionResult::success("true")).unwrap();
-        let completed = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let run = queue.workflow_run(run.id).await.unwrap();
-                if run.terminal() {
-                    break run;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(completed.status, "succeeded");
-        assert!(
-            completed
-                .attempts
-                .iter()
-                .all(|attempt| attempt.finished_at_ms.is_some())
-        );
-        assert_eq!(
-            queues.maintenance_state().unwrap().operation_id,
-            Some(owner)
-        );
-        queues.release_maintenance(owner).await.unwrap();
-        assert!(!queue.state().await.playing);
-        assert!(attempts.try_recv().is_err());
         queues.shutdown().await.unwrap();
     }
 }

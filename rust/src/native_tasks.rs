@@ -95,6 +95,7 @@ struct Report {
     binding_revision: u64,
     workspace_id: String,
     pane: String,
+    occupancy_id: Option<Uuid>,
     terminal: String,
     tab: String,
     name: String,
@@ -224,6 +225,7 @@ fn discover(
             binding_revision: project.workspace_binding.revision,
             workspace_id: workspace_id.into(),
             pane: pane_id.into(),
+            occupancy_id: crate::herdr::native_occupancy(pane, agent),
             terminal: terminal.into(),
             tab: tab_id.into(),
             name: agent
@@ -1005,6 +1007,7 @@ fn observations_with_children(
         }
         NativeTaskObservation {
             source: NativeTaskSource {
+                occupancy_id: report.occupancy_id,
                 agent_deleted: false,
                 endpoint: report.key.endpoint.clone(), workspace_durable_id: report.key.workspace,
                 session_id: session.clone(), prompt_id: prompt.entry.id.clone(),
@@ -1175,6 +1178,7 @@ impl WatchState {
 
 fn commit(
     database: &Path,
+    endpoint: Option<&str>,
     batches: Vec<Batch>,
     confirmed: &[Report],
     mut errors: Vec<SourceFailure>,
@@ -1210,6 +1214,7 @@ fn commit(
     }
     store::mark_native_observations_offline(
         database,
+        endpoint,
         &active,
         "Native source is no longer authoritatively reported; execution outcome is unknown.",
         &errors,
@@ -1229,6 +1234,15 @@ fn commit(
 /// async worker on SQLite or journal IO. This never provisions, adopts, sends,
 /// cancels, or reloads anything in Herdr or OMP.
 pub(crate) async fn watch(database: PathBuf, herdr: Herdr, extension_state: Option<PathBuf>) {
+    let sources = match herdr.sources() {
+        Ok(sources) => sources,
+        Err(e) => { eprintln!("Native prompt observation disabled: {e}"); return; }
+    };
+    futures_util::future::join_all(sources.into_iter().map(|source|
+        watch_source(database.clone(), source, extension_state.clone()))).await;
+}
+
+async fn watch_source(database: PathBuf, herdr: Herdr, extension_state: Option<PathBuf>) {
     let mut state = WatchState { extension_state: extension_state.clone(), ..WatchState::default() };
     let mut previous_error = None;
     loop {
@@ -1291,8 +1305,9 @@ pub(crate) async fn watch(database: PathBuf, herdr: Herdr, extension_state: Opti
                 }
             }
             let commit_database = database.clone();
+            let scope = herdr.configured_endpoint().map(str::to_owned);
             tokio::task::spawn_blocking(move || {
-                commit(&commit_database, batches, &confirmed, errors)
+                commit(&commit_database, scope.as_deref(), batches, &confirmed, errors)
             })
             .await
             .map_err(|e| e.to_string())?
@@ -1303,9 +1318,11 @@ pub(crate) async fn watch(database: PathBuf, herdr: Herdr, extension_state: Opti
                 // A disconnected/invalid snapshot cannot prove success or failure.
                 let offline_database = database.clone();
                 let diagnostic = error.clone();
+                let scope = herdr.configured_endpoint().map(str::to_owned);
                 let marked = tokio::task::spawn_blocking(move || {
                     store::mark_native_observations_offline(
                         &offline_database,
+                        scope.as_deref(),
                         &[],
                         &diagnostic,
                         &[],
@@ -1347,6 +1364,7 @@ mod tests {
             binding_revision: 4,
             workspace_id: "workspace:1".into(),
             pane: "pane:1".into(),
+            occupancy_id: None,
             terminal: "terminal:1".into(),
             tab: "tab:1".into(),
             name: "Native root".into(),
@@ -2397,6 +2415,7 @@ mod tests {
         store::upsert_native_observations(&database, project, &[first, second]).unwrap();
         commit(
             &database,
+            None,
             vec![],
             &[],
             vec![SourceFailure {
@@ -2420,6 +2439,30 @@ mod tests {
                 source.session_id == "unreadable",
             );
         }
+    }
+
+    #[tokio::test]
+    async fn disconnected_watcher_does_not_mark_same_handle_neighbor_offline() {
+        use crate::project_binding::{discover, tests::Server};
+        let a = Server::start(false);
+        let b = Server::start(false);
+        let db = a.database();
+        let pair = a.paired_with(&b);
+        let sources = pair.sources().unwrap();
+        for source in &sources { discover(&db, source).await.unwrap(); }
+        let projects = store::projects(&db).unwrap().0;
+        let id = |source: &Herdr| projects.iter().find(|p|
+            p.workspace_binding.endpoint.as_deref() == source.configured_endpoint()).unwrap().id;
+        for source in &sources {
+            let project = id(source);
+            let observation = store::test_native_observation(&db, project, "session", "prompt", true);
+            store::upsert_native_observations(&db, project, &[observation]).unwrap();
+        }
+        let neighbor = store::list_in(&db, id(&sources[0])).unwrap();
+        commit(&db, sources[1].configured_endpoint(), vec![], &[], vec![]).unwrap();
+        assert_eq!(store::list_in(&db, id(&sources[0])).unwrap(), neighbor);
+        let affected = store::list_in(&db, id(&sources[1])).unwrap();
+        assert_eq!(affected[0].native_source.as_ref().unwrap().activity, NativeTaskActivity::Offline);
     }
 
     fn bound_report(database: &Path, path: PathBuf) -> Report {
@@ -2449,7 +2492,7 @@ mod tests {
             // Use a new watcher to ensure discovery is durable, not a cache side effect.
             let (batches, errors) = WatchState::default().read(&database, vec![source.clone()]);
             assert!(errors.is_empty());
-            assert!(commit(&database, batches, std::slice::from_ref(&source), errors).unwrap().is_none());
+            assert!(commit(&database, None, batches, std::slice::from_ref(&source), errors).unwrap().is_none());
         };
         poll(&[header("s")]);
         poll(&[
@@ -2472,6 +2515,45 @@ mod tests {
     }
 
     #[test]
+    fn resumed_journal_does_not_reassign_previous_prompts_to_the_new_occupancy() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("trackr.sqlite");
+        store::test_initialize(&database).unwrap();
+        let mut source = bound_report(&database, directory.path().join("reported.jsonl"));
+        let original = Uuid::new_v4();
+        let replacement = Uuid::new_v4();
+        source.occupancy_id = Some(original);
+        source.activity = NativeTaskActivity::Working;
+        let poll = |source: &Report, entries: &[Value]| {
+            std::fs::write(&source.key.path, encoded(entries)).unwrap();
+            let (batches, errors) = WatchState::default().read(&database, vec![source.clone()]);
+            assert!(errors.is_empty());
+            assert!(commit(&database, None, batches, std::slice::from_ref(source), errors).unwrap().is_none());
+            store::list(&database).unwrap()
+        };
+        let first = poll(&source, &[header("s"), user("first", None, "Original prompt")]);
+        assert_eq!(first[0].execution_state, ExecutionState::Running);
+        source.occupancy_id = Some(replacement);
+        let tasks = poll(&source, &[
+            header("s"), user("first", None, "Original prompt"),
+            answer("answer", "first", "Replacement answered the old prompt"),
+            user("second", Some("answer"), "New prompt"),
+        ]);
+        assert_eq!(tasks.len(), 2);
+        let old = tasks.iter().find(|task| task.id == first[0].id).unwrap();
+        let old_source = old.native_source.as_ref().unwrap();
+        assert_eq!(old_source.occupancy_id, Some(original));
+        assert_eq!(old_source.activity, NativeTaskActivity::Offline);
+        assert_eq!(old.execution_state, ExecutionState::Idle);
+        assert!(old.execution_output.is_none());
+        let new = tasks.iter().find(|task| task.id != old.id).unwrap();
+        let new_source = new.native_source.as_ref().unwrap();
+        assert_eq!(new_source.occupancy_id, Some(replacement));
+        assert_eq!(new_source.prompt_id, "second");
+        assert_eq!(new.execution_state, ExecutionState::Running);
+    }
+
+    #[test]
     fn replaced_journal_is_not_committed_under_an_unchanged_pane_report() {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("trackr.sqlite");
@@ -2484,10 +2566,10 @@ mod tests {
         let replacement = directory.path().join("replacement");
         std::fs::write(&replacement, encoded(&[header("s"), user("actual", None, "New")])).unwrap();
         std::fs::rename(replacement, &source.key.path).unwrap();
-        assert!(commit(&database, stale, std::slice::from_ref(&source), errors).unwrap().is_some());
+        assert!(commit(&database, None, stale, std::slice::from_ref(&source), errors).unwrap().is_some());
         assert!(store::list(&database).unwrap().is_empty());
         let (fresh, errors) = state.read(&database, vec![source.clone()]);
-        assert!(commit(&database, fresh, &[source], errors).unwrap().is_none());
+        assert!(commit(&database, None, fresh, &[source], errors).unwrap().is_none());
         let tasks = store::list(&database).unwrap();
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].native_source.as_ref().unwrap().prompt_id, "actual");

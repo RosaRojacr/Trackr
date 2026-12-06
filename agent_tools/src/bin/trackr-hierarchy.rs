@@ -9,7 +9,7 @@ use trackr_agent_tools::{ApiClient, parse_id, print_json};
 #[derive(Debug, Parser)]
 #[command(
     about = "Inspect Herdr hierarchy and manage native agents in verified project workspaces (excluding Trace Helper)",
-    after_help = "Creation requires the exact verified workspace and project cwd; --model is an exact credential-available selector, never a session default. Names are passed exactly; installed Herdr rejects duplicate live names globally, without suffixing or adopting an existing agent. Focus/rename/delete require explicit --project-id, --workspace-id, --tab-id and --expected-name; positional ID is an opaque native pane ID, not a managed UUID. native_mutable controls direct live rename only. Delete queue-resolves exact owned managed/shared slots, cancels/drains owned work and closes the exact witnessed pane, or confirms a historically witnessed pane genuinely absent with a fresh authenticated snapshot in the same scope. Unknown ownership, foreign/changed scopes and unreachable/unknown outcomes reject, never implying absence or success. Tasks, results, workflows and conversations remain; endpoint/workspace/pane/tab/session-file tombstones exclude deleted owners from the roster and restoration without hiding a reused pane's different journal. Historical guards come from scoped native_source; required agent_deleted marks deleted projections. Final-pane deletion keeps one empty no-focus Terminal tab to preserve the workspace. No unrelated pane/workspace closes or automatic mutation retry. Native model/color/playback are not editable."
+    after_help = "Creation requires the exact verified workspace and project cwd; --model is an exact credential-available selector, never a session default. Names are passed exactly; installed Herdr rejects duplicate live names globally, without suffixing or adopting an existing agent. Focus/rename/delete require explicit --project-id, --workspace-id, --tab-id and --expected-name; positional ID is an opaque native pane ID, not a managed UUID. native_mutable controls direct live rename only. Delete queue-resolves exact owned managed/shared slots, cancels/drains owned work and closes the exact witnessed pane, or confirms a historically witnessed pane genuinely absent with a fresh authenticated snapshot in the same scope. Unknown ownership, foreign/changed scopes and unreachable/unknown outcomes reject, never implying absence or success. Tasks, results and conversations remain; endpoint/workspace/pane/tab/session-file tombstones exclude deleted owners from the roster and restoration without hiding a reused pane's different journal. Historical guards come from scoped native_source; required agent_deleted marks deleted projections. Final-pane deletion keeps one empty no-focus Terminal tab to preserve the workspace. No unrelated pane/workspace closes or automatic mutation retry. Native model/color/playback are not editable."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -18,18 +18,22 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// List live workspaces, tabs, panes and agents. focused_agent_id is the focused live agent pane, or null.
-    List,
-    /// List open workspaces available for explicit project binding.
-    Spaces,
+    /// List the addressed workspace hierarchy. Without project scope, read the historical primary.
+    List(SourceScope),
+    /// List the addressed workspace. Without project scope, list the historical primary's workspaces.
+    Spaces(SourceScope),
     /// Create a tab in an exact verified project-bound workspace using its configured cwd.
     CreateTab {
+        #[command(flatten)]
+        scope: SourceScope,
         #[arg(value_name = "WORKSPACE_ID")]
         workspace_id: String,
         name: String,
     },
     /// Create an agent in a free pane of a verified project-bound workspace using project cwd.
     CreateAgent {
+        #[command(flatten)]
+        scope: SourceScope,
         #[arg(value_name = "PANE_ID")]
         pane_id: String,
         /// Nonempty, exactly trimmed name; up to 512 Unicode characters, no controls.
@@ -68,6 +72,13 @@ enum Command {
         #[arg(long)]
         expected_occupancy_id: Option<uuid::Uuid>,
     },
+}
+
+#[derive(Debug, Args)]
+struct SourceScope {
+    /// Address this project instead of TASK_TRACKER_PROJECT_ID. Raw creation requires scope in coexistence.
+    #[arg(long, value_parser = parse_id)]
+    project_id: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -119,24 +130,26 @@ fn agent_payload(pane_id: String, name: String, model: String) -> serde_json::Re
 }
 
 fn run(cli: Cli) -> Result<()> {
-    let client = if matches!(
-        &cli.command,
-        Command::FocusAgent { .. } | Command::RenameAgent { .. } | Command::DeleteAgent { .. }
-    ) {
-        ApiClient::global_from_env()?
-    } else {
-        ApiClient::from_env()?
+    let client = match &cli.command {
+        Command::List(scope) | Command::Spaces(scope) | Command::CreateTab { scope, .. }
+        | Command::CreateAgent { scope, .. } => match &scope.project_id {
+            Some(id) => ApiClient::global_from_env()?.with_project_id(id)?,
+            None => ApiClient::from_env()?,
+        },
+        Command::FocusAgent { .. } | Command::RenameAgent { .. } | Command::DeleteAgent { .. } =>
+            ApiClient::global_from_env()?,
     };
     let response = match cli.command {
-        Command::List => client.get("/api/hierarchy")?,
-        Command::Spaces => client.get("/api/spaces")?,
-        Command::CreateTab { workspace_id, name } => {
+        Command::List(_) => client.get("/api/hierarchy")?,
+        Command::Spaces(_) => client.get("/api/spaces")?,
+        Command::CreateTab { workspace_id, name, .. } => {
             client.post("/api/hierarchy/tabs", &tab_payload(workspace_id, name)?)?
         }
         Command::CreateAgent {
             pane_id,
             name,
             model,
+            ..
         } => client.post(
             "/api/hierarchy/agents",
             &agent_payload(pane_id, name, model)?,
@@ -215,6 +228,7 @@ mod tests {
             pane_id,
             name,
             model,
+            ..
         } = cli.command
         else {
             panic!("agent creation expected");

@@ -2,7 +2,7 @@ use ratatui::{
     Frame,
     buffer::Buffer,
     layout::{Alignment, Rect},
-    style::{Color, Style},
+    style::{Color, Modifier, Style},
     text::Line,
     widgets::{Block, Paragraph, Widget, Wrap},
 };
@@ -55,28 +55,36 @@ pub(super) fn input_lines(
     elapsed: u128,
     text_style: Style,
 ) -> Option<(u16, u16)> {
-    let (row, column) = input.cursor_position(lines);
+    let selection = focused.then(|| input.selection()).flatten();
+    editor_viewport(buffer, inner, lines.len(), input.cursor_position(lines),
+        focused && !input.resize_focused(), first, follow_cursor, text_style,
+        |row| view::registered_input_line(input, &lines[row], selection, elapsed))
+}
+
+/// Shared caret following, clipping, and painting for an editor projection.
+pub(super) fn editor_viewport<'a>(
+    buffer: &mut Buffer,
+    inner: Rect,
+    rows: usize,
+    (row, column): (usize, usize),
+    focused: bool,
+    first: &mut usize,
+    follow_cursor: bool,
+    text_style: Style,
+    paint: impl FnMut(usize) -> Line<'a>,
+) -> Option<(u16, u16)> {
     let visible = usize::from(inner.height);
-    if focused && follow_cursor && !input.resize_focused() {
+    if focused && follow_cursor {
         if row < *first {
             *first = row;
         } else if row >= first.saturating_add(visible) {
             *first = row.saturating_sub(visible.saturating_sub(1));
         }
     }
-    *first = (*first).min(lines.len().saturating_sub(visible));
-    let selection = focused.then(|| input.selection()).flatten();
-    let content = lines
-        .iter()
-        .skip(*first)
-        .take(visible)
-        .map(|line| view::registered_input_line(input, line, selection, elapsed))
-        .collect::<Vec<_>>();
-    Paragraph::new(content)
-        .style(text_style)
-        .render(inner, buffer);
+    *first = (*first).min(rows.saturating_sub(visible));
+    let content = (*first..rows.min(first.saturating_add(visible))).map(paint).collect::<Vec<_>>();
+    Paragraph::new(content).style(text_style).render(inner, buffer);
     (focused
-        && !input.resize_focused()
         && !inner.is_empty()
         && row >= *first
         && row < first.saturating_add(visible))
@@ -95,12 +103,14 @@ pub(super) enum ButtonState {
     Idle,
     Focused,
     Pressed,
+    FocusedPressed,
 }
 
 impl ButtonState {
     pub(super) fn new(focused: bool, pressed: bool) -> Self {
         match (pressed, focused) {
-            (true, _) => Self::Pressed,
+            (true, true) => Self::FocusedPressed,
+            (true, false) => Self::Pressed,
             (_, true) => Self::Focused,
             _ => Self::Idle,
         }
@@ -112,7 +122,7 @@ impl ButtonState {
             .bg(match state {
                 Self::Idle => Color::Reset,
                 Self::Focused => FOCUSED_FILL,
-                Self::Pressed => PROJECT_TAB_ACTIVE_BACKGROUND,
+                Self::Pressed | Self::FocusedPressed => PROJECT_TAB_ACTIVE_BACKGROUND,
             })
             .fg(view::button_border(state != Self::Idle))
     }
@@ -133,7 +143,12 @@ pub(super) fn selection_style(selected: bool, enabled: bool) -> Style {
 fn button_paragraph<'a>(
     mut content: Line<'a>,
     background: Color,
+    show_active_focus: bool,
 ) -> Paragraph<'a> {
+    // Keep the active fill and any semantic label color when focus arrives.
+    if show_active_focus {
+        content.style = content.style.add_modifier(Modifier::UNDERLINED);
+    }
     if background != Color::Reset {
         for span in &mut content.spans {
             span.style = span.style.bg(background);
@@ -198,7 +213,7 @@ pub(super) fn scene_shortcut_button(
     let background = state.style(enabled).bg.unwrap_or(Color::Reset);
     scene_button(frame, scene, Line::default(), rect, state, enabled, compact);
     let label_width = (label_width.min(usize::from(group.width))) as u16;
-    frame.render_widget(button_paragraph(content, background),
+    frame.render_widget(button_paragraph(content, background, enabled && state == ButtonState::FocusedPressed),
         Rect::new(group.x, group.y, label_width, group.height));
     let key_x = group.x.saturating_add(label_width).saturating_add(1);
     super::keycaps::draw_scene_key(frame, scene,
@@ -225,7 +240,7 @@ pub(super) fn buffer_scene_button(
     if scene.enabled && boxed {
         let selection = state.style(enabled);
         let background = selection.bg.unwrap_or(Color::Reset);
-        let paragraph = button_paragraph(content, background);
+        let paragraph = button_paragraph(content, background, enabled && state == ButtonState::FocusedPressed);
         let paragraph = if wrap {
             paragraph.wrap(Wrap { trim: false })
         } else {
@@ -236,7 +251,7 @@ pub(super) fn buffer_scene_button(
         scene.buttons.push(graphics::HeaderButton {
             rect,
             label: inner,
-            pixel_offset_y: 0,
+            pixel_edges: [0; 4],
             center_contents: false,
             background,
             border: selection.fg.unwrap_or(MENU_BORDER),
@@ -296,7 +311,7 @@ fn render_buffer_button(
         return;
     }
     let background = state.style(enabled).bg.unwrap_or(Color::Reset);
-    let paragraph = button_paragraph(content, background);
+    let paragraph = button_paragraph(content, background, enabled && state == ButtonState::FocusedPressed);
     let paragraph = if wrap {
         paragraph.wrap(Wrap { trim: false })
     } else {
@@ -390,7 +405,7 @@ pub(super) fn table_row(
         scene.buttons.push(graphics::HeaderButton {
             rect,
             label: content,
-            pixel_offset_y: 0,
+            pixel_edges: [0; 4],
             center_contents: false,
             background,
             border: view::button_border(selected),
@@ -494,6 +509,21 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
 
     use super::*;
+
+    #[test]
+    fn active_control_keeps_semantic_ink_and_discloses_keyboard_focus() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 3, 1));
+        for (x, focused, enabled) in [(0, false, true), (1, true, true), (2, true, false)] {
+            buffer_button(&mut buf,
+                Line::styled("A", Style::default().fg(Color::Green)), Rect::new(x, 0, 1, 1),
+                ButtonState::new(focused, true), enabled, true, Style::default());
+        }
+        assert_eq!(buf[(0,0)].bg, buf[(1,0)].bg);
+        assert_eq!(buf[(1,0)].fg, Color::Green);
+        for x in 0..3 {
+            assert_eq!(buf[(x,0)].modifier.contains(Modifier::UNDERLINED), x == 1);
+        }
+    }
 
     #[test]
     fn editor_footer_keeps_feedback_and_actions_visible_in_tight_viewport() {

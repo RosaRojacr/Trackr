@@ -14,6 +14,7 @@ use tokio::{
 };
 
 use crate::{
+    native_sources::{Authority, Role},
     process::{self, CommandError},
     types::{
         AvailableAgent, AvailablePane, AvailableSpace, AvailableTab, HerdrHierarchy,
@@ -35,6 +36,8 @@ pub struct Herdr {
     workdir: PathBuf,
     pin: Option<(String, String)>,
     standalone: bool,
+    authority: Authority,
+    role: Role,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -73,6 +76,10 @@ pub enum HerdrError {
     OperationUncertain(String),
     #[error("Herdr returned an invalid response.")]
     InvalidResponse,
+    #[error("Herdr does not support {0}; no guarded mutation was applied.")]
+    UnsupportedMethod(&'static str),
+    #[error("Herdr {method} transport {stage}: {detail}")]
+    GuardTransport { method: String, stage: &'static str, detail: String },
     #[error("The selected Oh My Pi space is no longer open.")]
     MissingWorkspace,
     #[error("Could not access the task working directory.")]
@@ -99,6 +106,8 @@ impl Herdr {
             workdir,
             pin: None,
             standalone: false,
+            authority: Authority::installation(),
+            role: Role::Legacy,
         }
     }
 
@@ -109,6 +118,8 @@ impl Herdr {
             workdir,
             pin: None,
             standalone: true,
+            authority: Authority::installation(),
+            role: Role::Legacy,
         }
     }
 
@@ -116,16 +127,75 @@ impl Herdr {
         &self.workdir
     }
 
+    pub(crate) fn is_coexistence(&self) -> bool {
+        !matches!(self.authority, Authority::Single)
+    }
+
+    pub(crate) fn is_private_editor(&self) -> bool {
+        matches!(self.authority, Authority::Pair(_)) && self.role == Role::PrivateEditor
+    }
+
+    pub(crate) fn configured_endpoint(&self) -> Option<&str> {
+        match &self.authority {
+            Authority::Pair(registry) => Some(&registry.descriptor(self.role).endpoint),
+            _ => None,
+        }
+    }
+
+    fn select_role(&self, role: Role) -> Result<Self, HerdrError> {
+        match &self.authority {
+            Authority::Invalid(error) => Err(HerdrError::BindingConflict(error.to_string())),
+            Authority::Single if role == Role::PrivateEditor => Err(HerdrError::BindingConflict(
+                "No private editor source configured; no workspace was created.".into()
+            )),
+            Authority::Single => Ok(self.clone()),
+            _ => Ok(Self { role, pin: None, ..self.clone() }),
+        }
+    }
+
+    pub(crate) fn private_editor(&self) -> Result<Self, HerdrError> {
+        self.select_role(Role::PrivateEditor)
+    }
+
+    pub(crate) fn sources(&self) -> Result<Vec<Self>, HerdrError> {
+        let mut sources = vec![self.select_role(Role::Legacy)?];
+        if self.is_coexistence() {
+            sources.push(self.private_editor()?);
+        }
+        Ok(sources)
+    }
+
+    pub(crate) fn for_endpoint(&self, endpoint: &str) -> Result<Self, HerdrError> {
+        match &self.authority {
+            Authority::Pair(registry) => self.select_role(registry.role(endpoint).ok_or_else(||
+                HerdrError::BindingConflict("The bound endpoint is not configured for this installation.".into())
+            )?),
+            Authority::Single => Ok(self.clone()),
+            Authority::Invalid(error) => Err(HerdrError::BindingConflict(error.to_string())),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_sources(&self, legacy: &str, private: &str) -> Self {
+        Self { authority: Authority::test_pair(legacy, private), ..self.clone() }
+    }
+
     pub(crate) fn pinned(&self, endpoint: String, incarnation: String) -> Self {
         Self {
-            workdir: self.workdir.clone(),
             pin: Some((endpoint, incarnation)),
-            standalone: self.standalone,
+            ..self.clone()
         }
     }
 
     pub(crate) async fn binding_connection(&self) -> Result<BindingConnection, HerdrError> {
-        let endpoint = if let Some((endpoint, _)) = &self.pin {
+        let endpoint = if let Authority::Invalid(error) = &self.authority {
+            return Err(HerdrError::BindingConflict(error.to_string()));
+        } else if let Some(configured) = self.configured_endpoint() {
+            if self.pin.as_ref().is_some_and(|(endpoint, _)| configured != endpoint) {
+                return Err(HerdrError::BindingConflict("Native source differs from the authorized project endpoint.".into()));
+            }
+            configured.to_owned()
+        } else if let Some((endpoint, _)) = &self.pin {
             endpoint.clone()
         } else if self.standalone {
             standalone_endpoint().await?
@@ -144,6 +214,9 @@ impl Herdr {
             .to_str()
             .ok_or(HerdrError::InvalidResponse)?
             .to_owned();
+        if self.configured_endpoint().is_some_and(|configured| configured != endpoint) {
+            return Err(HerdrError::BindingConflict("The configured native socket resolves to a different endpoint.".into()));
+        }
         let stream = timeout(CLI_TIMEOUT, UnixStream::connect(&endpoint))
             .await
             .map_err(|_| HerdrError::Timeout)?
@@ -161,6 +234,10 @@ impl Herdr {
         let incarnation = process::ProcessIdentity::read(pid)
             .and_then(|identity| identity.incarnation())
             .ok_or(HerdrError::Unavailable)?;
+        if let Authority::Pair(registry) = &self.authority {
+            registry.verify(self.role, pid, credentials.uid(), &incarnation)
+                .map_err(|error| HerdrError::BindingConflict(format!("Native source verification failed: {error}")))?;
+        }
         if self
             .pin
             .as_ref()
@@ -456,6 +533,19 @@ impl Herdr {
             .request("session.snapshot", serde_json::json!({}))
             .await?;
         native_agent_witness(&snapshot, id, target, durable_id)
+    }
+
+    /// Read-only Context is bound to a verified occupation, not its mutable label.
+    pub(crate) async fn context_agent_witness(
+        &self,
+        id: &str,
+        workspace_id: &str,
+        tab_id: &str,
+        durable_id: uuid::Uuid,
+    ) -> Result<NativeAgentWitness, HerdrError> {
+        let snapshot = self.binding_connection().await?
+            .request("session.snapshot", serde_json::json!({})).await?;
+        native_agent_witness_at(&snapshot, id, workspace_id, tab_id, None, durable_id)
     }
 
     pub(crate) async fn focus_native_agent(
@@ -759,7 +849,7 @@ impl Herdr {
     }
 
     pub(crate) fn require_session(&self) -> Result<(), HerdrError> {
-        if self.standalone || env::var("HERDR_ENV").ok().as_deref() == Some("1") {
+        if self.is_coexistence() || self.standalone || env::var("HERDR_ENV").ok().as_deref() == Some("1") {
             Ok(())
         } else {
             Err(HerdrError::NotInSession)
@@ -823,7 +913,7 @@ impl Herdr {
         args: &[&str],
         cancellation: Option<&mut crate::queue::Cancellation>,
     ) -> Result<Value, HerdrError> {
-        if self.pin.is_some() || self.standalone {
+        if self.is_coexistence() || self.pin.is_some() || self.standalone {
             let (method, params) = pinned_command(args)?;
             let wait = (method == "agent.start").then(|| {
                 serde_json::json!({
@@ -873,6 +963,13 @@ impl Herdr {
                     .cloned()
             })
             .ok_or(HerdrError::InvalidResponse)
+    }
+
+    pub(crate) fn configured_program(&self) -> Option<&Path> {
+        match &self.authority {
+            Authority::Pair(pair) => Some(pair.descriptor(self.role).herdr.as_path()),
+            _ => None,
+        }
     }
 }
 
@@ -1166,7 +1263,7 @@ fn occupancy_uuid(record: &Value) -> Option<uuid::Uuid> {
     record["occupancy_id"].as_str()?.parse::<uuid::Uuid>().ok().filter(|id| !id.is_nil())
 }
 
-fn native_occupancy(pane: &Value, agent: &Value) -> Option<uuid::Uuid> {
+pub(crate) fn native_occupancy(pane: &Value, agent: &Value) -> Option<uuid::Uuid> {
     occupancy_uuid(agent).filter(|id| Some(*id) == occupancy_uuid(pane))
 }
 
@@ -1174,6 +1271,17 @@ fn native_agent_witness(
     response: &Value,
     id: &str,
     target: &NativeAgentTarget,
+    durable_id: uuid::Uuid,
+) -> Result<NativeAgentWitness, HerdrError> {
+    native_agent_witness_at(response, id, &target.workspace_id, &target.tab_id, Some(&target.expected_name), durable_id)
+}
+
+fn native_agent_witness_at(
+    response: &Value,
+    id: &str,
+    workspace_id: &str,
+    tab_id: &str,
+    expected_name: Option<&str>,
     durable_id: uuid::Uuid,
 ) -> Result<NativeAgentWitness, HerdrError> {
     let snapshot = response
@@ -1190,21 +1298,22 @@ fn native_agent_witness(
         }
         Ok(value)
     };
-    let workspace = record("workspaces", "workspace_id", &target.workspace_id)?;
-    let tab = record("tabs", "tab_id", &target.tab_id)?;
+    let workspace = record("workspaces", "workspace_id", workspace_id)?;
+    let tab = record("tabs", "tab_id", tab_id)?;
     let pane = record("panes", "pane_id", id)?;
     let agent = record("agents", "pane_id", id)?;
+    let name = native_agent_name(agent).ok_or(HerdrError::InvalidResponse)?;
     let durable = workspace["durable_id"]
         .as_str()
         .and_then(|id| uuid::Uuid::parse_str(id).ok());
     if durable != Some(durable_id)
         || workspace["identity_persisted"] != true
-        || tab["workspace_id"] != target.workspace_id
-        || pane["workspace_id"] != target.workspace_id
-        || pane["tab_id"] != target.tab_id
-        || agent["workspace_id"] != target.workspace_id
-        || agent["tab_id"] != target.tab_id
-        || native_agent_name(agent) != Some(target.expected_name.as_str())
+        || tab["workspace_id"] != workspace_id
+        || pane["workspace_id"] != workspace_id
+        || pane["tab_id"] != tab_id
+        || agent["workspace_id"] != workspace_id
+        || agent["tab_id"] != tab_id
+        || expected_name.is_some_and(|expected| expected != name)
         || pane.get("agent") != agent.get("agent")
         || pane.get("terminal_id") != agent.get("terminal_id")
         || pane.get("agent_session") != agent.get("agent_session")
@@ -1215,17 +1324,17 @@ fn native_agent_witness(
         ));
     }
     let witness = NativeAgentWitness {
-        workspace_id: target.workspace_id.clone(),
-        tab_id: target.tab_id.clone(),
+        workspace_id: workspace_id.to_owned(),
+        tab_id: tab_id.to_owned(),
         pane_id: id.to_owned(),
-        name: target.expected_name.clone(),
+        name: name.to_owned(),
         terminal_id: string(agent, "terminal_id").ok_or(HerdrError::InvalidResponse)?,
         agent: Value::String(string(agent, "agent").ok_or(HerdrError::InvalidResponse)?),
         session: agent.get("agent_session").cloned(),
         durable_id,
         occupancy_id: native_occupancy(pane, agent),
     };
-    witness.require_same_agent(agent, &target.expected_name)?;
+    witness.require_same_agent(agent, name)?;
     Ok(witness)
 }
 
@@ -1300,19 +1409,28 @@ impl BindingConnection {
             serde_json::to_vec(&serde_json::json!({"id":id,"method":method,"params":params}))
                 .map_err(|_| HerdrError::InvalidResponse)?;
         request.push(b'\n');
+        let cleanup_transport = matches!(method, "pane.close_if_idle" | "pane.list" | "session.snapshot");
+        let transport = |stage, detail: String| if cleanup_transport {
+            HerdrError::GuardTransport { method: method.into(), stage, detail }
+        } else {
+            HerdrError::Unavailable
+        };
         timeout(CLI_TIMEOUT, async {
             self.stream
                 .get_mut()
                 .write_all(&request)
                 .await
-                .map_err(|_| HerdrError::Unavailable)?;
+                .map_err(|error| transport("write", format!("{:?}: {error}", error.kind())))?;
             let mut response = Vec::new();
             (&mut self.stream)
                 .take(8 * 1024 * 1024)
                 .read_until(b'\n', &mut response)
                 .await
-                .map_err(|_| HerdrError::Unavailable)?;
+                .map_err(|error| transport("read", format!("{:?}: {error}", error.kind())))?;
             if response.last() != Some(&b'\n') {
+                if cleanup_transport {
+                    return Err(transport("read", "connection closed before the complete response".into()));
+                }
                 return Err(HerdrError::InvalidResponse);
             }
             let response: Value =
@@ -1326,6 +1444,9 @@ impl BindingConnection {
                     .and_then(Value::as_str)
                     .ok_or(HerdrError::InvalidResponse)?;
                 let message = error.get("message").and_then(Value::as_str).unwrap_or(code);
+                if method == "pane.close_if_idle" && matches!(code, "method_not_found" | "unknown_method") {
+                    return Err(HerdrError::UnsupportedMethod("pane.close_if_idle"));
+                }
                 if matches!(method, "agent.compare_and_mutate" | "pane.close_if_idle")
                     && matches!(code, "occupancy_conflict" | "method_not_found" | "unknown_method"
                         | "invalid_request" | "invalid_params" | "agent_not_found" | "pane_not_found")
@@ -1597,7 +1718,52 @@ pub fn validate_agent_name(name: String) -> Result<String, ValidationError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{omp_display_empty, omp_prompt_matches};
+    #[tokio::test]
+    async fn readback_on_broken_connection_preserves_write_stage() {
+        let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        drop(peer);
+        let mut connection = BindingConnection {
+            endpoint: "fixture".into(),
+            incarnation: "fixture".into(),
+            stream: BufReader::new(UnixStream::from_std(stream).unwrap()),
+        };
+        let error = connection.request("pane.list", serde_json::json!({})).await.unwrap_err();
+        assert!(matches!(error, HerdrError::GuardTransport { stage: "write", ref detail, .. }
+            if detail.contains("BrokenPipe")), "{error}");
+    }
+
+    use super::{BindingConnection, BufReader, HerdrError, UnixStream, omp_display_empty, omp_prompt_matches};
+
+    #[test]
+    fn context_witness_survives_rename_but_not_replacement_or_move() {
+        use super::{native_agent_witness, native_agent_witness_at};
+        use crate::types::NativeAgentTarget;
+        use serde_json::json;
+        let durable = uuid::Uuid::new_v4();
+        let occupancy = uuid::Uuid::new_v4();
+        let target = NativeAgentTarget { workspace_id: "w".into(), tab_id: "t".into(), expected_name: "Before".into() };
+        let pane = json!({"pane_id":"p", "terminal_id":"term", "tab_id":"t", "workspace_id":"w",
+            "agent":"omp", "name":"Before", "occupancy_id":occupancy, "agent_session":{"value":"/owned.jsonl"}});
+        let mut snapshot = json!({"snapshot":{
+            "workspaces":[{"workspace_id":"w","durable_id":durable,"identity_persisted":true}],
+            "tabs":[{"tab_id":"t","workspace_id":"w"}],
+            "panes":[pane], "agents":[pane]
+        }});
+        assert!(native_agent_witness(&snapshot, "p", &target, durable).is_ok());
+        snapshot["snapshot"]["agents"][0]["name"] = json!("After");
+        let inspect = |snapshot: &serde_json::Value| native_agent_witness_at(snapshot, "p", "w", "t", None, durable);
+        assert!(native_agent_witness(&snapshot, "p", &target, durable).is_err());
+        let renamed = inspect(&snapshot).unwrap();
+        assert_eq!(renamed.session_file(), Some("/owned.jsonl"));
+        assert!(renamed.require_selected_occupancy(Some(occupancy)).is_ok());
+        let replacement = json!(uuid::Uuid::new_v4());
+        snapshot["snapshot"]["agents"][0]["occupancy_id"] = replacement.clone();
+        snapshot["snapshot"]["panes"][0]["occupancy_id"] = replacement;
+        assert!(inspect(&snapshot).unwrap().require_selected_occupancy(Some(occupancy)).is_err());
+        snapshot["snapshot"]["agents"][0]["tab_id"] = json!("other");
+        assert!(inspect(&snapshot).is_err());
+    }
 
     #[test]
     fn native_lifecycle_commands_wait_for_an_empty_composer() {

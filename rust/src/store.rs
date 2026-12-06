@@ -1,3 +1,7 @@
+mod retire_workflows;
+pub(crate) mod idle;
+pub(crate) mod goal_recovery;
+
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
@@ -11,12 +15,13 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::watchdog::{CONFIRM_MS, WatchClock, WatchDecision, WatchSample, StopState};
 use crate::types::{
     AfkTaskDeletion, AssignContextSpace, ContextSpace, ContextSpaceList, ContextSpaceReference,
     ControlManagedAgent, CreateContextSpace, CreateManagedAgent, CreateTask, DEFAULT_PROJECT_ID,
-    ExecutionState, LoopProgress, MAX_CONTEXT_TEXT_BYTES, ManagedAgent, ManagedAgentList,
+    ExecutionState, GoalAttempt, GoalOutcome, GoalReport, LoopProgress, MAX_CONTEXT_TEXT_BYTES, ManagedAgent, ManagedAgentList,
     NativeTaskActivity, Patch, Project, ProjectParallelism, ReorderTasks, Status, Task, TaskConfig,
-    TaskContextSpaceList, TaskKind, TaskList, TaskStatusResult, TaskTriggerMode,
+    TaskContextSpaceList, TaskKind, TaskLaneMove, TaskList, TaskStatusResult, TaskTriggerMode,
     UpdateContextSpace, UpdateManagedAgent, UpdateTask, ValidationError, validate_prerequisite_ids,
     validate_task_configuration, validate_task_images,
 };
@@ -58,7 +63,7 @@ pub enum StoreError {
     #[error(transparent)]
     Sql(#[from] rusqlite::Error),
     #[error(transparent)]
-    Routing(#[from] crate::workflow::WorkflowError),
+    Routing(#[from] crate::execution_support::ExecutionError),
 }
 
 fn table_exists(transaction: &rusqlite::Transaction<'_>, table: &str) -> Result<bool, StoreError> {
@@ -99,8 +104,6 @@ fn migrate_project_terminology(transaction: &rusqlite::Transaction<'_>) -> Resul
     let legacy_column = format!("{legacy}_id");
     for table in [
         "tasks",
-        "workflow_definitions",
-        "workflow_runs",
         "connections",
         "connection_generations",
     ] {
@@ -118,8 +121,6 @@ fn migrate_project_terminology(transaction: &rusqlite::Transaction<'_>) -> Resul
     for index in [
         format!("{legacy_table}_single_selected"),
         format!("tasks_{legacy}_order"),
-        format!("workflow_definitions_{legacy}"),
-        format!("workflow_runs_{legacy}"),
         format!("connections_{legacy}"),
         format!("connection_generations_{legacy}"),
     ] {
@@ -167,7 +168,7 @@ fn migrate_project_terminology(transaction: &rusqlite::Transaction<'_>) -> Resul
     Ok(())
 }
 
-const COLUMNS: &str = "id, title, description, model, space_id, space_name, task_kind, task_config_json, subtasks_json, status, execution_state, execution_error, execution_output, project_id, native_source_json, images_json, loop_progress_json, agent_id, prerequisite_ids_json, trigger_mode, subagents_json";
+const COLUMNS: &str = "id, title, description, model, space_id, space_name, task_kind, task_config_json, subtasks_json, status, execution_state, execution_error, execution_output, project_id, native_source_json, images_json, loop_progress_json, agent_id, prerequisite_ids_json, trigger_mode, subagents_json, recovery_origin_attempt IS NOT NULL";
 
 /// Observations carry no authority to mutate or execute their native sessions.
 pub(crate) fn require_managed_task(task: &Task) -> Result<(), StoreError> {
@@ -197,14 +198,36 @@ pub(crate) fn has_connection_admission_db(
          JOIN connection_decisions d ON d.id=a.decision_id
          JOIN connections c ON c.id=d.connection_id
          WHERE a.task_id=?1 AND c.project_id=?2 AND d.status='resolved'
-           AND json_extract(d.snapshot,'$.choice')=a.choice_id
-           AND json_extract(d.snapshot,'$.run_id') IS NULL)",
+           AND json_extract(d.snapshot,'$.choice')=a.choice_id)",
         params![task.id.to_string(), task.project_id.to_string()],
         |row| row.get(0),
     )?)
 }
 
-fn queue_admission_permitted_db(db: &Connection, task: &Task) -> Result<bool, StoreError> {
+fn queue_admission_permitted_db(db: &Connection, task: &Task, manual_start: bool) -> Result<bool, StoreError> {
+    // Moving a card, project Play, AFK and a new traversal cannot clear a
+    // goal hold. Only the per-task Doing transaction may start a fresh cycle.
+    let hold = db.query_row(
+        "SELECT CASE
+            WHEN g.replay_pending=1 AND a.source_decision_id IS NOT NULL
+                AND NOT EXISTS(SELECT 1 FROM goal_retry_traversals v JOIN connection_task_admissions s
+                    ON s.task_id=v.task_id AND s.decision_id=v.decision_id AND s.choice_id=v.choice_id
+                    WHERE v.task_id=g.task_id AND v.attempt_id=g.attempt_id) THEN 2
+            WHEN g.imported OR (g.disposition!='achieved' AND g.replay_pending=0) THEN 1 ELSE 0 END
+         FROM task_goal_attempts g LEFT JOIN connection_task_attempts a
+           ON a.task_id=g.task_id AND a.attempt_id=g.attempt_id
+         WHERE g.task_id=?1 ORDER BY g.sequence DESC LIMIT 1",
+        [task.id.to_string()], |r| r.get::<_, u8>(0),
+    ).optional()?.unwrap_or(0);
+    if hold != 0 && !manual_start {
+        return Ok(false);
+    }
+    if hold == 2 {
+        // Explicit per-task FIFO start is a fresh admission, not a retry of
+        // a superseded traversal. Connection-only still has no manual entry.
+        db.execute("UPDATE task_goal_attempts SET replay_pending=0 WHERE task_id=?1 AND replay_pending=1",
+            [task.id.to_string()])?;
+    }
     if db.query_row(
         "SELECT EXISTS(SELECT 1 FROM native_runtime_task_deletions WHERE task_id=?1)
          OR EXISTS(SELECT 1 FROM managed_agents WHERE project_id=?2 AND id=?3 AND deleted=1)
@@ -301,7 +324,7 @@ fn validate_task_prerequisites_db(db: &Connection, task: &Task) -> Result<(), St
                 ))
             })?;
         let ids: Vec<Uuid> =
-            serde_json::from_str(&raw).map_err(crate::workflow::WorkflowError::from)?;
+            serde_json::from_str(&raw).map_err(crate::execution_support::ExecutionError::from)?;
         validate_prerequisite_ids(&ids)?;
         pending.extend(
             ids.into_iter()
@@ -311,14 +334,13 @@ fn validate_task_prerequisites_db(db: &Connection, task: &Task) -> Result<(), St
     Ok(())
 }
 
-/// Admission always checks current Done status, even when restarting a Done task.
+/// Historical tasks with no goal report retain their existing Done semantics.
 fn unresolved_prerequisites_db(db: &Connection, task: &Task) -> Result<Vec<Uuid>, StoreError> {
     if task.prerequisite_ids.is_empty() {
         return Ok(Vec::new());
     }
     let mut statement = db.prepare(
-        "SELECT EXISTS(SELECT 1 FROM tasks
-         WHERE id=?1 AND project_id=?2 AND native_source_json IS NULL AND status='done')",
+        "SELECT EXISTS(SELECT 1 FROM satisfied_prerequisites WHERE id=?1 AND project_id=?2)",
     )?;
     let project = task.project_id.to_string();
     let mut blocked = Vec::new();
@@ -348,7 +370,7 @@ fn require_prerequisites_db(db: &Connection, task: &Task) -> Result<(), StoreErr
     let blocked = unresolved_prerequisites_db(db, task)?;
     if !blocked.is_empty() {
         return Err(StoreError::Conflict(format!(
-            "Task {} is blocked by prerequisites that are not Done: {}",
+            "Task {} is blocked by prerequisites that are not Done or whose goals were not achieved: {}",
             task.id,
             blocked
                 .iter()
@@ -522,10 +544,10 @@ pub(crate) fn upsert_native_session(
         // revive an archived row or convert a managed task into an observation.
         // Compare persisted projection fields, not a hydrated Task (which also
         // loads contexts, runtime bindings and the derived owner-deletion flag).
-        let raw: Option<String> = tx.query_row(
-            "SELECT native_source_json FROM tasks WHERE id=?1 AND project_id=?2",
+        let (raw, running): (Option<String>, bool) = tx.query_row(
+            "SELECT native_source_json,execution_state='running' FROM tasks WHERE id=?1 AND project_id=?2",
             params![task_id.to_string(), project_id.to_string()],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?.ok_or(StoreError::NotFound)?;
         let Some(raw) = raw else {
             return Err(StoreError::Conflict(
@@ -533,7 +555,7 @@ pub(crate) fn upsert_native_session(
             ));
         };
         let previous: crate::types::NativeTaskSource =
-            serde_json::from_str(&raw).map_err(crate::workflow::WorkflowError::from)?;
+            serde_json::from_str(&raw).map_err(crate::execution_support::ExecutionError::from)?;
         if previous.activity == NativeTaskActivity::Archived {
             continue;
         }
@@ -545,6 +567,20 @@ pub(crate) fn upsert_native_session(
             return Err(StoreError::Conflict(
                 "Native prompt ledger identity mismatch.".into(),
             ));
+        }
+        // Resuming a journal in a new pane occupation may publish new prompts,
+        // but it does not transfer ownership of prompts already observed.
+        if previous.agent_id != source.agent_id
+            || previous.tab_id != source.tab_id
+            || previous.session_file != source.session_file
+            || previous.occupancy_id != source.occupancy_id
+        {
+            mark_native_task_offline(
+                &tx,
+                NativeRecord { id: task_id, project_id, source: previous, running },
+                "The native prompt belongs to a different pane, session file or occupancy.",
+            )?;
+            continue;
         }
         if observation.managed {
             // Later corroboration can identify a managed bridge prompt that was
@@ -571,12 +607,12 @@ pub(crate) fn upsert_native_session(
             params![task_id.to_string(), project_id.to_string(), observation.title, observation.description,
                 observation.model, binding.workspace_id, binding.observed_name, observation.status.as_str(),
                 observation.execution_state.as_str(), observation.execution_error, observation.execution_output,
-                serde_json::to_string(source).map_err(crate::workflow::WorkflowError::from)?,
-                serde_json::to_string(&observation.images).map_err(crate::workflow::WorkflowError::from)?,
+                serde_json::to_string(source).map_err(crate::execution_support::ExecutionError::from)?,
+                serde_json::to_string(&observation.images).map_err(crate::execution_support::ExecutionError::from)?,
                 serde_json::to_string(&observation.subagents).expect("child evidence serializes")],
         )?;
     }
-    for task in native_records(&tx, Some(project_id))? {
+    for task in native_records(&tx, Some(project_id), None)? {
         let source = &task.source;
         if source.endpoint == session.endpoint
             && source.workspace_durable_id == session.workspace_durable_id
@@ -596,13 +632,14 @@ pub(crate) fn upsert_native_session(
 
 pub(crate) fn mark_native_observations_offline(
     path: &Path,
+    endpoint: Option<&str>,
     active: &[crate::native_tasks::NativeSessionKey],
     diagnostic: &str,
     failures: &[crate::native_tasks::SourceFailure],
 ) -> Result<(), StoreError> {
     let mut db = connect(path)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let tasks = native_records(&tx, None)?;
+    let tasks = native_records(&tx, None, endpoint)?;
     let active: HashSet<_> = active
         .iter()
         .map(|key| {
@@ -640,14 +677,15 @@ struct NativeRecord {
     running: bool,
 }
 
-fn native_records(db: &Connection, project: Option<Uuid>) -> Result<Vec<NativeRecord>, StoreError> {
+fn native_records(db: &Connection, project: Option<Uuid>, endpoint: Option<&str>) -> Result<Vec<NativeRecord>, StoreError> {
     // Reconciliation needs identities, not potentially large prompt/output bodies.
     let mut statement = db.prepare(
         "SELECT id,project_id,native_source_json,execution_state='running' FROM tasks
-         WHERE native_source_json IS NOT NULL AND (?1 IS NULL OR project_id=?1)",
+         WHERE native_source_json IS NOT NULL AND (?1 IS NULL OR project_id=?1)
+           AND (?2 IS NULL OR json_extract(native_source_json,'$.endpoint')=?2)",
     )?;
     Ok(statement
-        .query_map([project.map(|id| id.to_string())], |row| {
+        .query_map(params![project.map(|id| id.to_string()), endpoint], |row| {
             Ok(NativeRecord {
                 id: row
                     .get::<_, String>(0)?
@@ -688,19 +726,27 @@ fn mark_native_task_offline(
     db.execute(
         "UPDATE tasks SET native_source_json=?2,
          execution_state=CASE WHEN execution_state='running' THEN 'idle' ELSE execution_state END WHERE id=?1",
-        params![task.id.to_string(), serde_json::to_string(&source).map_err(crate::workflow::WorkflowError::from)?],
+        params![task.id.to_string(), serde_json::to_string(&source).map_err(crate::execution_support::ExecutionError::from)?],
     )?;
     Ok(())
 }
 
 fn supported_schema_version(db: &Connection) -> Result<i32, StoreError> {
     let version = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if !matches!(version, 0 | 1) {
+    if !matches!(version, 0..=3) {
         return Err(StoreError::ProjectConflict(format!(
             "Unsupported Trackr database schema version {version}; no migration committed."
         )));
     }
     Ok(version)
+}
+
+/// Offline native cleanup may compare an existing source policy but never
+/// enroll new endpoints. Call only under the exclusive backend database lock.
+pub fn check_recovery_source_policy(path: &Path) -> Result<(), StoreError> {
+    let db = connect(path)?;
+    crate::native_sources::database_policy(&db, supported_schema_version(&db)?,
+        &crate::native_sources::Authority::installation(), false, false)
 }
 
 pub fn initialize(path: &Path) -> Result<(), StoreError> {
@@ -912,7 +958,7 @@ fn initialize_inner(path: &Path, check_integrity: bool) -> Result<(), StoreError
         [],
         |row| row.get(0),
     )?;
-    if table_sql.contains("'todo_list'")
+    let legacy_configs = if table_sql.contains("'todo_list'")
         || !table_sql.contains("'ask_user'")
         || table_sql.contains("'meta_task'")
         || table_sql.contains("usage_policy")
@@ -939,7 +985,8 @@ fn initialize_inner(path: &Path, check_integrity: bool) -> Result<(), StoreError
             "'fifo'"
         };
         transaction.execute_batch(&format!(
-            "DROP INDEX IF EXISTS tasks_single_doing;
+            "DROP VIEW IF EXISTS goal_retry_traversals;
+             DROP INDEX IF EXISTS tasks_single_doing;
              CREATE TABLE tasks_migrated (
                  id TEXT PRIMARY KEY NOT NULL,
                  title TEXT NOT NULL,
@@ -983,13 +1030,10 @@ fn initialize_inner(path: &Path, check_integrity: bool) -> Result<(), StoreError
              DROP TABLE tasks;
              ALTER TABLE tasks_migrated RENAME TO tasks;",
         ))?;
-        for (rowid, config) in legacy_configs {
-            transaction.execute(
-                "UPDATE tasks SET task_config_json=?1 WHERE rowid=?2",
-                params![config, rowid],
-            )?;
-        }
-    }
+        legacy_configs
+    } else {
+        Vec::new()
+    };
     if !column_exists(&transaction, "tasks", "trigger_mode")? {
         transaction.execute(
             "ALTER TABLE tasks ADD COLUMN trigger_mode TEXT NOT NULL DEFAULT 'fifo'
@@ -1115,7 +1159,6 @@ fn initialize_inner(path: &Path, check_integrity: bool) -> Result<(), StoreError
         "UPDATE tasks SET project_id = '00000000-0000-0000-0000-000000000000' WHERE project_id IS NULL;
          DROP INDEX IF EXISTS tasks_single_doing;",
     )?;
-    crate::workflow::initialize(&transaction)?;
     crate::routing::initialize(&transaction)?;
     crate::usage::initialize(&transaction)?;
     crate::project_saves::initialize(&transaction)?;
@@ -1123,13 +1166,146 @@ fn initialize_inner(path: &Path, check_integrity: bool) -> Result<(), StoreError
     // archive blobs only once; a failed migration rolls back the stamp too.
     if version == 0 {
         crate::project_saves::repair_native_board_history(&transaction)?;
-        transaction.pragma_update(None, "user_version", 1)?;
     }
     crate::interaction_migration::stored_json(&transaction)?;
     crate::questions::initialize(&transaction)?;
     crate::todos::initialize(&transaction)?;
+    if version < 2 {
+        retire_workflows::migrate(&transaction)?;
+        transaction.pragma_update(None, "user_version", 2)?;
+    }
     crate::presence::initialize(&transaction)?;
     crate::maintenance::initialize(&transaction)?;
+    crate::inspection::draft::initialize(&transaction)?;
+    crate::inspection::owner::initialize(&transaction)?;
+    transaction.execute_batch(
+        "CREATE TABLE IF NOT EXISTS task_goal_attempts (
+           sequence INTEGER PRIMARY KEY,
+           task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+           attempt_id TEXT NOT NULL, report_json TEXT NOT NULL, execution_output TEXT NOT NULL,
+           execution_succeeded INTEGER NOT NULL CHECK(execution_succeeded IN (0,1)), execution_error TEXT,
+           disposition TEXT NOT NULL CHECK(disposition IN ('achieved','retry_scheduled','waiting','escalated')),
+           replay_pending INTEGER NOT NULL DEFAULT 0 CHECK(replay_pending IN (0,1)),
+           imported INTEGER NOT NULL DEFAULT 0 CHECK(imported IN (0,1)),
+           replay_attempt_id TEXT,
+           UNIQUE(task_id,attempt_id)
+         );
+         CREATE INDEX IF NOT EXISTS task_goals_by_task ON task_goal_attempts(task_id,sequence);
+         CREATE TRIGGER IF NOT EXISTS task_goal_scope_edit
+         AFTER UPDATE OF title,description,images_json,agent_id,model,task_kind,task_config_json,trigger_mode,prerequisite_ids_json ON tasks
+         WHEN OLD.title IS NOT NEW.title OR OLD.description IS NOT NEW.description
+           OR OLD.images_json IS NOT NEW.images_json OR OLD.agent_id IS NOT NEW.agent_id
+           OR OLD.model IS NOT NEW.model OR OLD.task_kind IS NOT NEW.task_kind
+           OR OLD.task_config_json IS NOT NEW.task_config_json OR OLD.trigger_mode IS NOT NEW.trigger_mode
+           OR OLD.prerequisite_ids_json IS NOT NEW.prerequisite_ids_json
+         BEGIN UPDATE task_goal_attempts SET replay_pending=0 WHERE task_id=NEW.id AND replay_pending=1; END;
+         CREATE TRIGGER IF NOT EXISTS task_goal_context_attach AFTER INSERT ON task_context_spaces
+         BEGIN UPDATE task_goal_attempts SET replay_pending=0 WHERE task_id=NEW.task_id AND replay_pending=1; END;
+         CREATE TRIGGER IF NOT EXISTS task_goal_context_detach AFTER DELETE ON task_context_spaces
+         BEGIN UPDATE task_goal_attempts SET replay_pending=0 WHERE task_id=OLD.task_id AND replay_pending=1; END;"
+    )?;
+    // The current attempt remembers the exact traversal it consumed. These
+    // columns are never serialized or reconstructed from historical reports.
+    for column in ["source_decision_id", "source_choice_id"] {
+        if !column_exists(&transaction, "connection_task_attempts", column)? {
+            transaction.execute(&format!("ALTER TABLE connection_task_attempts ADD COLUMN {column} TEXT"), [])?;
+        }
+    }
+    for (column, ty) in [
+        ("worker_dispatch", "TEXT"),
+        ("worker_result", "TEXT"),
+        ("worker_cancelled", "INTEGER NOT NULL DEFAULT 0"),
+        ("worker_candidate", "TEXT"),
+        ("worker_cleanup_verified", "INTEGER NOT NULL DEFAULT 0"),
+        ("worker_watch", "TEXT"),
+        ("worker_prior_turn", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !column_exists(&transaction, "connection_task_attempts", column)? {
+            transaction.execute(&format!("ALTER TABLE connection_task_attempts ADD COLUMN {column} {ty}"), [])?;
+        }
+    }
+    transaction.execute_batch(
+        "CREATE TABLE IF NOT EXISTS project_playback_intent (
+            project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE
+         );
+         CREATE TABLE IF NOT EXISTS task_worker_incidents (
+            task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            attempt_id TEXT NOT NULL,
+            first_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL, deadline_ms INTEGER NOT NULL,
+            first_failure TEXT NOT NULL, observation TEXT NOT NULL, detail TEXT NOT NULL,
+            runtime_id TEXT, cleanup_phase TEXT, progress TEXT NOT NULL,
+            play_generation INTEGER NOT NULL, retry_spent INTEGER NOT NULL,
+            escalated_ms INTEGER, resolved_ms INTEGER, disposition TEXT,
+            PRIMARY KEY(task_id,attempt_id)
+         );
+         CREATE TABLE IF NOT EXISTS worker_runtime_cleanup (
+            runtime_id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            stop_requested_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL,
+            decision TEXT NOT NULL, detail TEXT NOT NULL
+         );",
+    )?;
+    transaction.execute_batch("CREATE TABLE IF NOT EXISTS recovery_owner_turns(
+        operation TEXT PRIMARY KEY,task_id TEXT NOT NULL,attempt_id TEXT NOT NULL,play_generation INTEGER NOT NULL,
+        state TEXT NOT NULL,inspected INTEGER NOT NULL DEFAULT 0,requested INTEGER NOT NULL DEFAULT 0,
+        verified INTEGER NOT NULL DEFAULT 0,diagnostic TEXT,UNIQUE(task_id,attempt_id),
+        FOREIGN KEY(task_id,attempt_id) REFERENCES task_worker_incidents(task_id,attempt_id) ON DELETE CASCADE);")?;
+    if !column_exists(&transaction, "recovery_owner_turns", "backend_incarnation")? {
+        transaction.execute_batch("ALTER TABLE recovery_owner_turns ADD COLUMN backend_incarnation TEXT;
+            ALTER TABLE recovery_owner_turns ADD COLUMN resumptions INTEGER NOT NULL DEFAULT 0;")?;
+    }
+    goal_recovery::initialize(&transaction)?;
+    idle::initialize(&transaction)?;
+    if !column_exists(&transaction,"tasks","recovery_origin_attempt")? {
+        transaction.execute("ALTER TABLE tasks ADD COLUMN recovery_origin_attempt TEXT",[])?;
+    }
+    transaction.execute_batch("CREATE VIEW IF NOT EXISTS satisfied_prerequisites AS
+        SELECT id,project_id FROM tasks WHERE native_source_json IS NULL AND status='done' AND execution_state!='failed'
+          AND COALESCE((SELECT disposition='achieved' FROM task_goal_attempts WHERE task_id=tasks.id ORDER BY sequence DESC LIMIT 1),1);")?;
+    if !column_exists(&transaction,"recovery_owner_turns","answer_turn")? {
+        transaction.execute("ALTER TABLE recovery_owner_turns ADD COLUMN answer_turn INTEGER NOT NULL DEFAULT 0",[])?;
+    }
+    if !column_exists(&transaction, "task_worker_incidents", "watch_json")? {
+        transaction.execute("ALTER TABLE task_worker_incidents ADD COLUMN watch_json TEXT", [])?;
+    }
+    if !column_exists(&transaction, "task_worker_incidents", "first_cleanup_failure")? {
+        transaction.execute("ALTER TABLE task_worker_incidents ADD COLUMN first_cleanup_failure TEXT", [])?;
+    }
+    // A hold may begin AND end between two observations. Invalidate the
+    // stranded interval at the durable policy boundary, not just on a tick.
+    for (name, event, when, scope) in [
+        ("maintenance", "UPDATE OF operation_id ON maintenance", "OLD.operation_id IS NOT NEW.operation_id", "1"),
+        ("quota", "UPDATE ON usage_guard",
+            "OLD.enabled!=NEW.enabled OR OLD.five_hour_percent!=NEW.five_hour_percent OR OLD.weekly_percent!=NEW.weekly_percent
+             OR EXISTS(SELECT 1 FROM json_each(OLD.windows_json) WHERE json_extract(value,'$.blocking'))
+              != EXISTS(SELECT 1 FROM json_each(NEW.windows_json) WHERE json_extract(value,'$.blocking'))", "1"),
+        ("owner_pause", "UPDATE OF paused ON managed_agents", "OLD.paused!=NEW.paused",
+            "task_id IN (SELECT id FROM tasks WHERE project_id=NEW.project_id AND agent_id=NEW.id)"),
+        ("question", "INSERT ON shared_questions", "NEW.status='pending'", "task_id=NEW.task_id"),
+        ("answer", "UPDATE OF status ON shared_questions", "NEW.status!=OLD.status", "task_id=NEW.task_id"),
+    ] {
+        transaction.execute_batch(&format!(
+            "CREATE TRIGGER IF NOT EXISTS watch_gate_{name} AFTER {event} WHEN {when}
+             BEGIN UPDATE connection_task_attempts SET worker_watch=CASE WHEN json_extract(worker_watch,'$.stop') IS NULL
+               THEN json_set(worker_watch,'$.since_ms',NULL,'$.confirm_ms',NULL)
+               ELSE json_set(worker_watch,'$.inhibited',json('true')) END
+             WHERE worker_watch IS NOT NULL AND {scope}; END;"
+        ))?;
+    }
+    for (column, ty) in [("playing", "INTEGER NOT NULL DEFAULT 1"), ("generation", "INTEGER NOT NULL DEFAULT 1")] {
+        if !column_exists(&transaction, "project_playback_intent", column)? {
+            transaction.execute(&format!("ALTER TABLE project_playback_intent ADD COLUMN {column} {ty}"), [])?;
+        }
+    }
+    transaction.execute_batch(
+        "CREATE VIEW IF NOT EXISTS goal_retry_traversals AS
+         SELECT a.task_id,a.attempt_id,d.id AS decision_id,a.source_choice_id AS choice_id
+         FROM connection_task_attempts a JOIN tasks t ON t.id=a.task_id
+         JOIN connection_decisions d ON d.id=a.source_decision_id
+         JOIN connections c ON c.id=d.connection_id AND c.project_id=t.project_id
+         WHERE c.enabled=1 AND d.status='resolved'
+           AND json_extract(d.snapshot,'$.choice')=a.source_choice_id
+           AND json_extract(d.snapshot,'$.revision')=c.revision;"
+    )?;
     transaction.execute_batch(
         "CREATE TABLE IF NOT EXISTS afk_task_deletions (
              task_id TEXT PRIMARY KEY NOT NULL,
@@ -1144,6 +1320,15 @@ fn initialize_inner(path: &Path, check_integrity: bool) -> Result<(), StoreError
              ON afk_task_deletions(project_id, deleted_at_ms);",
     )?;
     crate::project_binding::initialize(&transaction)?;
+    crate::native_sources::database_policy(&transaction, version,
+        &crate::native_sources::Authority::installation(), check_integrity, true)?;
+    // Bindings capture the original workspace evidence before task configs are normalized.
+    for (rowid, config) in legacy_configs {
+        transaction.execute(
+            "UPDATE tasks SET task_config_json=?1 WHERE rowid=?2",
+            params![config, rowid],
+        )?;
+    }
     crate::todo_migration::stored_json(&transaction)?;
     if transaction
         .prepare("PRAGMA foreign_key_check")?
@@ -1206,9 +1391,28 @@ pub fn selected_project(path: &Path) -> Result<Uuid, StoreError> {
 }
 
 pub fn delete_project(path: &Path, id: Uuid) -> Result<Option<Uuid>, StoreError> {
+    delete_project_if(path, id, None)
+}
+
+/// Recheck the completed source snapshot *in the deletion transaction*. An
+/// executor reconciliation may have restored a workspace while its queue was
+/// shutting down, or a previously empty seed may have acquired work.
+pub(crate) fn retire_workspace(path: &Path, id: Uuid, endpoint: &str, allow_seed: bool) -> Result<Option<Uuid>, StoreError> {
+    delete_project_if(path, id, Some((endpoint, allow_seed)))
+}
+
+fn delete_project_if(path: &Path, id: Uuid, authority: Option<(&str, bool)>) -> Result<Option<Uuid>, StoreError> {
     let mut connection = connect(path)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let project = crate::project_binding::project_db(&transaction, id)?;
+    if let Some((endpoint, allow_seed)) = authority {
+        let binding = &project.workspace_binding;
+        let absent = binding.status == crate::types::WorkspaceBindingStatus::Missing
+            && binding.endpoint.as_deref() == Some(endpoint);
+        if !absent && !(allow_seed && crate::project_binding::is_empty_seed_db(&transaction, id)?) {
+            return Err(StoreError::ProjectConflict("Workspace membership changed before retirement; history retained.".into()));
+        }
+    }
     crate::todos::require_no_pending_db(&transaction, id)
         .map_err(|error| StoreError::ProjectConflict(error.to_string()))?;
     if project
@@ -1283,8 +1487,6 @@ pub fn delete_project(path: &Path, id: Uuid) -> Result<Option<Uuid>, StoreError>
         .into(),
     "DELETE FROM connections WHERE project_id=?1".into(),
     "DELETE FROM connection_generations WHERE project_id=?1".into(),
-    "DELETE FROM workflow_runs WHERE project_id=?1".into(),
-    "DELETE FROM workflow_definitions WHERE project_id=?1".into(),
     "DELETE FROM project_import_archives WHERE project_id=?1".into(),
     "DELETE FROM imported_dialog_bindings WHERE project_id=?1".into(),
     "DELETE FROM presence_deferred_tasks WHERE task_id IN (SELECT id FROM tasks WHERE project_id=?1)".into(),
@@ -1292,6 +1494,7 @@ pub fn delete_project(path: &Path, id: Uuid) -> Result<Option<Uuid>, StoreError>
     "DELETE FROM native_task_prompts WHERE project_id=?1".into(),
     "DELETE FROM native_task_sessions WHERE project_id=?1".into(),
     "DELETE FROM native_agent_deletions WHERE project_id=?1".into(),
+    "DELETE FROM task_goal_attempts WHERE task_id IN (SELECT id FROM tasks WHERE project_id=?1)".into(),
     "DELETE FROM tasks WHERE project_id=?1".into(),
     "DELETE FROM managed_agents WHERE project_id=?1".into(),
 ] {
@@ -1350,11 +1553,7 @@ fn project_parallelism_db(db: &Connection, project_id: Uuid) -> Result<u16, Stor
 /// Persisted exclusive work owns admission even when the in-memory worker is recovering.
 fn exclusive_work_db(db: &Connection, project_id: Uuid) -> Result<bool, StoreError> {
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE project_id=?1
-             AND (status IN ('running','waiting','interrupted')
-                  OR EXISTS(SELECT 1 FROM json_each(snapshot,'$.nodes')
-                            WHERE json_extract(value,'$.status') IN ('running','waiting','interrupted'))))
-         OR EXISTS(SELECT 1 FROM connection_generations WHERE project_id=?1
+        "SELECT EXISTS(SELECT 1 FROM connection_generations WHERE project_id=?1
                    AND json_extract(snapshot,'$.status')='running')
          OR EXISTS(SELECT 1 FROM todo_transitions WHERE project_id=?1 AND outcome='pending')",
         [project_id.to_string()],
@@ -1870,7 +2069,7 @@ pub fn update_managed_agent_in(
     agent.color = input.color;
     agent.model = input.model;
     // Current ordinary work follows its owner's selected policy. Completed rows,
-    // native messages, workflow revisions and attempt/history snapshots stay intact.
+    // native messages and attempt/history snapshots stay intact.
     tx.execute(
         "UPDATE tasks SET model=?3 WHERE project_id=?1 AND agent_id=?2
          AND native_source_json IS NULL AND status!='done'",
@@ -2849,7 +3048,7 @@ fn write_ordering_in(
 const AFK_DELETION_RETENTION_MS: i64 = 30_000;
 
 fn afk_deletion_time_ms() -> i64 {
-    crate::workflow::now_ms().min(i64::MAX as u64) as i64
+    crate::execution_support::now_ms().min(i64::MAX as u64) as i64
 }
 
 fn prune_afk_deletions_db(connection: &Connection, now_ms: i64) -> Result<(), StoreError> {
@@ -2881,7 +3080,7 @@ fn afk_deletions_db_in(
     )?;
     rows.map(|row| {
         let (raw, position, deleted_at_ms) = row?;
-        let task = serde_json::from_str(&raw).map_err(crate::workflow::WorkflowError::from)?;
+        let task = serde_json::from_str(&raw).map_err(crate::execution_support::ExecutionError::from)?;
         Ok(AfkTaskDeletion {
             task,
             position,
@@ -2945,11 +3144,8 @@ fn snapshot_db_in(connection: &Connection, project_id: Uuid) -> Result<TaskList,
             .collect::<Result<Vec<_>, _>>()?
     };
     if tasks.iter().any(|task| !task.prerequisite_ids.is_empty()) {
-        let done: HashSet<_> = tasks
-            .iter()
-            .filter(|task| task.status == Status::Done && task.native_source.is_none())
-            .map(|task| task.id)
-            .collect();
+        let done:HashSet<Uuid>=connection.prepare("SELECT id FROM satisfied_prerequisites WHERE project_id=?1")?
+            .query_map([project_id.to_string()],|r|stored_uuid(row_text(r,0)?))?.collect::<rusqlite::Result<_>>()?;
         for task in &mut tasks {
             if task.status != Status::Done
                 && task.execution_state != ExecutionState::Running
@@ -2978,49 +3174,230 @@ fn snapshot_db_in(connection: &Connection, project_id: Uuid) -> Result<TaskList,
     })
 }
 
-pub fn reorder_in(
-    path: &Path,
-    project_id: Uuid,
-    input: ReorderTasks,
-) -> Result<TaskList, StoreError> {
-    let mut connection = connect(path)?;
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut snapshot = snapshot_db_in(&transaction, project_id)?;
-    if snapshot.ordering_version != input.expected_version {
+/// Check the narrow ordering projection, not a boardful of task bodies/attachments.
+/// The first pass allows no missing, duplicated or foreign identities. The second
+/// compares the other *managed* IDs, since fixed native slots can lie between them.
+fn validate_order_db(
+    db: &Connection, project_id: Uuid, input: &ReorderTasks,
+) -> Result<bool, StoreError> {
+    if ordering_version(db, project_id)? != input.expected_version {
         return Err(StoreError::OrderingConflict);
+    }
+    let mut statement = db.prepare(
+        "SELECT id,native_source_json IS NOT NULL FROM tasks WHERE project_id=?1 ORDER BY ordering_position,rowid",
+    )?;
+    let order = statement.query_map([project_id.to_string()], |row| {
+        Ok((stored_uuid(row_text(row, 0)?)?, row.get::<_, bool>(1)?))
+    })?.collect::<Result<Vec<_>, _>>()?;
+    if order.iter().map(|(id, _)| id).eq(&input.task_ids) {
+        return Ok(false);
     }
     let requested: HashSet<_> = input.task_ids.iter().copied().collect();
     if requested.len() != input.task_ids.len()
-        || requested.len() != snapshot.tasks.len()
-        || snapshot
-            .tasks
-            .iter()
-            .any(|task| !requested.contains(&task.id))
+        || requested.len() != order.len()
+        || order.iter().any(|(id, _)| !requested.contains(id))
     {
         return Err(ValidationError::new(
             "task_ids must contain every task in this project exactly once",
         )
         .into());
     }
-    if snapshot
-        .tasks
-        .iter()
-        .zip(&input.task_ids)
-        .any(|(task, id)| task.native_source.is_some() && task.id != *id)
-    {
+    let slots = order.iter().zip(&input.task_ids);
+    if slots.clone().any(|((id, native), next)| *native && id != next) {
         return Err(StoreError::Conflict(
             "Native observations must remain at their existing positions.".into(),
         ));
     }
-    if snapshot
-        .tasks
-        .iter()
-        .map(|task| task.id)
-        .ne(input.task_ids.iter().copied())
-    {
-        write_ordering_in(&transaction, project_id, input.task_ids.iter().copied())?;
-        snapshot = snapshot_db_in(&transaction, project_id)?;
+    if let Some(mv) = &input.lane_move {
+        let managed = slots.clone().filter(|((_, native), _)| !*native);
+        if managed.clone().map(|((id, _), _)| id).filter(|id| **id != mv.task_id)
+            .ne(managed.map(|(_, id)| id).filter(|id| **id != mv.task_id))
+        {
+            return Err(ValidationError::new(
+                "lane_move may not reorder managed tasks other than task_id",
+            ).into());
+        }
     }
+    Ok(true)
+}
+
+struct LaneSource {
+    agent_id: Option<Uuid>,
+    model: Option<String>,
+    space_id: Option<String>,
+    local: bool,
+}
+
+fn validate_lane_target(
+    db: &Connection, project_id: Uuid, mv: &TaskLaneMove,
+) -> Result<LaneSource, StoreError> {
+    let (source, native, kind, active) = db.query_row(
+        "SELECT agent_id,model,space_id,EXISTS(SELECT 1 FROM task_context_spaces WHERE task_id=t.id),
+             native_source_json IS NOT NULL,task_kind,status='doing' OR execution_state='running'
+         FROM tasks t WHERE project_id=?1 AND id=?2",
+        params![project_id.to_string(), mv.task_id.to_string()],
+        |row| {
+            let source = LaneSource {
+                agent_id: row.get_ref(0)?.as_str_or_null().map_err(|_| rusqlite::Error::InvalidQuery)?
+                    .map(stored_uuid).transpose()?,
+                model: row.get(1)?, space_id: row.get(2)?, local: row.get(3)?,
+            };
+            let kind = TaskKind::parse(row_text(row, 5)?).ok_or(rusqlite::Error::InvalidQuery)?;
+            Ok((source, row.get::<_, bool>(4)?, kind, row.get::<_, bool>(6)?))
+        },
+    ).optional()?.ok_or(StoreError::NotFound)?;
+    if native {
+        return Err(StoreError::Conflict("Native prompt observations are read-only.".into()));
+    }
+    if !kind.owns_agent() {
+        return Err(ValidationError::new("Human-only tasks cannot change agent lanes.").into());
+    }
+    if active {
+        return Err(StoreError::RunningConflict);
+    }
+    if source.agent_id != mv.expected_agent_id {
+        return Err(StoreError::Conflict("Task owner changed; refresh before moving.".into()));
+    }
+    if source.agent_id == Some(mv.agent_id) {
+        return Err(ValidationError::new("lane_move requires a different named owner").into());
+    }
+    crate::types::validate_model(&mv.model)?;
+    let model_matches: bool = db.query_row(
+        "SELECT model=?3 FROM managed_agents WHERE project_id=?1 AND id=?2 AND deleted=0",
+        params![project_id.to_string(), mv.agent_id.to_string(), mv.model], |row| row.get(0),
+    ).optional()?.ok_or(StoreError::ManagedAgentNotFound)?;
+    if !model_matches {
+        return Err(StoreError::ManagedAgentConflict(
+            "Destination model changed; refresh before moving.".into(),
+        ));
+    }
+    crate::routing::protect_task_decisions_db(db, project_id, mv.task_id)?;
+    Ok(source)
+}
+
+pub(crate) fn lane_move_scope_in(
+    path: &Path, project_id: Uuid, input: &ReorderTasks, mv: &TaskLaneMove,
+) -> Result<Project, StoreError> {
+    let mut db = connect(path)?;
+    let tx = db.transaction()?;
+    validate_order_db(&tx, project_id, input)?;
+    validate_lane_target(&tx, project_id, mv)?;
+    Ok(crate::project_binding::require_ready_db(&tx, project_id)?)
+}
+
+/// A board move is not permission to close a conversation or to switch a running
+/// model. Only release a task's corroborated reference, never the underlying slot.
+fn detach_lane_session(
+    tx: &rusqlite::Transaction<'_>, source: &LaneSource, mv: &TaskLaneMove, project: &Project,
+) -> Result<(), StoreError> {
+    let id = mv.task_id.to_string();
+    let scope = project.id.to_string();
+    let binding = &project.workspace_binding;
+    if source.space_id != binding.workspace_id {
+        return Err(StoreError::ProjectConflict("Task is not bound to the current workspace.".into()));
+    }
+    let local = source.local.then_some(mv.task_id);
+    let old = Task::slot_key(source.agent_id, source.model.as_deref(), local);
+    let root = format!("agent:{}", mv.agent_id);
+    let child;
+    let dest = if local.is_some() {
+        child = Task::slot_key(Some(mv.agent_id), Some(&mv.model), local);
+        &child
+    } else {
+        &root
+    };
+    let blocked: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM question_bindings WHERE task_id=?2)
+         OR EXISTS(SELECT 1 FROM shared_questions WHERE task_id=?2 AND status='pending')
+         OR EXISTS(SELECT 1 FROM pending_native_exits WHERE project_id=?1 AND
+             (slot_key IN (?3,?4,?5) OR ?3=slot_key||':task:'||?2))
+         OR EXISTS(SELECT 1 FROM project_session_provenance p
+             LEFT JOIN project_managed_runtimes r ON r.project_id=p.project_id AND r.slot_key=p.slot_key
+             WHERE p.project_id=?1 AND p.task_id=?2 AND p.active=1 AND (p.slot_key IS NOT ?3
+                OR r.runtime_id IS NULL OR p.endpoint IS NOT ?6 OR p.incarnation IS NOT ?7
+                OR p.workspace_id IS NOT ?8))
+         OR EXISTS(SELECT 1 FROM project_managed_runtimes WHERE project_id=?1 AND slot_key IN (?3,?4,?5)
+             AND (json_extract(evidence,'$.identity.project') IS NOT project_id
+                OR json_extract(evidence,'$.identity.slot') IS NOT slot_key
+                OR json_extract(evidence,'$.identity.id') IS NOT runtime_id
+                OR json_extract(evidence,'$.identity.endpoint') IS NOT ?6
+                OR json_extract(evidence,'$.identity.incarnation') IS NOT ?7
+                OR json_extract(evidence,'$.workspace') IS NOT ?8
+                OR json_extract(evidence,'$.identity.workspace_durable_id') IS NOT ?9
+                OR json_extract(evidence,'$.phase') IS NOT 'running'
+                OR (slot_key IN (?4,?5) AND json_extract(evidence,'$.model') IS NOT ?10)))",
+        params![scope,id,old,root,dest,binding.endpoint,binding.server_incarnation,binding.workspace_id,
+            binding.durable_id.map(|id| id.to_string()),mv.model], |row| row.get(0),
+    )?;
+    if blocked || (table_exists(tx, "managed_model_changes")? && tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM managed_model_changes m JOIN project_managed_runtimes r
+         ON r.runtime_id=m.runtime_id WHERE r.project_id=?1 AND r.slot_key IN (?2,?3,?4) AND m.receipt IS NULL)",
+        params![scope,old,root,dest], |row| row.get::<_, bool>(0),
+    )?) {
+        return Err(StoreError::Conflict(
+            "Resolve outstanding task sessions or uncertain runtime ownership before moving.".into(),
+        ));
+    }
+    let orphan: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM project_managed_runtimes WHERE project_id=?1 AND slot_key=?2)
+         AND NOT EXISTS(SELECT 1 FROM managed_agents WHERE project_id=?1 AND deleted=0 AND 'agent:'||id=?2)
+         AND (?3 OR NOT EXISTS(SELECT 1 FROM tasks t WHERE t.project_id=?1 AND t.id<>?4
+             AND t.native_source_json IS NULL AND t.task_kind NOT IN ('ask_user','prompt_user_to_complete_task')
+             AND t.agent_id IS ?5 AND (?5 IS NOT NULL OR t.model IS ?6) AND t.space_id IS ?7
+             AND NOT EXISTS(SELECT 1 FROM task_context_spaces c WHERE c.task_id=t.id)))",
+        params![scope,old,source.local,id,source.agent_id.map(|id| id.to_string()),source.model,source.space_id],
+        |row| row.get(0),
+    )?;
+    if orphan {
+        return Err(StoreError::Conflict(
+            "This move requires releasing a private or last-use runtime. Use Edit to hand it off.".into(),
+        ));
+    }
+    // A later claim replaces the task's provenance row. Keep the original
+    // session witness for the read-only native observer, not for dispatch.
+    tx.execute(
+        "INSERT OR IGNORE INTO project_managed_prompt_sources(project_id,task_id,runtime_id,evidence)
+         SELECT p.project_id,p.task_id,r.runtime_id,r.evidence FROM project_session_provenance p
+         JOIN project_managed_runtimes r ON r.project_id=p.project_id AND r.slot_key=p.slot_key
+         WHERE p.project_id=?1 AND p.task_id=?2
+           AND p.endpoint=json_extract(r.evidence,'$.identity.endpoint')
+           AND p.incarnation=json_extract(r.evidence,'$.identity.incarnation')
+           AND p.workspace_id=json_extract(r.evidence,'$.workspace')",
+        params![scope,id],
+    )?;
+    tx.execute("UPDATE project_session_provenance SET active=0,session_id=NULL,instance_id=NULL
+        WHERE project_id=?1 AND task_id=?2", params![scope,id])?;
+    Ok(())
+}
+
+pub(crate) fn reorder_in(
+    path: &Path, project_id: Uuid, verified_binding_revision: Option<u64>, input: ReorderTasks,
+) -> Result<TaskList, StoreError> {
+    let mut connection = connect(path)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let changed = validate_order_db(&transaction, project_id, &input)?;
+    if let Some(mv) = &input.lane_move {
+        crate::maintenance::require_available_db(&transaction)?;
+        let project = crate::project_binding::require_ready_db(&transaction, project_id)?;
+        if Some(project.workspace_binding.revision) != verified_binding_revision {
+            return Err(StoreError::ProjectConflict("Workspace changed before lane move.".into()));
+        }
+        let task = validate_lane_target(&transaction, project_id, mv)?;
+        detach_lane_session(&transaction, &task, mv, &project)?;
+        transaction.execute(
+            "UPDATE tasks SET agent_id=?3,model=?4 WHERE project_id=?1 AND id=?2",
+            params![project_id.to_string(),mv.task_id.to_string(),mv.agent_id.to_string(),mv.model],
+        )?;
+        transaction.execute("DELETE FROM native_runtime_task_deletions WHERE task_id=?1",
+            [mv.task_id.to_string()])?;
+        if !changed {
+            bump_ordering_version(&transaction, project_id)?;
+        }
+    }
+    if changed {
+        write_ordering_in(&transaction, project_id, input.task_ids)?;
+    }
+    let snapshot = snapshot_db_in(&transaction, project_id)?;
     transaction.commit()?;
     Ok(snapshot)
 }
@@ -3479,6 +3856,7 @@ pub fn update_in(
     require_task_content(&current, &input)?;
     let acknowledges_owner = !input.agent_id.is_missing()
         || matches!(&input.model, Patch::Value(model) if model != &current.model);
+    let changed_lane = matches!(&input.agent_id, Patch::Value(id) if *id != current.agent_id);
     if current.execution_state == ExecutionState::Running {
         return Err(StoreError::RunningConflict);
     }
@@ -3530,6 +3908,9 @@ pub fn update_in(
             current.trigger_mode.as_str()
         ],
     )?;
+    if changed_lane {
+        bump_ordering_version(&transaction, project_id)?;
+    }
     if acknowledges_owner {
         transaction.execute(
             "DELETE FROM native_runtime_task_deletions WHERE task_id=?1",
@@ -3761,7 +4142,7 @@ pub(crate) fn start_task_in(
     id: Uuid,
     expected_doing: Option<Uuid>,
     expected_attempt: Option<Uuid>,
-    interrupted_subtasks: Option<&[String]>,
+    observed: Option<&crate::queue::ExecutionResult>,
 ) -> Result<TaskStatusResult, StoreError> {
     let mut connection = connect(path)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -3784,16 +4165,40 @@ pub(crate) fn start_task_in(
     {
         return Err(StoreError::RunningConflict);
     }
+    let interruption = "Execution was interrupted by an explicit task switch; inspect effects before starting again.";
+    let held = doing.as_ref().filter(|previous| previous.supports_goal_report())
+        .zip(expected_attempt);
+    if let Some((previous, attempt)) = held {
+        let missing;
+        let report = match observed.and_then(|result| result.goal_report.as_ref()) {
+            Some(report) if report.validate().is_ok() => report,
+            _ => {
+                missing = GoalReport::missing(interruption);
+                &missing
+            }
+        };
+        transaction.execute(
+            "INSERT INTO task_goal_attempts(task_id,attempt_id,report_json,execution_output,disposition,execution_succeeded,execution_error)
+             VALUES(?1,?2,?3,?4,'waiting',0,?5)",
+            params![previous.id.to_string(), attempt.to_string(), serde_json::to_string(report).expect("goal report serializes"),
+                observed.map(|r| r.output.as_str()).or(previous.execution_output.as_deref()).unwrap_or_default(),
+                observed.and_then(|r| r.error.as_deref()).unwrap_or(interruption)],
+        )?;
+    }
+    let held = held.is_some();
     let interrupted = doing.map(|task| task.id).filter(|previous| *previous != id);
     if let Some(previous) = interrupted {
         transaction.execute(
-            "UPDATE tasks SET status='todo', execution_state='idle', execution_error=NULL, execution_output=NULL,
+            "UPDATE tasks SET status='todo', execution_state=CASE WHEN ?4 THEN 'failed' ELSE 'idle' END,
+                 execution_error=CASE WHEN ?4 THEN ?5 ELSE NULL END,
+                 execution_output=CASE WHEN ?4 THEN ?6 ELSE NULL END,
                  subtasks_json=COALESCE(?3, subtasks_json)
              WHERE id=?1 AND project_id=?2",
             params![
                 previous.to_string(),
                 project_id.to_string(),
-                interrupted_subtasks.map(|subtasks| serde_json::json!(subtasks).to_string())
+                observed.map(|r| serde_json::json!(r.subtasks).to_string()), held, interruption,
+                observed.map(|r| r.output.as_str()).filter(|output| !output.is_empty()),
             ],
         )?;
     }
@@ -3847,7 +4252,7 @@ pub(crate) fn start_task_in(
          WHERE id=?1 AND project_id=?2",
         params![id.to_string(), project_id.to_string()],
     )?;
-    let task = claim_task_db_in(&transaction, project_id, id)?;
+    let task = claim_task_db_in(&transaction, project_id, id, true)?;
     transaction.commit()?;
     Ok(TaskStatusResult::Task(task))
 }
@@ -3856,12 +4261,13 @@ fn claim_task_db_in(
     connection: &Connection,
     project_id: Uuid,
     id: Uuid,
+    manual_start: bool,
 ) -> Result<Task, StoreError> {
     crate::maintenance::require_available_db(connection)?;
     let project = crate::project_binding::require_ready_db(connection, project_id)?;
     let selected = get_connection_in(connection, project_id, id)?;
     require_managed_task(&selected)?;
-    if !queue_admission_permitted_db(connection, &selected)? {
+    if !queue_admission_permitted_db(connection, &selected, manual_start)? {
         return Err(StoreError::Conflict(
             "connection_only requires an unconsumed selected Connection traversal.".into(),
         ));
@@ -3905,17 +4311,42 @@ fn claim_task_db_in(
     {
         return Err(StoreError::RunningConflict);
     }
-    // A selected traversal authorizes exactly one attempt, even if it fails or is interrupted.
+    // Capture and consume the exact selected traversal. Its ordinary retry
+    // can retain that selection once; it cannot resolve a new decision.
+    let attempt = Uuid::new_v4();
+    connection.execute(
+        "INSERT INTO connection_task_attempts(task_id,attempt_id,source_decision_id,source_choice_id,worker_dispatch)
+         SELECT ?1,?2,grant_row.decision_id,grant_row.choice_id,'null' FROM (SELECT 1)
+         LEFT JOIN (SELECT a.decision_id,a.choice_id FROM connection_task_admissions a
+             JOIN connection_decisions d ON d.id=a.decision_id
+             JOIN connections c ON c.id=d.connection_id
+             WHERE a.task_id=?1 AND c.project_id=?3 AND d.status='resolved'
+               AND json_extract(d.snapshot,'$.choice')=a.choice_id) grant_row ON 1
+         WHERE 1 ON CONFLICT(task_id) DO UPDATE SET attempt_id=excluded.attempt_id,
+            source_decision_id=excluded.source_decision_id,source_choice_id=excluded.source_choice_id,
+            worker_dispatch='null',worker_result=NULL,worker_cancelled=0,
+            worker_candidate=NULL,worker_cleanup_verified=0,worker_watch=NULL,worker_prior_turn=0",
+        params![id.to_string(), attempt.to_string(), project_id.to_string()],
+    )?;
     connection.execute(
         "DELETE FROM connection_task_admissions WHERE task_id=?1",
         [id.to_string()],
     )?;
-    let attempt = Uuid::new_v4();
-    connection.execute(
-        "INSERT INTO connection_task_attempts(task_id,attempt_id) VALUES (?1,?2)
-         ON CONFLICT(task_id) DO UPDATE SET attempt_id=excluded.attempt_id",
+    // Spending the one retry and creating the new execution fence are one
+    // commit. Neither a restart nor a stale completion can restore the grant.
+    let consumed = connection.execute(
+        "UPDATE task_goal_attempts SET replay_pending=0,replay_attempt_id=?2
+         WHERE sequence=(SELECT MAX(sequence) FROM task_goal_attempts WHERE task_id=?1)
+           AND replay_pending=1",
         params![id.to_string(), attempt.to_string()],
     )?;
+    if consumed == 1 {
+        connection.execute(
+            "UPDATE task_worker_incidents SET retry_spent=1 WHERE task_id=?1 AND attempt_id=
+                (SELECT attempt_id FROM task_goal_attempts WHERE task_id=?1 AND replay_attempt_id=?2)",
+            params![id.to_string(), attempt.to_string()],
+        )?;
+    }
     connection.execute(
         "DELETE FROM presence_deferred_tasks WHERE task_id=?1",
         [id.to_string()],
@@ -3941,11 +4372,32 @@ pub fn delete_in(path: &Path, project_id: Uuid, id: Uuid) -> Result<(), StoreErr
 
 /// Run before removing either one verified Done task or all Done tasks in the
 /// project's write transaction. A survivor's other prerequisites stay in authored order.
-fn detach_done_prerequisites_db(
+fn require_done_detachable_db(
     db: &Connection,
     project_id: Uuid,
     single: Option<Uuid>,
 ) -> Result<(), StoreError> {
+    if let Some(held) = db.query_row(
+        "SELECT t.id FROM tasks t WHERE t.project_id=?1 AND t.status='done'
+         AND (?2 IS NULL OR t.id=?2)
+         AND (t.execution_state='failed' OR
+             (SELECT disposition FROM task_goal_attempts WHERE task_id=t.id ORDER BY sequence DESC LIMIT 1)!='achieved')
+         AND EXISTS(SELECT 1 FROM tasks dependent, json_each(dependent.prerequisite_ids_json) p
+             WHERE dependent.project_id=?1 AND p.value=t.id
+               AND (?2 IS NOT NULL OR dependent.status!='done')) LIMIT 1",
+        params![project_id.to_string(), single.map(|id| id.to_string())], |r| r.get::<_, String>(0),
+    ).optional()? {
+        return Err(StoreError::Conflict(format!("Cannot detach unachieved prerequisite {held}.")));
+    }
+    Ok(())
+}
+
+pub(crate) fn require_done_detachable_in(path: &Path, task: &Task) -> Result<(), StoreError> {
+    require_done_detachable_db(&connect(path)?, task.project_id, Some(task.id))
+}
+
+fn detach_done_prerequisites_db(db: &Connection, project_id: Uuid, single: Option<Uuid>) -> Result<(), StoreError> {
+    require_done_detachable_db(db, project_id, single)?;
     db.execute(
         "WITH removed(id) AS MATERIALIZED (
              SELECT ?2 WHERE ?2 IS NOT NULL
@@ -4004,6 +4456,7 @@ fn remove_task_row_db(
         )?;
     }
     for statement in [
+        "DELETE FROM task_goal_attempts WHERE task_id=?1",
         "DELETE FROM native_runtime_task_deletions WHERE task_id=?1",
         "DELETE FROM presence_deferred_tasks WHERE task_id=?1",
         "DELETE FROM connection_queue_skips WHERE task_id=?1",
@@ -4158,6 +4611,7 @@ pub(crate) fn cleanup_completed_in(
     if active_tasks.any(|id| removed.contains(&id)) || rows.iter().any(|(_, source, running)| source.is_none() && *running) {
         return Err(StoreError::RunningConflict);
     }
+    detach_done_prerequisites_db(&tx, project_id, None)?;
     if rows.iter().any(|(_, source, _)| source.is_none()) {
         if let Some((question, task)) = tx.query_row(
             "SELECT q.id,t.id FROM shared_questions q JOIN tasks t ON t.id=q.task_id
@@ -4173,10 +4627,9 @@ pub(crate) fn cleanup_completed_in(
             return Ok(CompletedCleanup::NeedsRelease(releases));
         }
     }
-    detach_done_prerequisites_db(&tx, project_id, None)?;
     let mut deleted = Vec::with_capacity(rows.len());
     for (id, raw, _) in rows {
-        let source = raw.as_deref().map(serde_json::from_str).transpose().map_err(crate::workflow::WorkflowError::from)?;
+        let source = raw.as_deref().map(serde_json::from_str).transpose().map_err(crate::execution_support::ExecutionError::from)?;
         remove_task_row_db(&tx, project_id, id, source.as_ref(), true)?;
         deleted.push(id);
     }
@@ -4215,7 +4668,7 @@ fn delete_afk_task_db_in(
         params![
             task.id.to_string(),
             task.project_id.to_string(),
-            serde_json::to_string(&task).map_err(crate::workflow::WorkflowError::from)?,
+            serde_json::to_string(&task).map_err(crate::execution_support::ExecutionError::from)?,
             position,
             deleted_at_ms
         ],
@@ -4309,7 +4762,7 @@ fn promote_next_db(
             if !retry.permits(&task) {
                 continue;
             }
-            if !queue_admission_permitted_db(db, &task)? {
+            if !queue_admission_permitted_db(db, &task, false)? {
                 continue;
             }
             if !crate::routing::eligible_before_barrier_db(db, project_id, task.id)? {
@@ -4337,7 +4790,7 @@ fn promote_next_db(
     ))?;
     for task in statement.query_map([project_id.to_string()], task_from_row)? {
         let task = task?;
-        if !queue_admission_permitted_db(db, &task)? {
+        if !queue_admission_permitted_db(db, &task, false)? {
             continue;
         }
         if !crate::routing::eligible_before_barrier_db(db, project_id, task.id)? {
@@ -4406,7 +4859,7 @@ fn claim_parallel_task_db(
         for id in ids {
             let id = Uuid::parse_str(&id).map_err(|_| rusqlite::Error::InvalidQuery)?;
             let task = get_connection_in(db, project_id, id)?;
-            if !queue_admission_permitted_db(db, &task)? {
+            if !queue_admission_permitted_db(db, &task, false)? {
                 continue;
             }
             if !crate::routing::eligible_before_barrier_db(db, project_id, id)? {
@@ -4454,7 +4907,7 @@ fn claim_parallel_task_db(
                 "UPDATE tasks SET status='doing' WHERE id=?1 AND execution_state!='running'",
                 [id.to_string()],
             )?;
-            return Ok(Some(claim_task_db_in(db, project_id, id)?));
+            return Ok(Some(claim_task_db_in(db, project_id, id, false)?));
         }
         if !deleted {
             return Ok(None);
@@ -4519,7 +4972,7 @@ fn claim_with_authority_in(
         let mut doing = doing_task_db_in(&transaction, project_id)?;
         let defer_doing = if let Some(task) = &doing {
             task.execution_state != ExecutionState::Running
-                && (!queue_admission_permitted_db(&transaction, task)?
+                && (!queue_admission_permitted_db(&transaction, task, false)?
                     || !task.blocked_by.is_empty()
                     || (afk
                         && task.execution_state == ExecutionState::Idle
@@ -4564,10 +5017,557 @@ fn claim_with_authority_in(
             delete_afk_task_db_in(&transaction, task)?;
             continue;
         }
-        break Some(claim_task_db_in(&transaction, project_id, task.id)?);
+        break Some(claim_task_db_in(&transaction, project_id, task.id, false)?);
     };
     transaction.commit()?;
     Ok(task)
+}
+
+/// Observations of the existing admission ledger, not authority to launch work.
+pub(crate) struct ExpectedWorker {
+    pub task: Task,
+    pub attempt: Uuid,
+    /// SQL NULL predates the journal; JSON null proves no command was published.
+    pub dispatch: Option<String>,
+    pub result: Option<crate::queue::ExecutionResult>,
+    pub cleanup_verified: bool,
+    pub cancelled: bool,
+}
+
+pub(crate) fn expected_workers(path: &Path, project: Uuid) -> Result<Vec<ExpectedWorker>, StoreError> {
+    let mut db = connect(path)?;
+    let tx = db.transaction()?;
+    let mut query = tx.prepare(
+        "SELECT t.id,a.attempt_id,a.worker_dispatch,
+            CASE WHEN json_extract(a.worker_result,'$.failure_kind')='WatchdogStopped'
+                   AND a.worker_candidate IS NOT NULL AND json_extract(a.worker_candidate,'$.failure_kind')!='WatchdogStopped'
+                 THEN CASE WHEN a.worker_cleanup_verified=1 THEN a.worker_candidate END
+                 ELSE COALESCE(a.worker_result,CASE WHEN a.worker_cleanup_verified=1 THEN a.worker_candidate END) END,
+            a.worker_cancelled,a.worker_cleanup_verified
+         FROM tasks t JOIN connection_task_attempts a ON a.task_id=t.id
+         WHERE t.project_id=?1 AND t.native_source_json IS NULL AND t.status='doing'
+           AND t.execution_state='running' ORDER BY t.ordering_position,t.id",
+    )?;
+    let mut rows = query.query([project.to_string()])?;
+    let mut expected = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id = stored_uuid(row_text(row, 0)?)?;
+        let result: Option<String> = row.get(3)?;
+        expected.push(ExpectedWorker {
+            task: get_connection_in(&tx, project, id)?,
+            attempt: stored_uuid(row_text(row, 1)?)?,
+            dispatch: row.get(2)?,
+            result: result.as_deref().map(serde_json::from_str).transpose()
+                .map_err(crate::execution_support::ExecutionError::from)?,
+            cancelled: row.get(4)?,
+            cleanup_verified: row.get(5)?,
+        });
+    }
+    Ok(expected)
+}
+
+pub(crate) fn record_worker_dispatch(
+    path: &Path, task: &Task, attempt: Uuid, slot: &str, runtime: Uuid, dispatch: &str,
+) -> Result<bool, StoreError> {
+    Ok(connect(path)?.execute(
+        "UPDATE connection_task_attempts SET
+             worker_prior_turn=worker_prior_turn OR (worker_dispatch!='null' AND worker_dispatch!=?4),
+             worker_watch=CASE WHEN worker_dispatch=?4 THEN worker_watch END,worker_dispatch=?4
+         WHERE task_id=?2 AND attempt_id=?3 AND worker_dispatch IS NOT NULL
+           AND worker_result IS NULL AND worker_cancelled=0
+           AND (worker_watch IS NULL OR json_extract(worker_watch,'$.stop') IS NULL)
+           AND (worker_dispatch=?4 OR json_extract(worker_dispatch,'$.run') IS NOT json_extract(?4,'$.run'))
+           AND EXISTS(SELECT 1 FROM tasks WHERE id=?2 AND project_id=?1
+             AND status='doing' AND execution_state='running' AND native_source_json IS NULL)
+           AND EXISTS(SELECT 1 FROM project_managed_runtimes
+             WHERE project_id=?1 AND slot_key=?5 AND runtime_id=?6
+               AND json_extract(evidence,'$.phase')='running')",
+        params![task.project_id.to_string(), task.id.to_string(), attempt.to_string(),
+            dispatch, slot, runtime.to_string()],
+    )? == 1)
+}
+
+pub(crate) fn record_worker_result(
+    path: &Path, project: Uuid, task: Uuid, attempt: Uuid, result: &crate::queue::ExecutionResult,
+) -> Result<bool, StoreError> {
+    let encoded = serde_json::to_string(result).map_err(crate::execution_support::ExecutionError::from)?;
+    Ok(connect(path)?.execute(
+        "UPDATE connection_task_attempts SET worker_result=?4
+         WHERE task_id=?2 AND attempt_id=?3 AND worker_cancelled=0
+           AND (worker_result IS NULL OR worker_result=?4 OR
+               (json_extract(worker_result,'$.failure_kind')='WatchdogStopped' AND json_extract(?4,'$.failure_kind')!='WatchdogStopped'))
+           AND EXISTS(SELECT 1 FROM tasks WHERE id=?2 AND project_id=?1
+             AND status='doing' AND execution_state='running' AND native_source_json IS NULL)",
+        params![project.to_string(), task.to_string(), attempt.to_string(), encoded],
+    )? == 1)
+}
+
+/// Preserve validated terminal evidence before cleanup can remove its private receipt.
+pub(crate) fn record_worker_candidate(
+    path: &Path, task: &Task, attempt: Uuid, runtime: Uuid, result: &crate::queue::ExecutionResult,
+) -> Result<bool, StoreError> {
+    let encoded = serde_json::to_string(result).map_err(crate::execution_support::ExecutionError::from)?;
+    Ok(connect(path)?.execute(
+        "UPDATE connection_task_attempts SET worker_candidate=?5
+         WHERE task_id=?2 AND attempt_id=?3 AND json_extract(worker_dispatch,'$.runtime.identity.id')=?4
+           AND (worker_candidate IS NULL OR worker_candidate=?5 OR
+               (json_extract(worker_candidate,'$.failure_kind')='WatchdogStopped' AND json_extract(?5,'$.failure_kind')!='WatchdogStopped'))
+           AND EXISTS(SELECT 1 FROM tasks WHERE id=?2 AND project_id=?1
+             AND status='doing' AND execution_state='running' AND native_source_json IS NULL)",
+        params![task.project_id.to_string(), task.id.to_string(), attempt.to_string(), runtime.to_string(), encoded],
+    )? == 1)
+}
+
+pub(crate) fn worker_candidate(
+    path: &Path, task: &Task, attempt: Uuid,
+) -> Result<Option<crate::queue::ExecutionResult>, StoreError> {
+    let encoded: Option<String> = connect(path)?.query_row(
+        "SELECT a.worker_candidate FROM connection_task_attempts a JOIN tasks t ON t.id=a.task_id
+         WHERE t.id=?1 AND t.project_id=?2 AND a.attempt_id=?3 AND t.status='doing'
+           AND t.execution_state='running' AND t.native_source_json IS NULL",
+        params![task.id.to_string(), task.project_id.to_string(), attempt.to_string()], |row| row.get(0),
+    ).optional()?.flatten();
+    encoded.as_deref().map(serde_json::from_str).transpose().map_err(crate::execution_support::ExecutionError::from).map_err(Into::into)
+}
+
+/// The run and runtime are extracted from the *current persisted dispatch*,
+/// never inferred from the task's slot or from a recovery incident.
+struct WatchScope {
+    clock: Option<WatchClock>,
+    run: Uuid,
+    runtime: Uuid,
+    generation: u64,
+    allowed: bool,
+    spent: bool,
+    prior_turn: bool,
+}
+
+fn watch_scope_db(db: &Connection, task: &Task, attempt: Uuid) -> Result<Option<WatchScope>, StoreError> {
+    if !task.supports_goal_report() || task.execution_attempt.is_some_and(|id| id != attempt) {
+        return Ok(None);
+    }
+    let scope = db.query_row(
+        "SELECT a.worker_watch,json_extract(a.worker_dispatch,'$.run'),
+            json_extract(a.worker_dispatch,'$.runtime.identity.id'),COALESCE(p.generation,0),
+            COALESCE(p.playing,0)
+              AND NOT EXISTS(SELECT 1 FROM managed_agents WHERE project_id=t.project_id AND id=t.agent_id AND (paused OR deleted))
+              AND NOT EXISTS(SELECT 1 FROM shared_questions WHERE task_id=t.id AND status='pending')
+              AND NOT EXISTS(SELECT 1 FROM presence_deferred_tasks WHERE task_id=t.id)
+              AND NOT EXISTS(SELECT 1 FROM native_runtime_task_deletions WHERE task_id=t.id)
+              AND NOT EXISTS(SELECT 1 FROM pending_native_exits WHERE project_id=t.project_id AND slot_key IN (?5,'agent:' || t.agent_id))
+              AND NOT EXISTS(SELECT 1 FROM usage_guard u,json_each(u.windows_json) w
+                  WHERE u.enabled AND json_extract(w.value,'$.blocking'))
+              AND (a.worker_cleanup_verified OR NOT EXISTS(SELECT 1 FROM task_worker_incidents i WHERE i.task_id=t.id
+                  AND i.attempt_id=a.attempt_id AND i.resolved_ms IS NULL
+                  AND (i.cleanup_phase IS NOT NULL OR i.observation IN ('cleanup_incomplete','cleanup_readback'))))
+              AND (a.source_decision_id IS NULL OR EXISTS(SELECT 1 FROM goal_retry_traversals v
+                  WHERE v.task_id=t.id AND v.attempt_id=a.attempt_id)),
+            EXISTS(SELECT 1 FROM task_goal_attempts WHERE task_id=t.id AND replay_attempt_id=a.attempt_id),
+            a.worker_prior_turn
+         FROM tasks t JOIN connection_task_attempts a ON a.task_id=t.id
+         LEFT JOIN project_playback_intent p ON p.project_id=t.project_id
+         WHERE t.id=?1 AND t.project_id=?2 AND a.attempt_id=?3 AND t.agent_id IS ?4
+           AND t.status='doing' AND t.execution_state='running' AND t.native_source_json IS NULL
+           AND t.task_kind='standard' AND (t.task_config_json IS NULL OR json_extract(t.task_config_json,'$.type')='subagents')
+           AND a.worker_cancelled=0 AND json_valid(a.worker_dispatch) AND json_type(a.worker_dispatch,'$.run')='text'
+           AND json_type(a.worker_dispatch,'$.runtime.identity.id')='text'
+           AND json_extract(a.worker_dispatch,'$.runtime.identity.project')=?2
+           AND json_extract(a.worker_dispatch,'$.runtime.identity.slot')=?5
+           AND (a.worker_result IS NULL OR json_extract(a.worker_result,'$.failure_kind')='WatchdogStopped')
+           AND (a.worker_candidate IS NULL OR json_extract(a.worker_candidate,'$.failure_kind')='WatchdogStopped')",
+        params![task.id.to_string(), task.project_id.to_string(), attempt.to_string(),
+            task.agent_id.map(|id| id.to_string()), task.agent_slot()], |r| Ok(WatchScope {
+            clock: decode_clock(r.get::<_, Option<String>>(0)?.as_deref())?,
+            run: stored_uuid(row_text(r, 1)?)?, runtime: stored_uuid(row_text(r, 2)?)?,
+            generation: r.get(3)?, allowed: r.get(4)?, spent: r.get(5)?, prior_turn: r.get(6)?,
+        }),
+    ).optional()?;
+    let Some(mut scope) = scope else { return Ok(None) };
+    scope.allowed = scope.allowed && crate::maintenance::get_db(db)?.operation_id.is_none()
+        && !exclusive_work_db(db, task.project_id)?
+        && !crate::routing::has_pending_db_in(db, task.project_id)?
+        && unresolved_prerequisites_db(db, task)?.is_empty();
+    Ok(Some(scope))
+}
+
+fn decode_clock(encoded: Option<&str>) -> rusqlite::Result<Option<WatchClock>> {
+    encoded.map(serde_json::from_str).transpose().map_err(|err|
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err)))
+}
+
+pub(crate) fn sample_watchdog(path: &Path, task: &Task, attempt: Uuid, sample: &WatchSample,
+    now: u64) -> Result<WatchDecision, StoreError> {
+    let mut db = connect(path)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(scope) = watch_scope_db(&tx, task, attempt)? else { return Ok(WatchDecision::Observe) };
+    if sample.run != scope.run || sample.runtime != scope.runtime { return Ok(WatchDecision::Observe); }
+    let mut clock = scope.clock.unwrap_or_else(|| WatchClock::new(sample, scope.generation, now, scope.prior_turn));
+    let decision = clock.observe(sample, scope.generation, scope.allowed, scope.spent, now);
+    save_watch_db(&tx, task, attempt, &clock, scope.spent)?;
+    tx.commit()?;
+    Ok(decision)
+}
+
+fn save_watch_db(db: &Connection, task: &Task, attempt: Uuid, clock: &WatchClock, spent: bool) -> Result<(), StoreError> {
+    let json = serde_json::to_string(clock).map_err(crate::execution_support::ExecutionError::from)?;
+    let (id, attempt) = (task.id.to_string(), attempt.to_string());
+    db.execute("UPDATE connection_task_attempts SET worker_watch=?3 WHERE task_id=?1 AND attempt_id=?2",
+        params![id, attempt, json])?;
+    // Healthy activity never opens an incident. Once a candidate qualifies,
+    // the same incident survives confirmations, reconnect and later proof.
+    let (observation, detail) = match clock.stop {
+        Some(StopState::Requested) => ("watch_stop_requested", "One guarded stop requested; acknowledgement and authoritative readback are outstanding."),
+        Some(StopState::Unconfirmed) => ("watch_stop_unconfirmed", "Guarded stop not confirmed. Do not send it again; read the original acknowledgement and custody."),
+        Some(StopState::Confirmed) => ("watch_stop_confirmed", "Guarded stop acknowledged and read back. Verify original terminal result and cleanup before settling."),
+        None if clock.confirm_ms.is_some() && spent => ("watch_budget_spent", "The original retry budget was spent; no further automatic stop or replay."),
+        None if clock.confirm_ms.is_some() => ("watch_confirm", "Active command remained affirmatively stranded. Waiting for a separate corroborating readback."),
+        None => ("watch_observing", "No qualified stranded command. Recheck on progress, release of a hold, or the next five-minute observation."),
+    };
+    let deadline = clock.requested_ms.or(clock.confirm_ms).map(|t| t.saturating_add(CONFIRM_MS))
+        .or_else(|| clock.since_ms.map(|t| t.saturating_add(crate::watchdog::GRACE_MS)))
+        .unwrap_or_else(|| clock.last_ms.saturating_add(CONFIRM_MS));
+    let progress = format!("Native sequence {}; last observed progress {} Unix ms", clock.sample.sequence, clock.progress_ms);
+    if clock.confirm_ms.is_some() || clock.stop.is_some() {
+        db.execute(
+            "INSERT OR IGNORE INTO task_worker_incidents(task_id,attempt_id,first_ms,last_ms,deadline_ms,
+                first_failure,observation,detail,runtime_id,progress,play_generation,retry_spent,watch_json)
+             VALUES(?1,?2,?3,?4,?5,'Original active command remained affirmatively stranded.',?6,?7,?8,?9,?10,?11,?12)",
+            params![id, attempt, clock.since_ms.unwrap_or(clock.first_ms), clock.last_ms, deadline,
+                observation, detail, clock.sample.runtime.to_string(), progress, clock.generation, spent, json],
+        )?;
+    }
+    // A diagnostic from native cleanup/transport must not disappear under
+    // two identical ticks. Merge typed evidence, not synthetic prose, into it.
+    db.execute(
+        "UPDATE task_worker_incidents SET watch_json=?3,last_ms=MAX(last_ms,?4),
+            detail=CASE WHEN observation GLOB 'watch_*' THEN ?5 ELSE detail END,
+            deadline_ms=CASE WHEN observation GLOB 'watch_*' THEN ?6 ELSE deadline_ms END,
+            progress=CASE WHEN observation GLOB 'watch_*' THEN ?7 ELSE progress END,
+            escalated_ms=COALESCE(escalated_ms,CASE WHEN ?8 THEN ?4 END),
+            observation=CASE WHEN observation GLOB 'watch_*' THEN ?9 ELSE observation END
+         WHERE task_id=?1 AND attempt_id=?2 AND resolved_ms IS NULL",
+        params![id, attempt, json, clock.last_ms, detail, deadline, progress,
+            clock.stop == Some(StopState::Unconfirmed) || (spent && clock.confirm_ms.is_some()), observation],
+    )?;
+    Ok(())
+}
+
+/// A gap is not evidence that a command remained stuck. Do not clear a
+/// committed stop request: it may already have reached the native owner.
+pub(crate) fn interrupt_watch(path: &Path, task: &Task, attempt: Uuid) -> Result<(), StoreError> {
+    let mut db = connect(path)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(scope) = watch_scope_db(&tx, task, attempt)? else { return Ok(()) };
+    if let Some(mut clock) = scope.clock && clock.stop.is_none() && clock.since_ms.take().is_some() {
+        clock.confirm_ms = None;
+        save_watch_db(&tx, task, attempt, &clock, scope.spent)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn requested_watch_stop(path: &Path, task: &Task, attempt: Uuid) -> Result<Option<WatchSample>, StoreError> {
+    Ok(watch_scope_db(&connect(path)?, task, attempt)?.and_then(|scope| {
+        let clock = scope.clock?;
+        (clock.stop.is_some() && clock.sample.runtime == scope.runtime && clock.sample.run == scope.run).then_some(clock.sample)
+    }))
+}
+
+/// Spend the first (and only) guarded pane-close action for a returned attempt.
+/// Never infer non-delivery from a lost acknowledgement. Historical runtimes
+/// without an enrolled terminal or an explicit pre-close stop cannot qualify.
+pub(crate) fn reserve_recovery_close(path: &Path, task: &Task, attempt: Uuid, runtime: Uuid,
+    terminal: &str) -> Result<bool, StoreError> {
+    let mut db = connect(path)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !task.supports_goal_report() || crate::maintenance::get_db(&tx)?.operation_id.is_some() {
+        return Ok(false);
+    }
+    let project = crate::project_binding::require_ready_db(&tx, task.project_id)?;
+    let binding = &project.workspace_binding;
+    let changed = tx.execute("UPDATE project_managed_runtimes SET evidence=json_set(evidence,'$.phase','closing_pane')
+        WHERE project_id=?1 AND slot_key=?2 AND runtime_id=?3
+          AND json_extract(evidence,'$.phase')='stopping' AND json_extract(evidence,'$.terminal')=?6
+          AND json_extract(evidence,'$.identity.endpoint')=?7 AND json_extract(evidence,'$.identity.incarnation')=?8
+          AND json_extract(evidence,'$.identity.workspace_durable_id')=?9 AND json_extract(evidence,'$.workspace')=?10
+          AND json_extract(evidence,'$.cwd')=?11
+          AND EXISTS(SELECT 1 FROM worker_runtime_cleanup WHERE project_id=?1 AND runtime_id=?3 AND decision='stop_requested')
+          AND EXISTS(SELECT 1 FROM tasks t JOIN connection_task_attempts a ON a.task_id=t.id
+            JOIN task_worker_incidents i ON i.task_id=t.id AND i.attempt_id=a.attempt_id
+            JOIN project_playback_intent p ON p.project_id=t.project_id
+            WHERE t.project_id=?1 AND t.id=?4 AND a.attempt_id=?5 AND t.status='doing'
+              AND t.execution_state='running' AND t.native_source_json IS NULL AND a.worker_cancelled=0
+              AND p.playing AND p.generation=i.play_generation AND i.resolved_ms IS NULL
+              AND (i.escalated_ms IS NULL OR EXISTS(SELECT 1 FROM recovery_owner_turns o WHERE o.task_id=t.id
+                AND o.attempt_id=a.attempt_id AND o.play_generation=p.generation AND o.inspected AND o.requested))
+              AND a.worker_candidate IS NOT NULL AND json_extract(a.worker_dispatch,'$.runtime.identity.id')=?3
+              AND json_extract(a.worker_dispatch,'$.runtime.identity.project')=?1
+              AND json_extract(a.worker_dispatch,'$.runtime.identity.slot')=?2
+              AND json_extract(a.worker_dispatch,'$.runtime.terminal')=?6
+              AND NOT EXISTS(SELECT 1 FROM managed_agents WHERE project_id=t.project_id AND id=t.agent_id AND (deleted OR paused))
+              AND NOT EXISTS(SELECT 1 FROM shared_questions WHERE task_id=t.id AND status='pending')
+              AND NOT EXISTS(SELECT 1 FROM pending_native_exits WHERE project_id=?1 AND slot_key IN (?2,'agent:'||t.agent_id))
+              AND NOT EXISTS(SELECT 1 FROM native_runtime_task_deletions WHERE task_id=t.id))
+          AND NOT EXISTS(SELECT 1 FROM usage_guard u,json_each(u.windows_json) w
+              WHERE u.enabled AND json_extract(w.value,'$.blocking'))",
+        params![task.project_id.to_string(),task.agent_slot(),runtime.to_string(),task.id.to_string(),attempt.to_string(),terminal,
+            binding.endpoint,binding.server_incarnation,binding.durable_id.map(|id| id.to_string()),binding.workspace_id,binding.cwd])?;
+    if changed == 0 { return Ok(false); }
+    tx.execute("UPDATE worker_runtime_cleanup SET last_ms=?2,decision='close_requested',
+        detail='Recovery reserved the original guarded close after verified return and idle-shell readback.'
+        WHERE runtime_id=?1", params![runtime.to_string(),crate::execution_support::now_ms()])?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Additional fence immediately before the one authorized sender acts.
+/// A positive response is NOT permission to reissue a persisted request.
+pub(crate) fn watch_stop_permitted(path: &Path, task: &Task, attempt: Uuid, sample: &WatchSample) -> Result<bool, StoreError> {
+    Ok(watch_scope_db(&connect(path)?, task, attempt)?.is_some_and(|s|
+        s.allowed && !s.spent && s.run == sample.run && s.runtime == sample.runtime &&
+        s.clock.is_some_and(|c| !c.inhibited && c.stop == Some(StopState::Requested) && c.generation == s.generation && c.matches_request(sample))))
+}
+
+pub(crate) fn watch_stop_readback(path: &Path, task: &Task, attempt: Uuid, sample: &WatchSample,
+    confirmed: bool, now: u64) -> Result<bool, StoreError> {
+    let mut db = connect(path)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(scope) = watch_scope_db(&tx, task, attempt)? else { return Ok(false) };
+    let Some(mut clock) = scope.clock else { return Ok(false) };
+    if scope.runtime != sample.runtime || scope.run != sample.run || !clock.matches_request(sample) { return Ok(false); }
+    if clock.stop == Some(StopState::Confirmed) { return Ok(true); }
+    clock.stop = Some(if confirmed { StopState::Confirmed } else { StopState::Unconfirmed });
+    clock.last_ms = clock.last_ms.max(now);
+    save_watch_db(&tx, task, attempt, &clock, scope.spent)?;
+    tx.commit()?;
+    Ok(confirmed)
+}
+
+fn stopped_report_db(db: &Connection, task: &Task, attempt: Uuid) -> Result<Option<GoalReport>, StoreError> {
+    let Some(scope) = watch_scope_db(db, task, attempt)? else { return Ok(None) };
+    let Some(clock) = scope.clock else { return Ok(None) };
+    if clock.stop != Some(StopState::Confirmed) || clock.sample.runtime != scope.runtime || clock.sample.run != scope.run {
+        return Ok(None);
+    }
+    let safe = !clock.effects_possible && !scope.prior_turn && scope.allowed && !clock.inhibited && clock.generation == scope.generation;
+    let reason = if clock.effects_possible || scope.prior_turn {
+        "Original command stopped; prior tool effects are unknown. Do not repeat external work."
+    } else if !safe {
+        "Original command stopped; intent changed or a gate inhibits automatic continuation."
+    } else {
+        "Original command stopped before effect-capable tools; no verified goal completion."
+    };
+    let actions = clock.sample.actions.iter().map(|a| a.label()).collect::<Vec<_>>().join(", ");
+    let evidence = format!("Attempt {attempt}, runtime {}, run {}; elapsed {} ms since first observation. Original command stranded: native seat idle without a terminal receipt. Native sequence {}; recent actions [{}]. {}",
+        scope.runtime, scope.run, clock.elapsed_ms(), clock.sample.sequence, actions, if safe {
+            "Check existing changes and completed effects before doing any work. Continue only the unfinished work within the existing scope."
+        } else { "Read the original receipt and custody. Do not infer success or replay without authorization." });
+    Ok(Some(GoalReport { outcome: if safe { GoalOutcome::Partial } else { GoalOutcome::NeedsInput },
+        replay_safe: safe, reason: reason.into(), evidence }))
+}
+
+pub(crate) fn watch_stop_report(path: &Path, task: &Task, attempt: Uuid) -> Result<Option<GoalReport>, StoreError> {
+    stopped_report_db(&connect(path)?, task, attempt)
+}
+
+pub(crate) const WORKER_RECOVERY_DEADLINE_MS: u64 = 15 * 60 * 1000;
+
+#[derive(Clone, Copy)]
+pub(crate) enum WorkerIssue {
+    CleanupIncomplete,
+    CleanupReadback,
+    ObservationUnknown,
+    Persistence,
+}
+
+impl WorkerIssue {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::CleanupIncomplete => "cleanup_incomplete",
+            Self::CleanupReadback => "cleanup_readback",
+            Self::ObservationUnknown => "unknown",
+            Self::Persistence => "write_failure",
+        }
+    }
+}
+
+/// A repeated observation cannot create another incident, restart the deadline,
+/// replace the first failure or grant dispatch authority.
+pub(crate) fn record_worker_incident(
+    path: &Path, task: &Task, attempt: Uuid, observation: WorkerIssue, detail: &str,
+    cleanup: Option<(Uuid, &str)>, now: u64,
+) -> Result<Option<String>, StoreError> {
+    let detail: String = detail.chars().filter(|c| !c.is_control()).take(600).collect();
+    let mut db = connect(path)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (project, id, attempt) = (task.project_id.to_string(), task.id.to_string(), attempt.to_string());
+    let (runtime, phase) = cleanup.map_or((None, None), |(runtime, phase)| (Some(runtime.to_string()), Some(phase)));
+    let progress = format!("{} recorded subtasks; {} observed child agents", task.subtasks.len(), task.subagents.len());
+    let recorded = tx.execute(
+        "INSERT INTO task_worker_incidents
+            (task_id,attempt_id,first_ms,last_ms,deadline_ms,first_failure,observation,detail,runtime_id,cleanup_phase,
+             progress,play_generation,retry_spent,watch_json,first_cleanup_failure)
+         SELECT t.id,a.attempt_id,?4,?4,?5,?6,?7,?6,?8,?9,?10,
+            COALESCE((SELECT generation FROM project_playback_intent WHERE project_id=?1),0),
+            EXISTS(SELECT 1 FROM task_goal_attempts WHERE task_id=?2 AND replay_attempt_id=?3),a.worker_watch,
+            CASE WHEN ?7 IN ('cleanup_incomplete','cleanup_readback') THEN ?6 END
+         FROM tasks t JOIN connection_task_attempts a ON a.task_id=t.id
+         WHERE t.project_id=?1 AND t.id=?2 AND a.attempt_id=?3 AND t.status='doing'
+           AND t.execution_state='running' AND t.native_source_json IS NULL
+           AND (?8 IS NULL OR json_extract(a.worker_dispatch,'$.runtime.identity.id') IS NULL
+             OR json_extract(a.worker_dispatch,'$.runtime.identity.id')=?8)
+         ON CONFLICT(task_id,attempt_id) DO UPDATE SET
+            last_ms=MAX(last_ms,excluded.last_ms), observation=excluded.observation, detail=excluded.detail,
+            first_cleanup_failure=COALESCE(first_cleanup_failure,excluded.first_cleanup_failure),
+            watch_json=COALESCE(excluded.watch_json,watch_json),
+            runtime_id=COALESCE(excluded.runtime_id,runtime_id), cleanup_phase=COALESCE(excluded.cleanup_phase,cleanup_phase),
+            progress=excluded.progress, escalated_ms=COALESCE(escalated_ms,
+               CASE WHEN excluded.last_ms>=deadline_ms THEN excluded.last_ms END)
+         WHERE resolved_ms IS NULL",
+        params![project, id, attempt, now, now.saturating_add(WORKER_RECOVERY_DEADLINE_MS),
+            detail, observation.as_str(), runtime, phase, progress],
+    )?;
+    if recorded == 0 {
+        return Ok(None);
+    }
+    let (first, phase, runtime, progress, deadline, escalated, spent, cleanup_error):
+        (String, Option<String>, Option<String>, String, u64, Option<u64>, bool, Option<String>) = tx.query_row(
+        "SELECT first_failure,cleanup_phase,runtime_id,progress,deadline_ms,escalated_ms,retry_spent,first_cleanup_failure
+         FROM task_worker_incidents WHERE task_id=?1 AND attempt_id=?2",
+        params![id, attempt], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+    )?;
+    let state = if escalated.is_some() { "Needs attention" } else { "Recovering" };
+    let mut message = format!("{state} · Task {id}, attempt {attempt}: {detail}");
+    if let Some(phase) = phase {
+        message.push_str(&format!(" [runtime {}, cleanup {phase}]", runtime.as_deref().unwrap_or("unverified")));
+    }
+    if first != detail {
+        message.push_str(&format!(". First observation: {first}"));
+    }
+    if let Some(cleanup_error) = cleanup_error.filter(|e| e != &first && e != &detail) {
+        message.push_str(&format!(". First cleanup error: {cleanup_error}"));
+    }
+    message.push_str(&format!(". {progress}; automatic retry {}.", if spent { "spent" } else { "not authorized by this observation" }));
+    if escalated.is_some() {
+        message.push_str(" Inspect the original runtime and receipt or leave it held. Only verified cleanup and terminal proof can complete this attempt; do not close an unverified pane.");
+    } else {
+        message.push_str(&format!(" Waiting for exact readback or receipt; attention deadline {deadline} Unix ms."));
+    }
+    tx.execute("UPDATE tasks SET execution_error=?2 WHERE id=?1 AND execution_error IS NOT ?2", params![id, message])?;
+    tx.commit()?;
+    Ok(Some(message))
+}
+
+pub(crate) fn worker_recoveries(path: &Path, project: Uuid, task: Uuid) -> Result<Vec<crate::types::WorkerRecovery>, StoreError> {
+    let db = connect(path)?;
+    let mut query = db.prepare(
+        "SELECT i.attempt_id,first_ms,last_ms,deadline_ms,first_failure,observation,detail,
+                runtime_id,cleanup_phase,progress,i.play_generation,retry_spent,escalated_ms,resolved_ms,disposition,watch_json,first_cleanup_failure,
+                o.state,o.inspected,o.requested,o.verified,o.diagnostic
+         FROM task_worker_incidents i JOIN tasks t ON t.id=i.task_id LEFT JOIN recovery_owner_turns o
+           ON o.task_id=i.task_id AND o.attempt_id=i.attempt_id
+         WHERE t.project_id=?1 AND t.id=?2 ORDER BY first_ms,i.attempt_id",
+    )?;
+    Ok(query.query_map(params![project.to_string(), task.to_string()], |r| {
+        let runtime: Option<String> = r.get(7)?;
+        let clock = decode_clock(r.get::<_, Option<String>>(15)?.as_deref())?;
+        let stop = clock.as_ref().and_then(|c| c.stop);
+        let resolved_ms: Option<u64> = r.get(13)?;
+        let phase: Option<String> = r.get(8)?;
+        let mut capabilities = vec!["read_attempt_history".into()];
+        let next_readback = if resolved_ms.is_some() {
+            "Read the committed disposition and downstream admission; this incident is historical."
+        } else if r.get_ref(5)?.as_str()? == "routing_projection" {
+            capabilities.push("repair_terminal_decision_index".into());
+            "Compare the current connection revision, source attempt, latest terminal event and unconsumed grant. Never rerun the evaluator."
+        } else if r.get_ref(5)?.as_str()? == "goal_decision" {
+            capabilities.push("request_bound_goal_permission".into());
+            "Read the immutable goal report and the bound recovery question. Only a committed, current answer authorizes the listed action."
+        } else {
+            capabilities.push("read_scoped_terminal_receipt".into());
+            capabilities.push("read_native_custody".into());
+            match stop {
+                Some(StopState::Requested | StopState::Unconfirmed) =>
+                    "Read the original guarded response and current command custody. A missing response is not permission to issue another stop.",
+                Some(StopState::Confirmed) =>
+                    "Check for a late original terminal receipt, verified cleanup, and any prior effect-capable tool before settlement.",
+                None if phase.is_some() =>
+                    "Read the original root and descendant identities, exact pane custody and terminal receipt. A surviving shell is not a worker.",
+                None => "Read the exact command's progress, scoped terminal receipt, and native occupancy without closing or redispatching.",
+            }
+        };
+        let first_failure: String = r.get(4)?;
+        let mut detail: String = r.get(6)?;
+        if let Some(cleanup) = r.get::<_, Option<String>>(16)?.filter(|e| e != &first_failure && e != &detail) {
+            detail.push_str(&format!(". First cleanup error: {cleanup}"));
+        }
+        let mut recent_actions: Vec<String> = clock.as_ref().map(|c| c.sample.actions.iter().map(|a| a.label().to_owned()).collect()).unwrap_or_default();
+        if let Some(state) = r.get::<_, Option<String>>(17)? {
+            detail.push_str(&format!(". Trackr Orchestrator: {state}"));
+            if let Some(reason) = r.get::<_, Option<String>>(21)? { detail.push_str(&format!(" ({reason})")); }
+            for (col, label) in [(18,"owner_inspected"),(19,"owner_requested_reconciliation"),(20,"owner_verified_settlement")] {
+                if r.get::<_,bool>(col)? { recent_actions.push(label.into()); }
+            }
+            recent_actions.drain(..recent_actions.len().saturating_sub(8));
+            if state == "active" { capabilities.push("owner_inspect_reconcile_verify".into()); }
+        }
+        Ok(crate::types::WorkerRecovery {
+            attempt_id: stored_uuid(row_text(r, 0)?)?, first_ms: r.get(1)?, last_ms: r.get(2)?,
+            deadline_ms: r.get(3)?, first_failure, observation: r.get(5)?,
+            detail, runtime_id: runtime.as_deref().map(stored_uuid).transpose()?.or_else(|| clock.as_ref().map(|c| c.sample.runtime)),
+            cleanup_phase: phase, progress: r.get(9)?, play_generation: r.get(10)?,
+            retry_spent: r.get(11)?, escalated_ms: r.get(12)?, resolved_ms, disposition: r.get(14)?,
+            run_id: clock.as_ref().map(|c| c.sample.run),
+            elapsed_ms: clock.as_ref().map_or(r.get::<_, u64>(2)?.saturating_sub(r.get(1)?), WatchClock::elapsed_ms),
+            recent_actions,
+            stop_state: stop.map(|s| match s { StopState::Requested => "requested", StopState::Unconfirmed => "unconfirmed",
+                StopState::Confirmed => "confirmed" }.into()),
+            capabilities, next_readback: next_readback.into(),
+        })
+    })?.collect::<Result<Vec<_>, _>>()?)
+}
+
+fn resolve_worker_incident_db(db: &Connection, id: &str, attempt: &str, disposition: &str) -> Result<(), StoreError> {
+    db.execute(
+        "UPDATE task_worker_incidents SET resolved_ms=?3, disposition=?4
+         WHERE task_id=?1 AND attempt_id=?2 AND resolved_ms IS NULL",
+        params![id, attempt, crate::execution_support::now_ms(), disposition],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn request_worker_cancel(path: &Path, task: &Task, attempt: Uuid) -> Result<(), StoreError> {
+    if connect(path)?.execute(
+        "UPDATE connection_task_attempts SET worker_cancelled=1
+         WHERE task_id=?2 AND attempt_id=?3
+           AND EXISTS(SELECT 1 FROM tasks WHERE id=?2 AND project_id=?1
+             AND status='doing' AND execution_state='running' AND native_source_json IS NULL)",
+        params![task.project_id.to_string(), task.id.to_string(), attempt.to_string()],
+    )? != 1 {
+        return Err(StoreError::RunningConflict);
+    }
+    Ok(())
+}
+
+pub(crate) fn playback_intent(path: &Path, project: Uuid) -> Result<bool, StoreError> {
+    Ok(connect(path)?.query_row(
+        "SELECT COALESCE((SELECT playing FROM project_playback_intent WHERE project_id=?1),0)",
+        [project.to_string()], |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn set_playback_intent(path: &Path, project: Uuid, playing: bool) -> Result<(), StoreError> {
+    set_playback_intent_db(&connect(path)?, project, playing)
+}
+
+fn set_playback_intent_db(db: &Connection, project: Uuid, playing: bool) -> Result<(), StoreError> {
+    db.execute(
+        "INSERT INTO project_playback_intent(project_id,playing,generation) VALUES(?1,?2,1)
+         ON CONFLICT(project_id) DO UPDATE SET playing=excluded.playing,generation=generation+1
+         WHERE playing<>excluded.playing",
+        params![project.to_string(), playing],
+    )?;
+    Ok(())
 }
 
 /// Read-only identity fence for live executor projections. It never hydrates
@@ -4610,7 +5610,7 @@ pub(crate) fn save_subagents(
     ).optional()?;
     let Some(previous) = previous else { return Err(StoreError::RunningConflict) };
     let mut accumulated: Vec<crate::types::TaskSubagent> = serde_json::from_str(&previous)
-        .map_err(crate::workflow::WorkflowError::from)?;
+        .map_err(crate::execution_support::ExecutionError::from)?;
     for row in rows {
         if let Some(existing) = accumulated.iter_mut().find(|existing| existing.id == row.id) {
             existing.clone_from(row);
@@ -4625,7 +5625,7 @@ pub(crate) fn save_subagents(
 }
 
 /// Persist loop evidence only while the captured managed admission is still running.
-/// Workflow attempts may be ephemeral; absence must not create execution authority.
+/// Missing tasks must not create execution authority.
 pub(crate) fn save_loop_progress(
     path: &Path,
     project_id: Uuid,
@@ -4647,7 +5647,10 @@ pub(crate) fn save_loop_progress(
     )? != 0)
 }
 
-pub fn finish_execution(
+// Test fixtures also construct legacy rows predating goal reports. Do not
+// expose a bare success flag as a production managed completion API.
+#[cfg(test)]
+pub(crate) fn finish_execution(
     path: &Path,
     id: Uuid,
     expected_attempt: Uuid,
@@ -4670,7 +5673,46 @@ pub fn finish_execution(
     )
 }
 
-pub fn finish_execution_in(
+/// Returns immutable settlement evidence in admission order, not execution authority.
+pub fn goal_attempts_in(path: &Path, project_id: Uuid, id: Uuid) -> Result<Vec<GoalAttempt>, StoreError> {
+    let mut db = connect(path)?;
+    let tx = db.transaction()?;
+    if !tx.prepare("SELECT 1 FROM tasks WHERE project_id=?1 AND id=?2")?
+        .exists(params![project_id.to_string(), id.to_string()])?
+    {
+        return Err(StoreError::NotFound);
+    }
+    let mut statement = tx.prepare(
+        "SELECT attempt_id,report_json,disposition,execution_succeeded,execution_error FROM task_goal_attempts
+         WHERE task_id=?1 ORDER BY sequence"
+    )?;
+    let attempts = statement.query_map([id.to_string()], |row| {
+        Ok(GoalAttempt {
+            attempt_id: stored_uuid(row_text(row, 0)?)?,
+            report: serde_json::from_str(row_text(row, 1)?).map_err(|e|
+                rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(e)))?,
+            disposition: row.get(2)?,
+            execution_succeeded: row.get(3)?,
+            execution_error: row.get(4)?,
+        })
+    })?.collect::<Result<Vec<_>, _>>()?;
+    Ok(attempts)
+}
+
+/// The retry prompt may consume only the report bound to its current claim.
+pub fn goal_retry_summary(path: &Path, task: &Task) -> Result<Option<String>, StoreError> {
+    let Some(attempt) = task.execution_attempt else { return Ok(None) };
+    Ok(connect(path)?.query_row(
+        "SELECT g.report_json FROM task_goal_attempts g JOIN tasks t ON t.id=g.task_id
+         JOIN connection_task_attempts a ON a.task_id=t.id AND a.attempt_id=g.replay_attempt_id
+         WHERE t.id=?1 AND t.project_id=?2 AND a.attempt_id=?3
+           AND t.status='doing' AND t.execution_state='running'",
+        params![task.id.to_string(), task.project_id.to_string(), attempt.to_string()], |row| row.get(0),
+    ).optional()?)
+}
+
+#[cfg(test)]
+pub(crate) fn finish_execution_in(
     path: &Path,
     project_id: Uuid,
     id: Uuid,
@@ -4682,10 +5724,11 @@ pub fn finish_execution_in(
     advance: bool,
 ) -> Result<Option<Task>, StoreError> {
     finish_queue_execution_in(
-        path, project_id, id, expected_attempt, success, output, error, subtasks, advance, false,
+        path, project_id, id, expected_attempt, success, output, error, subtasks, advance, false, None,
     )
 }
 
+#[cfg(test)]
 pub(crate) fn finish_queue_execution_in(
     path: &Path,
     project_id: Uuid,
@@ -4697,33 +5740,162 @@ pub(crate) fn finish_queue_execution_in(
     subtasks: &[String],
     advance: bool,
     defer_failure: bool,
+    goal: Option<&GoalReport>,
+) -> Result<Option<Task>, StoreError> {
+    settle_worker_in(path, project_id, id, expected_attempt, success, output, error,
+        subtasks, advance, defer_failure, goal, WorkerSettlement::Returned)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkerSettlement {
+    Returned,
+    Recovered,
+    LostBeforeDispatch,
+    WatchdogStopped,
+    GoneWithUnknownEffects,
+    Cancelled,
+}
+
+pub(crate) fn settle_worker_in(
+    path: &Path, project_id: Uuid, id: Uuid, expected_attempt: Uuid, success: bool,
+    output: &str, error: Option<&str>, subtasks: &[String], advance: bool, defer_failure: bool,
+    goal: Option<&GoalReport>, settlement: WorkerSettlement,
 ) -> Result<Option<Task>, StoreError> {
     let subtasks_json = serde_json::json!(subtasks).to_string();
     let mut connection = connect(path)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     reject_native_id(&transaction, project_id, id)?;
+    let task_id = id;
+    let id = task_id.to_string();
+    let execution_succeeded = success;
+    let attempt = expected_attempt.to_string();
+    let lost = settlement == WorkerSettlement::LostBeforeDispatch;
+    let stopped = settlement == WorkerSettlement::WatchdogStopped;
+    if stopped && success { return Ok(None); }
+    let accepted = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks t JOIN connection_task_attempts a ON a.task_id=t.id
+         WHERE t.id=?1 AND t.project_id=?2 AND t.native_source_json IS NULL
+           AND t.status='doing' AND t.execution_state='running' AND a.attempt_id=?3
+           AND (?4 OR a.worker_cancelled=?5)
+           AND (NOT ?6 OR (a.worker_dispatch='null' AND a.worker_result IS NULL))
+           AND (NOT ?7 OR (a.worker_result IS NULL AND a.worker_candidate IS NULL
+             AND json_extract(a.worker_watch,'$.stop') IS NULL)))",
+        params![id, project_id.to_string(), attempt, settlement == WorkerSettlement::Returned,
+            settlement == WorkerSettlement::Cancelled, lost,
+            settlement == WorkerSettlement::GoneWithUnknownEffects],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !accepted {
+        return Ok(None);
+    }
+    let (retry, route_valid) = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_goal_attempts WHERE task_id=?1 AND replay_attempt_id=?2),
+         NOT EXISTS(SELECT 1 FROM connection_task_attempts a
+             WHERE task_id=?1 AND attempt_id=?2 AND source_decision_id IS NOT NULL
+               AND NOT EXISTS(SELECT 1 FROM goal_retry_traversals v WHERE v.task_id=?1 AND v.attempt_id=?2))",
+        params![id, attempt], |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
+    )?;
+    // Never accept caller-provided replay safety or an earlier readback of
+    // Play intent. The result and admission decision share this transaction.
+    let stopped_report;
+    let goal = if stopped {
+        let task = get_connection_in(&transaction, project_id, task_id)?;
+        let Some(report) = stopped_report_db(&transaction, &task, expected_attempt)? else { return Ok(None) };
+        stopped_report = report;
+        Some(&stopped_report)
+    } else { goal };
+    let invalid;
+    let goal = match goal {
+        Some(report) => match report.validate() {
+            Ok(()) => Some(report),
+            Err(error) => {
+                invalid = GoalReport::missing(&error.to_string());
+                Some(&invalid)
+            }
+        },
+        None if retry => {
+            invalid = GoalReport::missing("The scoped retry ended without a verified report.");
+            Some(&invalid)
+        }
+        other => other,
+    };
+    let disposition = goal.map(|report| match report.outcome {
+        _ if !success && !lost && !stopped => "waiting",
+        GoalOutcome::Succeeded => "achieved",
+        GoalOutcome::NeedsInput => "waiting",
+        GoalOutcome::Failed | GoalOutcome::Partial if retry => "escalated",
+        GoalOutcome::Failed | GoalOutcome::Partial if report.replay_safe && route_valid => "retry_scheduled",
+        _ => "waiting",
+    });
+    let success = disposition.map_or(success, |d| d == "achieved");
+    let replay = disposition == Some("retry_scheduled");
+    // A clean native return with an unmet goal holds that task's admission
+    // and success-dependent work. It is not an operator Pause of other lanes.
+    if !success && !replay && !(execution_succeeded && goal.is_some()) && !defer_failure && !stopped && settlement != WorkerSettlement::GoneWithUnknownEffects {
+        set_playback_intent_db(&transaction, project_id, false)?;
+    }
+    let diagnostic = goal.zip(disposition).filter(|(_, d)| *d != "achieved").map(|(report, d)| {
+        let mut message = format!("Goal {d}: {}", report.reason);
+        if let Some(error) = error {
+            message.push_str(" Native execution: ");
+            message.push_str(error);
+        }
+        message
+    });
     let updated = transaction.execute(
         "UPDATE tasks SET status=CASE WHEN ?2 THEN 'done' WHEN ?8 THEN 'todo' ELSE status END,
-             execution_state=CASE WHEN ?2 THEN 'succeeded' ELSE 'failed' END,
+             execution_state=CASE WHEN ?2 THEN 'succeeded' WHEN ?9 THEN 'idle' ELSE 'failed' END,
              execution_output=?3, execution_error=CASE WHEN ?2 THEN NULL ELSE COALESCE(?4, 'Task execution failed') END,
              subtasks_json=?5
          WHERE id=?1 AND project_id=?6 AND native_source_json IS NULL AND status='doing' AND execution_state='running'
            AND EXISTS(SELECT 1 FROM connection_task_attempts WHERE task_id=tasks.id AND attempt_id=?7)",
-        params![id.to_string(), success, output, error, subtasks_json, project_id.to_string(), expected_attempt.to_string(), defer_failure],
+        params![id, success, output, diagnostic.as_deref().or(error), subtasks_json,
+            project_id.to_string(), attempt, defer_failure || goal.is_some(), replay],
     )?;
     if updated == 0 {
         transaction.commit()?;
         return Ok(None);
     }
-    if !success && defer_failure {
+    if stopped && !replay {
+        transaction.execute(
+            "UPDATE task_worker_incidents SET escalated_ms=COALESCE(escalated_ms,last_ms),
+                disposition=?3, detail=?4 WHERE task_id=?1 AND attempt_id=?2 AND resolved_ms IS NULL",
+            params![id, attempt, disposition, goal.expect("watchdog settlement has a scoped report").reason],
+        )?;
+    } else {
+        resolve_worker_incident_db(&transaction, &id, &attempt,
+            disposition.unwrap_or(if success { "completed" } else { "unresolved_effects" }))?;
+    }
+    if let Some((report, disposition)) = goal.zip(disposition) {
+        transaction.execute(
+            "INSERT INTO task_goal_attempts(task_id,attempt_id,report_json,execution_output,disposition,replay_pending,execution_succeeded,execution_error)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![id, attempt, serde_json::to_string(report).expect("goal report serializes"), output, disposition, replay, execution_succeeded, error],
+        )?;
+        if execution_succeeded && matches!(disposition,"waiting"|"escalated") {
+            goal_recovery::record(&transaction,&id,&attempt,project_id,disposition,&report.reason)?;
+        }
+    }
+    if replay {
+        // Continue the exact traversal only while its selected receipt and
+        // configuration still match. No resolution, traversal count, branch
+        // selection or downstream routing is performed here.
+        transaction.execute(
+            "INSERT INTO connection_task_admissions(task_id,decision_id,choice_id)
+             SELECT task_id,decision_id,choice_id FROM goal_retry_traversals WHERE task_id=?1 AND attempt_id=?2
+             ON CONFLICT(task_id) DO NOTHING",
+            params![id, attempt],
+        )?;
+    }
+    if !success && defer_failure && goal.is_none() {
         transaction.execute(
             "INSERT INTO presence_deferred_tasks(task_id,reason) VALUES(?1,'failure')
              ON CONFLICT(task_id) DO UPDATE SET reason='failure'",
-            [id.to_string()],
+            [&id],
         )?;
     }
-    let task = get_connection_in(&transaction, project_id, id)?;
-    crate::questions::finish_human_db(&transaction, id)?;
+    let task = get_connection_in(&transaction, project_id, task_id)?;
+    crate::questions::finish_human_db(&transaction, task_id)?;
     let routing = success
         && crate::routing::task_completed_in(&transaction, project_id, &task, expected_attempt)?;
     if success && advance && !routing {
@@ -4800,20 +5972,37 @@ pub fn interrupt_running(path: &Path, error: &str) -> Result<(), StoreError> {
 }
 
 pub fn interrupt_all_running(path: &Path, error: &str) -> Result<(), StoreError> {
-    let connection = connect(path)?;
-    connection.execute(
-        "UPDATE tasks SET execution_state='failed', execution_error=?1 WHERE execution_state='running' AND native_source_json IS NULL",
-        [error],
-    )?;
-    Ok(())
+    interrupt_running_scope(path, None, error)
 }
 
 pub fn interrupt_running_in(path: &Path, project_id: Uuid, error: &str) -> Result<(), StoreError> {
-    let connection = connect(path)?;
-    connection.execute(
-        "UPDATE tasks SET execution_state='failed', execution_error=?1 WHERE project_id=?2 AND execution_state='running' AND native_source_json IS NULL",
-        params![error, project_id.to_string()],
+    interrupt_running_scope(path, Some(project_id), error)
+}
+
+fn interrupt_running_scope(path: &Path, project: Option<Uuid>, error: &str) -> Result<(), StoreError> {
+    let mut db = connect(path)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let project = project.map(|id| id.to_string());
+    // A crash after a real ordinary admission has unknown side effects. Do
+    // not manufacture an attempt identity for legacy rows or imported tasks.
+    let report = serde_json::to_string(&GoalReport::missing(error)).expect("goal report serializes");
+    tx.execute(
+        "INSERT INTO task_goal_attempts(task_id,attempt_id,report_json,execution_output,disposition,execution_succeeded,execution_error)
+         SELECT t.id,a.attempt_id,?1,COALESCE(t.execution_output,''),'waiting',0,?3
+         FROM tasks t JOIN connection_task_attempts a ON a.task_id=t.id
+         WHERE t.execution_state='running' AND t.native_source_json IS NULL
+           AND t.task_kind='standard'
+           AND (t.task_config_json IS NULL OR json_extract(t.task_config_json,'$.type')='subagents')
+           AND (?2 IS NULL OR t.project_id=?2)
+         ON CONFLICT(task_id,attempt_id) DO NOTHING",
+        params![report, project, error],
     )?;
+    tx.execute(
+        "UPDATE tasks SET execution_state='failed',execution_error=?1
+         WHERE (?2 IS NULL OR project_id=?2) AND execution_state='running' AND native_source_json IS NULL",
+        params![error, project],
+    )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -4931,7 +6120,7 @@ fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
             .map(|id| Uuid::parse_str(&id).map_err(|_| rusqlite::Error::InvalidQuery))
             .transpose()?,
         assigned_agent: None,
-        isolated_agent: false,
+        isolated_agent: row.get(21)?,
         id: Uuid::parse_str(&id).map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(
                 0,
@@ -5062,6 +6251,7 @@ pub(crate) fn test_native_observation(
     let binding = project.workspace_binding;
     crate::native_tasks::NativeTaskObservation {
         source: crate::types::NativeTaskSource {
+            occupancy_id: None,
             agent_deleted: false,
             endpoint: binding.endpoint.unwrap(),
             workspace_durable_id: binding.durable_id.unwrap(),
@@ -5118,6 +6308,360 @@ mod tests {
             task_kind: TaskKind::Standard,
             task_config: None,
         }
+    }
+
+    fn manual_start(path: &Path, task: &Task, predecessor: Option<Uuid>) -> Task {
+        let TaskStatusResult::Task(task) = start_task_in(
+            path, task.project_id, task.id, predecessor, None, None,
+        ).unwrap() else { panic!("expected a managed task admission") };
+        task
+    }
+
+    fn interruption(subtask: &str) -> crate::queue::ExecutionResult {
+        crate::queue::ExecutionResult::failure("interrupted").with_subtasks(vec![subtask.into()])
+    }
+
+    fn reported(path: &Path, task: &Task, report: &GoalReport, error: Option<&str>) -> Option<Task> {
+        finish_queue_execution_in(path, task.project_id, task.id, task.execution_attempt.unwrap(),
+            error.is_none(), "unaltered native output", error, &[], false, false, Some(report)).unwrap()
+    }
+
+    fn watchdog_fixture(path: &Path) -> (Task, Uuid, WatchSample) {
+        test_initialize(path).unwrap();
+        create(path, input("Watch this command")).unwrap();
+        let task = claim_task(path, false).unwrap().unwrap();
+        let attempt = task.execution_attempt.unwrap();
+        set_playback_intent(path, task.project_id, true).unwrap();
+        let sample = WatchSample {
+            runtime: Uuid::new_v4(), run: Uuid::new_v4(), sequence: 42,
+            phase: crate::watchdog::WatchPhase::Stranded, tool_seen: false,
+            actions: vec![crate::watchdog::WatchAction::Started, crate::watchdog::WatchAction::ModelFinished],
+        };
+        // Only the durable dispatch identity is synthetic; the policy clock,
+        // transaction, readback and settlement below are production code.
+        let dispatch = serde_json::json!({"run":sample.run, "runtime":{"identity":{
+            "id":sample.runtime, "project":task.project_id, "slot":task.agent_slot()}}});
+        connect(path).unwrap().execute(
+            "UPDATE connection_task_attempts SET worker_dispatch=?3 WHERE task_id=?1 AND attempt_id=?2 AND worker_dispatch='null'",
+            params![task.id.to_string(), attempt.to_string(), dispatch.to_string()],
+        ).unwrap();
+        (task, attempt, sample)
+    }
+
+    fn request_stop_fixture(path: &Path, task: &Task, attempt: Uuid, sample: &WatchSample) {
+        use crate::watchdog::GRACE_MS;
+        for now in [0, GRACE_MS - 1, GRACE_MS, GRACE_MS, GRACE_MS + CONFIRM_MS - 1] {
+            assert_eq!(sample_watchdog(path, task, attempt, sample, now).unwrap(), WatchDecision::Observe);
+        }
+        assert_eq!(sample_watchdog(path, task, attempt, sample, GRACE_MS + CONFIRM_MS).unwrap(), WatchDecision::Stop);
+    }
+
+    #[test]
+    fn watchdog_holds_tools_waits_and_generations_before_distinct_confirmation() {
+        use crate::watchdog::{GRACE_MS as G, WatchPhase};
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("watch.sqlite");
+        let (task, attempt, mut sample) = watchdog_fixture(&path);
+        let sample_at = |s: &WatchSample, now| sample_watchdog(&path, &task, attempt, s, now).unwrap();
+        // A healthy long-running model/tool need not advance its sequence.
+        for phase in [WatchPhase::Model, WatchPhase::Tool, WatchPhase::Wait, WatchPhase::Paused] {
+            sample.phase = phase;
+            assert_eq!(sample_at(&sample, G * 20), WatchDecision::Observe);
+            assert_eq!(sample_at(&sample, G * 21), WatchDecision::Observe);
+        }
+        assert!(worker_recoveries(&path, task.project_id, task.id).unwrap().is_empty());
+        sample.phase = WatchPhase::Stranded;
+        let t = G * 22;
+        assert_eq!(sample_at(&sample, t), WatchDecision::Observe);
+        assert_eq!(sample_at(&sample, t + G), WatchDecision::Observe);
+        let op = Uuid::new_v4();
+        crate::maintenance::set(&path, op, true).unwrap();
+        crate::maintenance::set(&path, op, false).unwrap(); // No intervening watchdog tick.
+        assert_eq!(sample_at(&sample, t + G + CONFIRM_MS), WatchDecision::Observe);
+        assert_eq!(sample_at(&sample, t + 3*G), WatchDecision::Observe);
+        interrupt_watch(&path, &task, attempt).unwrap(); // Disconnected, no fresh sample.
+        assert_eq!(sample_at(&sample, t + 4*G), WatchDecision::Observe);
+        assert_eq!(sample_at(&sample, t + 5*G), WatchDecision::Observe);
+        set_playback_intent(&path, task.project_id, false).unwrap();
+        set_playback_intent(&path, task.project_id, true).unwrap();
+        assert_eq!(sample_at(&sample, t + 6*G), WatchDecision::Observe);
+        sample.sequence += 1;
+        assert_eq!(sample_at(&sample, t + 7*G), WatchDecision::Observe);
+        assert_eq!(sample_at(&sample, t + 8*G), WatchDecision::Observe);
+        assert_eq!(sample_at(&sample, t + 8*G + CONFIRM_MS), WatchDecision::Stop);
+        assert_eq!(sample_at(&sample, t + 9*G), WatchDecision::Observe);
+        assert_eq!(worker_recoveries(&path, task.project_id, task.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn watchdog_restart_without_stop_response_escalates_on_readback_not_another_send() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("lost-caller.sqlite");
+        let (task, attempt, sample) = watchdog_fixture(&path);
+        request_stop_fixture(&path, &task, attempt, &sample);
+        initialize(&path).unwrap();
+        let deadline = worker_recoveries(&path, task.project_id, task.id).unwrap()[0].deadline_ms;
+        for now in [deadline - 1, deadline, deadline + CONFIRM_MS] {
+            assert_eq!(sample_watchdog(&path, &task, attempt, &sample, now).unwrap(), WatchDecision::Observe);
+            let history = worker_recoveries(&path, task.project_id, task.id).unwrap();
+            assert_eq!(history.len(), 1);
+            assert_eq!(history[0].escalated_ms, (now >= deadline).then_some(deadline));
+        }
+        assert!(!watch_stop_permitted(&path, &task, attempt, &sample).unwrap());
+        assert!(watch_stop_report(&path, &task, attempt).unwrap().is_none());
+        assert_eq!(expected_workers(&path, task.project_id).unwrap()[0].attempt, attempt);
+    }
+
+    #[test]
+    fn watchdog_lost_response_never_reissues_and_matching_late_ack_is_idempotent() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("request.sqlite");
+        let (task, attempt, sample) = watchdog_fixture(&path);
+        request_stop_fixture(&path, &task, attempt, &sample);
+        assert!(watch_stop_permitted(&path, &task, attempt, &sample).unwrap());
+        let other = WatchSample { run: Uuid::new_v4(), ..sample.clone() };
+        assert!(!watch_stop_readback(&path, &task, attempt, &other, true, 1_210_000).unwrap());
+        assert!(!watch_stop_readback(&path, &task, Uuid::new_v4(), &sample, true, 1_210_000).unwrap());
+        assert!(!watch_stop_readback(&path, &task, attempt, &sample, false, 1_210_000).unwrap());
+        initialize(&path).unwrap();
+        assert_eq!(requested_watch_stop(&path, &task, attempt).unwrap(), Some(sample.clone()));
+        assert!(!watch_stop_permitted(&path, &task, attempt, &sample).unwrap());
+        assert!(watch_stop_report(&path, &task, attempt).unwrap().is_none());
+        assert_eq!(sample_watchdog(&path, &task, attempt, &sample, 9_000_000).unwrap(), WatchDecision::Observe);
+        assert!(settle_worker_in(&path, task.project_id, task.id, attempt, false, "", None, &[], false,
+            false, None, WorkerSettlement::GoneWithUnknownEffects).unwrap().is_none());
+        for _ in 0..2 {
+            assert!(watch_stop_readback(&path, &task, attempt, &sample, true, 9_000_001).unwrap());
+        }
+        let history = worker_recoveries(&path, task.project_id, task.id).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].stop_state.as_deref(), Some("confirmed"));
+        assert!(history[0].escalated_ms.is_some());
+    }
+
+    #[test]
+    fn watchdog_settlement_rechecks_tools_pause_and_shares_one_replay_receipt() {
+        for (ever_used_tool, pause) in [(false, false), (true, false), (false, true)] {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("replay.sqlite");
+            let (task, attempt, mut sample) = watchdog_fixture(&path);
+            if ever_used_tool {
+                let tool = WatchSample { phase: crate::watchdog::WatchPhase::Tool, sequence: 41,
+                    actions: vec![crate::watchdog::WatchAction::ToolStarted], ..sample.clone() };
+                assert_eq!(sample_watchdog(&path, &task, attempt, &tool, 0).unwrap(), WatchDecision::Observe);
+            }
+            // No free-text log history can be copied into the retry prompt.
+            sample.actions = vec![crate::watchdog::WatchAction::ModelFinished; 100];
+            request_stop_fixture(&path, &task, attempt, &sample);
+            assert!(watch_stop_readback(&path, &task, attempt, &sample, true, 1_201_000).unwrap());
+            let old_report = watch_stop_report(&path, &task, attempt).unwrap().unwrap();
+            assert_eq!(old_report.replay_safe, !ever_used_tool);
+            if pause { set_playback_intent(&path, task.project_id, false).unwrap(); }
+            let finished = settle_worker_in(&path, task.project_id, task.id, attempt, false, "", Some("Confirmed cooperative stop"),
+                &[], true, false, Some(&old_report), WorkerSettlement::WatchdogStopped).unwrap().unwrap();
+            let eligible = !ever_used_tool && !pause;
+            assert_eq!(finished.execution_state, if eligible { ExecutionState::Idle } else { ExecutionState::Failed });
+            assert_eq!(playback_intent(&path, task.project_id).unwrap(), !pause);
+            let attempts = goal_attempts_in(&path, task.project_id, task.id).unwrap();
+            assert_eq!(attempts.len(), 1);
+            assert!(!attempts[0].execution_succeeded);
+            assert_eq!(attempts[0].report.replay_safe, eligible);
+            let incident = worker_recoveries(&path, task.project_id, task.id).unwrap().pop().unwrap();
+            assert_eq!(incident.recent_actions.len(), 8);
+            assert_eq!(incident.resolved_ms.is_some(), eligible);
+            if eligible {
+                let retry = claim_task(&path, false).unwrap().unwrap();
+                assert_ne!(retry.execution_attempt, Some(attempt));
+                let summary = goal_retry_summary(&path, &retry).unwrap().unwrap();
+                assert_eq!(incident.elapsed_ms, 1_201_000);
+                assert_eq!(serde_json::from_str::<GoalReport>(&summary).unwrap(), attempts[0].report);
+                assert!(worker_recoveries(&path, task.project_id, task.id).unwrap()[0].retry_spent);
+                reported(&path, &retry, &goal(GoalOutcome::Partial, true), None).unwrap();
+            }
+            assert!(claim_task(&path, true).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn watchdog_late_original_candidate_beats_stop_marker_and_requires_cleanup() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("late.sqlite");
+        let (task, attempt, sample) = watchdog_fixture(&path);
+        request_stop_fixture(&path, &task, attempt, &sample);
+        assert!(watch_stop_readback(&path, &task, attempt, &sample, true, 1_205_000).unwrap());
+        let mut stopped = crate::queue::ExecutionResult::operational_failure("cooperative stop");
+        stopped.failure_kind = crate::queue::FailureKind::WatchdogStopped;
+        let original = crate::queue::ExecutionResult::verified_fixture("late original receipt");
+        assert!(record_worker_result(&path, task.project_id, task.id, attempt, &stopped).unwrap());
+        assert!(record_worker_candidate(&path, &task, attempt, sample.runtime, &original).unwrap());
+        assert!(watch_stop_report(&path, &task, attempt).unwrap().is_none());
+        assert!(expected_workers(&path, task.project_id).unwrap().pop().unwrap().result.is_none());
+        assert!(settle_worker_in(&path, task.project_id, task.id, attempt, false, "", None, &[], false,
+            false, None, WorkerSettlement::WatchdogStopped).unwrap().is_none());
+        connect(&path).unwrap().execute("UPDATE connection_task_attempts SET worker_cleanup_verified=1 WHERE attempt_id=?1",
+            [attempt.to_string()]).unwrap();
+        assert_eq!(expected_workers(&path, task.project_id).unwrap().pop().unwrap().result, Some(original.clone()));
+        assert!(record_worker_result(&path, task.project_id, task.id, attempt, &original).unwrap());
+        assert!(!record_worker_result(&path, task.project_id, task.id, attempt, &stopped).unwrap());
+        assert_eq!(settle_worker_in(&path, task.project_id, task.id, attempt, true, &original.output, None, &[], false,
+            false, original.goal_report.as_ref(), WorkerSettlement::Recovered).unwrap().unwrap().status, Status::Done);
+    }
+
+    #[test]
+    fn watchdog_retained_cleanup_keeps_first_error_through_ticks_and_restart() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("custody.sqlite");
+        let (task, attempt, sample) = watchdog_fixture(&path);
+        record_worker_incident(&path, &task, attempt, WorkerIssue::ObservationUnknown, "Native read disconnected.", None, 0).unwrap();
+        let first = "The exact pane close acknowledgement was lost.";
+        record_worker_incident(&path, &task, attempt, WorkerIssue::CleanupIncomplete, first,
+            Some((sample.runtime, "closing_pane")), 1).unwrap();
+        for now in [300_001, 900_001, 1_200_001] {
+            assert_eq!(sample_watchdog(&path, &task, attempt, &sample, now).unwrap(), WatchDecision::Observe);
+            record_worker_incident(&path, &task, attempt, WorkerIssue::CleanupReadback, "No new custody proof.",
+                Some((sample.runtime, "closing_pane")), now).unwrap();
+        }
+        initialize(&path).unwrap();
+        let rows = worker_recoveries(&path, task.project_id, task.id).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].first_failure, "Native read disconnected.");
+        assert!(rows[0].detail.contains(first));
+        assert_eq!(rows[0].escalated_ms, Some(900_001));
+        assert!(rows[0].stop_state.is_none() && rows[0].resolved_ms.is_none());
+        assert!(goal_attempts_in(&path, task.project_id, task.id).unwrap().is_empty());
+    }
+
+    fn goal(outcome: GoalOutcome, safe: bool) -> GoalReport {
+        GoalReport { outcome, reason: "Checked the target".into(), evidence: "Two checks passed; one remained".into(), replay_safe: safe }
+    }
+
+    #[test]
+    fn goal_replay_survives_restart_once_and_late_claim_cannot_replace_first_report() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("bounded.sqlite");
+        test_initialize(&path).unwrap();
+        let root = create(&path, input("Produce")).unwrap();
+        let mut dependent = input("Consume");
+        dependent.prerequisite_ids = vec![root.id];
+        let dependent = create(&path, dependent).unwrap();
+        let first = claim_task(&path, false).unwrap().unwrap();
+        let partial = goal(GoalOutcome::Partial, true);
+        let success = goal(GoalOutcome::Succeeded, false);
+        let queued = reported(&path, &first, &partial, None).unwrap();
+        assert_eq!((queued.status, queued.execution_state), (Status::Todo, ExecutionState::Idle));
+        assert_eq!(queued.execution_output.as_deref(), Some("unaltered native output"));
+        assert!(reported(&path, &first, &success, None).is_none());
+        assert_eq!(get(&path, dependent.id).unwrap().blocked_by, [root.id]);
+        initialize(&path).unwrap();
+        interrupt_all_running(&path, "Restart").unwrap();
+        assert!(matches!(claim_task(&path, false), Err(StoreError::ProjectConflict(_))));
+        crate::project_binding::test_authorize(&path, root.project_id).unwrap();
+        let retry = claim_task(&path, false).unwrap().unwrap();
+        assert_ne!(retry.execution_attempt, first.execution_attempt);
+        let summary = goal_retry_summary(&path, &retry).unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<GoalReport>(&summary).unwrap(), partial);
+        assert!(goal_retry_summary(&path, &first).unwrap().is_none());
+        assert!(goal_retry_summary(&path, &get(&path, root.id).unwrap()).unwrap().is_none());
+        assert!(reported(&path, &first, &success, None).is_none());
+        assert_eq!(reported(&path, &retry, &success, None).unwrap().status, Status::Done);
+        let attempts = goal_attempts_in(&path, root.project_id, root.id).unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0].report, partial);
+        assert_eq!(attempts[0].disposition, "retry_scheduled");
+        assert_eq!(attempts[1].report, success);
+        assert_eq!(attempts[1].disposition, "achieved");
+        assert!(attempts.iter().all(|a| a.execution_succeeded && a.execution_error.is_none()));
+        assert!(matches!(goal_attempts_in(&path, Uuid::new_v4(), root.id), Err(StoreError::NotFound)));
+        assert_eq!(claim_task(&path, false).unwrap().unwrap().id, dependent.id);
+    }
+
+    #[test]
+    fn repeated_goal_failure_stays_escalated_until_individual_start() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("escalated.sqlite");
+        test_initialize(&path).unwrap();
+        let root = create(&path, input("Goal")).unwrap();
+        set_playback_intent(&path,root.project_id,true).unwrap();
+        let mut consumer = input("Consumer");
+        consumer.prerequisite_ids = vec![root.id];
+        let consumer = create(&path, consumer).unwrap();
+        let failed = goal(GoalOutcome::Failed, true);
+        for _ in 0..2 {
+            let admitted = claim_task(&path, false).unwrap().unwrap();
+            assert_eq!(admitted.id, root.id);
+            reported(&path, &admitted, &failed, None).unwrap();
+        }
+        assert_eq!(goal_attempts_in(&path, root.project_id, root.id).unwrap()[1].disposition, "escalated");
+        assert!(claim_task(&path, true).unwrap().is_none());
+        let held = idle::observe(&path,root.project_id).unwrap().unwrap();
+        assert_eq!((held.task_id,held.stage.as_str()),(root.id,"recovering"));
+        assert_eq!(idle::observe(&path,root.project_id).unwrap().unwrap(),held);
+        crate::presence::set(&path, crate::types::UserPresence { mode: crate::types::UserMode::Afk }).unwrap();
+        assert!(claim_task(&path, true).unwrap().is_none());
+        set_status(&path, root.id, Status::Done).unwrap();
+        assert_eq!(get(&path, consumer.id).unwrap().blocked_by, [root.id]);
+        assert_eq!(snapshot_in(&path,root.project_id).unwrap().tasks.iter().find(|t|t.id==consumer.id).unwrap().blocked_by,[root.id]);
+        let wait = idle::observe(&path,root.project_id).unwrap().unwrap();
+        assert_eq!((wait.task_id,wait.stage.as_str()),(consumer.id,"awaiting_success"));
+        assert!(wait.next_readback.contains(&root.id.to_string()));
+        assert!(matches!(delete(&path, root.id), Err(StoreError::Conflict(_))));
+        assert!(matches!(cleanup_completed_in(&path, root.project_id, std::iter::empty(), None), Err(StoreError::Conflict(_))));
+        let fresh = manual_start(&path, &root, None);
+        assert!(goal_retry_summary(&path, &fresh).unwrap().is_none());
+        reported(&path, &fresh, &goal(GoalOutcome::Succeeded, false), None).unwrap();
+        assert_eq!(claim_task(&path, false).unwrap().unwrap().id, consumer.id);
+    }
+
+    #[test]
+    fn unsafe_needs_input_invalid_and_uncorroborated_goal_success_wait() {
+        for (report, error) in [
+            (goal(GoalOutcome::NeedsInput, true), None),
+            (goal(GoalOutcome::Partial, false), None),
+            (GoalReport { reason: " ".into(), ..goal(GoalOutcome::Succeeded, false) }, None),
+            (goal(GoalOutcome::Succeeded, true), Some("child verification failed")),
+        ] {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("wait.sqlite");
+            test_initialize(&path).unwrap();
+            let root = create(&path, input("Goal")).unwrap();
+            let first = claim_task(&path, false).unwrap().unwrap();
+            let held = reported(&path, &first, &report, error).unwrap();
+            assert_eq!(held.execution_state, ExecutionState::Failed);
+            let history = goal_attempts_in(&path, root.project_id, root.id).unwrap();
+            assert_eq!(history.len(), 1);
+            assert_eq!(history[0].disposition, "waiting");
+            assert_eq!(history[0].execution_succeeded, error.is_none());
+            assert_eq!(history[0].execution_error.as_deref(), error);
+            if report.validate().is_ok() {
+                assert_eq!(history[0].report, report);
+            } else {
+                assert_eq!(history[0].report.outcome, GoalOutcome::NeedsInput);
+                assert!(!history[0].report.replay_safe);
+            }
+            if let Some(error) = error {
+                assert!(held.execution_error.unwrap().contains(error));
+            }
+            assert!(claim_task(&path, true).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn restart_after_spending_goal_retry_never_grants_a_third_attempt() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("spent.sqlite");
+        test_initialize(&path).unwrap();
+        let root = create(&path, input("Goal")).unwrap();
+        let first = claim_task(&path, false).unwrap().unwrap();
+        reported(&path, &first, &goal(GoalOutcome::Partial, true), None).unwrap();
+        let retry = claim_task(&path, false).unwrap().unwrap();
+        interrupt_all_running(&path, "Restart during retry").unwrap();
+        interrupt_all_running(&path, "Another restart").unwrap();
+        assert!(claim_task(&path, true).unwrap().is_none());
+        let history = goal_attempts_in(&path, root.project_id, root.id).unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[1].attempt_id, retry.execution_attempt.unwrap());
+        assert_eq!(history[1].report.outcome, GoalOutcome::NeedsInput);
+        assert_eq!(history[1].disposition, "waiting");
     }
 
     fn assigned_task(path: &Path, title: &str, agent: Uuid) -> Task {
@@ -5302,7 +6846,8 @@ mod tests {
         {
             let db = Connection::open(&path).unwrap();
             db.execute_batch(
-                "ALTER TABLE tasks ADD COLUMN legacy_trigger_mode TEXT NOT NULL DEFAULT 'fifo'
+                "DROP TRIGGER task_goal_scope_edit;
+                ALTER TABLE tasks ADD COLUMN legacy_trigger_mode TEXT NOT NULL DEFAULT 'fifo'
                 CHECK (legacy_trigger_mode IN ('fifo','connection_only'));
                 UPDATE tasks SET legacy_trigger_mode=trigger_mode;
                 ALTER TABLE tasks DROP COLUMN trigger_mode;
@@ -6188,8 +7733,13 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(claim_task(&path, false).unwrap().is_none());
-        // Explicit manual Done is satisfaction, including a previously failed/skipped task.
+        // A manual board move does not convert a known execution failure to
+        // achievement. A fresh, successful admission is required.
         set_status(&path, root.id, Status::Done).unwrap();
+        assert_eq!(get(&path, dependent.id).unwrap().blocked_by, vec![root.id]);
+        assert!(claim_task(&path, true).unwrap().is_none());
+        let retried = manual_start(&path, &root, None);
+        reported(&path, &retried, &goal(GoalOutcome::Succeeded, false), None).unwrap();
         let admitted = claim_task(&path, false).unwrap().unwrap();
         assert_eq!(admitted.id, dependent.id);
         set_status(&path, root.id, Status::Todo).unwrap();
@@ -6248,7 +7798,7 @@ mod tests {
                 selected.id,
                 Some(running.id),
                 admitted.execution_attempt,
-                Some(&["Do not replace evidence".into()])
+                Some(&interruption("Do not replace evidence"))
             ),
             Err(StoreError::Conflict(_))
         ));
@@ -6858,7 +8408,7 @@ mod tests {
                 selected.id,
                 Some(previous.id),
                 admitted.execution_attempt,
-                Some(&["Must not replace evidence".into()]),
+                Some(&interruption("Must not replace evidence")),
             ),
             Err(StoreError::ManagedAgentConflict(_))
         ));
@@ -6885,7 +8435,7 @@ mod tests {
             selected.id,
             Some(previous.id),
             admitted.execution_attempt,
-            Some(&["Captured interruption".into()]),
+            Some(&interruption("Captured interruption")),
         )
         .unwrap() else {
             panic!("managed task was deleted");
@@ -7037,13 +8587,6 @@ mod tests {
         authored.agent_id = Some(agent.id);
         let task = create(&path, authored).unwrap();
         let db = connect(&path).unwrap();
-        let definition = serde_json::json!({"nodes":[{"operation":{"type":"task","task":{"agent_id":agent.id}}}]});
-        let workflow = Uuid::new_v4();
-        db.execute("INSERT INTO workflow_definitions(id,revision,definition,project_id) VALUES(?1,1,?2,?3)",
-            params![workflow.to_string(), definition.to_string(), DEFAULT_PROJECT_ID.to_string()]).unwrap();
-        let run = Uuid::new_v4();
-        db.execute("INSERT INTO workflow_runs(id,workflow_id,revision,status,snapshot,project_id) VALUES(?1,?2,1,'completed',?3,?4)",
-            params![run.to_string(), workflow.to_string(), serde_json::json!({"definition":definition}).to_string(), DEFAULT_PROJECT_ID.to_string()]).unwrap();
         db.execute("INSERT INTO project_managed_runtimes(project_id,slot_key,runtime_id,evidence,processes) VALUES(?1,?2,?3,'{}','[]')",
             params![DEFAULT_PROJECT_ID.to_string(), format!("agent:{}:task:{}", agent.id, Uuid::new_v4()), Uuid::new_v4().to_string()]).unwrap();
         assert!(delete_managed_agent_in(&path, DEFAULT_PROJECT_ID, agent.id).is_err());
@@ -7063,24 +8606,6 @@ mod tests {
         let retained = get(&path, task.id).unwrap();
         assert_eq!(retained.agent_id, Some(agent.id));
         assert!(retained.assigned_agent.unwrap().paused);
-        assert_eq!(
-            db.query_row(
-                "SELECT definition FROM workflow_definitions WHERE id=?1",
-                [workflow.to_string()],
-                |row| row.get::<_, String>(0)
-            )
-            .unwrap(),
-            definition.to_string()
-        );
-        assert_eq!(
-            db.query_row(
-                "SELECT snapshot FROM workflow_runs WHERE id=?1",
-                [run.to_string()],
-                |row| row.get::<_, String>(0)
-            )
-            .unwrap(),
-            serde_json::json!({"definition":definition}).to_string()
-        );
         assert!(
             control_managed_agent_in(
                 &path,
@@ -7417,9 +8942,11 @@ mod tests {
             reorder_in(
                 &path,
                 DEFAULT_PROJECT_ID,
+                None,
                 ReorderTasks {
                     expected_version: second.ordering_version - 1,
                     task_ids: second.tasks.iter().map(|task| task.id).collect(),
+                    lane_move: None,
                 }
             ),
             Err(StoreError::OrderingConflict)
@@ -7427,9 +8954,11 @@ mod tests {
         let reordered = reorder_in(
             &path,
             DEFAULT_PROJECT_ID,
+            None,
             ReorderTasks {
                 expected_version: second.ordering_version,
                 task_ids: vec![done.id, native, steer, later.id, pending.id],
+                lane_move: None,
             },
         )
         .unwrap();
@@ -7783,7 +9312,7 @@ mod tests {
         );
         interrupt_all_running(&path, "restart").unwrap();
         assert_eq!(list(&path).unwrap()[..2], native);
-        let admitted = claim_task(&path, true).unwrap().unwrap();
+        let admitted = manual_start(&path, &managed, Some(managed.id));
         assert_eq!(admitted.id, managed.id);
         finish_execution(
             &path,
@@ -7810,9 +9339,14 @@ mod tests {
         )
         .unwrap();
         assert!(claim_task(&path, false).unwrap().is_none());
-        assert_eq!(list(&path).unwrap()[..2], native);
+        // The explicit per-task start moved the managed task to the front.
+        // Both native observations retain their full state and relative order.
+        let after = list(&path).unwrap();
+        assert_eq!(after.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [managed.id, native[0].id, native[1].id, next.id]);
+        assert_eq!(after[1..3], native);
         initialize(&path).unwrap();
-        assert_eq!(list(&path).unwrap()[..2], native);
+        assert_eq!(list(&path).unwrap(), after);
     }
 
     #[test]
@@ -8035,9 +9569,11 @@ mod tests {
         let reordered = reorder_in(
             &path,
             DEFAULT_PROJECT_ID,
+            None,
             ReorderTasks {
                 expected_version: before.ordering_version,
                 task_ids: vec![native[0].id, native[1].id, b.id, a.id],
+                lane_move: None,
             },
         )
         .unwrap();
@@ -8049,9 +9585,11 @@ mod tests {
                 reorder_in(
                     &path,
                     DEFAULT_PROJECT_ID,
+                    None,
                     ReorderTasks {
                         expected_version: reordered.ordering_version,
                         task_ids,
+                        lane_move: None,
                     }
                 )
                 .is_err()
@@ -8074,7 +9612,7 @@ mod tests {
             test_native_observation(&path, DEFAULT_PROJECT_ID, "session", "one", true);
         upsert_native_observations(&path, DEFAULT_PROJECT_ID, &[observation]).unwrap();
         let native = list(&path).unwrap().remove(0);
-        mark_native_observations_offline(&path, &[], "Native source disconnected", &[]).unwrap();
+        mark_native_observations_offline(&path, None, &[], "Native source disconnected", &[]).unwrap();
         let offline = get(&path, native.id).unwrap();
         assert_eq!(offline.status, Status::Doing);
         assert_eq!(offline.execution_state, ExecutionState::Idle);
@@ -8106,9 +9644,11 @@ mod tests {
         let reordered = reorder_in(
             &path,
             DEFAULT_PROJECT_ID,
+            None,
             ReorderTasks {
                 expected_version: snapshot.ordering_version,
                 task_ids: vec![second.id, first.id],
+                lane_move: None,
             },
         )
         .unwrap();
@@ -8175,9 +9715,11 @@ mod tests {
             let reordered = reorder_in(
                 &path,
                 DEFAULT_PROJECT_ID,
+                None,
                 ReorderTasks {
                     expected_version: snapshot.ordering_version,
                     task_ids: vec![copied.id, saved.id],
+                    lane_move: None,
                 },
             )
             .unwrap();
@@ -8488,7 +10030,7 @@ mod tests {
             selected.id,
             Some(previous.id),
             admitted.execution_attempt,
-            Some(&["Captured before interruption".into()]),
+            Some(&interruption("Captured before interruption")),
         )
         .unwrap() else {
             panic!("standard task was deleted")
@@ -8502,7 +10044,7 @@ mod tests {
         assert!(after.ordering_version > before.ordering_version);
         assert_eq!(
             get(&path, previous.id).unwrap().execution_state,
-            ExecutionState::Idle
+            ExecutionState::Failed
         );
         assert_eq!(get(&path, previous.id).unwrap().status, Status::Todo);
         assert_eq!(
@@ -8518,7 +10060,7 @@ mod tests {
         test_initialize(&path).unwrap();
         assert_eq!(snapshot_in(&path, DEFAULT_PROJECT_ID).unwrap(), after);
         interrupt_running(&path, "restart interruption").unwrap();
-        let admitted = claim_task(&path, true).unwrap().unwrap();
+        let admitted = manual_start(&path, &selected, Some(selected.id));
         assert_eq!(admitted.id, selected.id);
         finish_execution(
             &path,
@@ -8531,7 +10073,7 @@ mod tests {
             true,
         )
         .unwrap();
-        let admitted = claim_task(&path, false).unwrap().unwrap();
+        let admitted = manual_start(&path, &previous, Some(earlier.id));
         assert_eq!(admitted.id, previous.id);
         finish_execution(
             &path,
@@ -8584,6 +10126,179 @@ mod tests {
     }
 
     #[test]
+    fn lane_move_changes_only_assignment_and_its_managed_slot() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("lane-move.sqlite");
+        test_initialize(&path).unwrap();
+        let p = DEFAULT_PROJECT_ID;
+        let agent = roster_agent(&path, p, "Destination");
+        let first = assigned_task(&path, "First", agent.id);
+        set_status(&path, first.id, Status::Done).unwrap();
+        let second = assigned_task(&path, "Second", agent.id);
+        let source = create(&path, serde_json::from_value(serde_json::json!({
+            "title":"Drag this plan","model":"provider/source","prerequisite_ids":[first.id],
+            "trigger_mode":"connection_only","task_config":{"type":"todo_list","phases":[{
+                "id":Uuid::new_v4(),"title":"Phase","items":[{
+                    "id":Uuid::new_v4(),"content":"Child","execution":{
+                        "model":"specialist/unchanged","instructions":"Review","agent":"reviewer"
+                    }
+                }]
+            }]}
+        })).unwrap()).unwrap();
+        let observed = test_native_observation(&path, p, "session", "prompt", true);
+        upsert_native_observations(&path, p, &[observed]).unwrap();
+        let before = snapshot_in(&path, p).unwrap();
+        let native = before.tasks[1].id;
+        let request = ReorderTasks {
+            expected_version: before.ordering_version,
+            task_ids: vec![source.id, native, first.id, second.id],
+            lane_move: Some(TaskLaneMove {
+                task_id: source.id, expected_agent_id: None, agent_id: agent.id, model: agent.model.clone(),
+            }),
+        };
+        // This content edit races the drag but does not change its ordering fence.
+        let mut expected = update(&path, source.id, serde_json::from_value(serde_json::json!({
+            "title":"Concurrent edit","description":"New body",
+            "images":[{"type":"image","data":"AQID","mimeType":"image/png"}]
+        })).unwrap()).unwrap();
+        expected.model = Some(agent.model.clone());
+        expected.agent_id = Some(agent.id);
+        expected.assigned_agent = Some(agent.clone());
+        let current = snapshot_in(&path, p).unwrap();
+        assert_eq!(current.ordering_version, before.ordering_version);
+        for mutate in 0..9 {
+            let mut rejected = request.clone();
+            let mv = rejected.lane_move.as_mut().unwrap();
+            match mutate {
+                0 => rejected.expected_version -= 1,
+                1 => mv.expected_agent_id = Some(agent.id),
+                2 => mv.agent_id = Uuid::new_v4(),
+                3 => mv.model = "provider/stale".into(),
+                4 => mv.task_id = native,
+                5 => rejected.task_ids.swap(2, 3), // swap unrelated managed tasks
+                6 => rejected.task_ids.swap(0, 1), // move native observation
+                7 => rejected.task_ids[2] = rejected.task_ids[0],
+                _ => { mv.task_id = first.id; mv.expected_agent_id = Some(agent.id); }
+            }
+            assert!(reorder_in(&path, p, Some(1), rejected).is_err(), "case {mutate}");
+            assert_eq!(snapshot_in(&path, p).unwrap(), current);
+        }
+        for revision in [None, Some(2)] {
+            assert!(matches!(reorder_in(&path, p, revision, request.clone()), Err(StoreError::ProjectConflict(_))));
+        }
+        let db = connect(&path).unwrap();
+        db.execute_batch("CREATE TRIGGER refuse_slot BEFORE UPDATE OF ordering_position ON tasks
+            BEGIN SELECT RAISE(ABORT,'slot write failed'); END;").unwrap();
+        assert!(matches!(reorder_in(&path, p, Some(1), request.clone()), Err(StoreError::Sql(_))));
+        assert_eq!(snapshot_in(&path, p).unwrap(), current);
+        db.execute_batch("DROP TRIGGER refuse_slot").unwrap();
+        let result = reorder_in(&path, p, Some(1), request.clone()).unwrap();
+        assert_eq!(result.ordering_version, current.ordering_version + 1);
+        assert_eq!(result.tasks, vec![expected, current.tasks[1].clone(), current.tasks[0].clone(), current.tasks[2].clone()]);
+        assert_eq!(db.query_row("SELECT model FROM tasks WHERE id=?1", [source.id.to_string()],
+            |row| row.get::<_, String>(0)).unwrap(), agent.model);
+        assert_eq!(snapshot_in(&path, p).unwrap(), result);
+        assert!(matches!(reorder_in(&path, p, Some(1), request), Err(StoreError::OrderingConflict)));
+    }
+
+    #[test]
+    fn lane_move_retires_only_confirmed_task_authority_and_fences_empty_lane_moves() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("lane-session.sqlite");
+        test_initialize(&path).unwrap();
+        let p = DEFAULT_PROJECT_ID;
+        let owner = roster_agent(&path, p, "Original");
+        let dest = roster_agent(&path, p, "Empty");
+        let source = assigned_task(&path, "Move", owner.id);
+        let project = crate::project_binding::require_ready(&path, p).unwrap();
+        let b = &project.workspace_binding;
+        let db = connect(&path).unwrap();
+        let runtime = Uuid::new_v4();
+        let slot = source.agent_slot();
+        crate::project_binding::record_session(&path, &project, &source).unwrap();
+        let before = snapshot_in(&path, p).unwrap();
+        let request = ReorderTasks {
+            expected_version: before.ordering_version, task_ids: vec![source.id],
+            lane_move: Some(TaskLaneMove {
+                task_id: source.id, expected_agent_id: Some(owner.id), agent_id: dest.id, model: dest.model.clone(),
+            }),
+        };
+        // Missing proof: rollback rather than clearing uncertain ownership.
+        assert!(matches!(reorder_in(&path, p, Some(b.revision), request.clone()), Err(StoreError::Conflict(_))));
+        assert!(crate::project_binding::session_source(&path, p, Some(source.id), None).unwrap().is_some());
+        let evidence = serde_json::json!({
+            "identity":{"id":runtime,"project":p,"slot":slot,"endpoint":b.endpoint,
+                "incarnation":b.server_incarnation,"workspace_durable_id":b.durable_id},
+            "workspace":b.workspace_id,"phase":"running","model":owner.model,"name":owner.name,"pane":"p1","tab":"t1"
+        }).to_string();
+        db.execute("INSERT INTO project_managed_runtimes(project_id,slot_key,runtime_id,evidence,processes)
+            VALUES(?1,?2,?3,?4,'[]')", params![p.to_string(),slot,runtime.to_string(),evidence]).unwrap();
+        let result = reorder_in(&path, p, Some(b.revision), request).unwrap();
+        assert_eq!(result.tasks[0].id, source.id);
+        assert_eq!(result.tasks[0].assigned_agent.as_ref(), Some(&dest));
+        assert_eq!(result.ordering_version, before.ordering_version + 1);
+        assert!(crate::project_binding::session_source(&path, p, Some(source.id), None).unwrap().is_none());
+        assert_eq!(db.query_row("SELECT evidence FROM project_managed_runtimes WHERE slot_key=?1",
+            [&slot], |r| r.get::<_, String>(0)).unwrap(), evidence);
+        assert_eq!(db.query_row("SELECT evidence FROM project_managed_prompt_sources WHERE task_id=?1 AND runtime_id=?2",
+            params![source.id.to_string(),runtime.to_string()], |r| r.get::<_, String>(0)).unwrap(), evidence);
+    }
+
+    #[test]
+    fn lane_move_never_releases_a_last_use_runtime_or_overrides_admission_guards() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("lane-ownership.sqlite");
+        test_initialize(&path).unwrap();
+        let p = DEFAULT_PROJECT_ID;
+        let dest = roster_agent(&path, p, "Destination");
+        let mut input = input("Shared model task");
+        input.model = Some("provider/shared".into());
+        let source = create(&path, input.clone()).unwrap();
+        let project = crate::project_binding::require_ready(&path, p).unwrap();
+        let b = &project.workspace_binding;
+        let db = connect(&path).unwrap();
+        let runtime = Uuid::new_v4();
+        let old = source.agent_slot();
+        let evidence = serde_json::json!({
+            "identity":{"id":runtime,"project":p,"slot":old,"endpoint":b.endpoint,
+                "incarnation":b.server_incarnation,"workspace_durable_id":b.durable_id},
+            "workspace":b.workspace_id,"phase":"running","model":source.model,"name":"Shared","pane":"p1","tab":"t1"
+        });
+        db.execute("INSERT INTO project_managed_runtimes(project_id,slot_key,runtime_id,evidence,processes)
+            VALUES(?1,?2,?3,?4,'[]')", params![p.to_string(),old,runtime.to_string(),evidence.to_string()]).unwrap();
+        let request = |snapshot: &TaskList| ReorderTasks {
+            expected_version: snapshot.ordering_version, task_ids: snapshot.tasks.iter().map(|t| t.id).collect(),
+            lane_move: Some(TaskLaneMove {
+                task_id: source.id, expected_agent_id: None, agent_id: dest.id, model: dest.model.clone(),
+            }),
+        };
+        let before = snapshot_in(&path, p).unwrap();
+        assert!(matches!(reorder_in(&path, p, Some(b.revision), request(&before)),
+            Err(StoreError::Conflict(msg)) if msg.contains("last-use")));
+        assert_eq!(snapshot_in(&path, p).unwrap(), before);
+        let peer = create(&path, input).unwrap();
+        let before = snapshot_in(&path, p).unwrap();
+        for (status, state) in [("doing", "idle"), ("todo", "running")] {
+            db.execute("UPDATE tasks SET status=?2,execution_state=?3 WHERE id=?1",
+                params![source.id.to_string(),status,state]).unwrap();
+            assert!(matches!(reorder_in(&path, p, Some(b.revision), request(&before)), Err(StoreError::RunningConflict)));
+        }
+        db.execute("UPDATE tasks SET status='todo',execution_state='idle' WHERE id=?1", [source.id.to_string()]).unwrap();
+        db.execute("INSERT INTO question_bindings VALUES('session','instance',?1,?2,1)",
+            params![p.to_string(),source.id.to_string()]).unwrap();
+        assert!(matches!(reorder_in(&path, p, Some(b.revision), request(&before)), Err(StoreError::Conflict(_))));
+        db.execute("DELETE FROM question_bindings WHERE task_id=?1", [source.id.to_string()]).unwrap();
+        let maintenance = Uuid::new_v4();
+        crate::maintenance::set(&path, maintenance, true).unwrap();
+        assert!(matches!(reorder_in(&path, p, Some(b.revision), request(&before)), Err(StoreError::Conflict(_))));
+        crate::maintenance::set(&path, maintenance, false).unwrap();
+        let result = reorder_in(&path, p, Some(b.revision), request(&before)).unwrap();
+        assert_eq!(result.tasks[0].agent_id, Some(dest.id));
+        assert_eq!(result.tasks[1].id, peer.id);
+        assert_eq!(result.tasks[1].agent_binding, before.tasks[1].agent_binding);
+    }
+
+    #[test]
     fn reordered_insertion_persists_and_drives_claim_and_completion() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("order.sqlite3");
@@ -8595,9 +10310,11 @@ mod tests {
         let reordered = reorder_in(
             &path,
             DEFAULT_PROJECT_ID,
+            None,
             ReorderTasks {
                 expected_version: before.ordering_version,
                 task_ids: vec![third.id, first.id, second.id],
+                lane_move: None,
             },
         )
         .unwrap();
@@ -8626,9 +10343,11 @@ mod tests {
         let moved = reorder_in(
             &path,
             DEFAULT_PROJECT_ID,
+            None,
             ReorderTasks {
                 expected_version: current.ordering_version,
                 task_ids: vec![first.id, second.id, third.id],
+                lane_move: None,
             },
         )
         .unwrap();
@@ -8677,9 +10396,11 @@ mod tests {
                 reorder_in(
                     &path,
                     DEFAULT_PROJECT_ID,
+                    None,
                     ReorderTasks {
                         expected_version: before.ordering_version,
                         task_ids,
+                        lane_move: None,
                     }
                 ),
                 Err(StoreError::Validation(_))
@@ -8695,11 +10416,12 @@ mod tests {
         let stale = ReorderTasks {
             expected_version: before.ordering_version,
             task_ids: vec![second.id, first.id],
+            lane_move: None,
         };
         let created = create(&path, input("Added")).unwrap();
         let after_create = snapshot_in(&path, DEFAULT_PROJECT_ID).unwrap();
         assert!(matches!(
-            reorder_in(&path, DEFAULT_PROJECT_ID, stale.clone()),
+            reorder_in(&path, DEFAULT_PROJECT_ID, None, stale.clone()),
             Err(StoreError::OrderingConflict)
         ));
         assert_eq!(
@@ -8710,7 +10432,7 @@ mod tests {
         let after_delete = snapshot_in(&path, DEFAULT_PROJECT_ID).unwrap();
         assert!(after_delete.ordering_version > after_create.ordering_version);
         assert!(matches!(
-            reorder_in(&path, DEFAULT_PROJECT_ID, stale),
+            reorder_in(&path, DEFAULT_PROJECT_ID, None, stale),
             Err(StoreError::OrderingConflict)
         ));
         assert_eq!(
@@ -8724,9 +10446,11 @@ mod tests {
             reorder_in(
                 &path,
                 DEFAULT_PROJECT_ID,
+                None,
                 ReorderTasks {
                     expected_version: after_delete.ordering_version,
                     task_ids: after_duplicate.tasks.iter().map(|task| task.id).collect(),
+                    lane_move: None,
                 }
             ),
             Err(StoreError::OrderingConflict)
@@ -8760,9 +10484,11 @@ mod tests {
                 reorder_in(
                     &path,
                     DEFAULT_PROJECT_ID,
+                    None,
                     ReorderTasks {
                         expected_version,
                         task_ids,
+                        lane_move: None,
                     },
                 )
             })
@@ -8994,9 +10720,11 @@ mod tests {
         let reordered = reorder_in(
             &path,
             DEFAULT_PROJECT_ID,
+            None,
             ReorderTasks {
                 expected_version: before.ordering_version,
                 task_ids: vec![second, first],
+                lane_move: None,
             },
         )
         .unwrap();
@@ -9607,7 +11335,7 @@ mod tests {
         let successor = create(&path, input("Must remain queued")).unwrap();
         let original = claim_task(&path, false).unwrap().unwrap();
         interrupt_running(&path, "Backend restart").unwrap();
-        let fresh = claim_task(&path, true).unwrap().unwrap();
+        let fresh = manual_start(&path, &task, Some(task.id));
         assert_eq!(fresh.id, original.id);
 
         let stale = finish_execution(
@@ -9844,7 +11572,7 @@ mod tests {
         let finish_failed = |attempt: Uuid| {
             finish_queue_execution_in(
                 &path, task.project_id, task.id, attempt, false, "Failure evidence",
-                Some("Current failure"), &[], false, true,
+                Some("Current failure"), &[], false, true, None,
             )
         };
         let before = snapshot_in(&path, task.project_id).unwrap();
@@ -9879,7 +11607,7 @@ mod tests {
         let selected = create(&path, input("Selected")).unwrap();
         let original = claim_task(&path, false).unwrap().unwrap();
         interrupt_running(&path, "Restart").unwrap();
-        let current = claim_task(&path, true).unwrap().unwrap();
+        let current = manual_start(&path, &previous, Some(previous.id));
         let before = snapshot_in(&path, previous.project_id).unwrap();
         for target in [previous.id, selected.id] {
             for authority in [None, original.execution_attempt] {
@@ -9890,7 +11618,7 @@ mod tests {
                         target,
                         Some(previous.id),
                         authority,
-                        Some(&["Stale interruption".into()])
+                        Some(&interruption("Stale interruption"))
                     ),
                     Err(StoreError::RunningConflict)
                 ));
@@ -9929,7 +11657,7 @@ mod tests {
             selected.id,
             Some(previous.id),
             restarted.execution_attempt,
-            Some(&["Current interruption".into()]),
+            Some(&interruption("Current interruption")),
         )
         .unwrap() else {
             panic!("standard task was deleted")
@@ -10391,34 +12119,6 @@ mod tests {
         )
         .unwrap();
         let decision = crate::routing::decisions(&path).unwrap().remove(0);
-        let workflow = crate::workflow::create(
-            &path,
-            crate::workflow::WorkflowDefinition {
-                name: "Owned workflow".into(),
-                nodes: vec![crate::workflow::Node {
-                    id: "review".into(),
-                    title: "Review".into(),
-                    operation: crate::workflow::Operation::Manual {
-                        prompt: "Review retained evidence".into(),
-                    },
-                    metadata: serde_json::json!({}),
-                }],
-                edges: vec![],
-                loops: vec![],
-                max_steps: 10,
-                time_limit_seconds: 100,
-                metadata: serde_json::json!({}),
-            },
-        )
-        .unwrap();
-        crate::workflow::start(
-            &path,
-            workflow.id,
-            crate::workflow::StartInput {
-                inputs: serde_json::json!({"evidence":"retained"}),
-            },
-        )
-        .unwrap();
         let generation = crate::routing::Generation {
             id: Uuid::new_v4(),
             status: "failed".into(),
@@ -10466,8 +12166,6 @@ mod tests {
             "connection_task_history",
             "connection_queue_skips",
             "connection_task_attempts",
-            "workflow_definitions",
-            "workflow_runs",
         ] {
             let count: i64 = db
                 .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
@@ -10486,8 +12184,6 @@ mod tests {
             "tasks",
             "contexts",
             "assignments",
-            "workflows",
-            "runs",
             "connections",
             "revisions",
             "generations",
@@ -10549,12 +12245,17 @@ mod tests {
              INSERT INTO connection_revisions VALUES ('11111111-1111-1111-1111-111111111111',1,'{}');
              INSERT INTO connection_decisions VALUES ('22222222-2222-2222-2222-222222222222','11111111-1111-1111-1111-111111111111','resolved',NULL,NULL,'{}');
              INSERT INTO connection_decision_events VALUES (1,'22222222-2222-2222-2222-222222222222','{}','evidence');
+             INSERT INTO connections VALUES ('legacy-node','{\"kind\":\"node\"}',1,1,0);
+             INSERT INTO connection_revisions VALUES ('legacy-node',1,'{}');
+             INSERT INTO connection_decisions VALUES ('node-decision','legacy-node','resolved',NULL,NULL,'{}');
+             INSERT INTO connection_decision_events VALUES (2,'node-decision','{}','legacy evidence');
              INSERT INTO connection_task_history VALUES (1,'22222222-2222-2222-2222-222222222222','33333333-3333-3333-3333-333333333333','{}');
              INSERT INTO workflow_definitions VALUES ('44444444-4444-4444-4444-444444444444',1,'{}');
              INSERT INTO workflow_runs VALUES ('55555555-5555-5555-5555-555555555555','44444444-4444-4444-4444-444444444444',1,'paused',NULL,'{}');",
         ).unwrap();
         drop(connection);
         test_initialize(&path).unwrap();
+        initialize(&path).unwrap(); // Reopening cannot duplicate or reactivate retired rows.
         let connection = Connection::open(&path).unwrap();
         for (table, expected) in [
             ("connections", 1),
@@ -10562,8 +12263,12 @@ mod tests {
             ("connection_decisions", 1),
             ("connection_decision_events", 1),
             ("connection_task_history", 1),
-            ("workflow_definitions", 1),
-            ("workflow_runs", 1),
+            ("retired_workflow_definitions", 1),
+            ("retired_workflow_runs", 1),
+            ("retired_connections", 1),
+            ("retired_connection_revisions", 1),
+            ("retired_connection_decisions", 1),
+            ("retired_connection_decision_events", 1),
         ] {
             let count: i64 = connection
                 .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
@@ -10572,16 +12277,16 @@ mod tests {
                 .unwrap();
             assert_eq!(count, expected, "{table}");
         }
-        for table in ["connections", "workflow_definitions", "workflow_runs"] {
-            let owner: String = connection
-                .query_row(
-                    &format!("SELECT project_id FROM {table} LIMIT 1"),
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(owner, DEFAULT_PROJECT_ID.to_string(), "{table}");
-        }
+        let owner: String = connection.query_row(
+            "SELECT project_id FROM connections WHERE id='11111111-1111-1111-1111-111111111111'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(owner, DEFAULT_PROJECT_ID.to_string());
+        let evidence: String = connection.query_row(
+            "SELECT evidence FROM retired_connection_decision_events WHERE decision_id='node-decision'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(evidence, "legacy evidence");
     }
     #[test]
     fn context_spaces_are_global_but_assignments_are_project_scoped_and_ordered() {

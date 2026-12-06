@@ -1,13 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dlopen, FFIType, ptr } from "bun:ffi";
+import { installContext, type ContextHost, type ContextConnection } from "./context.ts";
+import { chmodSync, closeSync, existsSync, fstatSync, lstatSync, openSync, readFileSync, readSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { agentPauseGate as NativePauseGate } from "@oh-my-pi/pi-agent-core";
 import type { ExtensionAPI, ExtensionContext, NativeTodoSnapshot, NativeTodoTransitionRequest } from "@oh-my-pi/pi-coding-agent";
-import { installQuestions } from "./questions";
-import { installSubagentObserver, installTodos } from "./todos";
-import { installScreenshots } from "./screenshots";
+import { installQuestions } from "./questions.ts";
+import { installSubagentObserver, installTodos } from "./todos.ts";
+import { installScreenshots } from "./screenshots.ts";
 
-type Config = { directory: string; apiUrl: string; dashboardUnit: string | null };
+type Config = { directory: string; apiUrl: string; dashboardUnit: string | null; backendPid?: number; backendStartTicks?: string; recovery?: boolean };
 type TodoGuard = Pick<NativeTodoSnapshot, "sourceInstanceId" | "sessionId" | "branchId" | "generationId" | "revision" | "sourceEntryId">;
 type TodoProof = TodoGuard & { generationId: string; sourceEntryId: string };
 type NativePlan = { phase: string; items: string[] }[];
@@ -17,7 +19,7 @@ type AdmittedChild = { assignment: Assignment; stepped: boolean };
 type ChildConfirmation = { name: string; id: string; stepped: boolean };
 type ChildDispatch = {
 	claimed: Set<string>;
-	spawning: Set<string>;
+	spawning: Map<string, string>; // configured assignment name -> admitted native spawn key
 	calls: Map<string, AdmittedChild[]>;
 	/** Exact native IDs from accepted detached task scheduling results. */
 	detached: Map<string, ChildConfirmation>;
@@ -28,8 +30,11 @@ type ChildDispatch = {
 type TaskImage = { type: "image"; data: string; mimeType: "image/png" | "image/jpeg" | "image/gif" | "image/webp" };
 type Command = {
 	runId: string; taskId: string; sessionId: string; pid: number; model: string;
+	projectId?: string; agentId?: string; attemptId?: string; disclosedPrompt?: string; ownerPublicPrompt?:boolean;
+	runtimeId?: string; occupancyId?: string;
+	goalReportRequired?: boolean;
 	prompt: string; images: TaskImage[]; expiresAt: number; allowHumanInput: boolean;
-} & ({ mode: "task" | "list" | "loop" } |
+} & ({ mode: "task" | "list" | "loop" | "recovery" } |
 	{ mode: "subagents"; agents: Assignment[] } |
 	{ mode: "todo_setup"; todoPlan: NativePlan } |
 	{ mode: "todo_item"; todoProof: TodoProof; todoItem: { content: string; context: string; execution: ItemAssignment | null } });
@@ -61,6 +66,7 @@ type ListItem = {
 	escalateAfterIterations?: number;
 };
 type LoopStatus = { outcome: "continue" | "complete"; evidence: string };
+type GoalReport = { outcome: "succeeded" | "partial" | "failed" | "needs_input"; reason: string; evidence: string; replay_safe: boolean };
 type ActiveCommand = Command & {
 	marker: string;
 	promptObserved: boolean;
@@ -70,20 +76,114 @@ type ActiveCommand = Command & {
 	childDispatch?: ChildDispatch;
 	taskList?: { items: ListItem[] };
 	loopStatus?: LoopStatus;
+	goalReport?: GoalReport;
 	todoGuard?: TodoGuard;
 	todoPending?: NativeTodoTransitionRequest;
 	todoCompletion?: Record<string, unknown>;
+	discloseCompletion?: (message: unknown) => void;
 	todoStartConfirmed?: boolean;
 	todoChildDispatched?: boolean;
 	todoChildVerified?: boolean;
 };
+type WatchAction = "started" | "model_started" | "model_finished" | "tool_started" | "tool_finished";
+type WatchPhase = "progress" | "model" | "tool" | "paused" | "wait" | "stranded";
+const watchVersion = "trackr.watch/1";
+const ticks = (pid: number) => {
+	const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+	return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+};
+
+// Root-owned control socket. A guessed pathname, copied ready receipt or
+// another same-UID process cannot impersonate either endpoint of a mutation.
+// Poll bounded nonblocking descriptors with the existing bridge timer.
+interface WatchListener { poll(): void; close(): void }
+function watchListener(directory: string, handle: (request: Record<string, unknown>, pid: number) => object): WatchListener | undefined {
+	if (process.platform !== "linux") return;
+	const path = join(directory, "watch.sock"), bytes = Buffer.from(path);
+	if (bytes.length >= 108) return;
+	const libc = dlopen("libc.so.6", {
+		socket: { args: [FFIType.i32, FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+		bind: { args: [FFIType.i32, FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
+		listen: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+		accept4: { args: [FFIType.i32, FFIType.ptr, FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
+		send: { args: [FFIType.i32, FFIType.ptr, FFIType.u64, FFIType.i32], returns: FFIType.i64 },
+		getsockopt: { args: [FFIType.i32, FFIType.i32, FFIType.i32, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+	});
+	const flags = 0o4000 | 0o2000000;
+	const listener = libc.symbols.socket(1, 1 | flags, 0);
+	try {
+		const address = Buffer.alloc(2 + bytes.length + 1);
+		address.writeUInt16LE(1); bytes.copy(address, 2);
+		if (listener < 0 || libc.symbols.bind(listener, ptr(address), address.length) !== 0) throw Error();
+		// Pin the socket inode, not an attacker-replaced pathname, for chmod.
+		const node = openSync(path, 0o10000000 | 0o400000); // Linux O_PATH | O_NOFOLLOW
+		const inode = fstatSync(node, { bigint: true });
+		try {
+			if (!inode.isSocket() || inode.nlink !== 1n || inode.uid !== BigInt(process.geteuid!())) throw Error();
+			chmodSync(`/proc/self/fd/${node}`, 0o600);
+		} finally { closeSync(node); }
+		if (libc.symbols.listen(listener, 4) !== 0) throw Error();
+		const clients = new Map<number, { pid: number; data: Buffer; end: number; until: number }>();
+		return {
+			poll() {
+				for (let count = 0; count < 4 && clients.size < 4; ++count) {
+					const fd = libc.symbols.accept4(listener, null, null, flags);
+					if (fd < 0) break;
+					const cred = new Int32Array(3), len = new Uint32Array([12]);
+					if (libc.symbols.getsockopt(fd, 1, 17, ptr(cred), ptr(len)) !== 0 ||
+						len[0] !== 12 || cred[0] <= 0 || (cred[1] >>> 0) !== process.geteuid?.()) { closeSync(fd); continue; }
+					clients.set(fd, { pid: cred[0], data: Buffer.allocUnsafe(2048), end: 0, until: performance.now() + 2500 });
+				}
+				for (const [fd, c] of clients) {
+					try {
+						if (performance.now() >= c.until) throw Error();
+						const n = readSync(fd, c.data, c.end, c.data.length - c.end, null);
+						if (!n) throw Error();
+						c.end += n;
+						const eol = c.data.subarray(0, c.end).indexOf(10);
+						if (eol < 0 && c.end < c.data.length) continue;
+						if (eol !== c.end - 1) throw Error();
+						const req = JSON.parse(c.data.toString("utf8", 0, eol));
+						if (!record(req) || req.v !== watchVersion) throw Error();
+						const reply = Buffer.from(JSON.stringify({ v: watchVersion, nonce: req.nonce, ...handle(req, c.pid) }));
+						// MSG_NOSIGNAL: losing a reader must never signal the root.
+						libc.symbols.send(fd, ptr(reply), BigInt(reply.length), 0x4000);
+					} catch (error) {
+						if ((error as NodeJS.ErrnoException).code === "EAGAIN" && c.end < c.data.length && c.data.subarray(0,c.end).indexOf(10) < 0) continue;
+						// A missing or partial response is not an acknowledgement.
+					}
+					clients.delete(fd); closeSync(fd);
+				}
+			},
+			close() {
+				for (const fd of clients.keys()) closeSync(fd);
+				closeSync(listener); libc.close();
+				try {
+					const now = lstatSync(path, { bigint: true });
+					if (inode.ino === now.ino && inode.dev === now.dev) unlinkSync(path);
+				} catch { /* The socket may have been retired already. */ }
+			},
+		};
+	} catch {
+		if (listener >= 0) closeSync(listener);
+		libc.close();
+		return;
+	}
+}
 type ModelReceipt = ModelCommand & {
 	outcome: "applied" | "rejected" | "unknown"; observedModel: string | null;
 	runId: string | null; taskId: string | null; contextPreserved: boolean; error: string | null;
 };
 
-type SessionActivity = { runId: string; model: boolean; tools: Set<string> };
-type ActivityScope = { runId: string; configuredChildren: boolean; sessions: Set<SessionActivity>; changed: () => void };
+type SessionActivity = { runId: string; model: boolean; tools: Set<string>; child?: { session: string; id: string; parent: string } };
+type ActivityScope = {
+	runId: string; configuredChildren: boolean; sessions: Set<SessionActivity>;
+	sequence: number; actions: WatchAction[]; toolSeen: boolean; continuation: boolean;
+	// Validates only the live parent's run, role and lease; policy is always queried in the caller's session.
+	childInspectionOwner: (agent: ExtensionContext["agent"], signal?: AbortSignal) => Promise<ActiveCommand>;
+	rootAgentId?: string;
+	changed: (action?: WatchAction) => void;
+};
 // Prepared native extension factories are rebound to each in-process child.
 // The imported protocol module is shared, but each session keeps its own events.
 // Only the root publishes their union in its existing pause receipt.
@@ -93,6 +193,30 @@ const record = (value: unknown): value is Record<string, unknown> =>
 	typeof value === "object" && value !== null && !Array.isArray(value);
 const onlyKeys = (value: Record<string, unknown>, allowed: string[]) =>
 	Object.keys(value).every(key => allowed.includes(key));
+const accessProbe = "inspect_tool_access";
+const toolIdentifier = /^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$/;
+const fileTool = (name: unknown): name is "read" | "write" | "edit" => name === "read" || name === "write" || name === "edit";
+const fileInspectionGuidance = "OMP already knows the file permissions for this session. Use the real read, write, or edit for authorized work; do not ask the user or run a permission query for each file. For uncertainty, inspect_tool_access({tool,path}) reads the same OMP policy without touching the file. Treat a reported directory grant as covering its stated operation and scope; continue covered work directly. A single successful file is not proof of a tree grant. Allow means no OMP approval is needed; prompt means approval would be required, not that policy denies the file; deny is an explicit refusal; unknown is not evidence of denial. If that blocks essential work, report the exact operation, path and reason. Never change permissions, retry a denial, use another tool to evade the gate, or test access with a throwaway write. OMP approval does not override OS access, the Trackr role or the user's task scope.";
+type RoleGate = { trackr_gate: "blocked" | "conditional" | "no_role_restriction"; reason: string };
+type NativeRoster = { active: boolean | null; registered: boolean | null; builtin: boolean; privateProbe: boolean };
+const blocked = (reason: string): RoleGate => ({ trackr_gate: "blocked", reason });
+const conditional = (reason: string): RoleGate => ({ trackr_gate: "conditional", reason });
+
+// Read only the dispatch ledger. Admission/reservation happens exclusively in tool_call.
+function configuredGate(command: ActiveCommand & { mode: "subagents" }, name: string): RoleGate {
+	const dispatch = command.childDispatch;
+	if (name === "task") return dispatch && dispatch.claimed.size < command.agents.length
+		? conditional("Only a genuine native task call with exact unclaimed configured assignments may dispatch.")
+		: blocked("No unclaimed configured assignments remain.");
+	if (name === "wait") return dispatch?.detached.size
+		? conditional("Only the genuine native wait tool with no arguments may wait for admitted children.")
+		: blocked("There are no admitted detached children to wait for.");
+	if (name === "submit_goal_outcome") return command.goalReportRequired && !dispatch?.terminal &&
+		dispatch?.confirmed.size === command.agents.length
+		? conditional("The report must match this attempt and pass outcome validation.")
+		: blocked("Goal reporting requires native completion evidence for every configured assignment.");
+	return blocked("The configured root may only dispatch its exact assignments, wait for them, inspect access or submit their outcome.");
+}
 
 /** OMP numbers names already used in this retained root (Name-2, Name-3, ...). */
 const allocatedFrom = (id: unknown, name: string): id is string =>
@@ -177,26 +301,32 @@ function observeJob(dispatch: ChildDispatch, id: unknown, agentId: unknown, type
 }
 
 /** Only a terminal interactive root turn can publish a completion receipt. */
-export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate: typeof NativePauseGate) {
+export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate: typeof NativePauseGate, host?: ContextHost) {
     installScreenshots(pi);
 	let sessionId: string | undefined;
 	let questionInstanceId: string | undefined;
 	let active: ActiveCommand | undefined;
 	let pending: Command | undefined;
 	const dispatchedRuns = new Set<string>();
+	let recoverySequence = 0;
+	let recoveryBusy = false;
 	let failed = false;
 	let polling = false;
 	let stopping = false;
 	let disposed = false;
+	let listener: WatchListener | undefined;
+	let retired: { command: ActiveCommand; sequence: number; toolSeen: boolean } | undefined;
 	let timer: Timer | undefined;
 	let unsubscribePause: (() => void) | undefined;
+	let closeContext: ContextConnection | undefined;
 	let holdDesired = false;
 	let ownsPause = false;
 	let changingPause = false;
 	let quotaPaused = false;
 	let dispatchPaused = false;
 	let lastPauseStatus: PauseStatus | undefined;
-    const inheritedActivityRun = activityScopes.get(config.directory)?.runId;
+    const inheritedScope = activityScopes.get(config.directory);
+    const inheritedActivityRun = inheritedScope?.runId;
     let sessionActivity: SessionActivity | undefined;
     const activityScope = (ctx: ExtensionContext) => {
         const scope = activityScopes.get(config.directory);
@@ -212,6 +342,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 	const questions = installQuestions(pi, {
 		apiUrl: config.apiUrl,
 		managed: true,
+		enrollmentOnly: config.recovery === true,
 		managedWork: () => active !== undefined || pending !== undefined || stopping,
 		isOpen: async () => {
 			if (!config.dashboardUnit) return false;
@@ -224,7 +355,10 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 		canContinue: () => active?.started === true && !failed && !stopping && !holdDesired &&
 			!quotaPaused && !dispatchPaused && !agentPauseGate.paused &&
 			active.mode !== "todo_setup" && active.mode !== "todo_item" && active.mode !== "subagents" &&
-			active.taskList === undefined && active.loopStatus === undefined,
+			active.taskList === undefined && active.loopStatus === undefined && active.goalReport === undefined,
+	}, (session, message) => {
+		if (active && !failed && !stopping && !disposed && session === sessionId)
+			host?.notePolicyNotice?.(session, active.runId, message);
 	});
 	const todos = installTodos(pi, {
 		get apiUrl() { return questions.apiUrl; }, nativeOffline: questions.nativeOffline,
@@ -234,6 +368,12 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 		const path = join(config.directory, name);
 		writeFileSync(`${path}.tmp`, JSON.stringify(value), { mode: 0o600 });
 		renameSync(`${path}.tmp`, path);
+	};
+	const publishCompletion = (command:ActiveCommand, value:Record<string,unknown>) => {
+		publish(`completion-${command.runId}.json`,value);
+		// Publish rights only after the real receipt was committed, for that receipt's exact message.
+		try { command.discloseCompletion?.(value.message); } catch { /* Unavailable disclosure cannot invalidate a committed task receipt. */ }
+		command.discloseCompletion=undefined;
 	};
 	const setHold = (desired: boolean) => {
 		if (disposed && desired) return;
@@ -306,13 +446,10 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 			console.error(`Trackr bridge failed: ${message}`);
 		}
 	};
-	const resetChildEvidence = installSubagentObserver(pi, (ctx, call) => {
-		const command = active;
-		if (!command?.started || failed || stopping || ctx.sessionManager.getSessionId() !== sessionId) return;
+	const ownsCurrentPrompt = (ctx: ExtensionContext, command: ActiveCommand) => {
 		// A persistent named root can receive manual prompts between commands.
 		// The same pane, PID and session alone never establish the task owner.
 		const history = ctx.sessionManager.getBranch();
-		let owner: string | undefined;
 		for (let i = history.length - 1; i >= 0; --i) {
 			const entry = history[i];
 			if (entry.type === "reset_boundary") break;
@@ -322,10 +459,14 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 			if (message.role === "developer" && message.userInitiated) break;
 			if (message.role !== "user" || message.steering || message.synthetic || message.attribution === "agent") continue;
 			const text = typeof message.content === "string" ? message.content : message.content.find(p => p.type === "text")?.text;
-			if (text?.startsWith(command.marker)) owner = entry.id;
-			break;
+			return text?.startsWith(command.marker) === true;
 		}
-		if (!owner) return;
+		return false;
+	};
+	const resetChildEvidence = installSubagentObserver(pi, (ctx, call) => {
+		const command = active;
+		if (!command?.started || failed || stopping || ctx.sessionManager.getSessionId() !== sessionId ||
+			!ownsCurrentPrompt(ctx, command)) return;
 		return (row, witness) => {
 			if (active !== command || failed || stopping) return;
 			const sequence = (command.childSequence ?? 0) + 1;
@@ -339,6 +480,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 		};
 	});
 	const branchChanged = (_event: unknown, ctx: ExtensionContext) => {
+		if (ctx.hasUI && closeContext?.owner) host?.ownerBranchChanged?.();
 		if (ctx.hasUI && active?.started) fail("Managed turn left its admitted native branch; no further child evidence or completion is accepted.");
 	};
 	pi.on("session_branch", branchChanged);
@@ -360,9 +502,15 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 				typeof image.data === "string" && image.data.length > 0 &&
 				["image/png", "image/jpeg", "image/gif", "image/webp"].includes(image.mimeType)) ||
 			!Number.isSafeInteger(value?.expiresAt) || typeof value?.allowHumanInput !== "boolean" ||
-			!["task", "list", "loop", "todo_setup", "todo_item", "subagents"].includes(value?.mode)) {
+			!["task", "list", "loop", "todo_setup", "todo_item", "subagents", "recovery"].includes(value?.mode) ||
+			(value.mode === "recovery") !== (config.recovery === true)) {
 			throw new Error("Invalid managed task command; restart the task with a fresh Trackr agent.");
 		}
+		if (value.goalReportRequired !== undefined && typeof value.goalReportRequired !== "boolean")
+			throw new Error("Invalid goal-report admission flag.");
+		if (value.goalReportRequired === true && (!["task", "subagents"].includes(value.mode) ||
+			typeof value.attemptId !== "string" || !value.attemptId.trim()))
+			throw new Error("Goal reporting requires an identified ordinary or configured-subagent attempt.");
 		if (value.mode === "subagents" && (!Array.isArray(value.agents) || !value.agents.length || value.agents.length > 16 ||
 			!value.agents.every((row: unknown) => record(row) && onlyKeys(row, ["name", "agent", "task"]) &&
 				typeof row.name === "string" && /^[A-Za-z][A-Za-z0-9]{0,31}$/.test(row.name) &&
@@ -387,15 +535,33 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 			throw new Error("Invalid configured native item or acknowledgement.");
 		return value;
 	};
-    const beginActivity = (command: Command) => {
+    const beginActivity = (command: ActiveCommand, root: ExtensionContext) => {
         if (activityScopes.get(config.directory)?.runId === command.runId) return;
         activityScopes.set(config.directory, { runId: command.runId, configuredChildren: command.mode === "subagents", sessions: new Set(),
-            changed: () => {
+            rootAgentId: root.agent?.id, childInspectionOwner: async (agent, signal) => {
+                if (active !== command) throw new Error("The child's owning run is no longer active.");
+                if (command.mode === "subagents" && !(agent.parentId === root.agent?.id && command.agents.some(child =>
+                    child.agent === agent.name && command.childDispatch?.spawning.get(child.name) === agent.id)))
+                    throw new Error("The child is not an admitted configured assignment.");
+                if (command.mode === "todo_item" && !(agent.parentId === root.agent?.id && command.todoItem.execution &&
+                    command.todoItem.execution.agent === agent.name && allocatedFrom(agent.id, command.todoItem.execution.name)))
+                    throw new Error("The child is not the configured TODO assignment.");
+                return await rootInspectionOwner(root, true, true, signal);
+            },
+            sequence: 0, actions: [], toolSeen: false, continuation: false,
+            changed: action => {
+                const scope = activityScopes.get(config.directory);
+                if (action && scope?.runId === command.runId) {
+                    ++scope.sequence;
+                    if (scope.actions.length === 8) scope.actions.shift();
+                    scope.actions.push(action);
+                    if (action === "tool_started") scope.toolSeen = true;
+                }
                 try { publishPauseStatus(command, true); } catch (error) { fail(error); }
             } });
         publishPauseStatus(command, true);
     };
-	const refreshPause = (command: Command) => {
+	const readLease = (command: Command) => {
 		let text: string | undefined;
 		try {
 			text = readFileSync(join(config.directory, "pause.json"), "utf8");
@@ -410,14 +576,150 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 			!Number.isSafeInteger(control.expiresAt))) {
 			throw new Error("Invalid managed pause control or mismatched OMP run, session, or process.");
 		}
-		const fresh = control !== undefined && control.expiresAt > Date.now();
-		quotaPaused = fresh && control.quotaPaused;
-		dispatchPaused = fresh && control.dispatchPaused;
+		return control && control.expiresAt > Date.now() ? control : undefined;
+	};
+	const refreshPause = (command: Command) => {
+		const control = readLease(command);
+		const fresh = control !== undefined;
+		quotaPaused = control?.quotaPaused ?? false;
+		dispatchPaused = control?.dispatchPaused ?? false;
 		// An absent/expired lease is not permission to spend. Only fresh, validated
 		// quota intent contributes to the executor's quota-suspension accounting.
 		setHold(!fresh || quotaPaused || dispatchPaused);
 		publishPauseStatus(command);
 		return fresh;
+	};
+	const managedOwner = (ctx: ExtensionContext, signal?: AbortSignal) => {
+		const command = active;
+		if (!command?.started || failed || stopping || disposed || signal?.aborted ||
+			!ctx.hasUI || ctx.agent?.kind === "sub" || ctx.sessionManager.getSessionId() !== sessionId || command.sessionId !== sessionId ||
+			command.pid !== process.pid || !ownsCurrentPrompt(ctx, command))
+			throw new Error("No matching managed attempt is active in this root session.");
+		return command;
+	};
+	const goalOwner = (ctx: ExtensionContext, signal?: AbortSignal) => {
+		const command = managedOwner(ctx, signal);
+		if (!command.goalReportRequired || (command.mode !== "task" && command.mode !== "subagents"))
+			throw new Error("No matching goal-report attempt is active in this root session.");
+		return command;
+	};
+	const liveInspectionRoot = (ctx: ExtensionContext, signal?: AbortSignal) => {
+		const command = managedOwner(ctx, signal);
+		if (command.goalReport || command.childDispatch?.terminal || command.loopStatus || command.taskList ||
+			command.todoPending || command.todoCompletion) throw new Error("This turn has already staged or submitted its final result.");
+		const lease = readLease(command);
+		if (!lease || lease.quotaPaused || lease.dispatchPaused || holdDesired || agentPauseGate.paused)
+			throw new Error("Access inspection requires the matching live, unpaused command lease.");
+		return command;
+	};
+	const rootInspectionOwner = async (ctx: ExtensionContext, pathQuery: boolean, child: boolean, signal?: AbortSignal): Promise<ActiveCommand> => {
+		const command = liveInspectionRoot(ctx, signal);
+		if (!pathQuery && !command.goalReportRequired) throw new Error("Name-only inspection requires the owning goal-report root.");
+		if (command.mode === "recovery" || command.mode === "todo_setup") throw new Error("This mode does not permit file work.");
+		if (command.mode === "todo_item") {
+			if (!command.todoStartConfirmed || (child ? !command.todoChildDispatched || command.todoItem.execution === null : command.todoItem.execution !== null))
+				throw new Error("Only the active file-work owner of this confirmed TODO item may inspect file approval.");
+			activeTodoItem(await checkedTodo(ctx, command), command.todoItem.content);
+			if (liveInspectionRoot(ctx, signal) !== command) throw new Error("The active TODO item changed during inspection.");
+		}
+		return command;
+	};
+	const inspectionOwner = async (ctx: ExtensionContext, input: unknown, signal?: AbortSignal) => {
+		const pathQuery = record(input) && fileTool(input.tool) && typeof input.path === "string" && !!input.path.trim() && !input.path.includes("\0");
+		// Never admit a same-named substitute as a private read-only role exception.
+		if ((!ctx.hasUI || active?.mode === "subagents" || active?.mode === "todo_item") && !nativeRoster(accessProbe).privateProbe)
+			throw new Error("Cannot verify the private Trackr inspection tool for this role.");
+		if (ctx.hasUI) return await rootInspectionOwner(ctx, pathQuery, false, signal);
+		const scope = activityScopes.get(config.directory);
+		const child = sessionActivity?.child;
+		if (!pathQuery || !scope || scope !== inheritedScope || !sessionActivity || !scope.sessions.has(sessionActivity) ||
+			!child || child.session !== ctx.sessionManager.getSessionId() || ctx.agent?.kind !== "sub" ||
+			child.id !== ctx.agent.id || child.parent !== ctx.agent.parentId || signal?.aborted)
+			throw new Error("No matching enrolled child file-work session is active.");
+		return await scope.childInspectionOwner(ctx.agent, signal);
+	};
+	const watchRequest = (ctx: ExtensionContext, req: Record<string, unknown>, peer: number) => {
+		const command = active ?? retired?.command;
+		// The file only wakes the backend. Only this live root can confirm
+		// which scoped tool call is actually outstanding on its current turn.
+		if (req.op === "owner_action") {
+			const valid = config.recovery && ctx.hasUI && active?.mode === "recovery" && active.started &&
+				recoveryBusy && !disposed && !failed && !stopping && !holdDesired && !agentPauseGate.paused &&
+				peer === config.backendPid && ticks(peer) === config.backendStartTicks &&
+				req.run === active.runId && req.task === active.taskId && req.runtime === active.runtimeId &&
+				req.occupancy === active.occupancyId && req.sequence === recoverySequence &&
+				req.action === recoveryAction && req.session === sessionId && ownsCurrentPrompt(ctx,active);
+			return {status:valid ? "authorized" : "refused"};
+		}
+		const identity = questions.currentIdentity(ctx);
+		if (disposed || failed || stopping || !ctx.hasUI || !identity || !command?.started ||
+			!["sample","stop","readback"].includes(String(req.op)) || !command.attemptId || !command.occupancyId ||
+			!command.runtimeId || !command.projectId || req.run !== command.runId || req.task !== command.taskId ||
+			req.project !== command.projectId || req.attempt !== command.attemptId || req.runtime !== command.runtimeId ||
+			req.occupancy !== command.occupancyId || req.session !== sessionId || req.session !== command.sessionId ||
+			req.instance !== identity.instance_id || identity.session_id !== sessionId || req.pid !== process.pid ||
+			req.start_ticks !== ticks(process.pid) || ctx.sessionManager.getSessionId() !== sessionId)
+			return { status: "changed" };
+		if (existsSync(join(config.directory, `completion-${command.runId}.json`))) return { status: "terminal" };
+		if (existsSync(join(config.directory, "stop"))) return { status: "refused" };
+		// The pinned native host checks more than isIdle(): active submissions,
+		// pending calls/deliveries, compaction, retry, post-prompt handlers, and
+		// the actual admitted prompt object on this branch. Never read its data.
+		const quiescent = () => {
+			if (!command.agentId || !host || host.version !== "trackr.context/1" || !host.available()) return false;
+			const jobs = ctx.getAsyncJobSnapshot?.();
+			if (ctx.isIdle() !== true || ctx.hasPendingMessages() !== false ||
+				!Array.isArray(jobs?.running) || jobs.running.length !== 0 || jobs.delivery?.delivering !== false ||
+				!Array.isArray(jobs.delivery.pendingJobIds) || jobs.delivery.pendingJobIds.length) return false;
+			const proof = host.open({ run_id: command.runId, project_id: command.projectId!,
+				task_id: command.taskId, owner: { kind: "managed", agent_id: command.agentId },
+				attempt: command.attemptId!, session_id: command.sessionId, instance_id: identity.instance_id,
+				pid: process.pid, start_ticks: req.start_ticks as string }, false);
+			return proof.valid();
+		};
+		const activity = activityScopes.get(config.directory);
+		if (!active && retired?.command === command) {
+			if (req.op !== "readback" || req.sequence !== retired.sequence || activity?.runId !== command.runId ||
+				activity.sequence !== retired.sequence || activity.toolSeen !== retired.toolSeen ||
+				[...activity.sessions].some(s => s !== sessionActivity || s.model || s.tools.size) || !quiescent()) return { status: "changed" };
+			return { status: "retired", sequence: retired.sequence, tool_seen: retired.toolSeen };
+		}
+		const scope = activity;
+		if (!scope || scope.runId !== command.runId || !scope.sequence) return { status: "changed" };
+		const phase = (): WatchPhase => {
+			if (holdDesired || quotaPaused || dispatchPaused || agentPauseGate.paused) return "paused";
+			for (const session of scope.sessions) if (session.tools.size) return "tool";
+			for (const session of scope.sessions) if (session.model) return "model";
+			if (ctx.hasPendingMessages() || scope.continuation || command.childDispatch?.terminal ||
+				command.todoPending || command.todoCompletion || command.goalReport || command.loopStatus || command.taskList ||
+				[...scope.sessions].some(session => session !== sessionActivity)) return "wait";
+			const jobs = ctx.getAsyncJobSnapshot?.();
+			if (!jobs || !Array.isArray(jobs.running) || !Array.isArray(jobs.delivery?.pendingJobIds) ||
+				typeof jobs.delivery.delivering !== "boolean") throw Error("unsupported");
+			if (jobs.running.length || jobs.delivery.delivering || jobs.delivery.pendingJobIds.length) return "wait";
+			if (!ctx.isIdle()) return "progress";
+			if (!host?.available() || !command.agentId || typeof host.open !== "function") throw Error("unsupported");
+			try { return quiescent() ? "stranded" : "wait"; }
+			catch (e) { if (e instanceof Error && e.message === "busy") return "wait"; throw e; }
+		};
+		if (req.op === "readback") return { status: "active" };
+		let observed: WatchPhase;
+		try { observed = phase(); } catch { return { status: "unsupported" }; }
+		if (req.op === "sample") return { status: "active", sequence: scope.sequence, actions: scope.actions, phase: observed, tool_seen: scope.toolSeen };
+		// Do not call abort, shutdown or a shell cleanup. Retire only this idle
+		// command. Native identity, lease and no-more-work proof must all hold
+		// synchronously at the commit boundary. No JS await in this section.
+		if (observed !== "stranded" || req.sequence !== scope.sequence || req.tool_seen !== scope.toolSeen ||
+			req.deadline_ms === undefined || typeof req.deadline_ms !== "number" || req.deadline_ms <= Date.now() ||
+			req.deadline_ms > Date.now() + 5000 || peer !== config.backendPid || ticks(peer) !== config.backendStartTicks ||
+			!refreshPause(command) || phase() !== "stranded" || active !== command ||
+			existsSync(join(config.directory, `completion-${command.runId}.json`))) return { status: "refused" };
+		retired = { command, sequence: scope.sequence, toolSeen: scope.toolSeen };
+		active = undefined;
+		// Wakeup hint only. Rust accepts a stopped result only after a fresh
+		// authenticated readback, not on the strength of this file.
+		publish(`watch-retired-${command.runId}.json`, { sequence: scope.sequence });
+		return { status: "accepted" };
 	};
 	const publishSubtasks = (command: ActiveCommand) => {
 		publish(`subtasks-${command.taskId}.json`, {
@@ -483,20 +785,60 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 		publish(`model-${command.operationId}.json`, receipt);
 	};
 	pi.on("before_agent_start", async (event, ctx) => {
-		if (!ctx.hasUI || ctx.sessionManager.getSessionId() !== sessionId || failed) return;
+		if (!ctx.hasUI) {
+			if (sessionActivity?.child && inheritedScope && activityScopes.get(config.directory) === inheritedScope && nativeRoster(accessProbe).privateProbe)
+				return { systemPrompt: [...event.systemPrompt, fileInspectionGuidance] };
+			return;
+		}
+		if (ctx.sessionManager.getSessionId() !== sessionId || failed) return;
 		const command = active;
 		if (!command) return;
 		if (!command.started) {
 			if (!event.prompt.startsWith(command.marker)) return;
 			command.promptObserved = true;
 		}
+		const scope = activityScopes.get(config.directory);
+		if (scope?.runId === command.runId) scope.continuation = false;
+		const instructions: string[] = [];
+		if (command.goalReportRequired) instructions.push(
+			`Before finishing, the owning root must call submit_goal_outcome with attempt_id ${command.attemptId}. Verify observed results: task completion requires evidence, not plans, exit status, or a last line. Use succeeded only for a demonstrated completed goal, partial for demonstrable partial work, failed for an unsuccessful goal, and needs_input for missing authority or required input. Include a concise reason and concrete evidence. Set replay_safe false for any unknown side effects; true means the work can safely be repeated. For configured children wait for every native completion before reporting.`,
+			"Before claiming a tool is unavailable or authority is missing, use inspect_tool_access({tool}) for its exact name. Use needs_input only for genuinely missing required input or authority and state the evidence or precise uncertainty.");
+		if (command.mode !== "recovery" && command.mode !== "todo_setup" && (command.mode !== "todo_item" || command.todoItem.execution === null))
+			instructions.push(fileInspectionGuidance);
 		if (command.mode === "subagents") {
 			if (command.childDispatch) command.childDispatch.terminal = undefined;
-			return { systemPrompt: [...event.systemPrompt,
-				"This is execution of a human-authored Trackr plan, not autonomous selection of delegation. The exact configured children (even one child) are required external assignments. General advice against discretionary or one-off delegation does not apply to these explicit assignments. Preserve all approval, safety, role and tool policies. Use native task calls for these exact assignments, native wait if needed, then report actual results. Never substitute inline work or label a scheduling acknowledgement complete."] };
+			instructions.push("This is execution of a human-authored Trackr plan, not autonomous selection of delegation. The exact configured children (even one child) are required external assignments. General advice against discretionary or one-off delegation does not apply to these explicit assignments. Preserve all approval, safety, role and tool policies. Use native task calls for these exact assignments, native wait if needed, then report actual results. Never substitute inline work or label a scheduling acknowledgement complete.");
 		}
+		if (instructions.length) return { systemPrompt: [...event.systemPrompt, ...instructions] };
 	});
 	const z = pi.zod;
+	let recoveryAction: string | undefined;
+	if (config.recovery) pi.registerTool({
+		name: "recover_attempt", label: "Recover enrolled Trackr attempt", loadMode: "essential",
+		description: "Inspect the assigned incident, request one guarded queue reconciliation, or verify its durable result. Never selects a different target. A request is not evidence of settlement.",
+		parameters: z.object({action:z.enum(["inspect","reconcile","verify"])}).strict(),
+		async execute(_call, {action}, signal, _update, ctx) {
+			const cmd = active;
+			if (!ctx.hasUI || !cmd?.started || cmd.mode !== "recovery" || !ownsCurrentPrompt(ctx,cmd) ||
+				ctx.sessionManager.getSessionId() !== cmd.sessionId || !refreshPause(cmd) || holdDesired ||
+				agentPauseGate.paused || !cmd.occupancyId || failed || stopping || disposed ||
+				recoveryBusy || recoverySequence >= 6) throw new Error("Recovery command not available or budget spent.");
+			recoveryBusy = true;
+			recoveryAction = action;
+			const sequence = ++recoverySequence;
+			try {
+				publish(`recovery-${cmd.runId}.json`, {runId:cmd.runId, caseId:cmd.taskId, pid:process.pid, sessionId, sequence, action});
+				const file = join(config.directory,`recovery-${cmd.runId}-${sequence}.reply`);
+				const end = Date.now()+10000;
+				while (!existsSync(file) && !signal?.aborted && active === cmd && !stopping && !disposed && Date.now()<end)
+					await Bun.sleep(75);
+				if (!existsSync(file)) throw new Error("No command-bound recovery readback; do not replay a mutation.");
+				const result = JSON.parse(readFileSync(file,"utf8"));
+				if (result.caseId !== cmd.taskId || result.sequence !== sequence) throw new Error("Recovery readback changed identity.");
+				return {content:[{type:"text",text:JSON.stringify(result)}],details:result};
+			} finally { recoveryBusy=false; recoveryAction=undefined; }
+		},
+	});
 	const todoGuard = (snapshot: NativeTodoSnapshot): TodoGuard => ({
 		sourceInstanceId: snapshot.sourceInstanceId, sessionId: snapshot.sessionId, branchId: snapshot.branchId,
 		generationId: snapshot.generationId, revision: snapshot.revision, sourceEntryId: snapshot.sourceEntryId,
@@ -573,12 +915,12 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 		if (command.mode === "todo_item" && ((command.todoItem.execution !== null && !command.todoChildVerified) ||
 			snapshot.phases.flatMap(phase => phase.tasks).find(item => item.content === command.todoItem.content)?.status !== "completed"))
 			throw new Error("Configured native item did not complete with its exact root or specialist assignment.");
-		publish(`completion-${command.runId}.json`, { ...command.todoCompletion, todoProof: todoProof(snapshot),
+		publishCompletion(command, { ...command.todoCompletion, todoProof: todoProof(snapshot),
 			todoChildVerified: command.todoChildVerified ?? false });
 		releaseHold(command);
 		active = undefined;
 	};
-	pi.registerTool({
+	if (!config.recovery) pi.registerTool({
 		name: "initialize_todo_list", label: "Initialize Configured Todo List",
 		description: "Root-only: request initialization of the exact configured native plan. No plan arguments. Finish this setup turn afterward; the bridge applies the guarded native write only once the owning session is idle and acknowledges it durably to Trackr.",
 		loadMode: "essential",
@@ -591,7 +933,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 			return { content: [{ type: "text" as const, text: "Exact native initialization staged. Finish this setup turn now; this is not yet an applied acknowledgement." }], details: { staged: true } };
 		},
 	});
-	pi.registerTool({
+	if (!config.recovery) pi.registerTool({
 		name: "transition_todo_item", label: "Transition Configured Todo Item",
 		description: "Root-only: confirm this item's acknowledged native start before doing its work. After root work or its sole configured child succeeds, request done and finish the turn; guarded native completion applies at the idle boundary. Block/drop instead on failure. A staged transition is not yet applied.",
 		loadMode: "essential",
@@ -622,6 +964,9 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 	// The native pre-spawn hook covers both task and eval spawns and sees the
 	// actual role selected by OMP. Refusals tighten policy; we never set a model.
 	pi.on("before_subagent_spawn", (event, ctx) => {
+		if (config.recovery) return {block:true, reason:"The recovery seat has no delegation authority."};
+		const observed = activityScope(ctx);
+		if (observed) observed.toolSeen = true; // A native spawn admission can escape the turn.
 		if (!ctx.hasUI) {
 			const scope = activityScopes.get(config.directory);
 			if (scope?.configuredChildren && inheritedActivityRun === scope.runId)
@@ -633,28 +978,111 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 		const dispatch = command.childDispatch;
 		const child = command.agents.find(child => allocatedFrom(event.spawnKey, child.name) && event.agent === child.agent);
 		if (!command.started || failed || stopping || holdDesired || agentPauseGate.paused || ctx.sessionManager.getSessionId() !== sessionId ||
-			event.invocationKind !== "task" || !child || !dispatch?.claimed.has(child.name) || dispatch.spawning.has(child.name))
+			event.invocationKind !== "task" || !event.spawnKey || !child || !dispatch?.claimed.has(child.name) || dispatch.spawning.has(child.name))
 			return { block: true, reason: "This native spawn is not an unstarted exact assignment in the active Trackr run." };
-		dispatch.spawning.add(child.name);
+		dispatch.spawning.set(child.name, event.spawnKey);
 	});
-	const requireNativeTool = (name: "task" | "wait") => {
-		if (!pi.getActiveTools().includes(name) || !pi.getAllTools().some(tool => tool.name === name &&
-			tool.sourceInfo?.source === "builtin" && tool.sourceInfo.path === `<builtin:${name}>`))
-			throw new Error(`The owning session does not expose the genuine, enabled OMP ${name} tool.`);
+	const privateBridgePath = join(config.directory, "bridge.ts");
+	const nativeRoster = (name: string): NativeRoster => {
+		let active: boolean | null = null;
+		// Unavailable metadata is unknown, not a negative permission decision.
+		try { active = pi.getActiveTools().includes(name); } catch { /* unavailable */ }
+		try {
+			const matches = pi.getAllTools().filter(tool => tool.name === name);
+			const source = matches.length === 1 ? matches[0].sourceInfo : undefined;
+			return { active, registered: matches.length > 0,
+				builtin: active === true && source?.source === "builtin" && source.path === `<builtin:${name}>`,
+				privateProbe: name === accessProbe && active === true && source?.path === privateBridgePath };
+		} catch { return { active, registered: null, builtin: false, privateProbe: false }; }
 	};
+	const roleGate = (command: ActiveCommand, name: string, roster: NativeRoster): RoleGate => {
+		if (name === accessProbe) {
+			if (command.mode === "subagents" && !roster.privateProbe)
+				return blocked("Cannot verify the private Trackr inspection tool in this configured root.");
+			return conditional("Only a read-only query by the current goal-report owner on its live lease.");
+		}
+		if (command.mode === "subagents") {
+			const gate = configuredGate(command, name);
+			if (gate.trackr_gate !== "blocked" && (name === "task" || name === "wait") && !roster.builtin)
+				return blocked(`The owning session cannot verify the genuine, enabled OMP ${name} tool.`);
+			return gate;
+		}
+		if (name === "ask") return command.allowHumanInput
+			? conditional("Human input also depends on the current presence and native interaction policies.")
+			: blocked("This unattended attempt does not allow human input.");
+		if (name === "submit_goal_outcome") return conditional("The report must match this attempt and pass outcome validation.");
+		if (["initialize_todo_list", "transition_todo_item", "submit_task_list", "submit_loop_status", "recover_attempt"].includes(name))
+			return blocked("This tool belongs to another Trackr execution mode.");
+		return { trackr_gate: "no_role_restriction", reason: "No Trackr root role restriction; native tool, approval and target checks still apply." };
+	};
+	const inspectTarget = async (ctx: ExtensionContext, tool: string, path: string, roster: NativeRoster) => {
+		const unknown = (target_reason: string) => ({ target_permission: "unknown" as const, target_reason });
+		if (!fileTool(tool))
+			return unknown("Native path approval inspection supports only builtin read, write and edit.");
+		if (!roster.builtin) return unknown("Cannot verify a unique active native builtin for this tool.");
+		try {
+			if (typeof ctx.inspectFileApproval !== "function") return unknown("This OMP host does not expose file approval inspection.");
+			const decision = await ctx.inspectFileApproval(tool, path);
+			if (decision && ["allow", "prompt", "deny", "unknown"].includes(decision.policy) &&
+				typeof decision.reason === "string" && decision.reason.trim())
+				return { target_permission: decision.policy, target_reason: decision.reason };
+		} catch { /* The native authority is unavailable. Never infer policy from the role or filesystem. */ }
+		return unknown("No valid approval decision is available from the native OMP host.");
+	};
+	if (!config.recovery) pi.registerTool({
+		name: accessProbe, label: "Inspect Tool Access", loadMode: "essential", approval: "read",
+		description: "Read this managed session's native OMP policy for builtin read/write/edit and one exact local path. No file access, permission change or user question. target_permission: allow, prompt (approval required), deny, or unknown; target_reason explains the decision. Check trackr_gate separately. Only goal-report roots may omit path to inspect the tool roster and role.",
+		parameters: z.object({ tool: z.string().regex(toolIdentifier), path: z.string().optional() }).strict(),
+		async execute(_call, params: { tool: string; path?: string }, signal, _update, ctx) {
+			const command = await inspectionOwner(ctx, params, signal);
+			if (!record(params) || !onlyKeys(params, ["tool", "path"]) || typeof params.tool !== "string" || !toolIdentifier.test(params.tool))
+				throw new Error("Supply one exact tool identifier and optionally its exact local path.");
+			const { tool, path } = params;
+			let roster = nativeRoster(tool);
+			let target: { target_permission: string; path?: string; target_reason?: string } = { target_permission: "unknown" };
+			if (path !== undefined) {
+				if (typeof path !== "string" || !path.trim() || path.includes("\0")) throw new Error("Supply a nonempty local path without NUL.");
+				const policy = await inspectTarget(ctx, tool, path, roster);
+				// A native lookup can cross a lease/turn or roster change; it confers no continuing authority.
+				if (await inspectionOwner(ctx, params, signal) !== command) throw new Error("The owning attempt changed during inspection.");
+				const current = nativeRoster(tool);
+				target = roster.builtin && !current.builtin
+					? { path, target_permission: "unknown", target_reason: "The active native builtin changed during inspection." }
+					: { path, ...policy };
+				roster = current;
+			}
+			const gate = ctx.hasUI ? roleGate(command, tool, roster) : { trackr_gate: "no_role_restriction",
+				reason: "No Trackr file-tool restriction within the child's assignment; the child's native roster and approval apply." };
+			const details = { tool, registered: roster.registered, active: roster.active, ...gate, ...target };
+			return { content: [{ type: "text", text: JSON.stringify(details) }], details };
+		},
+	});
 	pi.on("tool_call", async (event, ctx) => {
+		if (config.recovery && (!ctx.hasUI || active?.mode !== "recovery" || event.toolName !== "recover_attempt"))
+			return {block:true, reason:"Only the incident-scoped recovery tool is available in this seat."};
+		const observed = activityScope(ctx);
+		if (observed) observed.toolSeen = true; // Other extension hooks may have effects even for a read-only tool.
 		const command = active;
+		if (ctx.hasUI && command?.goalReport && event.toolName !== "submit_goal_outcome")
+			return { block: true, reason: "The goal report is final for this attempt. Finish the turn without further work." };
+		if (event.toolName === accessProbe) {
+			try {
+				await inspectionOwner(ctx, event.input);
+				return;
+			} catch (error) { return { block: true, reason: error instanceof Error ? error.message : String(error) }; }
+		}
 		if (ctx.hasUI && command?.mode === "subagents") {
 			try {
 				if (!command.started || ctx.sessionManager.getSessionId() !== sessionId || failed || stopping || holdDesired || agentPauseGate.paused)
 					throw new Error("Configured child dispatch is not active or is paused.");
-				if (event.toolName === "wait" && command.childDispatch?.detached.size && record(event.input) && !Object.keys(event.input).length) {
-					requireNativeTool("wait");
+				const gate = roleGate(command, event.toolName, nativeRoster(event.toolName));
+				if (gate.trackr_gate === "blocked") throw new Error(gate.reason);
+				if (event.toolName === "submit_goal_outcome") return;
+				if (event.toolName === "wait" && command.childDispatch && record(event.input) && !Object.keys(event.input).length) {
 					command.childDispatch.waits.add(event.toolCallId);
 					return;
 				}
 				if (event.toolName !== "task") throw new Error("Use the native task tool or wait for admitted children.");
-				requireNativeTool("task");
 				admitConfiguredCall(command, event.toolCallId, event.input);
 				return;
 			} catch (error) {
@@ -719,7 +1147,42 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 		command.todoChildVerified = command.todoChildDispatched === true && !event.isError && child?.exitCode === 0 && !child.error && !child.aborted &&
 			child.agent === command.todoItem.execution.agent && child.resolvedModelIdentity === command.todoItem.execution.model;
 	});
-	pi.registerTool({
+	if (!config.recovery) pi.registerTool({
+		name: "submit_goal_outcome",
+		loadMode: "essential",
+		label: "Submit Goal Outcome",
+		description: "Submit the owning root's verified outcome for the exact active Trackr attempt.",
+		parameters: z.object({ attempt_id: z.string().min(1), outcome: z.enum(["succeeded", "partial", "failed", "needs_input"]),
+			reason: z.string(), evidence: z.string(), replay_safe: z.boolean() }).strict(),
+		async execute(_toolCallId, params: GoalReport & { attempt_id: string }, signal, _onUpdate, ctx) {
+			const command = goalOwner(ctx, signal);
+			if (!params || params.attempt_id !== command.attemptId)
+				throw new Error("No matching goal-report attempt is active in this root session.");
+			// command.json is consumed after start acknowledgement. The admitted
+			// command binds the attempt; pause.json renews its exact run/task/session/PID.
+			if (!refreshPause(command) || holdDesired || agentPauseGate.paused)
+				throw new Error("Goal reporting requires the matching live, unpaused command lease.");
+			if (command.mode === "subagents") {
+				const gate = configuredGate(command, "submit_goal_outcome");
+				if (gate.trackr_gate === "blocked") throw new Error(gate.reason);
+			}
+			if (!onlyKeys(params, ["attempt_id", "outcome", "reason", "evidence", "replay_safe"]) ||
+				!["succeeded", "partial", "failed", "needs_input"].includes(params.outcome) ||
+				typeof params.replay_safe !== "boolean" || typeof params.reason !== "string" || typeof params.evidence !== "string")
+				throw new Error("Invalid goal report fields.");
+			const report: GoalReport = { outcome: params.outcome, reason: params.reason.trim(),
+				evidence: params.evidence.trim(), replay_safe: params.replay_safe };
+			if (!report.reason || Buffer.byteLength(report.reason) > 500 || !report.evidence || Buffer.byteLength(report.evidence) > 5000)
+				throw new Error("Reason and evidence must be nonblank and within 500 and 5000 UTF-8 bytes respectively.");
+			const previous = command.goalReport;
+			if (previous && (previous.outcome !== report.outcome || previous.reason !== report.reason ||
+				previous.evidence !== report.evidence || previous.replay_safe !== report.replay_safe))
+				throw new Error("A different goal report was already accepted for this attempt.");
+			command.goalReport ??= report;
+			return { content: [{ type: "text", text: "Goal report accepted. Finish the turn." }], details: { accepted: true } };
+		},
+	});
+	if (!config.recovery) pi.registerTool({
 		name: "submit_task_list",
 		label: "Submit Orchestration",
 		description: "Root-only final submission of 1-64 ordered Trackr task-list items. Standard items may supply either configured agents (exact name, native role and task) or checklist phases, never both; omit both for ordinary work. Configured checklist items run sequentially: execution:null uses the owning root; an explicit assignment uses its specialist and model. Do not generate phase/item UUIDs.",
@@ -765,7 +1228,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 			};
 		},
 	});
-	pi.registerTool({
+	if (!config.recovery) pi.registerTool({
 		name: "submit_loop_status",
 		label: "Submit Loop Status",
 		description: "Report whether the Agentic Loop end condition is met, with concrete evidence.",
@@ -796,14 +1259,16 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
     pi.on("before_provider_request", (_event, ctx) => {
         const scope = activityScope(ctx);
         if (!scope || !sessionActivity) return;
-        sessionActivity.model = true;
-        scope.changed();
+        if (!sessionActivity.model) {
+            sessionActivity.model = true;
+            scope.changed("model_started");
+        }
     });
     const modelSettled = (ctx: ExtensionContext) => {
         const scope = activityScope(ctx);
         if (!scope || !sessionActivity?.model) return;
         sessionActivity.model = false;
-        scope.changed();
+        scope.changed("model_finished");
     };
     pi.on("message_end", (event, ctx) => {
 		const command = active;
@@ -821,15 +1286,25 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
     pi.on("tool_execution_start", (event, ctx) => {
         const scope = activityScope(ctx);
         if (!scope || !sessionActivity) return;
-        sessionActivity.tools.add(event.toolCallId);
-        scope.changed();
+        if (!sessionActivity.tools.has(event.toolCallId)) {
+            sessionActivity.tools.add(event.toolCallId);
+            scope.changed("tool_started");
+        }
     });
     pi.on("tool_execution_end", (event, ctx) => {
         const scope = activityScope(ctx);
         if (!scope || !sessionActivity?.tools.delete(event.toolCallId)) return;
-        scope.changed();
+        scope.changed("tool_finished");
     });
 	pi.on("session_start", async (_event, ctx) => {
+		if (!ctx.hasUI) {
+			const scope = activityScope(ctx);
+			const agent = ctx.agent;
+			// Only the native session_start of a fresh, same-run child factory can bind it, never a tool caller.
+			if (scope && scope === inheritedScope && sessionActivity && agent?.kind === "sub" && agent.depth > 0 && agent.parentId &&
+				(agent.parentId === scope.rootAgentId || [...scope.sessions].some(s => s.child?.id === agent.parentId)))
+				sessionActivity.child = { session: ctx.sessionManager.getSessionId(), id: agent.id, parent: agent.parentId };
+		}
 		if (!ctx.hasUI || sessionId !== undefined || disposed) return;
 		sessionId = ctx.sessionManager.getSessionId();
 		// Child extension instances never own the process-wide native gate. Its
@@ -851,19 +1326,36 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 			await questions.enroll(ctx);
 			if (disposed) return;
 			const identity = questions.currentIdentity(ctx);
+			// Every pinned provider boundary, including the private recovery
+			// occupancy, must authenticate its own owner's current policy.
+			try { closeContext = installContext(config, host, () => !failed && !stopping && !disposed ? questions.currentIdentity(ctx) : undefined); } catch { /* unavailable */ }
 			if (!identity) throw new Error("Managed root has no exact live Trackr question enrollment.");
+			if (config.backendPid && config.backendStartTicks) {
+				try { listener = watchListener(config.directory, (req, peer) => watchRequest(ctx, req, peer)); }
+				catch { /* Omit the optional capability; ordinary dispatch remains unaffected. */ }
+			}
 			publish("ready.json", {
 				sessionId, questionInstanceId: identity.instance_id, sessionFile: identity.session_file,
 				pid: process.pid, model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : null, pauseSupported: true,
+				...(listener ? { watchCapability: watchVersion } : {}),
+				...(closeContext ? {contextCapability:"trackr.context/1"} : {}),
+				...(closeContext?.owner ? {ownerContextCapability:"trackr.owner/1"} : {}),
 				modelSwitchSupported: modelSwitchSupported(ctx),
 			});
 			questionInstanceId = identity.instance_id;
+			void closeContext?.enroll();
 		} catch (error) { fail(error); }
 		timer = ctx.setInterval(async () => {
 			if (stopping || polling) return;
 			polling = true;
 			try {
-				if (existsSync(join(config.directory, "stop"))) {
+				listener?.poll();
+				let backendGone = false;
+				if (config.recovery && config.backendPid && config.backendStartTicks) {
+					try { backendGone = ticks(config.backendPid) !== config.backendStartTicks; }
+					catch (e) { backendGone = (e as NodeJS.ErrnoException).code === "ENOENT"; }
+				}
+				if (backendGone || existsSync(join(config.directory, "stop"))) {
 					stopping = true;
 					// Keep new native model/tool starts closed while cancellation
 					// releases blocked waiters through their AbortSignals.
@@ -884,6 +1376,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 						throw new Error("Managed root renewal does not match the original session, process and journal.");
 					publish("ready.json", { ...ready, questionInstanceId: identity.instance_id });
 					questionInstanceId = identity.instance_id;
+					void closeContext?.enroll();
 				}
 				if (!active && !pending) {
 					const candidate = readCommand();
@@ -894,6 +1387,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 				if (!command || (!active && dispatchedRuns.has(command.runId))) {
 					pending = undefined;
 					releaseHold();
+					if (retired && existsSync(join(config.directory, "pause.json"))) publishPauseStatus(retired.command);
 					return;
 				}
 				if (!active) pending = command;
@@ -922,7 +1416,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 						!jobs.running.some(job => job.agentId && dispatch.detached.has(job.agentId))) {
 						if (dispatch.confirmed.size !== active.agents.length)
 							throw new Error("Configured child ended without native evidence for every assignment; not replaying.");
-						publish(`completion-${active.runId}.json`, { ...dispatch.terminal, configuredChildren: [...dispatch.confirmed.values()] });
+						publishCompletion(active, { ...dispatch.terminal, configuredChildren: [...dispatch.confirmed.values()] });
 						releaseHold(active);
 						active = undefined;
 						return;
@@ -936,7 +1430,11 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 					return;
 				}
 				if (active || !ctx.isIdle() || ctx.hasPendingMessages()) return;
+				// A recovered backend cannot renew an orphaned command. Don't
+				// accept a new managed prompt without its original live lease.
+				if (command.runtimeId && command.attemptId && !liveLease) return;
 				dispatchedRuns.add(command.runId);
+				retired = undefined;
 				resetChildEvidence();
 				// OMP expands mentions before before_agent_start; this marker
 				// survives expansion and excludes unrelated manual prompts.
@@ -944,9 +1442,10 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 					...command, subtasks: [], promptObserved: false, started: false,
 					marker: `[Trackr managed run ${command.runId} task ${command.taskId}]\n\n`,
 				};
-                beginActivity(command);
+                beginActivity(active, ctx);
 				if (active.mode === "subagents") {
-					requireNativeTool("task");
+					if (!nativeRoster("task").builtin)
+						throw new Error("The owning session does not expose the genuine, enabled OMP task tool.");
 					// Reloading this extension discards its in-memory run set. An already
 					// issued prompt may have reached OMP even without a start receipt.
 					// Exclusive creation precedes delivery: never re-send that command.
@@ -958,7 +1457,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 							throw new Error("Configured native dispatch was already claimed; its acceptance is uncertain and will not be replayed.");
 						throw error;
 					}
-					active.childDispatch = { claimed: new Set(), spawning: new Set(), calls: new Map(), confirmed: new Map(), detached: new Map(), waits: new Set() };
+					active.childDispatch = { claimed: new Set(), spawning: new Map(), calls: new Map(), confirmed: new Map(), detached: new Map(), waits: new Set() };
 				}
 				if (active.mode === "todo_setup") {
 					if (!ctx.todos) throw new Error("Configured execution requires the supported native TODO capability.");
@@ -978,9 +1477,13 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 				// SDK delivery bypasses the composer and any Usage overlay without
 				// dismissing UI, clearing a draft, or interrupting an active turn.
 				// This API returns void; only agent_start can acknowledge acceptance.
-				pi.sendUserMessage(command.images.length ?
-					[{ type: "text", text: active.marker + command.prompt }, ...command.images] :
-					active.marker + command.prompt);
+				const text = active.marker + command.prompt;
+				if (closeContext && host && typeof command.projectId === "string" && typeof command.agentId === "string" && typeof command.attemptId === "string") {
+					// Carry provenance out of band on this exact submission, not via the marker.
+					void host.send({runId:command.runId,projectId:command.projectId,taskId:command.taskId,agentId:command.agentId,attemptId:command.attemptId,
+						ownerPublicPrompt:command.ownerPublicPrompt===true && command.mode==="task" && command.images.length===0,
+						disclosedPrompt:typeof command.disclosedPrompt === "string" ? command.disclosedPrompt : null},text,command.images).catch(fail);
+				} else pi.sendUserMessage(command.images.length ? [{type:"text",text},...command.images] : text);
 			} catch (error) {
 				fail(error);
 			} finally {
@@ -992,12 +1495,17 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
         const scope = activityScopes.get(config.directory);
         if (sessionActivity && scope?.runId === sessionActivity.runId) {
             scope.sessions.delete(sessionActivity);
+            sessionActivity.child = undefined;
             scope.changed();
         }
 		if (!ctx.hasUI || ctx.sessionManager.getSessionId() !== sessionId) return;
 		if (active?.mode === "subagents" && !stopping && !failed)
 			fail("The owning OMP bridge shut down before configured child completion. No assignments will be replayed.");
 		disposed = true;
+		closeContext?.();
+		closeContext = undefined;
+		listener?.close();
+		listener = undefined;
 		stopping = true;
 		if (timer !== undefined) ctx.clearTimer(timer);
 		timer = undefined;
@@ -1018,6 +1526,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 				runId: active.runId, taskId: active.taskId, sessionId, pid: process.pid, model, started: true,
 			});
 			active.started = true;
+			activityScope(ctx)?.changed("started");
 		} catch (error) { fail(error); }
 	});
 	pi.on("tool_execution_start", (event, ctx) => {
@@ -1036,7 +1545,11 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
         modelSettled(ctx);
 		if (!active?.started || failed || stopping || !ctx.hasUI || ctx.sessionManager.getSessionId() !== sessionId) return;
 		// SDK continuation and async-work waits are not terminal completions.
-		if (event.willContinue === true || ctx.hasPendingMessages()) return;
+		if (event.willContinue === true || ctx.hasPendingMessages()) {
+			const scope = activityScopes.get(config.directory);
+			if (scope?.runId === active.runId) scope.continuation = true;
+			return;
+		}
 		const command = active;
 		const message = event.messages.findLast((entry) => entry.role === "assistant");
 		const content: { type: "text"; text: string }[] = [];
@@ -1055,12 +1568,21 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 		try {
 			const completion = {
 			runId: command.runId, taskId: command.taskId, sessionId,
+			projectId: command.projectId ?? null, runtimeId: command.runtimeId ?? null,
+			occupancyId: command.occupancyId ?? null,
+			attemptId: command.attemptId ?? null, goalReport: command.goalReport ?? null,
 			pid: process.pid, terminal: true, subtasks: command.subtasks,
 			taskList: command.taskList ?? null,
 			loopStatus: command.loopStatus ?? null,
 			todoProof: null, todoChildVerified: false,
 			message: message ? { role: "assistant", provider: message.provider, model: message.model, stopReason: message.stopReason, content } : null,
 			};
+			if (closeContext && host && message?.stopReason === "stop" && content.length === 1 && command.projectId && command.agentId && command.attemptId) {
+				const target = {runId:command.runId,projectId:command.projectId,taskId:command.taskId,agentId:command.agentId,attemptId:command.attemptId};
+				command.discloseCompletion = receipt => {
+					if (receipt === completion.message) host.publish(target,message,content);
+				};
+			}
 			if (command.mode === "subagents") {
 				const dispatch = command.childDispatch;
 				if (!dispatch || dispatch.claimed.size !== command.agents.length ||
@@ -1070,7 +1592,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 					dispatch.terminal = completion;
 					return; // Native jobs can finish after the parent's scheduling turn.
 				}
-				publish(`completion-${command.runId}.json`, { ...completion, configuredChildren: [...dispatch.confirmed.values()] });
+				publishCompletion(command, { ...completion, configuredChildren: [...dispatch.confirmed.values()] });
 				releaseHold(command);
 				active = undefined;
 				return;
@@ -1084,7 +1606,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 				command.todoCompletion = completion;
 				return;
 			}
-			publish(`completion-${command.runId}.json`,completion);
+			publishCompletion(command, completion);
 			releaseHold(command);
 			active = undefined;
 		} catch (error) { fail(error); }

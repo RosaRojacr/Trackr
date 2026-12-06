@@ -35,6 +35,7 @@ REQUIRED_FILES = (
     "native/herdr-native-guards.patch",
     "native/omp-integrated.json",
     "native/omp-integrated-18.22.1.patch",
+    "native/omp-context-18.22.1.patch",
     "native/LICENSE-Herdr",
     "native/LICENSE-OMP",
     "DESIGN.md",
@@ -54,6 +55,12 @@ SOURCE_TREES = {
     "tools": (".py",),
     "native": (".json", ".patch"),
 }
+# Git and promotion snapshots contain files, not empty optional directories.
+OPTIONAL_SOURCE_TREES = ("rust/examples",)
+FIRST_PARTY_EXCLUDED_DIRS = (
+    ".git", ".local", ".recovery-work", "__pycache__", "target", "build", "dist",
+    "verification", "saves",
+)
 README_FILES = ("README.md", "README.rst", "README.txt", "README")
 LICENSE_FILES = (
     "LICENSE",
@@ -77,10 +84,16 @@ PUBLIC_EXCLUDED_FILES = frozenset({
     "DESIGN.md",
     "agent_tools/README.md",
     "agent_tools/examples/README.md",
+    # Experimental follow-on; the public native manifest keeps the base build.
+    "native/omp-context-18.22.1.patch",
     # The workstation updater is not part of the portable application.
     "agent_tools/src/bin/trackr-promote.rs",
     "agent_tools/src/promotion.py",
+    "agent_tools/src/promotion_public.py",
+    "agent_tools/src/promotion_git.py",
     "tools/tests/test_promotion.py",
+    "tools/tests/test_promotion_public.py",
+    "tools/tests/test_promotion_git.py",
     "agent_tools/src/bin/trace-helper-cli.rs",
     "rust/assets/diff_crop.ts",
     "rust/assets/omp_trace_helper.ts",
@@ -133,7 +146,7 @@ EXCLUDED = (
     "task_tracker",
     "hello_world.py",
     "local instruction files",
-    "first-party __pycache__ and .gitkeep (vendor is unfiltered)",
+    "first-party local state directories and .gitkeep (vendor is unfiltered)",
 )
 PATTERNS = {
     "private-key-marker": re.compile(rb"-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----"),
@@ -327,7 +340,8 @@ def audit(root: Path) -> dict:
                 descriptor = _open_beneath(root_fd, prefix, directory=True)
                 try:
                     for relative in _walk(
-                        descriptor, prefix, findings, ("__pycache__", ".gitkeep"), public=True
+                        descriptor, prefix, findings, FIRST_PARTY_EXCLUDED_DIRS + (".gitkeep",),
+                        public=True,
                     ):
                         if relative in public_required:
                             continue  # Already inspected by its exact path.
@@ -339,6 +353,9 @@ def audit(root: Path) -> dict:
                             inspect(relative)
                 finally:
                     os.close(descriptor)
+            except FileNotFoundError:
+                if prefix not in OPTIONAL_SOURCE_TREES:
+                    findings.append({"code": "unsafe-or-unreadable-input", "path": prefix})
             except (OSError, ValueError):
                 findings.append({"code": "unsafe-or-unreadable-input", "path": prefix})
 
@@ -424,7 +441,7 @@ def audit(root: Path) -> dict:
     findings.sort(key=lambda item: (item["path"], item.get("line", 0), item["code"]))
     classified_paths.sort(key=lambda item: (item["path"], item["line"], item["code"]))
     return {
-        "policy_version": 5,
+        "policy_version": 6,
         "scope": "Static public-source membership and findings only; does not establish buildability, exhaustive secret detection or release approval",
         "audit_passed": not findings,
         "release_approved": False,
@@ -435,6 +452,8 @@ def audit(root: Path) -> dict:
             "public_excluded_files": sorted(PUBLIC_EXCLUDED_FILES),
             "public_excluded_trees": PUBLIC_EXCLUDED_TREES,
             "source_trees": SOURCE_TREES,
+            "optional_source_trees": OPTIONAL_SOURCE_TREES,
+            "first_party_excluded_dirs": FIRST_PARTY_EXCLUDED_DIRS,
             "excluded": EXCLUDED,
             "classified_fixture_rule": "Only the exact recorded SHA-pinned Herdr v0.8.0 patch and its unique unchanged upstream test-fixture line are reported separately; invalid provenance, changed patch bytes, additions/removals, or duplicate occurrences remain blocking findings.",
         },

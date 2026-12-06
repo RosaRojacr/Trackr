@@ -19,10 +19,16 @@ pub(super) fn rgb(percent: [u8; 3]) -> Definition {
 
 fn hls(hue: u16, lum: u16, sat: u16) -> Definition {
     let hue = hue % 360;
-    // SIXEL starts at blue; Foot rotates to the conventional red-first wheel.
+    Definition {
+        mode: 1,
+        channels: [hue, lum, sat],
+        rgb: decode_hls(hue, f64::from(lum) / 100.0, f64::from(sat) / 100.0),
+    }
+}
+
+fn decode_hls(hue: u16, lightness: f64, saturation: f64) -> [u8; 3] {
+    // SIXEL starts at blue.
     let conventional = (hue + 240) % 360;
-    let lightness = f64::from(lum) / 100.0;
-    let saturation = f64::from(sat) / 100.0;
     let chroma = (1.0 - (2.0 * lightness - 1.0).abs()) * saturation;
     let intermediate = chroma * (1.0 - (f64::from(conventional) / 60.0 % 2.0 - 1.0).abs());
     let offset = lightness - chroma / 2.0;
@@ -34,10 +40,38 @@ fn hls(hue: u16, lum: u16, sat: u16) -> Definition {
         241..=300 => [intermediate, 0.0, chroma],
         _ => [chroma, 0.0, intermediate],
     };
-    Definition {
-        mode: 1,
-        channels: [hue, lum, sat],
-        rgb: components.map(|value| ((value + offset) * 255.0).round() as u8),
+    components.map(|value| ((value + offset) * 255.0).round() as u8)
+}
+
+/// Some SIXEL decoders quantize S and L to eight bits before applying
+/// the hue. Keep RGB if HLS could make an opaque panel worse on either
+/// decoder. Only runs for distinct fills.
+pub(super) fn panel_fill(color: [u8; 3]) -> Definition {
+    let rgb_def = rgb(color.map(|c| ((u16::from(c) * 100 + 127) / 255) as u8));
+    let low = *color.iter().min().unwrap();
+    let high = *color.iter().max().unwrap();
+    if low == high {
+        return rgb_def;
+    }
+    let [r, g, b] = color.map(f64::from);
+    let span = f64::from(high - low);
+    let sector = if color[0] == high { (g - b) / span }
+        else if color[1] == high { 2.0 + (b - r) / span }
+        else { 4.0 + (r - g) / span };
+    let sum = f64::from(high) + f64::from(low);
+    let hue = (sector * 60.0 + 120.0).round().rem_euclid(360.0) as u16;
+    let lum = (sum * 100.0 / 510.0).round() as u16;
+    let sat = (span * 100.0 / (255.0 - (sum - 255.0).abs())).round() as u16;
+    let hls_def = hls(hue, lum, sat);
+    let byte_fraction = |percent: u16| f64::from(percent * 255 / 100) / 255.0;
+    let quantized = decode_hls(hue, byte_fraction(lum), byte_fraction(sat));
+    let distance = |decoded: [u8; 3]| -> i32 {
+        (0..3).map(|i| (i32::from(color[i]) - i32::from(decoded[i])).pow(2)).sum()
+    };
+    if distance(hls_def.rgb).max(distance(quantized)) < distance(rgb_def.rgb) {
+        hls_def
+    } else {
+        rgb_def
     }
 }
 
