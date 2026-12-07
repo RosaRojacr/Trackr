@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use herdr_trackr::{
     install::{self, ExtensionCommand, InstallOptions},
-    launcher::{self, LaunchConfig, LaunchMode},
+    launcher::{self, LaunchConfig, LaunchMode, SourceStart},
 };
 
 #[derive(Parser)]
@@ -27,6 +27,15 @@ struct Arguments {
     /// Require already-running coexistence peers with these exact boot:pid:start identities. Never start a receiver.
     #[arg(long, num_args = 2, value_names = ["LEGACY", "PRIVATE_EDITOR"])]
     require_source_incarnations: Option<Vec<String>>,
+    /// First coexistence enrollment: require this exact legacy boot:pid:start and start only a vacant private slot.
+    #[arg(long, value_name = "LEGACY", requires = "enrollment_source_witness", conflicts_with = "require_source_incarnations")]
+    enroll_source_incarnation: Option<String>,
+    /// New private file for the authenticated source pair; persisted before any enrolled backend can start.
+    #[arg(long, value_name = "PATH", requires = "enroll_source_incarnation")]
+    enrollment_source_witness: Option<PathBuf>,
+    /// Managed rollback only: require this original legacy boot:pid:start on an unprofiled launch. Never start Herdr.
+    #[arg(long, value_name = "LEGACY", conflicts_with_all = ["enroll_source_incarnation", "require_source_incarnations"])]
+    require_legacy_incarnation: Option<String>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -52,7 +61,9 @@ async fn main() -> Result<()> {
     herdr_trackr::set_process_name()?;
     let arguments = Arguments::parse();
     anyhow::ensure!(
-        (!arguments.backend_only && arguments.require_source_incarnations.is_none()) || arguments.command.is_none(),
+        (!arguments.backend_only && arguments.require_source_incarnations.is_none()
+            && arguments.require_legacy_incarnation.is_none()
+            && arguments.enroll_source_incarnation.is_none()) || arguments.command.is_none(),
         "Launch flags cannot be combined with a subcommand"
     );
     match arguments.command {
@@ -71,18 +82,26 @@ async fn main() -> Result<()> {
             let path = fs::canonicalize(&path).with_context(|| format!(
                 "Cannot open Trackr configuration {}; run herdr-trackr-launch install first or select an existing --config", path.display()
             ))?;
-            let config = LaunchConfig::load(&path)
-                .with_context(|| format!("Invalid Trackr configuration {}", path.display()))?;
             let mode = if arguments.backend_only {
                 LaunchMode::BackendOnly
             } else {
                 LaunchMode::Desktop
             };
             if action.is_some() {
+                let config = LaunchConfig::load(&path)
+                    .with_context(|| format!("Invalid Trackr configuration {}", path.display()))?;
                 return launcher::validate_config(&path, &config, mode).await;
             }
-            let required = arguments.require_source_incarnations.as_ref().map(|ids| [ids[0].as_str(), ids[1].as_str()]);
-            launcher::launch(&path, &config, mode, required).await
+            let sources = if let (Some(legacy), Some(witness)) = (&arguments.enroll_source_incarnation, &arguments.enrollment_source_witness) {
+                SourceStart::EnrollVacant { legacy, witness }
+            } else if let Some(ids) = &arguments.require_source_incarnations {
+                SourceStart::Existing { legacy: &ids[0], private: &ids[1] }
+            } else if let Some(legacy) = &arguments.require_legacy_incarnation {
+                SourceStart::LegacyRollback { legacy }
+            } else {
+                SourceStart::Normal
+            };
+            launcher::launch(&path, mode, sources).await
         }
     }
 }

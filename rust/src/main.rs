@@ -24,6 +24,9 @@ struct Args {
     /// Print the supported installation source contract and exit without opening sockets or databases.
     #[arg(long, exclusive = true)]
     native_source_contract: bool,
+    /// Print the pre-write check for a queued launcher using obsolete source settings.
+    #[arg(long, exclusive = true)]
+    launcher_profile_fence_contract: bool,
     /// Absolute SQLite path (or TASK_TRACKER_DB); database and .lock must be private, user-owned, singly linked regular files (use 0600).
     #[arg(long)]
     database: Option<PathBuf>,
@@ -35,7 +38,7 @@ struct Args {
     /// Project snapshot directory (default: the project working directory/saves).
     #[arg(long)]
     save_directory: Option<PathBuf>,
-    /// Optional ordinary-extension state file; omitted retains legacy observations.
+    /// Ordinary extension state. PATH.extension.json also checks its originating launcher config PATH before admitting writes.
     #[arg(long)]
     extension_state: Option<PathBuf>,
     /// Migrate and integrity-check an updater's private SQLite backup, then exit without starting services or recovering execution state. Never use on the live database.
@@ -44,6 +47,12 @@ struct Args {
     /// Updater-only offline cleanup of confirmed prelaunch tabs. Requires this exact maintenance UUID and exclusive database ownership; starts no services or execution.
     #[arg(long, value_name = "MAINTENANCE_UUID")]
     recover_prelaunch_runtimes: Option<uuid::Uuid>,
+    /// Offline post-reboot recovery only: under both database locks, re-attest an existing v2
+    /// legacy workspace set against the live stock peer pinned by this paired launch config.
+    /// Starts no workers/services, authorizes no terminal, and does not enroll the private peer.
+    #[arg(long, value_name = "PAIRED_LAUNCH_JSON", requires = "database",
+          conflicts_with_all = ["migrate_database_only", "recover_prelaunch_runtimes", "extension_state", "workdir", "save_directory"])]
+    reattest_cold_legacy: Option<PathBuf>,
 }
 struct DatabaseLock {
     // Retain both descriptors: closing them releases their advisory locks.
@@ -126,6 +135,10 @@ async fn serve() -> anyhow::Result<()> {
         println!("trackr.native_sources/1");
         return Ok(());
     }
+    if args.launcher_profile_fence_contract {
+        println!("trackr.launcher_profile_fence/1");
+        return Ok(());
+    }
     if !args.migrate_database_only && !args.listen.ip().is_loopback() {
         bail!("Trackr may only listen on a loopback address");
     }
@@ -135,6 +148,17 @@ async fn serve() -> anyhow::Result<()> {
         .context("Set TASK_TRACKER_DB to an absolute SQLite file path")?;
     if !database.is_absolute() {
         bail!("TASK_TRACKER_DB must be an absolute SQLite file path");
+    }
+    if let Some(path) = args.reattest_cold_legacy {
+        ensure!(path.is_absolute() && path.canonicalize()? == path && database.canonicalize()? == database
+            && database.is_file(), "Cold recovery needs canonical existing configuration and database paths");
+        let config = herdr_trackr::launcher::LaunchConfig::load(&path)?;
+        ensure!(config.database == database && config.backend.canonicalize()? == env::current_exe()?,
+            "Cold recovery must run the selected backend against its configured database");
+        let _lock = DatabaseLock::acquire(&database)?;
+        let count = herdr_trackr::launcher::reattest_cold_legacy(&path, &config).await?;
+        println!("Re-attested {count} durable legacy workspaces. No agent, queue or private receiver started.");
+        return Ok(());
     }
     if args.migrate_database_only {
         return migrate_database(&database);
@@ -195,6 +219,9 @@ async fn serve() -> anyhow::Result<()> {
         Some(path) => path,
         None => workdir.join("saves"),
     };
+    herdr_trackr::launcher::check_launcher_profile(
+        args.extension_state.as_deref(), &database, &workdir, &save_directory, args.listen,
+    )?;
     prepare_save_directory(&save_directory)?;
     if let Err(error) = herdr_trackr::inspection::prepare_context_presets(&workdir) {
         eprintln!("Context presets unavailable: {error}");

@@ -893,6 +893,45 @@ esac
     }
 }
 
+#[test]
+fn stale_single_source_launcher_cannot_initialize_a_paired_installation() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let database = root.join("main.sqlite");
+    let saves = root.join("saves");
+    let db = rusqlite::Connection::open(&database).unwrap();
+    db.execute_batch("PRAGMA user_version=2; CREATE TABLE history(id TEXT); INSERT INTO history VALUES('retained');").unwrap();
+    drop(db);
+    std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let prior = std::fs::read(&database).unwrap();
+    let exe = env!("CARGO_BIN_EXE_herdr-trackr");
+    let config = json!({
+        "title":"First enrollment", "backend":exe, "dashboard":exe, "listen":"127.0.0.1:0",
+        "database":database, "workdir":root, "save_directory":saves, "herdr_session":null,
+        "source_coexistence":{
+            "legacy":{"herdr":"/stock/herdr","herdr_socket":"/stock/native.sock","sha256":"a".repeat(64)},
+            "private_session":"editor","private_herdr_sha256":"b".repeat(64),
+            "native_editor":{"herdr":"/private/herdr","omp":"/private/omp","herdr_socket":"/private/native.sock","owner_socket":"/private/owner.sock"}
+        }
+    });
+    std::fs::write(root.join("launch.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+    let mut child = Process(Command::new(exe).env_clear().current_dir(root)
+        .arg("--database").arg(&database).arg("--workdir").arg(root)
+        .arg("--save-directory").arg(&saves).args(["--listen", "127.0.0.1:0"])
+        .arg("--extension-state").arg(root.join("launch.json.extension.json"))
+        .stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.0.try_wait().unwrap() { assert!(!status.success()); break; }
+        assert!(Instant::now() < deadline, "stale launcher started a writer");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let diagnostic = std::io::read_to_string(child.0.stderr.take().unwrap()).unwrap();
+    assert!(diagnostic.contains("source selection differs"), "{diagnostic}");
+    assert_eq!(std::fs::read(database).unwrap(), prior);
+    assert!(!saves.exists());
+}
+
 fn rpc(
     process: &mut Process,
     output: &mut impl BufRead,

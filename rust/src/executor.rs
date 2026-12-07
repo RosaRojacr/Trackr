@@ -384,6 +384,7 @@ fn source_incarnation_gone(expected: &str) -> Result<bool> {
 struct NativePresence<'a> {
     workspaces: HashMap<&'a str, Option<Uuid>>,
     durable: HashMap<Uuid, &'a str>,
+    pane_records: &'a [Value],
     panes: HashMap<&'a str, (&'a str, &'a str)>,
     agents: HashMap<&'a str, &'a Value>,
 }
@@ -409,7 +410,8 @@ impl<'a> NativePresence<'a> {
             }
         }
         let mut panes = HashMap::new();
-        for item in rows("panes")? {
+        let pane_records = rows("panes")?.as_slice();
+        for item in pane_records {
             let workspace = field(item, "workspace_id")?;
             if !workspaces.contains_key(workspace)
                 || panes.insert(field(item, "pane_id")?, (workspace, field(item, "tab_id")?)).is_some()
@@ -426,7 +428,7 @@ impl<'a> NativePresence<'a> {
                 return Err("Native agent and pane records disagree; retaining ownership.".into());
             }
         }
-        Ok(Self { workspaces, durable, panes, agents })
+        Ok(Self { workspaces, durable, pane_records, panes, agents })
     }
 
     fn require_workspace(&self, project: &Project) -> Result<()> {
@@ -434,6 +436,30 @@ impl<'a> NativePresence<'a> {
         let workspace = binding.workspace_id.as_deref().ok_or("Missing workspace identity.")?;
         if binding.durable_id.is_none() || self.workspaces.get(workspace) != Some(&binding.durable_id) {
             return Err("The bound workspace is missing or changed in Herdr; retaining ownership.".into());
+        }
+        Ok(())
+    }
+
+    // Native restore can reopen a journal without restoring Trackr's worker.
+    // A free slot or a different pane/name is not evidence of a free file.
+    fn require_unoccupied_journal(&self, file: &Path) -> Result<()> {
+        let target = fs::metadata(file).map_err(|e| format!("Cannot verify retained OMP journal: {e}"))?;
+        for pane in self.pane_records {
+            let agent = self.agents.get(pane["pane_id"].as_str().expect("validated native pane"));
+            if pane["agent"] != "omp" && !agent.is_some_and(|a| a["agent"] == "omp") {
+                continue;
+            }
+            let agent = agent.filter(|a| a["agent"] == pane["agent"] && a["agent_session"] == pane["agent_session"])
+                .ok_or("Native OMP pane and agent witnesses disagree; journal resume refused.")?;
+            let path = agent.pointer("/agent_session/value").and_then(Value::as_str).map(Path::new)
+                .filter(|path| path.is_absolute()).ok_or("Native OMP journal is unknown; journal resume refused.")?;
+            let occupied = fs::metadata(path).map_err(|e| format!("Cannot verify native OMP journal; resume refused: {e}"))?;
+            if !occupied.is_file() {
+                return Err("Native OMP journal is not a regular file; resume refused.".into());
+            }
+            if target.dev() == occupied.dev() && target.ino() == occupied.ino() {
+                return Err("The retained OMP journal is already open on this native source; no second agent was started.".into());
+            }
         }
         Ok(())
     }
@@ -2482,6 +2508,12 @@ impl VerifiedOmpExecutor {
         let project = crate::project_binding::require_ready(&self.database, identity.project)
             .map_err(|error| error.to_string())?;
         let resume = self.resumable_session(&project, &identity.slot)?;
+        if let Some((_, file)) = &resume {
+            let snapshot = self.native_snapshot(identity).await?;
+            let presence = NativePresence::parse(&snapshot)?;
+            presence.require_workspace(&project)?;
+            presence.require_unoccupied_journal(file)?;
+        }
         let recovery_role = identity.slot == recovery_owner::SLOT;
         let cwd = path(&agent.cwd)?;
         agent.phase = RuntimePhase::CreatingTab;
@@ -5072,17 +5104,10 @@ do not replace it with a file reference or text remembered from an earlier item.
             return Ok(true);
         };
         if evidence.permits_reconnection()? {
-            // Do not launch a second copy of a conversation already reopened
-            // by an independent native root on the rebound workspace.
-            if let Some(file) = evidence.session_file.as_deref()
-                && presence.agents.values().any(|agent|
-                    agent["workspace_id"].as_str() == binding.workspace_id.as_deref()
-                    && agent.pointer("/agent_session/value").and_then(Value::as_str) == file.to_str())
-            {
-                if evidence.identity.boot != boot_identity()? || evidence.root.as_ref().is_some_and(ProcessIdentity::confirmed_gone) {
-                    return Ok(true);
-                }
-                return Err("Retained conversation already has a live native root; refusing to take it over.".into());
+            // Unknown custody is not a native close. Keep the roster row as
+            // well as the independently opened terminal when resume is refused.
+            if let Some(file) = evidence.session_file.as_deref() {
+                presence.require_unoccupied_journal(file)?;
             }
             return Ok(false);
         }
@@ -5163,7 +5188,29 @@ do not replace it with a file reference or text remembered from an earlier item.
         Ok(false)
     }
 
-    async fn reconcile_named_root(&self, agent: ManagedAgent) -> Result<Option<u64>> {
+    // An already-paused owner with only a prior-boot receipt has no surviving
+    // terminal to keep warm. Periodic roster recovery must neither manufacture
+    // a replacement nor retire the owner. Explicit owner Play restores normal
+    // reconciliation. Same-boot occupancy/close evidence still follows its
+    // original path, including inspection of a surviving or independently closed root.
+    fn paused_cold_root(&self, project: &Project, owner: Uuid, slot: &str) -> Result<bool> {
+        let db = runtime_database(&self.database)?;
+        let eligible: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM managed_agents WHERE project_id=?1 AND id=?2
+                AND paused=1 AND deleted=0 AND provision_pending=0)
+             AND NOT EXISTS(SELECT 1 FROM project_managed_runtimes WHERE project_id=?1 AND slot_key=?3)
+             AND NOT EXISTS(SELECT 1 FROM pending_native_exits WHERE project_id=?1 AND slot_key=?3)",
+            params![project.id.to_string(), owner.to_string(), slot], |r| r.get(0)).map_err(|e| e.to_string())?;
+        if !eligible { return Ok(false); }
+        let Some(retained) = Self::retained_root(&db, project, slot)? else { return Ok(false); };
+        let current = project.workspace_binding.server_incarnation.as_deref().and_then(|s| s.split_once(':'));
+        Ok(matches!(retained.phase, RuntimePhase::Running | RuntimePhase::ClosingPane)
+            && current.is_some_and(|(boot, _)| boot != retained.identity.boot
+                && retained.identity.incarnation.split_once(':').is_some_and(|(old, _)| old == retained.identity.boot)
+                && Uuid::parse_str(&retained.identity.boot).is_ok_and(|id| !id.is_nil())))
+    }
+
+    async fn reconcile_named_root(&self, agent: ManagedAgent, automatic: bool) -> Result<Option<u64>> {
         if store::expected_workers(&self.database, agent.project_id).map_err(|e| e.to_string())?
             .iter().any(|worker| worker.task.agent_id == Some(agent.id)
                 && worker.dispatch.as_deref() != Some("null"))
@@ -5179,6 +5226,9 @@ do not replace it with a file reference or text remembered from an earlier item.
         {
             let _acquisition = self.acquisition.lock().await;
             check_cancel(&Cancellation::new(self.provisioning_stop.subscribe()))?;
+            if automatic && agent.paused && executor.paused_cold_root(&project, agent.id, &slot)? {
+                return Ok(None);
+            }
             if executor.reconcile_root_slot(&project, agent.id, &slot).await? {
                 return Ok(Some(binding.revision));
             }
@@ -5720,13 +5770,13 @@ impl TaskExecutor for VerifiedOmpExecutor {
 
     fn reconcile_managed_agent(&self, agent: ManagedAgent) -> RosterFuture {
         let executor = self.clone();
-        Box::pin(async move { executor.reconcile_named_root(agent).await })
+        Box::pin(async move { executor.reconcile_named_root(agent, true).await })
     }
 
     fn provision_managed_agent(&self, agent: ManagedAgent) -> CloseFuture {
         let executor = self.clone();
         Box::pin(async move {
-            if executor.reconcile_named_root(agent).await?.is_some() {
+            if executor.reconcile_named_root(agent, false).await?.is_some() {
                 return Err("The native owner no longer exists; no replacement was launched.".into());
             }
             Ok(())
@@ -7787,6 +7837,25 @@ mod tests {
                 "extension":server.directory().join("departed/bridge"),"root":root,
                 "session":"old-journal","session_file":file
             }).to_string()]).unwrap();
+        // A reboot is not a confirmed user close. Retain an explicitly paused
+        // authentic owner even if no journal can currently be opened. Explicit
+        // permission or a same-boot receipt must follow normal reconciliation.
+        {
+            let boot = Uuid::new_v4().to_string();
+            db.execute("UPDATE managed_agents SET paused=1 WHERE id=?1", [old.id.to_string()]).unwrap();
+            assert!(!executor.paused_cold_root(&project, old.id, &slot).unwrap());
+            db.execute("UPDATE project_managed_sessions SET evidence=json_set(evidence,
+                '$.identity.boot',?1,'$.identity.incarnation',?2) WHERE slot_key=?3",
+                params![boot, format!("{boot}:1:1"), slot]).unwrap();
+            let paused = store::get_managed_agent_in(&database, project.id, old.id).unwrap();
+            assert!(paused.paused && executor.paused_cold_root(&project, old.id, &slot).unwrap());
+            assert_eq!(executor.reconcile_named_root(paused, true).await.unwrap(), None);
+            db.execute("UPDATE managed_agents SET paused=0 WHERE id=?1", [old.id.to_string()]).unwrap();
+            assert!(!executor.paused_cold_root(&project, old.id, &slot).unwrap());
+            db.execute("UPDATE project_managed_sessions SET evidence=json_set(evidence,
+                '$.identity.boot',?1,'$.identity.incarnation',?2) WHERE slot_key=?3",
+                params![boot_identity().unwrap(), binding.server_incarnation, slot]).unwrap();
+        }
         let mut stale = project.clone();
         stale.workspace_binding.durable_id = Some(Uuid::new_v4());
         assert!(executor.observe_unenrolled_root(&stale, bare.id, &format!("agent:{}", bare.id)).await.is_err());
@@ -8196,6 +8265,27 @@ mod tests {
         executor.release_managed_agent(project.id, owner.id).await.unwrap();
         assert!(store::pending_native_exits(&executor.database, project.id).unwrap().is_empty());
         let neighbor_pane = panes.lock().await[0].value["pane_id"].clone();
+        // Native restore reopened this file in an independent OMP. A retained
+        // session receipt must not launch a second writer, even through an alias.
+        let alias = fixture._directory.path().join("reopened-history.jsonl");
+        fs::hard_link(&session_file, &alias).unwrap();
+        let peer_session = {
+            let mut live = panes.lock().await;
+            std::mem::replace(&mut live[0].value["agent_session"], json!({"value":alias}))
+        };
+        assert!(executor.observe_unenrolled_root(&project, owner.id, &fixture.task.agent_slot())
+            .await.unwrap_err().contains("already open"));
+        let conflict = executor.provision_slot(&project, fixture.task.agent_slot(),
+            &owner.model, &owner.name, Some(&fixture.task)).await.unwrap_err();
+        assert!(conflict.contains("already open"), "{conflict}");
+        {
+            let mut live = panes.lock().await;
+            assert_eq!(live.len(), 1);
+            assert_eq!(live[0].value["pane_id"], neighbor_pane);
+            assert!(live[0].root.as_mut().unwrap().try_wait().unwrap().is_none());
+            live[0].value["agent_session"] = peer_session;
+        }
+        assert_eq!(fs::read(&session_file).unwrap(), history);
         executor
             .provision_slot(
                 &project,

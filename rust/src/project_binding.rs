@@ -128,6 +128,123 @@ fn require_workspace_cwd(cwd: &str) -> Result<()> {
     })
 }
 
+/// Re-attest *workspace* identity only, never a task, terminal, journal or owner. This
+/// strict offline path is not normal discovery: missing/extra/ambiguous workspaces
+/// must abort the entire operation rather than importing, renaming or retiring one.
+pub(crate) fn reattest_cold(path: &Path, endpoint: &str, incarnation: &str, snapshot: &Value) -> Result<usize> {
+    let denied = || conflict("Cold re-attestation requires a complete matching prior-boot workspace set and quiescent legacy authority; no bindings changed.");
+    let parse_boot = |value: &str| -> Option<Uuid> {
+        let mut parts = value.split(':');
+        let boot = Uuid::parse_str(parts.next()?).ok()?;
+        if boot.is_nil() || parts.next()?.parse::<u32>().ok()? == 0 || parts.next()?.parse::<u64>().ok()? == 0
+            || parts.next().is_some() { return None; }
+        Some(boot)
+    };
+    let boot = parse_boot(incarnation).ok_or_else(denied)?;
+    if snapshot["identity_version"] != 1 { return Err(denied()); }
+    let mut native = BTreeMap::new();
+    let mut handles = BTreeSet::new();
+    let mut operations = BTreeSet::new();
+    for entry in snapshot["workspaces"].as_array().ok_or_else(denied)? {
+        let w = native_workspace(entry)?;
+        require_workspace_cwd(&w.cwd)?;
+        if !handles.insert(w.workspace_id.clone())
+            || w.creation_operation_id.is_some_and(|id| id.is_nil() || !operations.insert(id))
+            || native.insert(w.durable_id, w).is_some() { return Err(denied()); }
+    }
+    let count = native.len();
+    let mut db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let compatible: bool = tx.query_row("SELECT (SELECT user_version FROM pragma_user_version)=2
+        AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='native_source_policy')
+        AND (SELECT count(*) FROM projects)=?1 AND (SELECT count(*) FROM project_workspace_bindings)=?1
+        AND NOT EXISTS(SELECT 1 FROM maintenance WHERE operation_id IS NOT NULL)
+        AND NOT EXISTS(SELECT 1 FROM project_workspace_operations WHERE state!='completed')
+        AND NOT EXISTS(SELECT 1 FROM project_managed_runtimes)
+        AND NOT EXISTS(SELECT 1 FROM project_session_provenance WHERE active=1)
+        AND NOT EXISTS(SELECT 1 FROM pending_native_exits)
+        AND NOT EXISTS(SELECT 1 FROM managed_agents WHERE deleted=0 AND (paused=0 OR provision_pending!=0))
+        AND NOT EXISTS(SELECT 1 FROM tasks WHERE native_source_json IS NULL AND
+            (execution_state='running' OR task_kind='ask_user' OR
+                (status!='done' AND agent_id IS NULL AND execution_state!='failed' AND task_kind!='prompt_user_to_complete_task')))
+        AND NOT EXISTS(SELECT 1 FROM user_presence WHERE mode!='active')
+        AND NOT EXISTS(SELECT 1 FROM todo_bindings WHERE active=1)
+        AND NOT EXISTS(SELECT 1 FROM todo_transitions WHERE outcome IN ('pending','uncertain'))
+        AND NOT EXISTS(SELECT 1 FROM shared_questions WHERE status='pending')
+        AND NOT EXISTS(SELECT 1 FROM question_bindings)
+        AND NOT EXISTS(SELECT 1 FROM connection_decisions WHERE status NOT IN ('resolved','failed','cancelled'))
+        AND NOT EXISTS(SELECT 1 FROM connection_task_admissions)", [count as i64], |r| r.get(0))?;
+    if count == 0 || !compatible { return Err(denied()); }
+    let has = |table: &str| tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+        [table], |r| r.get::<_, bool>(0));
+    if has("project_playback_intent")? && tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM project_playback_intent WHERE playing!=0)", [], |r| r.get::<_, bool>(0))? {
+        return Err(denied());
+    }
+    // Existing paused rows must be retained, not inferred from a matching pane
+    // or retired by an absence poll. Check exactly the provenance needed for
+    // paused cold recovery without opening a single journal.
+    let owners: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM managed_agents WHERE deleted=0)", [], |r| r.get(0))?;
+    if owners && (!has("project_managed_sessions")? || tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM managed_agents a JOIN project_workspace_bindings b USING(project_id)
+            WHERE a.deleted=0 AND NOT EXISTS(SELECT 1 FROM project_managed_sessions s
+                WHERE s.project_id=a.project_id AND s.slot_key='agent:'||a.id
+                AND json_extract(s.evidence,'$.identity.project')=a.project_id
+                AND json_extract(s.evidence,'$.identity.slot')=s.slot_key
+                AND json_extract(s.evidence,'$.identity.endpoint')=b.endpoint
+                AND json_extract(s.evidence,'$.identity.workspace_durable_id')=json_extract(b.binding,'$.durable_id')
+                AND json_extract(s.evidence,'$.cwd')=json_extract(b.binding,'$.cwd')
+                AND json_extract(s.evidence,'$.phase') IN ('running','closing_pane')
+                AND length(json_extract(s.evidence,'$.identity.boot'))=36
+                AND substr(json_extract(s.evidence,'$.identity.incarnation'),1,37)=json_extract(s.evidence,'$.identity.boot')||':'
+                AND json_extract(s.evidence,'$.identity.boot')!=?1))",
+        [boot.to_string()], |r| r.get::<_, bool>(0))?) { return Err(denied()); }
+    let mut prior = None;
+    let mut query = tx.prepare("SELECT p.id,p.name,b.binding,b.endpoint,b.incarnation,b.workspace_id
+        FROM projects p JOIN project_workspace_bindings b ON b.project_id=p.id")?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let project: String = row.get(0)?;
+        let name: String = row.get(1)?;
+        let mut binding: WorkspaceBinding = decode(&row.get::<_, String>(2)?)?;
+        let old: String = row.get(4)?;
+        let old_boot = parse_boot(&old).ok_or_else(denied)?;
+        if old_boot == boot || prior.as_ref().is_some_and(|v| v != &old) { return Err(denied()); }
+        let w = native.remove(&binding.durable_id.ok_or_else(denied)?).ok_or_else(denied)?;
+        if binding.status != Status::Ready || binding.endpoint.as_deref() != Some(endpoint)
+            || row.get::<_, String>(3)? != endpoint || binding.server_incarnation.as_ref() != Some(&old)
+            || binding.workspace_id.as_ref() != Some(&w.workspace_id) || row.get::<_, String>(5)? != w.workspace_id
+            || binding.observed_name.as_ref() != Some(&w.label) || name != w.label || binding.cwd.as_ref() != Some(&w.cwd)
+            || binding.error.is_some() || !binding.candidates.is_empty()
+            || binding.operation.as_ref().is_some_and(|op| op.state != "completed") {
+            return Err(denied());
+        }
+        let mut receipts = tx.prepare("SELECT operation_id,coalesce(json_extract(receipt,'$.workspace.durable_id'),
+            json_extract(receipt,'$.durable_id')) FROM project_workspace_operations
+            WHERE project_id=?1 AND kind IN ('create','provision')")?;
+        let mut receipts = receipts.query([&project])?;
+        match (receipts.next()?, w.creation_operation_id) {
+            (Some(r), Some(op)) if r.get::<_, String>(0)? == op.to_string()
+                && r.get::<_, String>(1)? == w.durable_id.to_string()
+                && !tx.query_row("SELECT EXISTS(SELECT 1 FROM retired_workspace_operations WHERE operation_id=?1)",
+                    [op.to_string()], |r| r.get::<_, bool>(0))? => (),
+            (None, None) => (),
+            _ => return Err(denied()),
+        }
+        if receipts.next()?.is_some() { return Err(denied()); }
+        prior = Some(old);
+        binding.server_incarnation = Some(incarnation.into());
+        binding.revision = binding.revision.checked_add(1).ok_or_else(denied)?;
+        tx.execute("UPDATE project_workspace_bindings SET incarnation=?2,binding=?3 WHERE project_id=?1",
+            params![project, incarnation, encode(&binding)?])?;
+    }
+    drop(rows);
+    drop(query);
+    if !native.is_empty() { return Err(denied()); }
+    tx.commit()?;
+    Ok(count)
+}
+
 fn discover_snapshot(
     path: &Path,
     endpoint: &str,
@@ -1833,6 +1950,37 @@ pub(crate) mod tests {
             workspace["workspace_id"] = json!(to);
             assert!(state.workspaces.insert(to.into(), workspace).is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn cold_reattest_requires_prior_boot_and_exact_complete_membership() {
+        let server = Server::start(false);
+        let database = server.database();
+        let snapshot = server.snapshot().await;
+        let source = server.herdr.binding_connection().await.unwrap();
+        let old = format!("{}:11:22", Uuid::new_v4());
+        let [p] = discover_snapshot(&database, &source.endpoint, &old, &snapshot, false).unwrap()
+            .try_into().unwrap_or_else(|_:Vec<Project>| panic!("expected one discovered workspace"));
+        let db = connect(&database).unwrap();
+        // Remove only the unbound default seed in this isolated DB; recovery
+        // must refuse even that extra project rather than silently dropping it.
+        let recover = |value: &Value, inc: &str| reattest_cold(&database, &source.endpoint, inc, value);
+        assert!(recover(&snapshot, &source.incarnation).is_err());
+        db.execute("DELETE FROM project_workspace_bindings WHERE project_id=?1",
+            [crate::types::DEFAULT_PROJECT_ID.to_string()]).unwrap();
+        db.execute("DELETE FROM projects WHERE id=?1",[crate::types::DEFAULT_PROJECT_ID.to_string()]).unwrap();
+        assert!(recover(&snapshot, &old).is_err());
+        let mut changed = snapshot.clone();
+        changed["workspaces"][0]["durable_id"] = json!(Uuid::new_v4());
+        assert!(recover(&changed, &source.incarnation).is_err());
+        assert_eq!(project(&database,p.id).unwrap(),p);
+        assert_eq!(recover(&snapshot, &source.incarnation).unwrap(),1);
+        let mut expected = p;
+        expected.workspace_binding.server_incarnation = Some(source.incarnation.clone());
+        expected.workspace_binding.revision += 1;
+        assert_eq!(project(&database,expected.id).unwrap(),expected);
+        assert!(recover(&snapshot, &source.incarnation).is_err());
+        assert_eq!(db.query_row("PRAGMA user_version",[],|r|r.get::<_,i32>(0)).unwrap(),2);
     }
 
     #[tokio::test]

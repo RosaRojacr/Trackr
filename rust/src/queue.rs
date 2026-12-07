@@ -1938,16 +1938,19 @@ impl Worker {
     }
     async fn reconcile_task_agents(&mut self) -> Result<(), QueueError> {
         let mut slots = HashSet::new();
-        let mut owners = HashSet::new();
+        let mut owners = HashMap::new();
         let mut errors = Vec::new();
         for agent in store::list_managed_agents_in(&self.database, self.project_id)?.agents {
-            owners.insert(agent.id);
+            owners.insert(agent.id, agent.paused);
             slots.insert(format!("agent:{}", agent.id));
         }
         for task in store::list_in(&self.database, self.project_id)? {
             if task.status == Status::Done
                 || !task.owns_agent()
-                || task.agent_id.is_some_and(|id| !owners.contains(&id))
+                // Automatic provisioning must not create task-local child roots
+                // for a paused (or retired) named owner. Its retained running
+                // attempts have their own reconciliation path.
+                || task.agent_id.is_some_and(|id| owners.get(&id) != Some(&false))
                 || task.agent_id.is_none()
                     && task.execution_state == crate::types::ExecutionState::Failed
                 || store::native_runtime_task_deleted_in(&self.database, self.project_id, task.id)?

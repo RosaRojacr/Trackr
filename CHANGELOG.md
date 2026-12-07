@@ -32,3 +32,7 @@ This is not a release tag, redistribution decision or deployed-version claim.
 - Drag an inactive task or its checklist to another agent’s Graph lane to reassign it and choose its queue position in one move.
 - Managed tasks now report whether they achieved their goal, not just whether the agent’s turn ended. Verified results can settle after a restart; work with uncertain side effects is not replayed automatically.
 - Removed the standalone Workflow editor, commands, and API. Kanban, Graph, task connections, and task-local loops remain. Back up the database before upgrading; retired Workflow records are preserved offline and are not run.
+
+## Deployment update
+
+Trackr can enable the live editor for new workspaces without moving existing terminal sessions. Editor-enabled backends now drop inherited capabilities at launch so the private editor socket can open under a user service. Existing workspaces stay on their original terminal service; stock sessions do not gain live editing.

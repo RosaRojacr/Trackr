@@ -36,6 +36,7 @@ const CLI_TIMEOUT: Duration = Duration::from_secs(5);
 const READY_TIMEOUT: Duration = Duration::from_secs(25);
 const POLL: Duration = Duration::from_millis(200);
 const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
+const EDITOR_EXEC: [&str; 5] = ["/usr/bin/setpriv", "--inh-caps=-all", "--ambient-caps=-all", "--no-new-privs", "--"];
 
 // KDE resolves application identity from this escaped ancestor slice, while
 // keeping each configuration's backend/dashboard service independently owned.
@@ -107,6 +108,42 @@ impl LaunchConfig {
     fn editor(&self) -> Option<&NativeEditor> {
         self.native_editor.as_ref().or_else(|| self.source_coexistence.as_ref().map(|s| &s.native_editor))
     }
+}
+
+/// A launcher always supplies its canonical `<launch config>.extension.json`.
+/// Under the writer lock this is an independent veto on a queued, pre-upgrade
+/// launcher starting the new executable with obsolete environment. It never
+/// supplies a native endpoint to the backend.
+pub fn check_launcher_profile(
+    extension_state: Option<&Path>, database: &Path, workdir: &Path, saves: &Path, listen: SocketAddr,
+) -> Result<()> {
+    use crate::native_sources::{Authority, Role};
+    use std::ffi::OsStr;
+    let Some(state) = extension_state else { return Ok(()); };
+    let Some(name) = state.file_name().and_then(|n| n.as_bytes().strip_suffix(b".extension.json")) else {
+        return Ok(()); // A standalone extension observation file, not a launch configuration.
+    };
+    ensure!(!name.is_empty(), "Empty launch configuration name");
+    let path = state.with_file_name(OsStr::from_bytes(name));
+    let cfg = LaunchConfig::load(&path).context("Read installation profile under database ownership")?;
+    let current = Authority::installation();
+    let (pair, registry) = match (cfg.source_coexistence.as_ref(), current) {
+        (None, Authority::Single) => return Ok(()),
+        (Some(c), Authority::Pair(registry)) => (c, registry),
+        _ => bail!("Launcher source selection differs from the installed profile; no database writes admitted"),
+    };
+    let ed = &pair.native_editor;
+    let legacy = registry.descriptor(Role::Legacy);
+    let private = registry.descriptor(Role::PrivateEditor);
+    ensure!(cfg.database.canonicalize()? == database && cfg.workdir == workdir
+        && cfg.save_directory == saves && cfg.listen == listen
+        && Path::new(&legacy.endpoint) == pair.legacy.herdr_socket && legacy.herdr == pair.legacy.herdr
+        && legacy.sha256 == pair.legacy.sha256 && Path::new(&private.endpoint) == ed.herdr_socket
+        && private.herdr == ed.herdr && private.sha256 == pair.private_herdr_sha256
+        && env::var_os(PRIVATE_OMP).as_deref() == Some(ed.omp.as_os_str())
+        && env::var_os(crate::context_client::TRUSTED_LOCAL_SOCKET).as_deref() == Some(ed.owner_socket.as_os_str()),
+        "Launcher source selection differs from the installed profile; no database writes admitted");
+    Ok(())
 }
 
 fn session_name(session: &str) -> bool {
@@ -245,6 +282,28 @@ async fn verified_descriptor(receiver: Receiver<'_>, digest: &str, omp: Option<&
     })
 }
 
+/// Called only by the explicit offline recovery command while it owns both DB locks.
+/// No native server startup or CLI discovery; neither DB rows nor ambient env select a peer.
+pub async fn reattest_cold_legacy(path: &Path, config: &LaunchConfig) -> Result<usize> {
+    let _lock = LaunchLock::acquire(path).await?;
+    ensure!(serde_json::to_vec(config)? == serde_json::to_vec(&LaunchConfig::load(path)?)?,
+        "Launch configuration changed while waiting for ownership");
+    ensure!(env::var_os(SOURCES_ENV).is_none() && unsafe { libc::geteuid() } != 0,
+        "Use the installation login outside any inherited source registry");
+    let pair = config.source_coexistence.as_ref().context("Cold recovery requires an explicitly paired profile")?;
+    validate_config(path, config, LaunchMode::BackendOnly).await?;
+    let receiver = Receiver { exe: &pair.legacy.herdr, session: config.herdr_session.as_deref(),
+        socket: Some(&pair.legacy.herdr_socket) };
+    let peer = verified_descriptor(receiver, &pair.legacy.sha256, None).await?;
+    let pinned = crate::herdr::Herdr::new(config.workdir.clone()).pinned(peer.endpoint.clone(), peer.incarnation.clone());
+    let mut connection = pinned.binding_connection().await?;
+    let snapshot = connection.request("workspace.list", serde_json::json!({})).await?;
+    // A changed path/ELF must not inherit the login/process witness of that socket.
+    ensure!(verified_descriptor(receiver, &pair.legacy.sha256, None).await?.incarnation == peer.incarnation,
+        "Stock receiver changed during workspace observation");
+    Ok(crate::project_binding::reattest_cold(&config.database, &peer.endpoint, &peer.incarnation, &snapshot)?)
+}
+
 // Healthy HTTP plus a valid owner listener is not enough: a different process can
 // occupy the configured TCP port while a stale unit is still alive.
 fn verify_http_listener(pid: u32, address: SocketAddr) -> Result<()> {
@@ -313,6 +372,14 @@ pub enum LaunchMode {
     BackendOnly,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceStart<'a> {
+    Normal,
+    LegacyRollback { legacy: &'a str },
+    Existing { legacy: &'a str, private: &'a str },
+    EnrollVacant { legacy: &'a str, witness: &'a Path },
+}
+
 /// Derive service identity from the canonical (or not-yet-created, normalized) config path.
 pub(crate) fn service_identity(config_path: &Path) -> (String, String) {
     let identity = format!("{:x}", Sha256::digest(config_path.as_os_str().as_bytes()));
@@ -322,14 +389,23 @@ pub(crate) fn service_identity(config_path: &Path) -> (String, String) {
 
 /// Start only missing, launcher-owned services. Reusing an HTTP backend performs
 /// read-only identity checks; the launcher never changes tasks or queue playback.
-pub async fn launch(config_path: &Path, config: &LaunchConfig, mode: LaunchMode, required: Option<[&str; 2]>) -> Result<()> {
-    ensure!(required.is_none() || config.source_coexistence.is_some(), "Source incarnation witnesses require source_coexistence");
-    validate_config(config_path, config, mode).await?;
+pub async fn launch(config_path: &Path, mode: LaunchMode, sources: SourceStart<'_>) -> Result<()> {
     let config_path = config_path
         .canonicalize()
         .context("Cannot resolve launcher configuration")?;
+    // A request queued during cutover must load the settings actually installed
+    // when it wins the lock, not the profile from before the transition.
+    let _lock = LaunchLock::acquire(&config_path).await?;
+    let config = LaunchConfig::load(&config_path)?;
+    match sources {
+        SourceStart::Normal => {}
+        SourceStart::LegacyRollback { .. } => ensure!(config.editor().is_none(),
+            "Legacy rollback requires the original unprofiled launch configuration"),
+        _ => ensure!(config.source_coexistence.is_some(), "Source incarnation witnesses require source_coexistence"),
+    }
+    validate_config(&config_path, &config, mode).await?;
     let (identity, prefix) = service_identity(&config_path);
-    let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(config)?));
+    let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&config)?));
     let units = Units {
         backend: format!("{prefix}-backend.service"),
         dashboard: format!("{prefix}-dashboard.service"),
@@ -338,7 +414,7 @@ pub async fn launch(config_path: &Path, config: &LaunchConfig, mode: LaunchMode,
         // Persisted ownership protocol, not UI branding; the updater verifies these exact bytes.
         description: format!("Herdr Trackr launcher {identity} {fingerprint}"),
     };
-    timeout(Duration::from_secs(120), launch_inner(&config_path, config, &units, mode, required))
+    timeout(Duration::from_secs(120), launch_inner(&config_path, &config, &units, mode, sources))
         .await
         .with_context(|| format!(
             "Trackr launch exceeded 120 seconds. Services may still be starting; rerunning is safe. Inspect systemctl --user status {} {} {}",
@@ -389,6 +465,7 @@ pub async fn validate_config(config_path: &Path, config: &LaunchConfig, mode: La
         coexistence.validate(config.herdr_session.as_deref())?;
     }
     if let Some(editor) = config.editor() {
+        executable(Path::new(EDITOR_EXEC[0])).context("Editor launch requires util-linux setpriv")?;
         editor.validate(config_path)?;
     }
     ensure!(
@@ -949,7 +1026,13 @@ impl Runtime {
                 "--setenv=TRACKR_DASHBOARD_UNIT={prefix}-dashboard.service"
             ));
         }
-        command.arg("--").arg(executable).args(args);
+        command.arg("--");
+        if backend && self.config.editor().is_some() {
+            // The user service manager can pass inheritable capabilities even
+            // to an ordinary login. Drop them before the first backend thread.
+            command.args(EDITOR_EXEC);
+        }
+        command.arg(executable).args(args);
         if let Err(error) = checked_cli(command).await {
             return Err(self
                 .failure(unit, &format!("Could not start service: {error:#}"))
@@ -1032,10 +1115,17 @@ impl Runtime {
     }
 
     async fn coexistence_profile(&self, units: &Units, c: &SourceCoexistence, allow_start: bool,
-                                 required: Option<[&str; 2]>) -> Result<String> {
+                                 required: SourceStart<'_>) -> Result<String> {
         // An absent primary is a refusal, never permission to create a replacement.
         let primary = self.primary();
         let legacy = verified_descriptor(primary, &c.legacy.sha256, None).await.context("Verify existing legacy Herdr")?;
+        match required {
+            SourceStart::Existing { legacy: expected, .. } | SourceStart::EnrollVacant { legacy: expected, .. } => {
+                ensure!(legacy.incarnation == expected, "The original legacy receiver is no longer serving; refusing launch");
+            }
+            SourceStart::Normal => {}
+            SourceStart::LegacyRollback { .. } => bail!("Legacy rollback cannot activate coexistence"),
+        }
         ensure!(self.herdr_status(primary).await?.running, "Configured legacy Herdr must already be running");
         self.snapshot(primary, &c.legacy.herdr_socket).await?;
         let ed = &c.native_editor;
@@ -1046,8 +1136,16 @@ impl Runtime {
         ensure!(guarded_editor_schema(&serde_json::from_slice(&schema)?),
             "Configured private Herdr lacks the guarded occupancy and idle-close protocol");
         let status = self.herdr_status(private).await?;
+        let record = if let SourceStart::EnrollVacant { witness, .. } = required {
+            ensure!(allow_start && !status.running,
+                "First enrollment requires a vacant private receiver slot and no running backend; nothing was adopted");
+            let target = crate::context_client::trusted_local_target(witness)?;
+            vacant(&target.1)?;
+            Some(target)
+        } else { None };
         if !status.running {
-            ensure!(allow_start && required.is_none(), "Configured private Herdr is missing; refusing replacement");
+            ensure!(allow_start && !matches!(required, SourceStart::Existing { .. }),
+                "Configured private Herdr is missing; refusing replacement");
             vacant_session(&ed.herdr_socket)?;
             ensure!(self.reusable_state(&units.private_herdr, &units.description).await?.is_none(),
                 "Private Herdr has an existing unit without a ready socket; nothing was replaced");
@@ -1065,11 +1163,27 @@ impl Runtime {
         self.snapshot(private, &ed.herdr_socket).await?;
         let profile = SourceProfile { version: 1, legacy, private_editor };
         profile.validate().map_err(anyhow::Error::msg)?;
-        if let Some(witnesses) = required {
-            ensure!([profile.legacy.incarnation.as_str(), profile.private_editor.incarnation.as_str()] == witnesses,
-                "The original native peers are no longer serving; refusing maintenance relaunch");
+        match required {
+            SourceStart::Existing { private, .. } => ensure!(profile.private_editor.incarnation == private,
+                "The original private receiver is no longer serving; refusing maintenance relaunch"),
+            SourceStart::EnrollVacant { .. } => {
+                let birth = self.state(&units.private_herdr, &units.description).await?
+                    .and_then(|s| s.identity()).and_then(|p| p.incarnation());
+                ensure!(birth.as_deref() == Some(profile.private_editor.incarnation.as_str()),
+                    "First enrollment did not reach the private receiver started by this launcher");
+            }
+            SourceStart::Normal => {}
+            SourceStart::LegacyRollback { .. } => bail!("Legacy rollback cannot activate coexistence"),
         }
-        Ok(serde_json::to_string(&profile)?)
+        let serialized = serde_json::to_string(&profile)?;
+        if let Some((_pinned_parent, target)) = record {
+            use std::io::Write;
+            let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&target)?;
+            f.write_all(serialized.as_bytes())?;
+            f.sync_all()?;
+            File::open(target.parent().context("Missing witness directory")?)?.sync_all()?;
+        }
+        Ok(serialized)
     }
 
     async fn verify_owner(&self, pid: u32, editor: &NativeEditor) -> Result<()> {
@@ -1380,9 +1494,8 @@ async fn launch_inner(
     config: &LaunchConfig,
     units: &Units,
     mode: LaunchMode,
-    required: Option<[&str; 2]>,
+    required: SourceStart<'_>,
 ) -> Result<()> {
-    let _lock = LaunchLock::acquire(config_path).await?;
     prepare_save_directory(&config.save_directory)?;
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -1391,7 +1504,8 @@ async fn launch_inner(
         .timeout(Duration::from_secs(3))
         .build()?;
     // Diagnose foreign or unhealthy listeners before creating any desktop/backend service.
-    let unprofiled = if config.editor().is_none() {
+    let rollback = matches!(required, SourceStart::LegacyRollback { .. });
+    let unprofiled = if config.editor().is_none() && !rollback {
         Some(endpoint(&client, config.listen, None).await? == Endpoint::Trackr)
     } else {
         None
@@ -1400,10 +1514,11 @@ async fn launch_inner(
     let backend = runtime
         .reusable_state(&units.backend, &units.description)
         .await?;
-    let expected_pid = |state: Option<&UnitState>| config.editor().map(|_| state.map_or(0, |s| s.pid));
+    let authenticated_http = config.editor().is_some() || rollback;
+    let expected_pid = |state: Option<&UnitState>| authenticated_http.then(|| state.map_or(0, |s| s.pid));
     // First prove the port is unoccupied or owned; do not query project/queue
     // data on a foreign listener or one whose source registry is stale.
-    if config.editor().is_some() && backend.is_none() {
+    if authenticated_http && backend.is_none() {
         drop(std::net::TcpListener::bind(config.listen).context("Configured port is already occupied; no owned backend")?);
     }
     let dashboard = if mode == LaunchMode::Desktop {
@@ -1430,6 +1545,15 @@ async fn launch_inner(
     let socket = if let Some(c) = &config.source_coexistence {
         runtime.backend_sources = Some(runtime.coexistence_profile(units, c, backend.is_none(), required).await?);
         c.legacy.herdr_socket.clone()
+    } else if let SourceStart::LegacyRollback { legacy } = required {
+        let receiver = runtime.primary();
+        let status = runtime.herdr_status(receiver).await?;
+        ensure!(status.running, "Rollback will not start or replace the original legacy receiver");
+        canonical_native_path(&status.socket)?;
+        let peer = peer_executable(&status.socket, receiver.exe, None).await?;
+        ensure!(peer.incarnation().as_deref() == Some(legacy), "Original rollback receiver is no longer serving");
+        runtime.snapshot(receiver, &status.socket).await?;
+        status.socket
     } else {
         runtime.ensure_herdr(units).await?
     };
@@ -1507,6 +1631,12 @@ async fn launch_inner(
         runtime.verify_owner(state.pid, editor).await?;
         verify_http_listener(state.pid, config.listen)?;
         runtime.verify_backend_env(state.pid, &socket, editor)?;
+    }
+    if let SourceStart::LegacyRollback { legacy } = required {
+        let peer = peer_executable(&socket, runtime.primary().exe, None).await?;
+        ensure!(peer.incarnation().as_deref() == Some(legacy), "Legacy receiver changed during rollback");
+        let state = runtime.state(&units.backend, &units.description).await?.context("No owned rollback backend")?;
+        verify_http_listener(state.pid, config.listen)?;
     }
     if mode == LaunchMode::BackendOnly {
         println!(
@@ -1783,6 +1913,96 @@ mod tests {
 #[cfg(test)]
 mod native_editor_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn editor_backend_service_enforces_owner_credentials_before_readiness() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let probe = env::current_exe().unwrap();
+        let editor = NativeEditor {
+            herdr: root.join("herdr"), omp: root.join("omp"),
+            herdr_socket: root.join("native.sock"), owner_socket: root.join("owner.sock"),
+        };
+        // Stand in only for systemd-run: apply the two explicit authority settings
+        // to an empty environment, then exec the entire service command unmodified.
+        // In particular the manager does NOT set no_new_privs or clear any caps.
+        let manager = root.join("systemd-run");
+        fs::write(&manager, r#"#!/bin/sh
+set -eu
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --setenv=TRACKR_CONTEXT_TRUSTED_LOCAL_SOCKET=*) socket=${1#*=TRACKR_CONTEXT_TRUSTED_LOCAL_SOCKET=} ;;
+        --setenv=TASK_TRACKER_API_URL=*) origin=${1#*=TASK_TRACKER_API_URL=} ;;
+        --) shift; break ;;
+    esac
+    shift
+done
+fixture=${0%/*}
+printf '%s' "$1" > "$fixture/service-entry"
+exec /usr/bin/env -i TRACKR_TEST_EDITOR_DIR="$fixture" TRACKR_CONTEXT_TRUSTED_LOCAL_SOCKET="$socket" TASK_TRACKER_API_URL="$origin" "$@"
+"#).unwrap();
+        fs::set_permissions(&manager, fs::Permissions::from_mode(0o700)).unwrap();
+        let runtime = Runtime {
+            config: LaunchConfig {
+                backend: probe.clone(), dashboard: root.join("dashboard"), database: root.join("tasks.sqlite"),
+                workdir: root.clone(), save_directory: root.join("saves"), listen: "127.0.0.1:12345".parse().unwrap(),
+                herdr_session: None, title: "Disposable editor".into(), native_editor: Some(editor.clone()),
+                source_coexistence: None,
+            },
+            path: "/usr/bin".into(), home: root.clone(), herdr: editor.herdr, omp: editor.omp, foot: None,
+            systemctl: root.join("unused-systemctl"), systemd_run: manager, journalctl: "/bin/true".into(),
+            unset: BTreeSet::new(), forwarded: Vec::new(), backend_sources: None,
+        };
+        let args = ["--ignored", "--exact", "launcher::native_editor_tests::editor_service_owner_probe", "--nocapture"]
+            .map(str::to_owned);
+        runtime.start("fixture-backend.service", "Disposable editor", &probe, &args, Some(&editor.herdr_socket), false)
+            .await.unwrap();
+        assert!(root.join("probe-finished").is_file(), "the disposable service probe did not run");
+        // A fully hardened CI parent may already have the desired credentials.
+        // Even there, a bare exec that relies on the manager's defaults is not a boundary.
+        assert_ne!(fs::read(root.join("service-entry")).unwrap(), probe.as_os_str().as_bytes());
+    }
+
+    #[tokio::test]
+    #[ignore = "Disposable service entry point for editor_backend_service_enforces_owner_credentials_before_readiness"]
+    async fn editor_service_owner_probe() {
+        use tokio::io::AsyncWriteExt;
+        let fixture = env::var_os("TRACKR_TEST_EDITOR_DIR").expect("requires the disposable manager");
+        let root = Path::new(&fixture);
+        let socket = PathBuf::from(env::var_os(crate::context_client::TRUSTED_LOCAL_SOCKET).unwrap());
+        assert_eq!(socket, root.join("owner.sock"), "refusing non-fixture socket");
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        let field = |name: &str| status.lines().find_map(|line| line.strip_prefix(name)).unwrap().trim();
+        assert_eq!(field("NoNewPrivs:"), "1", "backend could acquire new privileges on exec");
+        let uid = unsafe { libc::geteuid() };
+        for name in ["CapInh:", "CapAmb:", "CapPrm:", "CapEff:"] {
+            if uid != 0 || matches!(name, "CapInh:" | "CapAmb:") {
+                assert_eq!(u64::from_str_radix(field(name), 16).unwrap(), 0, "{name} survived service exec");
+            }
+        }
+        let origin = env::var("TASK_TRACKER_API_URL").unwrap();
+        crate::inspection::start_operator_listener(&root.join("tasks.sqlite"), root, &origin);
+        if uid == 0 {
+            assert!(!socket.exists(), "root must never acquire owner authority");
+        } else {
+            let meta = fs::symlink_metadata(&socket).unwrap();
+            assert!(meta.file_type().is_socket() && meta.uid() == uid && meta.mode() & 0o7777 == 0o600);
+            let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+            assert_eq!(stream.peer_cred().unwrap().pid(), Some(std::process::id() as i32));
+            let request = serde_json::json!({
+                "v":"trackr.owner/1","api_url":"http://127.0.0.1:54321",
+                "request":{"project_id":uuid::Uuid::new_v4(),"owner":{"kind":"managed","agent_id":uuid::Uuid::new_v4()},
+                    "op":"add","expected_revision":0,"text":"must not be stored"}
+            });
+            stream.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+            let mut reply = Vec::new();
+            stream.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&reply).unwrap(),
+                serde_json::json!({"v":"trackr.owner/1","error":"denied"}));
+        }
+        fs::write(root.join("probe-finished"), b"").unwrap();
+    }
 
     #[tokio::test]
     async fn listener_from_same_login_still_requires_exact_process_and_executable() {
