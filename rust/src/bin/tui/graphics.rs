@@ -247,6 +247,7 @@ pub(super) enum IconKind {
     New,
     Connect,
     Edit,
+    Target,
     Duplicate,
     Layers,
     Cube,

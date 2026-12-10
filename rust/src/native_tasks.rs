@@ -58,6 +58,7 @@ pub(crate) struct NativeTaskObservation {
     /// Eligibility for a new projection; existing observations keep their updates.
     pub publish: bool,
     pub created_at_ms: Option<i64>,
+    pub elapsed_ms: Option<u64>,
     // Store test fixtures carry a witness; production commits it once per batch.
     #[cfg(test)]
     pub server_incarnation: String,
@@ -408,6 +409,7 @@ enum EntryKind {
     },
     Continue,
     Reset,
+    PrivatePrompt,
     Other,
 }
 
@@ -500,7 +502,13 @@ impl Journal {
         }
         // Native model-usage work may append to a non-active branch; it is not
         // conversation progress and must not change the observed active leaf.
+        // These envelope fields mark private Context operations, not composer
+        // submissions. Preserve the branch link, but never turn the body into
+        // public activity (even when an unexpected/partial marker is present).
+        let private_context = value.get("contextOwnerSession").is_some() || value.get("contextOwnerTextHash").is_some();
         let mut entry_kind = match kind {
+            "message" if private_context => EntryKind::PrivatePrompt,
+            _ if private_context => EntryKind::Other,
             "message" => message_kind(value.get("message").ok_or("message has no payload")?)?,
             "custom" if value["customType"] == "user_todo_edit" => {
                 todo_kind(&value["data"]["phases"], false)?
@@ -523,11 +531,11 @@ impl Journal {
             resolve_images(&mut prompt.images, self.blobs.as_deref())?;
         }
         self.entries.push(Entry {
-            children: children::Evidence::parse(&value),
+            children: if private_context { None } else { children::Evidence::parse(&value) },
             id,
             parent,
             created_at: match &entry_kind {
-                EntryKind::Prompt(_) => value["timestamp"].as_str().and_then(prompt_timestamp),
+                EntryKind::Prompt(_) | EntryKind::Assistant { .. } => value["timestamp"].as_str().and_then(prompt_timestamp),
                 _ => None,
             },
             kind: entry_kind,
@@ -816,6 +824,7 @@ struct ObservedPrompt<'a> {
     entry: &'a Entry,
     prompt: &'a Prompt,
     evidence: &'a Evidence,
+    latest_assistant_ms: Option<i64>,
     model: Option<&'a str>,
     sealed: bool,
     managed: bool,
@@ -871,19 +880,22 @@ fn observations_with_children(
             .and_then(|parent| branches.get(parent))
             .cloned()
             .unwrap_or_default();
+        // A private operator turn closes a previous, already completed public
+        // turn just like a new composer request. Its own replies have no owner
+        // in the public observation graph.
+        let seal = branch.evidence.is_some_and(Evidence::boundary) &&
+            (matches!(&entry.kind, EntryKind::Prompt(p) if !p.steering) || matches!(entry.kind, EntryKind::PrivatePrompt));
+        if seal {
+            for &index in branch.group.iter() {
+                if active || !prompts[index].active_branch { prompts[index].sealed = true; }
+            }
+        }
         match &entry.kind {
             EntryKind::Prompt(prompt) => {
                 let excluded = prompt
                     .marker
                     .is_some_and(|(_, task)| managed.contains(&task));
-                if branch.evidence.is_some_and(Evidence::boundary) && !prompt.steering {
-                    for index in branch.group.iter() {
-                        if active || !prompts[*index].active_branch {
-                            prompts[*index].sealed = true;
-                        }
-                    }
-                    branch.group = Arc::new(Vec::new());
-                }
+                if seal { branch.group = Arc::new(Vec::new()); }
                 // Return managed IDs for durable exclusion, not as Task rows.
                 let index = prompts.len();
                 let parent_prompt_id = if prompt.steering {
@@ -897,6 +909,7 @@ fn observations_with_children(
                     entry,
                     prompt,
                     evidence: &Evidence::None,
+                    latest_assistant_ms: None,
                     model: branch.model,
                     sealed: false,
                     managed: excluded,
@@ -929,6 +942,7 @@ fn observations_with_children(
                 for index in branch.group.iter() {
                     if active || !prompts[*index].active_branch {
                         prompts[*index].evidence = evidence;
+                        prompts[*index].latest_assistant_ms = entry.created_at;
                         prompts[*index].model = branch.model;
                         prompts[*index].sealed = false;
                     }
@@ -963,7 +977,7 @@ fn observations_with_children(
                     }
                 }
             }
-            EntryKind::Reset => {
+            EntryKind::Reset | EntryKind::PrivatePrompt => {
                 branch.group = Arc::new(Vec::new());
                 branch.evidence = None;
                 branch.todo = None;
@@ -1032,6 +1046,8 @@ fn observations_with_children(
             execution_state, execution_error, execution_output, current: is_current,
             managed: prompt.managed,
             publish: true, created_at_ms: prompt.entry.created_at,
+            elapsed_ms: prompt.latest_assistant_ms.zip(prompt.entry.created_at)
+                .and_then(|(end, start)| end.checked_sub(start)?.try_into().ok()),
             #[cfg(test)]
             server_incarnation: report.incarnation.clone(),
             #[cfg(test)]
@@ -1644,10 +1660,12 @@ mod tests {
         let original = observe(&source, NativeTaskActivity::Working).remove(0);
         assert_ne!(original.title, prompt_title(None, false));
         assert_eq!(original.created_at_ms.unwrap() % 1000, 123);
+        assert_eq!(original.elapsed_ms, None);
         source.push(&encoded(&[completed.clone(), next.clone()]));
         let later = observe(&source, NativeTaskActivity::Idle);
         assert_eq!(later[0].title, original.title);
         assert_eq!(later[0].created_at_ms, original.created_at_ms);
+        assert_eq!(later[0].elapsed_ms, Some(90_779_877));
         assert_eq!(later[0].execution_state, ExecutionState::Succeeded);
         assert_ne!(later[1].title, original.title);
         let replayed = observe(
@@ -1655,6 +1673,7 @@ mod tests {
             NativeTaskActivity::Idle,
         );
         assert_eq!(replayed[0].title, original.title);
+        assert_eq!(replayed[0].elapsed_ms, later[0].elapsed_ms);
         assert_eq!(replayed[1].title, later[1].title);
     }
 
@@ -2001,6 +2020,25 @@ mod tests {
             assert_eq!(row.status, Status::Doing);
             assert_eq!(row.execution_state, ExecutionState::Running);
         }
+    }
+
+    #[test]
+    fn private_context_tip_and_its_reply_never_become_public_task_activity() {
+        let journal = journal(&[
+            header("s"),
+            user("public",None,"Real composer request"),
+            answer("done","public","Published reply"),
+            json!({"type":"message","id":"private","parentId":"done","contextOwnerSession":"s",
+                "contextOwnerTextHash":"digest","message":{"role":"user","content":"not a task"}}),
+            answer("private-answer","private","Not a public result"),
+            json!({"type":"message","id":"private-edited","parentId":"private","contextOwnerSession":"s",
+                "message":{"role":"user","content":"private edited branch"}}),
+            answer("private-final","private-edited","Private reply on new branch"),
+        ]);
+        let rows = observe(&journal, NativeTaskActivity::Idle);
+        assert_eq!(rows.len(),1);
+        assert_eq!(rows[0].source.prompt_id,"public");
+        assert_eq!(rows[0].execution_output.as_deref(),Some("Published reply"));
     }
 
     #[test]

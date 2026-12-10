@@ -7,7 +7,10 @@ use std::{os::unix::fs::{FileTypeExt,PermissionsExt}, sync::LazyLock};
 use tokio::{io::AsyncWriteExt, net::{UnixListener,UnixStream}};
 
 mod owner;
-pub(crate) use owner::{OwnerProof, attest_grant, export_preset, follow, import_preset, operator_view, save_live, verify_owner};
+mod reconnect;
+pub(super) use reconnect::LaunchKey;
+pub(super) use owner::{needs_owner_restore, reconnect_slot, restore_owner_context};
+pub(crate) use owner::{OwnerProof, annotate_native_context, attest_grant, edit_request_input, export_preset, follow, import_preset, operator_view, save_live, verify_owner};
 pub(super) use owner::approve as approve_owner_text;
 
 const V:&str="trackr.context/1";
@@ -19,16 +22,18 @@ const INVALID:&str="The owner did not supply a valid bounded context projection.
 // Only a nonce/scope-matched reply on the authenticated root channel yields BUSY.
 pub(crate) const BUSY: &str = "The owner is busy; refresh after it settles.";
 
-pub(super) fn wrapper(directory:&Path,api_url:&str,recovery:bool)->Result<String> {
+pub(super) fn wrapper(directory:&Path,api_url:&str,recovery:bool,key:Option<&LaunchKey>,alma:Option<&super::mcp_approval::Profile>)->Result<String> {
     let backend=ProcessIdentity::read(std::process::id()).ok_or("Missing backend identity.")?;
+    let mut options=json!({"directory":path(directory)?,"apiUrl":api_url,"recovery":recovery,"dashboardUnit":std::env::var("TRACKR_DASHBOARD_UNIT").ok(),"backendPid":backend.pid,"backendStartTicks":backend.start_ticks().ok_or("Missing backend start time.")?.to_string()});
+    if let Some(key) = key { options["contextVerifyKey"] = Value::String(key.verify_key()); }
+    if let Some(profile) = alma { options["alma"] = json!(profile); }
     Ok(format!("import {{ agentPauseGate }} from \"@oh-my-pi/pi-agent-core\";\nimport bridge from \"./protocol.ts\";\nexport default (pi, host) => bridge(pi, {}, agentPauseGate, host);\n",
-        json!({"directory":path(directory)?,"apiUrl":api_url,"recovery":recovery,"dashboardUnit":std::env::var("TRACKR_DASHBOARD_UNIT").ok(),"backendPid":backend.pid,"backendStartTicks":backend.start_ticks().ok_or("Missing backend start time.")?.to_string()})))
+        options))
 }
-pub(super) fn bridge_pin(directory:&Path,api_url:&str,recovery:bool)->Result<String> {
-    let wrapper=wrapper(directory,api_url,recovery)?;
+pub(super) fn bridge_pin(wrapper:&str)->String {
     let mut h=Sha256::new();
     for bytes in [wrapper.as_bytes(),include_bytes!("../../assets/omp_bridge.ts"),include_bytes!("../../assets/omp_context.ts"),include_bytes!("../../assets/omp_questions.ts"),include_bytes!("../../assets/omp_todos.ts"),include_bytes!("../../assets/omp_screenshots.ts")] {h.update(Sha256::digest(bytes));}
-    Ok(format!("{:x}",h.finalize()))
+    format!("{:x}",h.finalize())
 }
 struct Disclosure {
     hash: [u8; 32],
@@ -69,9 +74,9 @@ static SEATS:LazyLock<StdMutex<HashMap<Selection,Arc<Seat>>>>=LazyLock::new(|| S
 type NativeSeats = HashMap<Uuid,(crate::inspection::DatabaseId,Arc<Seat>)>;
 static SUPERVISED: LazyLock<StdMutex<NativeSeats>> = LazyLock::new(|| StdMutex::new(HashMap::new()));
 
-pub(super) fn supervise(executor:&VerifiedOmpExecutor, agent:&SpaceAgent, ready:&Value, occupancy:Option<Uuid>) -> Result<()> {
+pub(super) fn supervise(executor:&VerifiedOmpExecutor, agent:&SpaceAgent, ready:&Value, occupancy:Option<Uuid>, key:Option<&LaunchKey>) -> Result<()> {
     if executor.herdr.is_coexistence() && !executor.herdr.is_private_editor() { return Ok(()); }
-    owner::supervise(executor,agent,ready,occupancy)?;
+    owner::supervise(executor,agent,ready,occupancy,owner::Attach::Launch(key))?;
     if agent.runtime.as_ref().is_some_and(|r| r.slot != recovery_owner::SLOT) {
         supervise_reader(&executor.database,agent,ready,occupancy);
     }
@@ -87,6 +92,7 @@ fn supervise_reader(database:&Path, agent:&SpaceAgent, ready:&Value, occupancy:O
 pub(super) fn release_supervision(database: &Path, runtime: Uuid) {
     let Ok(db) = database_id(database) else { return };
     owner::release(db,runtime);
+    reconnect::retire_unheld(database,runtime);
     if let Ok(mut seats) = SUPERVISED.lock() && seats.get(&runtime).is_some_and(|(id,_)| *id == db) { seats.remove(&runtime); }
 }
 pub(crate) fn native_instance(s:&Selection, runtime:Uuid, proof:&crate::inspection::NativeProof) -> Option<Uuid> {
@@ -151,7 +157,27 @@ pub(crate) fn dispatch(s:&Selection,session:&str,instance:Uuid,runtime:Uuid)->Op
     let map=SEATS.lock().ok()?;let seat=map.get(s)?;
     (seat.agent.session.as_deref()==Some(session) && seat.instance==instance && seat.agent.runtime.as_ref()?.id==runtime).then_some(seat.dispatch)
 }
+/// A failed native read can be retried; a received witness contradicting a
+/// captured root must not be retried as though it were transport loss.
+pub(super) enum RestoreFailure { Transport, Refused(&'static str) }
+impl From<&'static str> for RestoreFailure {
+    fn from(reason: &'static str) -> Self { Self::Refused(reason) }
+}
+impl RestoreFailure {
+    fn native(error: HerdrError) -> Self {
+        match error {
+            HerdrError::Timeout | HerdrError::Unavailable | HerdrError::StandaloneServerAbsent(_)
+                | HerdrError::GuardTransport { .. } => Self::Transport,
+            _ => Self::Refused(STALE),
+        }
+    }
+}
 async fn attest_root(executor:&VerifiedOmpExecutor,agent:&SpaceAgent,project:Uuid,occupancy:Uuid)->Sample<()> {
+    verify_root(executor, agent, project, occupancy).await.map_err(|error| match error {
+        RestoreFailure::Transport => UNAVAILABLE, RestoreFailure::Refused(reason) => reason,
+    })
+}
+async fn verify_root(executor:&VerifiedOmpExecutor,agent:&SpaceAgent,project:Uuid,occupancy:Uuid)->Result<(), RestoreFailure> {
         let identity=agent.runtime.as_ref().ok_or(UNAVAILABLE)?;
         let root=agent.root.as_ref().ok_or(UNAVAILABLE)?;
         let pane=agent.pane.as_deref().ok_or(UNAVAILABLE)?;
@@ -159,16 +185,17 @@ async fn attest_root(executor:&VerifiedOmpExecutor,agent:&SpaceAgent,project:Uui
         // A compiled, explicitly selected OMP executable is required. A shell,
         // interpreter, same basename or new installation is not this root.
         let source = executor.captured_source(project, &identity.endpoint, &identity.incarnation).map_err(|_|UNAVAILABLE)?;
-        if source.is_coexistence() && !source.is_private_editor() { return Err(UNAVAILABLE); }
+        if source.is_coexistence() && !source.is_private_editor() { return Err(UNAVAILABLE.into()); }
         let selected=std::env::var_os(if source.is_private_editor() {"TRACKR_PRIVATE_OMP_BIN"} else {"TRACKR_OMP_BIN"})
             .map(PathBuf::from).filter(|p|p.is_absolute()).ok_or(UNAVAILABLE)?;
         let expected=fs::metadata(selected).map_err(|_|UNAVAILABLE)?;
         let executable=fs::metadata(format!("/proc/{}/exe",root.pid)).map_err(|_|UNAVAILABLE)?;
-        if expected.dev()!=executable.dev() || expected.ino()!=executable.ino() || identity.project!=project || identity.boot!=boot_identity().map_err(|_|UNAVAILABLE)? || !root.alive() {return Err(STALE);}
-        let pinned=executor.attest_bridge(agent,pane).await.map_err(|_|UNAVAILABLE)?;
-        let witness=pinned.context_agent_witness(pane,&agent.workspace,agent.tab.as_deref().ok_or(STALE)?,durable).await.map_err(|_|STALE)?;
+        if expected.dev()!=executable.dev() || expected.ino()!=executable.ino() || identity.project!=project || identity.boot!=boot_identity().map_err(|_|UNAVAILABLE)? || !root.alive() {return Err(STALE.into());}
+        let processes=source.command(&["pane","process-info","--pane",pane]).await.map_err(RestoreFailure::native)?;
+        VerifiedOmpExecutor::check_bridge_witness(agent,&processes).map_err(|_| STALE)?;
+        let witness=source.context_agent_witness(pane,&agent.workspace,agent.tab.as_deref().ok_or(STALE)?,durable).await.map_err(RestoreFailure::native)?;
         witness.require_selected_occupancy(Some(occupancy)).map_err(|_|STALE)?;
-        if witness.session_file().is_none() || witness.session_file()!=agent.session_file.as_ref().and_then(|p|p.to_str()) || !root.alive() {return Err(STALE);}
+        if witness.session_file().is_none() || witness.session_file()!=agent.session_file.as_ref().and_then(|p|p.to_str()) || !root.alive() {return Err(STALE.into());}
         Ok(())
 }
 impl Seat {
@@ -185,6 +212,7 @@ impl Seat {
 /// Unlink only our socket inode; never clean up a replacement or follow a link.
 pub(crate) struct SocketFile { path:PathBuf, inode:(u64,u64) }
 impl SocketFile {
+    pub(crate) fn inode(&self) -> (u64, u64) { self.inode }
     pub(crate) fn protect(path: &Path, mode: u32) -> std::io::Result<Self> {
         use std::os::fd::AsRawFd;
         // chmod(path) follows a last-component symlink. Pin the node first;

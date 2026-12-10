@@ -34,10 +34,13 @@ enum Command {
     /// A native prompt/steering inside a named owner's exact live runtime shares that
     /// owner's display name/color/lane; native_source retains the runtime label and
     /// remains read-only with agent_id/assigned_agent null. Labels alone never merge owners.
-    /// Read-only nullable loop_progress reports the current admitted Agentic Loop
-    /// iteration and elapsed_ms counted by its existing deadline (excluding existing
-    /// usage waits), not child count. Terminal/restart evidence freezes; duplicates
-    /// and new attempts reset it. Null is unknown unless this is a fresh idle To-do.
+    /// Task.elapsed_ms is read-only wall time of the latest non-loop admission,
+    /// including waits, frozen on exit; a native observation instead measures
+    /// prompt to latest observed assistant entry. No evidence means null, not zero.
+    /// Agentic Loops use loop_progress.iteration, elapsed_ms (total), and
+    /// iteration_elapsed_ms (since this iteration's admission; null in legacy
+    /// evidence). Both use the loop deadline clock, excluding quota waits.
+    /// Terminal/restart evidence freezes; duplicates and new attempts reset it.
     /// Read-only nullable execution_activity is running, paused or waiting for an
     /// exact owned managed attempt. running is actual in-flight model/tool work,
     /// even after Pause; paused is held at a boundary with no in-flight work;
@@ -74,8 +77,13 @@ enum Command {
         id: String,
     },
     /// Read goal reports and attempt-scoped recovery-owner handoffs, oldest first.
-    /// Inspect evidence, actions, uncertainty, capabilities and the next safe readback.
-    /// An incident is not a user question. Reading does not stop, approve or retry work.
+    /// report:null means no structured outcome, not permission to replay. Follow
+    /// parent_attempt_id, checkpoint and diagnostic_readback in the same pinned
+    /// project. diagnostic_scheduled permits a fresh read-only check, not a
+    /// second mutation. retry_scheduled and repair_scheduled do not prove
+    /// dispatch. For prerequisite_wait, recheck each wait_prerequisite_ids task.
+    /// For waiting/escalated inspect the incident's next_readback and any bound
+    /// decision. Neither reading nor pressing Play grants new authority.
     GoalAttempts {
         #[arg(value_parser = parse_id)]
         id: String,
@@ -190,7 +198,7 @@ enum Command {
     /// Unmet prerequisites reject with HTTP 409 before preemption, cleanup or reordering.
     /// A held goal cannot be manually marked Done. After waiting or escalation, only explicit
     /// Doing can start a fresh cycle, subject to all entry and ownership checks.
-    /// Connection-only entry rejects manual Doing. Its single safe goal retry requires its original verified selection.
+    /// Connection-only entry rejects manual Doing. Goal recovery cannot create a new selection.
     /// Waits for cancellation and cleanup before starting. The interrupted task returns to
     /// Todo/Idle next in line; remaining tasks retain their relative order. Ask User and
     /// Prompt User to Complete Task pause when Active; when AFK, eligible tasks are deleted

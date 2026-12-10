@@ -47,10 +47,14 @@ impl Inspector {
             15 => Hit::Disclosure(self.focus_row.unwrap_or(self.row)),
             8 => Hit::Owner(None), 20 => Hit::Task(None), 7 => Hit::Summary,
             1 => Hit::Tab(self.focused_tab), 2 => Hit::Body, 14 => Hit::Wrap,
+            viewer::TOOL_FOCUS => Hit::ToolFold(self.focus_fold?),
+            viewer::FIELD_FOCUS => Hit::ToolField(self.focus_field?),
+            viewer::REFERENCE_FOCUS => Hit::ReferenceDocs,
+            28 => Hit::RestoreRequest,
             4 => Hit::TreeView(self.focused_chronological),
             9 => Hit::Work(working::Command::New), 10 => Hit::Work(working::Command::Edit),
             11 => Hit::Work(working::Command::Delete),
-            21 => Hit::Action(InspectorAction::Editor), 22 => Hit::Action(InspectorAction::History),
+            21 => Hit::Action(InspectorAction::Move), 22 => Hit::Action(InspectorAction::History),
             n => Hit::Action(*InspectorAction::FOOTER.iter().find(|a| a.focus() == n)?),
         })
     }
@@ -65,6 +69,10 @@ impl Inspector {
             }
             Hit::Owner(_) => 8, Hit::Task(_) => 20, Hit::Summary => 7,
             Hit::Tab(i) => { self.focused_tab = i; 1 }, Hit::Body => 2, Hit::Wrap => 14,
+            Hit::ToolFold(fold) => { self.focus_fold = Some(fold); viewer::TOOL_FOCUS },
+            Hit::ToolField(i) => { self.focus_field = Some(i); viewer::FIELD_FOCUS },
+            Hit::ReferenceDocs => viewer::REFERENCE_FOCUS,
+            Hit::RestoreRequest => 28,
             Hit::TreeView(b) => { self.focused_chronological = b; 4 },
             Hit::Work(working::Command::New) => 9, Hit::Work(working::Command::Edit) => 10,
             Hit::Work(working::Command::Delete) => 11, Hit::Action(a) => a.focus(),
@@ -169,7 +177,7 @@ mod tests {
     #[test]
     fn owner_and_task_each_offer_one_stop_and_never_step_on_plain_arrows() {
         let mut v = Inspector::new(Owner::Managed(Uuid::nil(), Uuid::nil()), "Ada".into());
-        v.set_owner_choices(2);
+        v.set_owner_switching(true);
         v.task_steps = [Some(Uuid::from_u128(1)), Some(Uuid::from_u128(2))];
         v.agent_ink = Color::Rgb(116, 205, 163);
         v.focus_owner();
@@ -199,7 +207,7 @@ mod tests {
         v.task_steps = [None; 2];
         Terminal::new(TestBackend::new(100, 32)).unwrap().draw(|f| v.draw(f, &mut Scene::default())).unwrap();
         assert!(!v.targets().any(|(_, t)| matches!(t, Target::Reader(Hit::Task(_) | Hit::Work(_)))));
-        v.set_owner_choices(1);
+        v.set_owner_switching(false);
         Terminal::new(TestBackend::new(180, 45)).unwrap().draw(|f| v.draw(f, &mut Scene::default())).unwrap();
         assert!(!v.hits.iter().any(|(_, h)| matches!(h, Hit::Owner(Some(_)) | Hit::Task(Some(_)))));
     }

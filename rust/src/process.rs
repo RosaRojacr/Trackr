@@ -41,20 +41,25 @@ pub(crate) struct ProcessIdentity {
 }
 
 impl ProcessIdentity {
+    // /proc/<pid>/stat fields 20 and 22. Read both in one record so a
+    // reused PID cannot contribute a thread count for a different process.
+    fn threads_and_start(stat: &str) -> Option<(&str, &str)> {
+        let mut fields = stat.rsplit_once(')')?.1.split_ascii_whitespace();
+        if matches!(fields.next()?, "Z" | "X") { return None; }
+        Some((fields.nth(16)?, fields.nth(1)?))
+    }
+
     pub fn read(pid: u32) -> Option<Self> {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let fields = stat
-            .rsplit_once(')')?
-            .1
-            .split_whitespace()
-            .collect::<Vec<_>>();
-        if matches!(*fields.first()?, "Z" | "X") {
-            return None;
-        }
-        Some(Self {
-            pid,
-            start: fields.get(19)?.to_string(),
-        })
+        let (_, start) = Self::threads_and_start(&stat)?;
+        Some(Self { pid, start: start.to_owned() })
+    }
+
+    pub(crate) fn thread_count(&self) -> Option<u32> {
+        let stat = fs::read_to_string(format!("/proc/{}/stat", self.pid)).ok()?;
+        let (threads, start) = Self::threads_and_start(&stat)?;
+        if start != self.start { return None; }
+        threads.parse().ok()
     }
 
     pub(crate) fn incarnation(&self) -> Option<String> {
@@ -509,6 +514,7 @@ mod tests {
         let mut stale = current.clone();
         stale.start.push('0');
         assert!(!stale.alive());
+        assert_eq!(stale.thread_count(), None);
         // A stale identity must not signal this test process.
         stale.signal(libc::SIGTERM);
         assert!(current.alive());

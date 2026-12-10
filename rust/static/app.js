@@ -102,6 +102,7 @@
     interventions.selected?.key, input.dataset.askEntry, input.dataset.askQuestion, input.dataset.askMode,
   ];
   const multilineAvailable = (input) => {
+    if (input.hasAttribute("data-multiline-fill")) return false;
     const dialog = input.closest("dialog"), modal = [...document.querySelectorAll("dialog[open]")].at(-1);
     return input.isConnected && !input.matches(":disabled") && !input.closest("[hidden], [inert]") && (!dialog || dialog.open)
       && (!modal || modal === dialog) && !S.drag && !S.pick && !S.inspectorResize;
@@ -193,7 +194,7 @@
     });
   };
   const prepareMultiline = (input) => {
-    if (!input.matches("textarea")) return;
+    if (!input.matches("textarea") || input.hasAttribute("data-multiline-fill")) return;
     if (multilineEditors.has(input)) {
       const state = multilineEditors.get(input);
       if (input.nextElementSibling !== state.tools) input.after(state.tools);
@@ -573,13 +574,16 @@
       ["key", "Alt+↑/↓"], ["text", " Resize field · "],
       ["key", "Ctrl/Cmd+S"], ["text", " Save · "], ["key", "Esc"], ["text", " Cancel"],
     ]);
+    form.replaceChildren(header, body, footer, keyboardHelp);
+  }
+  for (const id of ["task", "connection", "workspace-goals"]) {
+    const form = $(`${id}-form`);
     form.addEventListener("keydown", (event) => {
       if (!(event.ctrlKey || event.metaKey) || event.altKey || event.isComposing || event.key.toLowerCase() !== "s") return;
       event.preventDefault();
       const save = $(`${id}-save`);
       if (!event.repeat && !save.disabled && !S.busy && !S.uncertain) form.requestSubmit(save);
     });
-    form.replaceChildren(header, body, footer, keyboardHelp);
   }
   for (const close of document.querySelectorAll(".section-heading [data-close]")) {
     const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -661,7 +665,7 @@
   const connectionOnly = (task) => task?.trigger_mode === "connection_only";
   const requiresConnectionEntry = (task) => ["connection_only", "connection_only_entry_fifo_exit"].includes(task?.trigger_mode);
   const taskTriggerLabelText = (task) => task?.trigger_mode === "connection_only" ? "connection_only · Connection only" : !task?.trigger_mode || task.trigger_mode === "fifo" ? "fifo · Queue admission" : TASK_TRIGGER_MODES.find((mode) => mode.value === task.trigger_mode)?.label || task.trigger_mode;
-  const connectionOnlyHelp = "Connection-only entry requires a resolved, selected Connection. Its single safe goal retry requires the original selection; FIFO and manual Doing cannot start it.";
+  const connectionOnlyHelp = "Connection-only entry requires a resolved, selected Connection. Goal recovery does not create a new selection; FIFO and manual Doing cannot start it.";
   const isSteeringTask = (task) => isNativeTask(task) && task.native_source.steering === true;
   const steeringCardTitle = (task) => `Steering · ${task.description?.trim() ? task.description : task.images?.length ? "Image attachment" : "Empty message"}`;
   const failedTerminalTask = (task) => task?.status === "done" && task.execution_state === "failed";
@@ -961,6 +965,7 @@
   const resetProjectBoard = () => {
     closeProjectEditors();
     S.checklistDisplay.clear();
+    S.goalsReview = null; S.goalsReviewRead = null; S.goalsReviewError = "";
     S.tasks = []; S.orderingVersion = null; S.connections = []; S.decisions = []; S.generations = []; S.queue = { maintenance: S.queue.maintenance };
     S.managedAgents = [];
     S.defaultModel = null;
@@ -1059,7 +1064,7 @@
         item = el("div", undefined, "project-list-item"); item.setAttribute("role", "listitem"); item.dataset.projectId = project.id;
         const entry = el("button", undefined, "project-entry"); entry.type = "button"; entry.dataset.projectId = project.id;
         entry.addEventListener("click", attempt(() => selectProject(project.id), "project-message")); item.append(entry);
-        entry.addEventListener("contextmenu", (event) => openWorkspaceMenu(event, project.id));
+        for (const type of ["contextmenu", "keydown"]) entry.addEventListener(type, (event) => openWorkspaceMenu(event, project.id));
       }
       const entry = item.querySelector(".project-entry");
       entry.className = `project-entry ${activity}`; entry.disabled = S.busy || Boolean(S.pick) || Boolean(S.drag);
@@ -1072,7 +1077,7 @@
       if (!tab) {
         tab = el("button", undefined, "project-entry project-strip-tab"); tab.type = "button"; tab.dataset.projectId = project.id;
         tab.addEventListener("click", attempt(() => selectProject(project.id), "project-message")); strip.append(tab);
-        tab.addEventListener("contextmenu", (event) => openWorkspaceMenu(event, project.id));
+        for (const type of ["contextmenu", "keydown"]) tab.addEventListener(type, (event) => openWorkspaceMenu(event, project.id));
       }
       tab.className = `project-entry project-strip-tab ${activity}`; tab.disabled = entry.disabled;
       tab.setAttribute("aria-current", String(active)); tab.setAttribute("aria-label", entry.getAttribute("aria-label")); setTooltip(tab, `${bindingSummary(project)} · ${activityLabel}`);
@@ -1261,6 +1266,7 @@
     await refresh(false, true);
   };
   const projectStorageKey = "trackr.project-operations.v1";
+  const workspaceCreationPolicy = "editable_when_configured";
   let projectDrafts = { create: { pending: null, message: "" }, projects: {} }, projectStorageError = "";
   let projectCreationRunning = false;
   const projectCreationPending = () => projectCreationRunning && !projectDrafts.create.error;
@@ -1269,6 +1275,19 @@
     name: projectDrafts.create.error ? "Workspace creation unresolved" : "",
     workspace_binding: { status: "uncertain", error: projectDrafts.create.error ? projectDrafts.create.message : null },
   });
+  const restoreProjectDrafts = (stored) => {
+    const drafts = JSON.parse(stored);
+    if (!drafts.create || !drafts.projects) throw new Error("Invalid retained project operation data.");
+    const pending = drafts.create.pending;
+    // Before automatic Editable creation, omitting the source meant primary.
+    // Keep that assertion on replay, even when the server's default has changed.
+    if (pending?.path === "/api/projects" && !Object.hasOwn(pending, "creationPolicy")) {
+      pending.path = "/api/projects?native_source=legacy";
+    } else if (pending?.path === "/api/projects" && pending.creationPolicy !== workspaceCreationPolicy) {
+      throw new Error("Unrecognized creation policy on the retained workspace request.");
+    }
+    return drafts;
+  };
   try {
     const legacy = sessionStorage.getItem("trackr.project-binding-drafts.v1");
     if (legacy) {
@@ -1277,11 +1296,7 @@
       sessionStorage.removeItem("trackr.project-binding-drafts.v1");
     }
     const stored = sessionStorage.getItem(projectStorageKey);
-    if (stored) {
-      const parsed = JSON.parse(stored);
-      if (!parsed.create || !parsed.projects) throw new Error("Invalid retained project operation data.");
-      projectDrafts = parsed;
-    }
+    if (stored) projectDrafts = restoreProjectDrafts(stored);
   } catch (error) { projectStorageError = `Project operation recovery failed: ${error.message}. Mutations are disabled so an unknown operation cannot be repeated under a new UUID.`; }
   S.projectOpen = Boolean(projectStorageError || projectDrafts.create.pending || Object.values(projectDrafts.projects).some((draft) => draft.pending));
   const persistProjectDrafts = () => {
@@ -1314,27 +1329,17 @@
       $("project-operation-replay").hidden = !draft.pending; $("project-operation-replay").disabled = locked;
       message(projectStorageError || draft.message, Boolean(projectStorageError || draft.pending || draft.error), "project-operation-message");
     }
-    const source = $("project-create-source"), privateOption = source.querySelector('[value="private_editor"]');
-    if (creation.pending) source.value = new URLSearchParams(creation.pending.path.split("?")[1]).get("native_source") ?? "";
-    const single = nativeSourceInfo?.source === "single";
-    source.querySelector('[value="legacy"]').disabled = single;
-    privateOption.disabled = nativeSourceInfo?.private_creation_enabled === false;
-    source.disabled = locked || projectCreationRunning || Boolean(creation.pending);
-    $("project-create-source-field").hidden = single && !source.value;
-    $("project-create-source-help").hidden = $("project-create-source-field").hidden;
-    const sourceLabel = { legacy: "Legacy source", private_editor: "Private editor source", single: "Single source" }[nativeSourceInfo?.source];
+    const sourceLabel = { legacy: "Legacy source", private_editor: "Editable source", single: "Single source" }[nativeSourceInfo?.source];
     const capability = sourceLabel ? `${sourceLabel}. ${nativeSourceInfo.source === "legacy" || nativeSourceInfo.editor === "not_instrumented"
       ? "Native owners are not instrumented for live context editing."
-      : "Live context editing requires attestation of the exact owner in the operator TUI; the source alone grants no access."}`
+      : "Live context editing requires a verified live connection to the exact owner in the operator TUI. The source alone grants no access."}`
       : nativeSourceError || "Native source and live context capability not yet known.";
     for (const node of document.querySelectorAll("[data-native-source-status]")) if (node.textContent !== capability) node.textContent = capability;
     for (const id of ["project-create", "project-add"]) {
       $(id).disabled = locked || projectCreationRunning;
       setTooltip($(id), creation.pending ? "Retry the retained workspace operation on its original source."
-        : id === "project-add" && !$("project-create-source-field").hidden ? "Choose the source for a new project and workspace."
         : "Create a workspace with Herdr’s default Workspace N name.");
     }
-    if (!creation.pending && (!source.selectedOptions[0] || source.selectedOptions[0].disabled)) $("project-create").disabled = true;
     $("project-create-replay").hidden = !creation.pending; $("project-create-replay").disabled = locked || projectCreationRunning;
     $("project-status-refresh").disabled = S.busy || Boolean(S.pick) || Boolean(S.drag);
     for (const control of $("workspace-rename-form").querySelectorAll("input, button")) control.disabled = S.busy;
@@ -1402,6 +1407,7 @@
       const rejected = error.rejected && !replay;
       if (rejected) draft.pending = null;
       draft.message = !draft.pending && !rejected ? `Workspace outcome confirmed, but local operation recovery storage failed: ${error.message}. Do not repeat creation.`
+        : creating && replay && error.rejected ? `Retry rejected: ${error.message}. The original creation is still unresolved. Refresh project status to check for its receipt; no new request will replace it.`
         : creating ? workspaceCreationError(error.message, !rejected)
         : rejected ? `Project operation rejected: ${error.message}. Refresh project status before trying again.` : `Project operation outcome unknown: ${error.message}. Retained operation ${pending.body.operation_id}; retry sends this exact request, never a new UUID.`;
       draft.error = true;
@@ -1420,10 +1426,7 @@
   const createProject = async () => {
     const draft = projectDrafts.create;
     if (draft.pending) return performProjectOperation(draft, draft.pending, true);
-    const source = $("project-create-source");
-    if (!source.selectedOptions[0] || source.selectedOptions[0].disabled) throw new Error("Choose a configured workspace source.");
-    const path = source.value ? `/api/projects?native_source=${encodeURIComponent(source.value)}` : "/api/projects";
-    return performProjectOperation(draft, { path, method: "POST", body: { operation_id: crypto.randomUUID() } }, true);
+    return performProjectOperation(draft, { creationPolicy: workspaceCreationPolicy, path: "/api/projects", method: "POST", body: { operation_id: crypto.randomUUID() } }, true);
   };
   const renameProject = async () => {
     const project = selectedProject(), draft = projectDraft(project);
@@ -1694,12 +1697,18 @@
       $("snapshot").textContent = `Read ${new Date().toLocaleTimeString()} · drafts retained`;
       if (explicit || $("message").textContent === "Loading workspace…") message(explicit ? "Persisted state refreshed. Review it before repeating any uncertain operation." : "Kanban and Graph share all actions. Connections execute only after the source completes.");
       render(); renderProjects();
+      if (firstSnapshot || explicit) void refreshGoalsReview();
       if (firstSnapshot) restoreProjectScroll(projectId, projectEpoch);
       if (!$("inspector-todos").hidden) void refreshTodos();
       followHierarchyFocus();
       return true;
     } catch (error) { if (epoch === S.readEpoch && projectId === S.selectedProjectId && projectEpoch === S.projectEpoch) message(`Refresh failed: ${error.message}. Previous snapshot and drafts retained; displayed state may be stale.`, true); }
-    finally { if (epoch === S.readEpoch && projectId === S.selectedProjectId) S.reading = false; controls(); }
+    finally {
+      if (epoch === S.readEpoch && projectId === S.selectedProjectId) {
+        S.reading = false; void maybeShowGoalsReview();
+      }
+      controls();
+    }
   };
   // User intent is serialized independently of task mutations. Reads started
   // before a selection (or before its acknowledgement) cannot rewind the UI.
@@ -1719,7 +1728,7 @@
       && binding.workspace_id === space.id && binding.endpoint === space.endpoint && binding.server_incarnation === space.server_incarnation);
     return projects.length === 1 ? projects[0] : null;
   };
-  const focusStamp = (project, pane) => JSON.stringify([project.id, project.workspace_binding.endpoint, project.workspace_binding.server_incarnation, project.workspace_binding.durable_id, pane.workspace_id, pane.tab_id, pane.id]);
+  const focusStamp = (project, pane) => JSON.stringify([project.id, project.workspace_binding.endpoint, project.workspace_binding.server_incarnation, project.workspace_binding.durable_id, pane.workspace_id, pane.tab_id, pane.id, pane.occupancy_id]);
   const liveOwnerKey = (pane) => {
     const owner = projectDisplayOwner(pane);
     return owner ? `managed:${owner.id}` : `native:${pane.id}`;
@@ -1779,17 +1788,19 @@
         const intent = agentFocus.pending; agentFocus.pending = null;
         const { id, target, key, scope, revision, projectId } = intent;
         if (scope !== focusScope()) continue;
-        const live = ownerFocusPane(key);
-        if (!live || live.id !== id || live.workspace_id !== target.workspace_id || live.tab_id !== target.tab_id || live.name !== target.expected_name) continue;
         try {
+          const live = ownerFocusPane(key);
+          if (!live || live.id !== id || live.workspace_id !== target.workspace_id || live.tab_id !== target.tab_id
+            || live.name !== target.expected_name || live.occupancy_id !== target.expected_occupancy_id) throw new Error("Selected occupancy changed before send");
           const hierarchy = await send(`/api/hierarchy/agents/${encodeURIComponent(id)}/focus`, "POST", target, projectId);
           const pane = focusedPane(hierarchy), project = pane && focusProject(hierarchy, pane);
-          if (project?.id !== projectId || pane.id !== id || pane.workspace_id !== target.workspace_id || pane.tab_id !== target.tab_id || focusStamp(project, pane) !== intent.stamp) throw new Error("Herdr did not confirm the selected pane in the exact workspace.");
+          if (project?.id !== projectId || pane.name !== target.expected_name || focusStamp(project, pane) !== intent.stamp) throw new Error("Herdr did not confirm the originally selected occupancy.");
           // Even an obsolete acknowledgement is our own movement, not a new
           // external selection. Never install its inventory in a newer scope.
           agentFocus.observed = intent.stamp;
           if (revision !== agentFocus.revision || scope !== focusScope()) continue;
           S.hierarchy = hierarchy; S.hierarchyAvailable = true; agentFocus.readScope = scope;
+          refreshHierarchyControls();
         } catch (error) {
           if (revision !== agentFocus.revision || scope !== focusScope()) continue;
           agentFocus.observed = ""; agentFocus.readScope = "";
@@ -1800,16 +1811,24 @@
   };
   const chooseAgentOwner = (key, explicitRow = false) => {
     if (S.busy || S.uncertain || S.drag) return;
+    const pane = ownerFocusPane(key);
     syncRosterOwner(key, explicitRow);
     applyBoardOwner(key);
-    const revision = ++agentFocus.revision, pane = ownerFocusPane(key);
+    const revision = ++agentFocus.revision;
     agentFocus.arrival = null;
     const project = pane && focusProject(S.hierarchy, pane);
-    agentFocus.pending = project && project.id === S.selectedProjectId ? {
+    agentFocus.pending = pane?.occupancy_id && project && project.id === S.selectedProjectId ? {
       id: pane.id, key, projectId: project.id, scope: focusScope(), revision, stamp: focusStamp(project, pane),
-      target: { workspace_id: pane.workspace_id, tab_id: pane.tab_id, expected_name: pane.name },
+      target: { workspace_id: pane.workspace_id, tab_id: pane.tab_id, expected_name: pane.name, expected_occupancy_id: pane.occupancy_id },
     } : null;
+    if (pane && !pane.occupancy_id) message("Selected in Trackr only: Herdr supplied no verified occupancy; no focus was sent.", true, $("roster-dialog").open ? "roster-message" : "message");
     if (agentFocus.pending && !agentFocus.sending) void drainAgentFocus();
+  };
+  const refreshHierarchyControls = () => {
+    if ($("task-dialog").open) hierarchyOptions();
+    if ($("roster-dialog").open) { rosterOptions(); rosterControls(); }
+    syncTaskContextControls(selected()?.task);
+    if ($("context-dialog").open) syncContextInspector();
   };
   const refreshRosterHierarchy = () => {
     if (!S.selectedProjectId || isProvisionalProject(S.selectedProjectId)) return Promise.resolve(false);
@@ -1831,9 +1850,7 @@
       throw error;
     }).finally(() => {
       if (agentFocus.read === read) agentFocus.read = null;
-      if (scope === focusScope() && $("task-dialog").open) hierarchyOptions();
-      if (scope === focusScope() && $("roster-dialog").open) { rosterOptions(); rosterControls(); }
-      if (scope === focusScope() && $("context-dialog").open) syncContextInspector();
+      if (scope === focusScope()) refreshHierarchyControls();
     });
     return read.promise;
   };
@@ -1929,7 +1946,7 @@
     const maintenanceHelp = S.queue.maintenance.operation_id ? `Admission-only maintenance (${S.queue.maintenance.operation_id}): current work can finish; queued work waits. Play records desired intent and cannot bypass the hold. Pause still pauses active turns at model/tool boundaries.` : "";
     const playHelp = playWait || (S.queue.usage?.paused ? S.queue.playing ? "Pause also holds managed root and child agents at model/tool boundaries and disables automatic resumption. In-flight work may finish." : "Play arms automatic continuation of the same step once all quota blockers clear." : "");
     const inhibitionHelp = "Linux: while any workspace has queue playback or unpaused orchestration/routing work, the backend requests idle-lock/sleep inhibition, including AFK, quota holds and closed dashboards. Pausing/stopping the last active scope or backend exit releases it. D-Bus failures are logged; playback continues. System timeouts and explicit locking are unchanged.";
-    setTooltip($("play"), [playHelp, maintenanceHelp, inhibitionHelp].filter(Boolean).join(" "));
+    setTooltip($("play"), [playHelp, maintenanceHelp, "Play permits eligible work. It does not change the owner, answer a decision or authorize replay of uncertain effects.", inhibitionHelp].filter(Boolean).join(" "));
     $("play").disabled = Boolean(projectPlaybackUnavailable());
     setTooltip($("play-help"), $("play").dataset.tooltip); $("play-help").tabIndex = playWait || maintenanceHelp ? 0 : -1;
     $("play-help").setAttribute("aria-label", playWait || maintenanceHelp || "Queue playback");
@@ -1959,6 +1976,7 @@
     $("task-save").disabled ||= !bindingReady() || isNativeTask(S.taskDraft?.original) || isNativeTask(S.tasks.find((task) => task.id === S.taskDraft?.original?.id));
     taskAssignmentControls(); rosterControls(); parallelismControls();
     taskImageControls();
+    if (S.taskDraft?.orchestrate) orchestrationGoalsControls();
     taskPrerequisiteControls();
     todoDefinitionCounts();
     subagentDefinitionControls();
@@ -2449,10 +2467,10 @@
     if (source && (source.agent_deleted || !binding?.durable_id || source.endpoint !== binding.endpoint || source.workspace_durable_id !== binding.durable_id)) return null;
     if (panes) {
       const entry = panes.get(runtime.agent_id);
-      return entry?.pane.tab_id === runtime.tab_id ? lanes.get(entry.key) : null;
+      return entry?.pane.tab_id === runtime.tab_id && (!source?.occupancy_id || source.occupancy_id === entry.pane.occupancy_id) ? lanes.get(entry.key) : null;
     }
     const live = projectLiveAgents().find((pane) => pane.id === runtime.agent_id && pane.pane_id === runtime.agent_id && pane.tab_id === runtime.tab_id);
-    if (!live) return null;
+    if (!live || (source?.occupancy_id && source.occupancy_id !== live.occupancy_id)) return null;
     const owner = projectDisplayOwner(live);
     if (owner) return owner.project_id === S.selectedProjectId ? { ...owner, key: `managed:${owner.id}` } : null;
     return { id: live.id, key: `native:${live.id}`, name: live.name, model: runtime.model || task.model || "" };
@@ -2593,6 +2611,7 @@
     const paths = {
       new: "M12 3.84v16.32M3.84 12h16.32",
       edit: "m3.84 20.16 1.68-6L16.32 3.36l4.32 4.32-10.8 10.8-6 1.68M13.92 5.76l4.32 4.32M5.52 14.16l4.32 4.32",
+      goals: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0z M18 12a6 6 0 1 1-12 0 6 6 0 1 1 12 0z M14 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0z",
       connect: "M2.88 13.2v5.52l5.52 2.4 5.52-5.52v-5.52M10.08 13.92V8.4l5.52-5.52 5.52 2.4v5.52l-5.52 5.52M2.88 13.2l5.52-5.52M8.4 15.6l7.2-7.2",
       orchestrate: "m2.88 18.72 12-12 2.88 2.88-12 12-2.88-2.88M12.24 9.36l2.88 2.88M6.48 2.16v7.2M2.88 5.76h7.2M19.44 14.64v6.24M16.32 17.76h6.24",
       decisions: "M12 3.36V14.4M12 18.72v1.44",
@@ -2633,6 +2652,7 @@
     [$("intervention-heading"), "decisions"],
     [$("project-load-heading"), "load"],
     [$("workspace-rename-heading"), "edit"],
+    [$("workspace-goals-heading"), "goals"],
     [$("owner-delete-heading"), null],
     [$("roster-heading"), "agents"],
     [$("context-heading"), "layers"],
@@ -2977,7 +2997,11 @@
     }));
     // The exact render inputs, not counts or a hash, own retained geometry.
     // Navigation identity also prevents reuse across otherwise identical projects.
-    const key = JSON.stringify([S.selectedProjectId, S.projectEpoch, S.view, S.graphDirection, graph && S.laneOrder, S.laneSelection?.key, S.agentFilter, S.managedAgents, projectBinding(), projectLiveAgents(), canonical, layout, ghosts, edges, [...projections], S.selected, S.selectedEdge, innerHeight, $("board").clientWidth, $("board").clientHeight]);
+    const key = JSON.stringify([S.selectedProjectId, S.projectEpoch, S.view, S.graphDirection, graph && S.laneOrder, S.laneSelection?.key, S.agentFilter, S.managedAgents, projectBinding(), projectLiveAgents(), canonical, layout, ghosts, edges, [...projections], S.selected, S.selectedEdge, innerHeight, $("board").clientWidth, $("board").clientHeight], function (key, value) {
+      // These samples paint only the inspector. Keep the mounted board and
+      // focus during clock-only polls; loop_progress.elapsed_ms paints a card.
+      return key === "iteration_elapsed_ms" || (key === "elapsed_ms" && this.task_kind) ? undefined : value;
+    });
     const g = S.geometry, mounted = g?.canvas.parentElement?.parentElement === $("board");
     const retained = mounted && g.contentKey === key && S.boardKey === key;
     if (retained || (S.pick && mounted && !ownerNavigation)) {
@@ -4527,6 +4551,7 @@
     }
   };
   const selectInspectorTab = (name, focus = false) => {
+    if (name === "context" && workspaceContextUnavailable()) return;
     for (const tab of document.querySelectorAll("[data-inspector-tab]")) {
       const active = tab.dataset.inspectorTab === name;
       markFooterTab(tab,active);
@@ -4669,10 +4694,37 @@
     try {
       const { attempts, recoveries = [] } = await request(`/api/tasks/${task.id}/goal-attempts`, {}, project);
       if (!current()) return;
-      $("goal-attempts").replaceChildren(...attempts.map(({ attempt_id, execution_succeeded, execution_error, report, disposition }) => {
+      $("goal-attempts").replaceChildren(...attempts.map(({ attempt_id, parent_attempt_id, execution_succeeded, execution_error, report, disposition, checkpoint, diagnostic_readback, wait_prerequisite_ids }) => {
         const row = el("details"), execution = execution_succeeded ? "succeeded" : "failed";
-        row.append(el("summary", `Execution: ${execution} · Goal: ${report.outcome} · ${disposition}`),
-          el("pre", `Attempt: ${attempt_id}${execution_error == null ? "" : `\nExecution error: ${execution_error}`}\nReason: ${report.reason}\nEvidence: ${report.evidence}\nReplay safe: ${report.replay_safe}`));
+        const lines = [`Attempt: ${attempt_id}`];
+        if (parent_attempt_id != null) lines.push(`Continues attempt: ${parent_attempt_id}`);
+        if (execution_error != null) lines.push(`Execution error: ${execution_error}`);
+        if (checkpoint != null) lines.push(`Effect checkpoint: ${checkpoint}`);
+        if (diagnostic_readback != null) lines.push(`Diagnostic readback: ${diagnostic_readback}`);
+        if (report) lines.push(`Reason: ${report.reason}`, `Evidence: ${report.evidence}`, `Replay safe: ${report.replay_safe}`);
+        else lines.push("No replay permission.");
+        row.append(el("summary", `Execution: ${execution} · Goal: ${report?.outcome ?? "no structured report"} · ${disposition}`),
+          el("pre", lines.join("\n")));
+        let decision;
+        switch (disposition) {
+          case "retry_scheduled":
+            decision = "One retry scheduled, not proof of dispatch. Read this task’s history again to check the next attempt ID and report.";
+            break;
+          case "repair_scheduled":
+            decision = "A changed-approach repair scheduled for the same owner is not proof of dispatch. Compare the linked evidence; read this task’s history again for the repair attempt ID and result.";
+            break;
+          case "diagnostic_scheduled":
+            decision = "Read-only reconciliation scheduled. Inspect the linked attempt’s fresh readback. Do not repeat the original action.";
+            break;
+          case "prerequisite_wait":
+            decision = `Waiting for prerequisite success. No dispatch or user decision while waiting. Recheck these exact prerequisite tasks in this project: ${wait_prerequisite_ids.join(", ")}. After all succeed, the original admission guards still apply. Play or elapsed time does not clear this wait.`;
+            break;
+          case "waiting":
+          case "escalated":
+            decision = "Held at this attempt. Check this task’s recovery incident and any decision bound to this attempt before acting. Play does not release the hold.";
+            break;
+        }
+        if (decision) row.append(el("p", `Queue decision: ${decision}`));
         return row;
       }), ...recoveries.map((incident) => {
         const row = el("details");
@@ -4724,6 +4776,12 @@
     if (task?.blocked_by?.length) $("selected-status").textContent += ` · Blocked (${task.blocked_by.length})`;
     $("selected-description").textContent = task?.description ?? (connection ? `${titleFor(connection.configuration.source)} → ${connection.configuration.options.map((option) => titleFor(option.target)).join(", ")}` : "Select a task or saved connection.");
     const metadata = $("selected-metadata"); metadata.replaceChildren();
+    if (task) {
+      const times = !source && task.task_kind === "agentic_loop"
+        ? [["Loop total", task.loop_progress?.elapsed_ms], ["This iteration", task.loop_progress?.iteration_elapsed_ms]]
+        : [[source ? "Observed span" : "Task elapsed", task.elapsed_ms]];
+      for (const [label, ms] of times) metadata.append(el("dt", label), el("dd", ms == null ? "Not recorded" : loopElapsed(ms)));
+    }
     const workspace = task?.execution_state ? `${bindingSummary()} · ${task.execution_state}` : bindingSummary();
     const lane = taskAgentLane(task);
     if (lane?.key.startsWith("managed:")) metadata.append(el("dt", "Named owner"), el("dd", agentDisplayLabel(lane.name, lane.model)));
@@ -4737,7 +4795,7 @@
       }
     }
     if (task) metadata.append(el("dt", "Images"), el("dd", imageSummary(task.images)));
-    $("task-inspect-context").disabled=!item?.task || item.task.project_id!==S.selectedProjectId;
+    syncTaskContextControls(task);
     $("selected-context").textContent = source ? `Observed context is read-only; no context can be assigned to this native agent through its task card.${task.context_spaces?.length ? `\n${json(task.context_spaces)}` : "\nNo retained context spaces."}` : task ? task.context_spaces?.length ? json(task.context_spaces) : "No retained context spaces for this task." : "Select a task to inspect retained context.";
     $("selected-execution").textContent = source ? `Observed execution: ${item.task.execution_state} · ${nativeActivityLabel(task)}. Playback and task controls do not affect this native agent. Delete removes this observation from Trackr only, without affecting Herdr work or history; this prompt will not reappear on sync or restart.` : item ? `◷ Execution: ${task.execution_state}` : "Select a task to inspect execution.";
     if (task && !source) metadata.append(el("dt", "Admission mode"), el("dd", taskTriggerLabelText(task)));
@@ -4748,7 +4806,7 @@
     const activeIds = activeTaskIds();
     renderQueueActivity();
     const idle = S.queue.idle_wait;
-    $("execution-summary").textContent = `${S.queue.playing ? S.queue.usage?.paused ? "ARMED · USAGE HELD · automatic resume" : "PLAYING" : "PAUSED · no automatic resume"} · active ${activeIds.length}: ${activeIds.join(", ") || "none"}${S.queue.error ? " · " + S.queue.error : ""}${idle ? ` · ${idle.stage} · ${idle.task_id} · since ${new Date(idle.since_ms).toISOString()} · ${idle.next_readback}` : ""}`;
+    $("execution-summary").textContent = `${S.queue.playing ? S.queue.usage?.paused ? "ARMED · USAGE HELD · automatic resume" : "PLAYING" : "PAUSED · no automatic resume"} · active ${activeIds.length}: ${activeIds.join(", ") || "none"}${S.queue.error ? " · " + S.queue.error : ""}${idle ? ` · ${idle.stage} · Task: ${idle.task_id} · Named owner: ${idle.owner_id ?? "none recorded"} · since ${new Date(idle.since_ms).toISOString()} · Next readback: ${idle.next_readback}` : ""}`;
     $("dialogue-admission-status").textContent = task?.task_kind === "ask_user" && activeIds.includes(item.id) ? S.queue.ask_user_status || "" : "";
     $("dialogue-admission-status").hidden = !$("dialogue-admission-status").textContent;
     $("selected-connection").replaceChildren(); if (connection) $("selected-connection").append(el("p", `Connection ${connection.id} · revision ${connection.revision} · ${connection.configuration.kind} · ${traversalCount(connection)}/${connection.configuration.max_traversals} route traversals`));
@@ -4926,12 +4984,13 @@
     }
     for (const input of root.querySelectorAll("input")) input.checked = input.value === choice;
   };
-  const canAutoOpenIntervention = () => S.userPresence?.mode === "active" && interventions.available && !S.busy && !S.uncertain && !S.reading && !S.pick && !S.drag && !S.projectOpen
+  const canAutoOpenDecision = () => S.userPresence?.mode === "active" && !S.busy && !S.uncertain && !S.reading && !S.pick && !S.drag && !S.projectOpen
     && !projectFiles.listing && !projectFiles.loading && !projectHistoryReading
     && !(currentHuman() && $("human-response").value.trim())
     && !(currentDecision()?.status === "waiting" && $("decision-choice").value)
     && !document.hidden && !document.querySelector("dialog[open]")
     && !document.activeElement?.matches("input, textarea, select, [contenteditable='true']");
+  const canAutoOpenIntervention = () => interventions.available && canAutoOpenDecision();
   const scheduleIntervention = () => {
     if (interventions.opening || interventions.scheduled) return;
     const epoch = interventions.epoch;
@@ -4997,8 +5056,10 @@
   };
   const renderInterventions = () => {
     interventions.pending = [...interventions.questions.values()].map(questionEntry);
-    $("decisions").classList.toggle("has-pending", interventions.pending.length > 0);
-    setTooltip($("decisions"), interventions.error || (interventions.pending.length ? `${interventions.pending.length} shared questions across projects and OMP sessions` : "No pending shared questions"));
+    const review = currentGoalsReview();
+    $("intervention-workspace-goals").hidden = !review;
+    $("decisions").classList.toggle("has-pending", Boolean(review) || interventions.pending.length > 0);
+    setTooltip($("decisions"), review ? "Workspace goals need your decision" : S.goalsReviewError || interventions.error || (interventions.pending.length ? `${interventions.pending.length} shared questions across projects and OMP sessions` : "No pending shared questions"));
     if (interventions.available) scheduleIntervention();
     if (!$("intervention-dialog").open) return;
     const selectedEntry = interventions.selected, entries = [...interventions.pending];
@@ -5255,23 +5316,11 @@
     const workspace = S.hierarchy.workspaces.find((workspace) => workspace.id === binding.workspace_id && workspace.endpoint === binding.endpoint && workspace.server_incarnation === binding.server_incarnation);
     return workspace ? S.hierarchy.agents.filter((agent) => agent.workspace_id === workspace.id) : [];
   };
-  // Display association only: live scope and an exact runtime binding corroborate
-  // a named owner; neither a historical pane nor a matching name grants ownership.
+  // Only a live backend annotation associates a pane with a managed owner.
   const projectDisplayOwner = (live) => {
-    const roster = projectManagedAgents();
-    if (live.managed_agent_id != null) return roster.find((owner) => owner.id === live.managed_agent_id)
+    if (live.managed_agent_id == null) return null;
+    return projectManagedAgents().find((owner) => owner.id === live.managed_agent_id)
       || { id: live.managed_agent_id, name: "Unavailable agent", model: "" };
-    let owner = null;
-    for (const task of S.tasks) {
-      const binding = task.agent_binding;
-      if (task.native_source || task.project_id !== S.selectedProjectId || !task.agent_id || !binding
-        || binding.agent_id !== live.id || binding.agent_id !== live.pane_id || binding.tab_id !== live.tab_id) continue;
-      const candidate = roster.find((agent) => agent.id === task.agent_id);
-      if (!candidate || task.assigned_agent && (task.assigned_agent.id !== candidate.id || task.assigned_agent.project_id !== candidate.project_id)) return null;
-      if (owner && owner.id !== candidate.id) return null;
-      owner = candidate;
-    }
-    return owner;
   };
   const projectBoardAgents = (panes = new Map()) => {
     const agents = new Map(projectManagedAgents().map((agent) => [`managed:${agent.id}`, { id: agent.id, key: `managed:${agent.id}`, name: agent.name, model: agent.model, permission: agentPlaybackLabel(agent), color: agent.color }]));
@@ -5302,11 +5351,31 @@
     // History decorates exact current runtimes, never adds roster membership.
     for (const task of observations) {
       const source = task.native_source, agent = agents.get(source.agent_id);
-      if (!agent || agent.tabId !== source.tab_id) continue;
+      if (!agent || agent.tabId !== source.tab_id || !source.occupancy_id || source.occupancy_id !== agent.liveAgent.occupancy_id) continue;
       agent.observation = task; agent.model = source.model || task.model || "";
     }
     return [...agents.values()];
   };
+  // Context membership is reported for the current occupant, not inferred from its task history or edit permissions.
+  const nativeContextEligible = agent => agent?.liveAgent?.context_eligible === true && Boolean(agent.liveAgent.occupancy_id);
+  const workspaceContextUnavailable = () => {
+    if (projectManagedAgents().length) return false;
+    const native = projectNativeAgents();
+    // With no live roster, task history remains inspectable.
+    return native.length > 0 && !native.some(nativeContextEligible);
+  };
+  const syncTaskContextControls = task => {
+    const tab = $("inspector-tab-context"), unavailable = workspaceContextUnavailable();
+    if (unavailable && tab.getAttribute("aria-selected") === "true") {
+      selectInspectorTab("details", tab === document.activeElement || $("inspector-context").contains(document.activeElement));
+    }
+    tab.disabled = unavailable;
+    setTooltip(tab, unavailable ? "Context is unavailable: this workspace has no verified Trackr agent." : "");
+    $("task-inspect-context").disabled = unavailable || !task || task.project_id !== S.selectedProjectId;
+  };
+  const selectedRosterAgent = () => S.rosterNativeId
+    ? projectNativeAgents().find(agent => agent.id === S.rosterNativeId)
+    : projectManagedAgents().find(agent => agent.id === S.rosterDraft?.id);
   const nativeRosterStatus = (agent) => `${agent.liveAgent.native_mutable === true ? "Native · Live · Pane rename available" : "Native · Live · Protected"}${agent.observation ? ` · Last observed ${nativeActivityLabel(agent.observation)}` : ""}`;
   const nativeRosterModel = (agent) => agent.model ? `Last observed: ${agent.model}` : "Not reported";
   const nativeRosterHelp = (agent) => !agent ? "This native agent is no longer in the current workspace inventory. Refresh the hierarchy."
@@ -5408,7 +5477,7 @@
     setTooltip(state, projectPlaybackUnavailable() || `${S.queue.playing ? "Pause" : "Play"} this project's ordinary task queue. Unsaved drafts are unchanged.`);
     $("roster-agent-total").textContent = `(${count}/${limit ?? "unavailable"})`;
     $("roster-new").disabled = locked || !bindingReady() || count >= limit;
-    setTooltip($("roster-new"), limit === null ? "Refresh project capacity before creating agents." : count >= limit ? "Agent capacity reached. Increase capacity or remove an unused agent." : "Create an idle Herdr agent in this workspace without starting tasks or playback.");
+    setTooltip($("roster-new"), limit === null ? "Refresh project capacity before creating agents." : count >= limit ? "Agent capacity reached. Increase capacity or remove an unused agent." : "Add an idle agent here without starting playback. If both sources are configured, open the normal two-source Herdr viewer and select an Editable workspace first.");
     const restriction = S.uncertain ? "Project Agent Limit outcome unknown. Refresh persisted state before another mutation." : S.busy ? "A change is pending. Wait for confirmation." : S.pick || S.drag ? "Finish or cancel the current selection or drag." : !S.projectLoaded || !draft || limit === null ? "Select and refresh a persisted project before changing Project Agent Limit." : !valid ? `Enter a whole decimal integer from ${Math.max(1, count)} to 65535. Arrows do not replace an invalid draft.` : "";
     $("agent-limit-availability").textContent = restriction;
     message(draft?.message || "", Boolean(draft?.error), "agent-limit-message");
@@ -5663,7 +5732,7 @@
     if (!S.busy && !S.uncertain && !S.rosterNativeId) cycleColor("roster-color",direction);
   };
   const rosterControls = () => {
-    const native = Boolean(S.rosterNativeId), renameOnly = $("roster-dialog").classList.contains("rename-only"), id = native ? S.rosterNativeId : S.rosterDraft?.id, locked = S.busy || S.uncertain, agent = native ? projectNativeAgents().find((entry) => entry.id === id) : projectManagedAgents().find((entry) => entry.id === id), missing = Boolean(id && !agent);
+    const native = Boolean(S.rosterNativeId), renameOnly = $("roster-dialog").classList.contains("rename-only"), id = native ? S.rosterNativeId : S.rosterDraft?.id, locked = S.busy || S.uncertain, agent = selectedRosterAgent(), missing = Boolean(id && !agent);
     const nativeReason = native ? nativeRosterEditReason(agent, S.rosterDraft) : "";
     for (const field of document.querySelectorAll("#roster-form input, #roster-form select")) field.disabled = S.busy || native || renameOnly;
     for (const button of document.querySelectorAll("#roster-form button")) button.disabled = S.busy;
@@ -5689,6 +5758,7 @@
     if (renameOnly) $("roster-delete").hidden = $("roster-playback").hidden = true;
     const firstAction = $(renameOnly ? "roster-save" : "roster-cancel");
     if (firstAction.parentElement.firstChild !== firstAction) firstAction.parentElement.prepend(firstAction);
+    $("roster-details-toggle").disabled = !contextOwner(agent);
     $("roster-edit-selected").disabled = locked || !agent || Boolean(nativeReason);
     $("roster-delete-selected").disabled = $("roster-delete").disabled;
     $("roster-pause-selected").disabled = $("roster-playback").disabled;
@@ -5871,8 +5941,8 @@
   const taskMenuLabels = () => {
     const orchestrate = Boolean(S.taskDraft?.orchestrate);
     for (const [id, text, requirement] of [
-      ["task-title", orchestrate ? "Orchestration Goal" : "Title", "Required"],
-      ["task-description", orchestrate ? "Goal Description" : "Description", orchestrate ? "Required" : "Optional"],
+      ["task-title", "Title", "Required"],
+      ["task-description", "Description", "Optional"],
       ["task-model", "Model Selection"],
       ["task-tab", orchestrate ? "Tab Selection" : "Tab", "Required"],
       ["task-agent", orchestrate ? "Ask User Target Agent" : "Agent", "Required"],
@@ -5894,7 +5964,10 @@
     $("task-dialog").dataset.taskKind = !draft.orchestrate ? kind : "";
     $("task-dialog").dataset.orchestrate = String(draft.orchestrate);
     taskMenuLabels();
-    taskImages.hidden = false;
+    $("orchestrate-goals-field").hidden = !draft.orchestrate;
+    for (const id of ["task-title", "task-description"]) $(id).closest("label").hidden = draft.orchestrate;
+    $("task-title").required = !draft.orchestrate;
+    taskImages.hidden = draft.orchestrate;
     taskTriggerFields.hidden = draft.orchestrate;
     updateTriggerPreview();
     taskTriggerSelect.disabled = S.busy || activeTaskIds().includes(draft.original?.id);
@@ -6161,7 +6234,9 @@
       if (S.taskDraft.contentConflict && confirm("Discard this stale draft and open the latest saved description and attachments?")) {
         discardEditor("task"); editorKeys.task = key;
       } else {
-        taskImageComposer.initialize(); taskManagedAgentOptions(); hierarchyOptions(); taskFields(); todoDefinitionCounts(); controls(); $("task-dialog").showModal(); taskImageComposer.render(); return;
+        taskImageComposer.initialize(); taskManagedAgentOptions(); hierarchyOptions(); taskFields(); todoDefinitionCounts(); controls(); $("task-dialog").showModal(); taskImageComposer.render();
+        if (orchestrate) return loadOrchestrationGoals(S.taskDraft);
+        return;
       }
     }
     S.taskDraft = { orchestrate, projectId: S.selectedProjectId, preferredAgent: task?.agent_id || defaultAgent, preserveExistingOwnership: Boolean(task && !task.agent_id && ["standard", "agentic_loop"].includes(task.task_kind || "standard")), prerequisiteIds: [...(task?.prerequisite_ids === undefined ? [] : task.prerequisite_ids)], original: task, images: [...(task?.images || [])], imagesReading: false };
@@ -6183,6 +6258,7 @@
     hierarchyOptions(config?.tab_id || "", config?.agent_id || "");
     taskFields(); S.taskDraft.modelAtOpen = $("task-model").value;
     controls(); $("task-dialog").showModal(); taskImageComposer.render();
+    if (orchestrate) return loadOrchestrationGoals(S.taskDraft);
   };
   const taskPayload = () => {
     const kind = $("task-kind").value; let config = null;
@@ -6255,9 +6331,18 @@
     if (draft.orchestrate) {
       const preferences = {}; for (const kind of ["agentic_loop", "prompt_user_to_complete_task", "ask_user"]) preferences[kind] = number("preference-" + kind, 0, 5);
       requireProjectBinding();
-      const body = { title: $("task-title").value, description: $("task-description").value, model: requireModel($("task-model").value), usage_policy: $("usage-policy").value, task_type_preferences: preferences, ask_user_target: preferences.ask_user === 1 ? null : dialogTarget() };
+      if (!orchestrationGoalsAvailable(draft) || !goalsFieldState(draft.goalsEditor, "orchestrate-goals")) throw new Error("Current workspace goals are unavailable or invalid. No orchestration was submitted.");
+      const body = { goals: goalsFieldText(draft.goalsEditor, $("orchestrate-goals-text")), expected_goals_revision: draft.goalsEditor.record.revision, model: requireModel($("task-model").value), usage_policy: $("usage-policy").value, task_type_preferences: preferences, ask_user_target: preferences.ask_user === 1 ? null : dialogTarget() };
       $("task-magic").hidden = false; message("The real orchestrator is running. The form remains open until its response. Tasks are created in the project queue.", false, "task-message");
-      try { await mutate("/api/task-lists", "POST", body, (result) => { for (const task of result.tasks) upsert(S.tasks, task); clearSelection(); discardEditor("task"); $("task-dialog").close(); }, "task-message"); } finally { $("task-magic").hidden = true; }
+      try { await mutate("/api/task-lists", "POST", body, (result) => { for (const task of result.tasks) upsert(S.tasks, task); clearSelection(); discardEditor("task"); $("task-dialog").close(); }, "task-message"); }
+      catch (error) {
+        if (error.code === "project_conflict" && draft === S.taskDraft) {
+          draft.goalsEditor.blocked = true; orchestrationGoalsControls();
+          await refreshGoalsReview(draft);
+          throw new Error(`${error.message} Close and reopen Orchestrate to load the current workspace goals.`);
+        }
+        throw error;
+      } finally { $("task-magic").hidden = true; }
       return;
     }
     if (draft.savingMediaGuard) return;
@@ -6612,6 +6697,7 @@
   };
   // Shared popup for workspace tabs, graph owners and inspector categories.
   let contextTarget = null, workspaceRenameTarget = null, contextDeleteTarget = null, contextReturnFocus = null, contextOrigin = null;
+  let workspaceGoalsEditor = null;
   const pointerPopups = new Map();
   const popupOrigin = (event, fallback = contextOrigin) => {
     if (event && (event.type === "contextmenu" || event.detail > 0) && Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) return { x: event.clientX, y: event.clientY };
@@ -6686,11 +6772,12 @@
     contextReturnFocus = category ? target.row.button : event.currentTarget;
     const menu = $("owner-context-menu");
     menu.setAttribute("aria-label",category ? `${target.row.category.parent ? "Subcategory" : "Category"} actions` : "Workspace or agent actions");
-    for (const action of ["new", "rename", "delete"]) {
+    for (const action of ["new", "rename", "delete", "goals"]) {
       const button = $(`owner-context-${action}`);
-      button.hidden = action==="new" && !category;
+      button.hidden = action === "new" && !category || action === "goals" && target.kind !== "workspace";
       if (button.hidden) { button.disabled=true; continue; }
-      button.textContent=category ? categoryActionLabel(action==="rename" ? "edit" : action,target.row.category) : action==="rename" ? "Rename" : "Delete";
+      if (category) button.textContent = categoryActionLabel(action === "rename" ? "edit" : action, target.row.category);
+      else if (action !== "goals") button.textContent = action === "rename" ? "Rename" : "Delete";
       try { requireContextTarget(target, action); button.disabled = false; button.title = ""; }
       catch (error) { button.disabled = true; button.title = error.message; }
     }
@@ -6698,6 +6785,7 @@
     (menu.querySelector("button:not(:disabled)") || menu).focus();
   };
   const openWorkspaceMenu = (event, id) => {
+    if (event.type === "keydown" && (event.repeat || !(event.key === "ContextMenu" || event.shiftKey && event.key === "F10"))) return;
     event.preventDefault();
     if (S.busy || S.pick || S.drag || isProvisionalProject(id) || document.querySelector("dialog[open]")) return;
     void selectProject(id);
@@ -6746,6 +6834,289 @@
       showPointerPopup($("roster-dialog"), origin); $("roster-name").focus(); $("roster-name").select();
     }
   };
+  const workspaceGoalsCurrent = (editor) => editor && workspaceGoalsEditor === editor && $("workspace-goals-dialog").open
+    && editor.target.id === S.selectedProjectId && editor.epoch === S.projectEpoch;
+  const currentGoalsReview = () => {
+    const review = S.goalsReview;
+    return review && review.id === S.selectedProjectId && review.epoch === S.projectEpoch && review.decision_required ? review : null;
+  };
+  const openGoalsReview = async () => {
+    const review = currentGoalsReview();
+    if (!review || $("workspace-goals-dialog").open) return;
+    const project = selectedProject(), target = { kind: "workspace", id: project.id, name: project.name, scope: focusScope() };
+    requireContextTarget(target, "goals");
+    review.shown = true;
+    return openWorkspaceGoalsEditor(target, null, review);
+  };
+  const maybeShowGoalsReview = async () => {
+    const review = currentGoalsReview();
+    if (!review || review.shown || interventions.opening || !canAutoOpenDecision()) return;
+    try { await openGoalsReview(); }
+    catch (error) { message(error.message, true); }
+  };
+  const refreshGoalsReview = async (orchestrateDraft = null) => {
+    const id = S.selectedProjectId, epoch = S.projectEpoch;
+    if (!id || isProvisionalProject(id)) return;
+    if (!orchestrateDraft && S.goalsReviewRead?.id === id && S.goalsReviewRead.epoch === epoch) return;
+    const read = { id, epoch }; S.goalsReviewRead = read;
+    const current = () => S.goalsReviewRead === read && id === S.selectedProjectId && epoch === S.projectEpoch;
+    try {
+      const result = await request(`/api/projects/${id}/goals/review`, {}, "");
+      if (!current()) return;
+      if (!Number.isSafeInteger(result?.revision) || result.revision < 0 || typeof result.decision_required !== "boolean" || !(result.reason === null || typeof result.reason === "string")) throw new Error("Invalid goals review response.");
+      const previous = currentGoalsReview();
+      S.goalsReview = { ...result, id, epoch, shown: previous?.revision === result.revision && previous.shown };
+      S.goalsReviewError = "";
+      const editor = workspaceGoalsEditor;
+      if (editor?.review && workspaceGoalsCurrent(editor) && !editor.saving && !editor.blocked && (!result.decision_required || result.revision !== editor.review.revision)) {
+        editor.blocked = true; workspaceGoalsControls();
+        message("This decision changed. Copy any draft you want to keep, then close it and review the current workspace.", true, "workspace-goals-message");
+      }
+      renderInterventions();
+      const submitted = orchestrateDraft && S.taskDraft === orchestrateDraft && $("task-dialog").open && !document.hidden && S.userPresence?.mode === "active";
+      if (submitted) await openGoalsReview(); else await maybeShowGoalsReview();
+    } catch (error) {
+      if (current()) {
+        S.goalsReviewError = `Workspace goals review unavailable: ${error.message}`;
+        S.goalsReview = null;
+        if (workspaceGoalsEditor?.review && workspaceGoalsCurrent(workspaceGoalsEditor) && !workspaceGoalsEditor.saving && !workspaceGoalsEditor.blocked) {
+          workspaceGoalsEditor.blocked = true; workspaceGoalsControls();
+          message(`${S.goalsReviewError}. Close and reopen to review the current goals.`, true, "workspace-goals-message");
+        }
+        renderInterventions();
+      }
+    } finally { if (S.goalsReviewRead === read) S.goalsReviewRead = null; }
+  };
+  const loadCompletionCheck = async (root, projectId, current, authorize, changed) => {
+    root.hidden = true;
+    root.replaceChildren();
+    const path = `/api/projects/${projectId}/completion-check`;
+    const digest = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+    const validate = record => {
+      if (record?.project_id !== projectId || !Number.isSafeInteger(record.goals_revision) || record.goals_revision < 0
+        || !["unconfigured", "awaiting_candidate", "pending", "passed", "failed", "inconclusive", "stale"].includes(record.status)
+        || !(record.candidate_sha256 === null || digest(record.candidate_sha256))
+        || !(record.findings === null || typeof record.findings === "string")
+        || (record.status !== "unconfigured" && (typeof record.checker_id !== "string" || typeof record.criteria !== "string"))) {
+        throw new Error("Invalid completion check response.");
+      }
+      return record;
+    };
+    const heading = el("strong", "Completion check"), details = el("div", "", "check-details");
+    const label = el("label", "Candidate SHA-256"), input = el("input");
+    input.autocomplete = "off"; input.spellcheck = false;
+    input.placeholder = "64 lowercase hexadecimal characters";
+    label.append(input);
+    const submit = el("button", "Submit candidate"), reload = el("button", "Reload check"), actions = el("div", "", "button-row");
+    submit.type = reload.type = "button"; actions.append(submit, reload);
+    const feedback = el("p"); feedback.setAttribute("role", "status");
+    root.append(heading, details, label, actions, feedback);
+    let snapshot = null, busy = false;
+    const controls = () => {
+      input.disabled = busy || !snapshot || snapshot.status === "unconfigured";
+      submit.disabled = input.disabled || !digest(input.value) || input.value === snapshot?.candidate_sha256;
+      reload.disabled = busy;
+    };
+    const show = record => {
+      snapshot = record;
+      root.hidden = record.status === "unconfigured";
+      if (root.hidden) return;
+      details.textContent = `Checker: ${record.checker_id}\nGoals revision: ${record.goals_revision} (read-only)\nCriteria: ${record.criteria}\nSubmitted SHA-256: ${record.candidate_sha256 ?? "None"}\nVerdict: ${record.status}\nFindings: ${record.findings ?? "None"}`;
+      details.tabIndex = 0;
+      input.value = record.candidate_sha256 ?? "";
+      input.setAttribute("aria-invalid", "false");
+    };
+    const update = async write => {
+      if (!current() || busy || (write && (!snapshot || submit.disabled || !digest(input.value)))) return;
+      if (!write && snapshot && input.value !== (snapshot.candidate_sha256 ?? "")
+          && !confirm("Discard the candidate draft and reload the current completion check?")) return;
+      busy = true; controls(); feedback.textContent = ""; feedback.className = "";
+      changed(true, write);
+      try {
+        let next;
+        if (write) {
+          authorize();
+          const candidate = input.value;
+          next = validate(await send(`${path}/candidate`, "PUT", {
+            expected_goals_revision: snapshot.goals_revision, expected_candidate_sha256: snapshot.candidate_sha256, candidate_sha256: candidate,
+          }, ""));
+          if (next.candidate_sha256 !== candidate || next.goals_revision !== snapshot.goals_revision
+            || next.checker_id !== snapshot.checker_id || next.criteria !== snapshot.criteria) throw new Error("The server did not confirm this submission.");
+        } else next = validate(await request(path, {}, ""));
+        if (current()) { show(next); if (write) feedback.textContent = "Candidate submitted."; }
+      } catch (error) {
+        if (current()) {
+          details.textContent = "Current verdict unavailable.";
+          snapshot = null; root.hidden = false;
+          feedback.textContent = `${write ? "Candidate submission not confirmed" : "Could not load completion check"}: ${error.message} Reload the check before submitting.`;
+          feedback.className = "failure";
+        }
+      } finally {
+        busy = false;
+        if (current()) { controls(); changed(snapshot?.status !== "unconfigured", false); }
+      }
+    };
+    input.addEventListener("input", () => {
+      controls();
+      const invalid = input.value !== "" && !digest(input.value);
+      input.setAttribute("aria-invalid", String(invalid));
+      feedback.textContent = invalid ? "Enter exactly 64 lowercase hexadecimal characters." : "";
+      feedback.className = invalid ? "failure" : "";
+    });
+    input.addEventListener("keydown", event => {
+      if (event.key === "Enter" || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s")) {
+        event.preventDefault(); event.stopPropagation(); void update(true);
+      }
+    });
+    submit.addEventListener("click", () => update(true));
+    reload.addEventListener("click", () => update(false));
+    await update(false);
+  };
+  const GOALS_LIMIT = 10000;
+  const goalsFieldText = (editor, field) => editor?.record && field.value === editor.displayed ? editor.record.goals : field.value;
+  const goalsFieldState = (editor, prefix) => {
+    const field = $(`${prefix}-text`), text = goalsFieldText(editor, field), count = [...text].length;
+    const error = count > GOALS_LIMIT ? `Workspace goals exceed the ${GOALS_LIMIT} character limit.` : /\p{Cs}/u.test(text) ? "Workspace goals contain an unpaired Unicode surrogate." : "";
+    const validation = $(`${prefix}-validation`);
+    validation.hidden = !error;
+    if (validation.textContent !== error) validation.textContent = error;
+    field.setAttribute("aria-invalid", String(Boolean(error)));
+    const counter = $(`${prefix}-count`), caption = `${count}/${GOALS_LIMIT}`;
+    if (counter.textContent !== caption) counter.textContent = caption;
+    return !error;
+  };
+  const validWorkspaceGoals = (record) => typeof record?.goals === "string" && Number.isSafeInteger(record.revision) && record.revision >= 0;
+  const loadGoalsField = async (id, editor, field, current, revision) => {
+    const record = await request(`/api/projects/${id}/goals`, {}, "");
+    if (!current()) return false;
+    if (!validWorkspaceGoals(record)) throw new Error("Invalid goals response.");
+    if (revision !== undefined && revision !== record.revision) throw new Error("The reviewed goals have changed.");
+    const retained = editor.retained;
+    if (retained && field.value !== retained.displayed && !confirm("Replace your unsaved Orchestrate goals with the currently saved workspace goals?")) {
+      if (record.revision !== retained.record.revision || record.goals !== retained.record.goals) throw new Error("Your draft was retained but its revision has changed; it cannot be submitted.");
+      editor.record = record; editor.displayed = retained.displayed; delete editor.retained;
+      return true;
+    }
+    // HTML textareas normalize CR/CRLF. Keep the exact persisted string until edited.
+    field.value = record.goals; editor.displayed = field.value; editor.record = record;
+    delete editor.retained;
+    return true;
+  };
+  const orchestrationGoalsAvailable = (draft) => {
+    const editor = draft.goalsEditor;
+    return editor?.record && !editor.blocked && !editor.checkSubmitting && (!editor.goalsLocked || $("orchestrate-goals-text").value === editor.displayed)
+      && draft === S.taskDraft && draft.projectId === S.selectedProjectId && editor.epoch === S.projectEpoch && $("task-dialog").open;
+  };
+  const orchestrationGoalsControls = () => {
+    const draft = S.taskDraft, editor = draft?.goalsEditor;
+    $("orchestrate-goals-text").readOnly = !editor?.record || Boolean(editor.blocked || editor.goalsLocked);
+    const valid = goalsFieldState(editor, "orchestrate-goals");
+    $("task-save").disabled ||= !valid || !draft || !orchestrationGoalsAvailable(draft);
+  };
+  const loadOrchestrationGoals = async (draft) => {
+    const prior = draft.goalsEditor, field = $("orchestrate-goals-text");
+    const editor = { epoch: S.projectEpoch, retained: prior?.record ? prior : prior?.retained };
+    draft.goalsEditor = editor;
+    if (!editor.retained) field.value = "";
+    const current = () => S.taskDraft === draft && draft.goalsEditor === editor && draft.projectId === S.selectedProjectId && editor.epoch === S.projectEpoch && $("task-dialog").open;
+    void loadCompletionCheck($("orchestrate-completion"), draft.projectId, current, () => {
+      if (S.busy || S.uncertain) throw new Error("Another operation is unresolved.");
+      requireProjectBinding();
+    }, (locked, writing) => { editor.goalsLocked = locked; editor.checkSubmitting = writing; controls(); });
+    controls(); message("", false, "task-message");
+    try {
+      if (await loadGoalsField(draft.projectId, editor, field, current)) controls();
+    } catch (error) {
+      if (current()) message(`Could not load workspace goals: ${error.message} Cancel and reopen to try again.`, true, "task-message");
+    }
+  };
+  $("orchestrate-goals-text").addEventListener("input", controls);
+  // Match the server's substantive-rewrite comparison without altering the submitted text.
+  const comparableGoals = text => Array.from(text.replace(/\p{White_Space}/gu, ""), c => c.toLowerCase()).join("");
+  const workspaceGoalsControls = () => {
+    const editor = workspaceGoalsEditor, field = $("workspace-goals-text");
+    const choosing = Boolean(editor?.review && !editor.rewriting), valid = goalsFieldState(editor, "workspace-goals");
+    const locked = !editor?.record || editor.saving || editor.blocked || editor.goalsLocked;
+    field.readOnly = !editor?.record || editor.saving || editor.goalsLocked || choosing;
+    $("workspace-goals-dialog").dataset.choosing = String(choosing);
+    $("workspace-goals-close").hidden = !choosing; $("workspace-goals-close").disabled = Boolean(editor?.saving || editor?.checkSubmitting);
+    $("workspace-goals-cancel").hidden = choosing;
+    field.hidden = choosing; $("workspace-goals-label").hidden = choosing;
+    $("workspace-goals-save").hidden = choosing;
+    const rewrite = editor?.rewriting && editor.record && comparableGoals(goalsFieldText(editor, field));
+    $("workspace-goals-save").disabled = locked || choosing || !valid || Boolean(editor?.rewriting && (!rewrite || rewrite === editor.originalComparison));
+    for (const id of ["workspace-goals-rewrite", "workspace-goals-autofill"]) {
+      $(id).hidden = !choosing; $(id).disabled = locked || !choosing;
+    }
+    $("workspace-goals-cancel").disabled = Boolean(editor?.saving || editor?.checkSubmitting);
+  };
+  const openWorkspaceGoalsEditor = async (target, origin, review = null) => {
+    requireContextTarget(target, "goals");
+    const editor = { target, epoch: S.projectEpoch, review, record: null, saving: false, blocked: false };
+    workspaceGoalsEditor = editor;
+    const field = $("workspace-goals-text"), dialog = $("workspace-goals-dialog");
+    setMenuTitle("workspace-goals-heading", review ? "decisions" : "goals", review ? "Workspace Goals Decision" : "Set Workspace Goals");
+    dialog.dataset.review = String(Boolean(review));
+    $("workspace-goals-reason").hidden = !review;
+    $("workspace-goals-reason").textContent = review ? `${target.name} is paused. ${review.reason || "The workspace goals need review."}\n\nRewrite the goals or auto-fill them from the task graph.` : "";
+    field.value = ""; workspaceGoalsControls(); message("", false, "workspace-goals-message");
+    showPointerPopup(dialog, origin); (review ? $("workspace-goals-close") : field).focus();
+    void loadCompletionCheck($("workspace-completion"), target.id, () => workspaceGoalsCurrent(editor), () => {
+      if (S.busy || S.uncertain || editor.saving) throw new Error("Another operation is unresolved.");
+      requireContextTarget(target, "goals");
+    }, (locked, writing) => { editor.goalsLocked = locked; editor.checkSubmitting = writing; workspaceGoalsControls(); });
+    try {
+      if (await loadGoalsField(target.id, editor, field, () => workspaceGoalsCurrent(editor), review?.revision)) {
+        if (review) editor.originalComparison = comparableGoals(editor.record.goals);
+        workspaceGoalsControls();
+        if (review && !$("workspace-goals-rewrite").disabled) $("workspace-goals-rewrite").focus();
+      }
+    } catch (error) {
+      if (workspaceGoalsCurrent(editor)) message(`Could not load goals: ${error.message} Cancel and reopen to try again.`, true, "workspace-goals-message");
+    }
+  };
+  const openWorkspaceGoals = async (event) => {
+    const target = contextTarget;
+    if (target?.kind !== "workspace") return;
+    requireContextTarget(target, "goals");
+    const origin = popupOrigin(event); $("owner-context-menu").close();
+    return openWorkspaceGoalsEditor(target, origin);
+  };
+  const saveWorkspaceGoals = async (autoFill = false) => {
+    const editor = workspaceGoalsEditor;
+    if (!workspaceGoalsCurrent(editor)) return;
+    workspaceGoalsControls();
+    if ($(autoFill ? "workspace-goals-autofill" : "workspace-goals-save").disabled) return;
+    requireContextTarget(editor.target, "goals");
+    const goals = autoFill ? "" : goalsFieldText(editor, $("workspace-goals-text")), expected_revision = editor.record.revision;
+    editor.saving = true; workspaceGoalsControls();
+    message("", false, "workspace-goals-message");
+    try {
+      const record = await send(`/api/projects/${editor.target.id}/goals`, "PUT", { goals, expected_revision }, "");
+      if (!workspaceGoalsCurrent(editor)) return;
+      if (!validWorkspaceGoals(record) || record.goals !== goals || record.revision <= expected_revision) throw new Error("The server did not confirm these goals.");
+      $("workspace-goals-dialog").close();
+      if (editor.review) {
+        S.goalsReviewRead = null; S.goalsReview = null;
+        renderInterventions(); void refreshGoalsReview();
+      }
+    } catch (error) {
+      if (!workspaceGoalsCurrent(editor)) return;
+      editor.blocked = true;
+      message(`${error.rejected ? "Save rejected" : "Save not confirmed"}: ${error.message} Copy any text you want to keep, then cancel and reopen to read the current goals.`, true, "workspace-goals-message");
+    } finally {
+      editor.saving = false;
+      if (workspaceGoalsCurrent(editor)) workspaceGoalsControls();
+    }
+  };
+  $("owner-context-goals").addEventListener("click", attempt(openWorkspaceGoals));
+  $("workspace-goals-form").addEventListener("submit", attempt(() => saveWorkspaceGoals(), "workspace-goals-message"));
+  $("workspace-goals-autofill").addEventListener("click", attempt(() => saveWorkspaceGoals(true), "workspace-goals-message"));
+  $("workspace-goals-rewrite").addEventListener("click", () => {
+    if (!workspaceGoalsCurrent(workspaceGoalsEditor) || $("workspace-goals-rewrite").disabled) return;
+    workspaceGoalsEditor.rewriting = true; workspaceGoalsControls(); $("workspace-goals-text").focus();
+  });
+  $("workspace-goals-text").addEventListener("input", workspaceGoalsControls);
   const deleteContextOwner = async (event) => {
     const target = contextTarget, owner = requireContextTarget(target, "delete"), origin = popupOrigin(event);
     $("owner-context-menu").close();
@@ -6786,13 +7157,16 @@
   $("workspace-rename-form").addEventListener("submit", attempt(saveWorkspaceRename, "workspace-rename-message"));
   $("owner-delete-form").addEventListener("submit", attempt(confirmContextDelete, "owner-delete-message"));
   $("owner-context-menu").addEventListener("keydown", (event) => {
+    if (event.key.toLowerCase() === "g" && !event.altKey && !event.ctrlKey && !event.metaKey && !event.isComposing && !$("owner-context-goals").hidden) {
+      event.preventDefault(); if (!event.repeat) $("owner-context-goals").click(); return;
+    }
     if (!["Home", "End"].includes(event.key)) return;
     event.preventDefault();
     const buttons = [...$("owner-context-menu").querySelectorAll("button")].filter((button) => !button.disabled && !button.hidden);
     const next = event.key === "Home" ? 0 : buttons.length - 1;
     buttons[next]?.focus();
   });
-  for (const id of ["owner-context-menu", "workspace-rename-dialog", "owner-delete-dialog", "roster-dialog"]) {
+  for (const id of ["owner-context-menu", "workspace-rename-dialog", "workspace-goals-dialog", "owner-delete-dialog", "roster-dialog"]) {
     $(id).addEventListener("click", (event) => {
       if (id === "roster-dialog" && !$(id).classList.contains("rename-only")) return;
       const rect = $(id).getBoundingClientRect();
@@ -6806,6 +7180,7 @@
         clearPointerPopup($(id)); return;
       }
       if (!$(id).open) clearPointerPopup($(id));
+      if (id === "workspace-goals-dialog" && !$(id).open) workspaceGoalsEditor = null;
       if (id === "owner-delete-dialog" && !$(id).open) contextDeleteTarget = null;
       if (!contextReturnFocus) return;
       requestAnimationFrame(() => {
@@ -6817,6 +7192,8 @@
   }
   const closeDialog = (id) => {
     if (S.busy) return;
+    if (id === "workspace-goals-dialog" && (workspaceGoalsEditor?.saving || workspaceGoalsEditor?.checkSubmitting)) return;
+    if (id === "task-dialog" && S.taskDraft?.goalsEditor?.checkSubmitting) return;
     if (id === "context-dialog") { $("context-close").click(); return; }
     if (id === "owner-delete-dialog") contextDeleteTarget = null;
     clearPointerPopup($(id));
@@ -6872,19 +7249,12 @@
   });
   $("project-tab").addEventListener("click", () => setProjectOpen(!S.projectOpen, true));
   $("project-close").addEventListener("click", () => setProjectOpen(false, true));
-  $("project-create").addEventListener("click", projectAttempt(createProject, true));
-  $("project-create-source").addEventListener("change", renderProjectControls);
-  $("project-add").addEventListener("click", projectAttempt(async () => {
-    setProjectOpen(true);
-    if (projectDrafts.create.pending || $("project-create-source-field").hidden) await createProject();
-    else $("project-create-source").focus();
-  }, true));
+  for (const id of ["project-add", "project-create", "project-create-replay"]) $(id).addEventListener("click", projectAttempt(createProject, true));
   $("project-rename-name").addEventListener("input", projectAttempt(() => { const draft = projectDraft(); if (draft && !draft.pending) { draft.name = $("project-rename-name").value; persistProjectDrafts(); } }));
   $("project-rename").addEventListener("submit", projectAttempt(renameProject));
   $("project-delete").addEventListener("click", attempt(deleteProject, "project-message"));
   $("project-reconnect").addEventListener("click", attempt(reconnectProject, "project-message"));
   $("project-operation-replay").addEventListener("click", projectAttempt(() => { const draft = projectDraft(); if (draft?.pending) return performProjectOperation(draft, draft.pending); }));
-  $("project-create-replay").addEventListener("click", projectAttempt(createProject, true));
   $("project-status-refresh").addEventListener("click", attempt(() => refresh(true, true), "project-message"));
   $("project-save").addEventListener("click", saveProject);
   $("project-load").addEventListener("click", openProjectFiles);
@@ -7074,9 +7444,9 @@
     const binding=projectBinding();
     return [
       ...projectManagedAgents().map(a=>({id:a.id,name:a.name,color:a.color,key:`managed:${a.id}`})),
-      ...projectNativeAgents().filter(a=>binding && a.liveAgent?.occupancy_id).map(a=>({
+      ...projectNativeAgents().filter(a=>binding && nativeContextEligible(a)).map(a=>({
         id:a.id,name:a.name || a.id,native:true,color:agentLaneColor(a.id),
-        key:json(["native",binding.endpoint,binding.server_incarnation,binding.durable_id,nativeRosterTarget(a)]),
+        key:json(["native",binding.endpoint,binding.server_incarnation,binding.durable_id,a.id,nativeRosterTarget(a)]),
       })),
     ];
   };
@@ -7106,13 +7476,13 @@
     $("context-keys").append(hint);
   }
   let inspection = null;
-  const contextOwner = () => {
-    const draft=S.rosterDraft;
-    if(!S.rosterNativeId) return projectManagedAgents().find(a=>a.id===draft?.id);
-    const binding=projectBinding();
-    if(!draft?.native || draft.id!==S.rosterNativeId || !draft.target?.expected_occupancy_id ||
-       !binding || draft.endpoint!==binding.endpoint || draft.incarnation!==binding.server_incarnation) return;
-    return projectNativeAgents().find(a=>a.id===draft.id && json(nativeRosterTarget(a))===json(draft.target));
+  const contextOwner = (agent = selectedRosterAgent()) => {
+    if (!S.rosterNativeId) return agent;
+    const draft=S.rosterDraft, binding=projectBinding();
+    if (!nativeContextEligible(agent) || !draft?.native || draft.id!==S.rosterNativeId ||
+        !binding || draft.endpoint!==binding.endpoint || draft.incarnation!==binding.server_incarnation ||
+        json(nativeRosterTarget(agent))!==json(draft.target)) return;
+    return agent;
   };
   const nativeContextTaskMatches = (live,t,binding) => {
     const src=t.native_source;
@@ -7132,7 +7502,7 @@
   };
   const openContext = () => {
     const a=contextOwner();
-    if(!a){message("Select the current agent row again before opening Context.",false,"roster-message");return;}
+    if (!a) return;
     const owned=contextOwnerTasks(a), t=(!S.rosterNativeId && owned.findLast(t=>t.execution_state==="running")) || owned.at(-1);
     showTaskSnapshot(a,t,false);
   };
@@ -7141,7 +7511,7 @@
     : json(["managed",managedContextOwnerId(t)]);
   $("task-inspect-context").onclick=()=>{
     const t=selected()?.task;
-    if (!t || t.project_id!==S.selectedProjectId) return;
+    if (!t || t.project_id!==S.selectedProjectId || workspaceContextUnavailable()) return;
     let owner;
     if (t.native_source) {
       const binding=projectBinding(), live=projectLiveAgents().find(a=>nativeContextTaskMatches(a,t,binding));
@@ -7188,7 +7558,7 @@
     if (snapshot.project===S.selectedProjectId && snapshot.epoch===S.projectEpoch) {
       const current=snapshot.id && S.tasks.find(t=>t.id===snapshot.id && t.project_id===snapshot.project);
       if (!snapshot.id || (current && taskScope(current)===snapshot.scope)) {
-        if (snapshot.pinned && selected()?.task?.id===snapshot.id) return true;
+        if (snapshot.pinned && selected()?.task?.id===snapshot.id && !workspaceContextUnavailable()) return true;
         const owner=!snapshot.pinned && contextOwner();
         if(owner && owner.id===snapshot.owner && owner.liveAgent?.occupancy_id===snapshot.occupancy &&
            (!owner.liveAgent || snapshot.liveScope===focusScope() && (!current || nativeContextTaskMatches(owner.liveAgent,current,projectBinding())))) return true;
@@ -7349,8 +7719,8 @@
     renderContextStrip(s);
     updateContextComposition(s); buildContextTree(s); renderContextSelection(s);
     $("context-notice").textContent = s.id
-      ? "Public task snapshot. Live OMP context requires a delegated reader; this browser has none."
-      : "No task snapshot for this agent.";
+      ? "Public task snapshot. Use Agents → Context in the native TUI to read live tool definitions or edit private references for an authorized owner."
+      : "No public task snapshot for this agent. To read live tool definitions or edit a private reference, use Agents → Context in the native TUI with an authorized owner.";
   };
   const contextFocusRow = (s,row,focus=false) => {
     if (s.focusRow?.button) s.focusRow.button.tabIndex=-1;
@@ -8056,7 +8426,7 @@
     if (editing) return;
     if (event.key.toLowerCase() === "c") {
       event.preventDefault();
-      if (!event.repeat) openContext();
+      if (!event.repeat) $("roster-details-toggle").click();
       return;
     }
     if (event.key === " " && event.target.closest("button, summary")) return;
@@ -8125,7 +8495,8 @@
     renderDecisions(); controls();
   }); $("decision-evidence").addEventListener("input", controls);
   $("decision-form").addEventListener("submit", attempt(() => submitDecision($("decision-choice").value)));
-  $("decisions").addEventListener("click", attempt(() => openInterventions()));
+  $("decisions").addEventListener("click", attempt(() => currentGoalsReview() && !interventions.pending.length ? openGoalsReview() : openInterventions()));
+  $("intervention-workspace-goals").addEventListener("click", attempt(openGoalsReview, "intervention-message"));
   $("intervention-selector").addEventListener("click", attempt((event) => {
     const button = event.target.closest("button[data-intervention-key]");
     if (button) return openInterventions(button.dataset.interventionKey);
@@ -8396,6 +8767,7 @@
   void watchProjectChanges();
   setInterval(() => {
     if (!document.hidden) { renderUsage(); renderBoard(); renderSelectedTodo(); void refreshQuestions(); }
+    if (!document.hidden && !S.busy) void refreshGoalsReview();
     if (!document.hidden && S.selectedProjectId && !isProvisionalProject(S.selectedProjectId)) void refreshRosterHierarchy().catch(() => {});
     if (!document.hidden && !$("inspector-todos").hidden) {
       renderTodos();

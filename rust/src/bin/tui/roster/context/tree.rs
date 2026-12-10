@@ -1,4 +1,4 @@
-//! Tree identity is independent of visible row indices. Only public entries create children.
+//! Selection and disclosure use tree nodes rather than visible row indices.
 use super::*;
 use std::borrow::Cow;
 
@@ -30,8 +30,10 @@ impl Node {
 
     pub(super) fn contains(self, i: usize, e: &Entry, grouping: &grouping::Grouping) -> bool {
         match self {
-            Self::Category(g) => grouping.ancestors(e.group).any(|ancestor| ancestor == g),
-            Self::Tool(g, name) => g == e.group && Some(name) == e.tool,
+            // Local sources are separate leaves. Category text, exports and token estimates
+            // still describe only the assembled projection, not source files or references.
+            Self::Category(g) => e.local_source().is_none() && grouping.ancestors(e.group).any(|ancestor| ancestor == g),
+            Self::Tool(g, name) => e.local_source().is_none() && g == e.group && Some(name) == e.tool,
             Self::Entry(n) => n == i,
         }
     }
@@ -111,7 +113,7 @@ impl Inspector {
         for (i, entry) in self.entries.iter().enumerate() {
             self.category_rows[entry.group] = CategoryRow { visible: true, branch: true };
             if self.chronological {
-                self.rows.push(Node::Entry(i));
+                if !self.owner_tree.is_private(Some(Node::Entry(i))) { self.rows.push(Node::Entry(i)); }
             } else if self.expanded[entry.group] && let Some(tool) = entry.tool {
                 let branch = (entry.group, tool);
                 let indices = children.entry(branch).or_insert_with(Vec::new);
@@ -121,7 +123,7 @@ impl Inspector {
         // Keep evidence independent of disclosure arrows and chronological order:
         // Find must see collapsed custom children, not every category definition.
         for g in 0..self.category_rows.len() {
-            self.category_rows[g].visible |= if self.grouping.local() { self.grouping.user_created(g) }
+            self.category_rows[g].visible |= if self.grouping.local() || g >= GROUPS.len() { self.grouping.user_created(g) }
                 else { self.runtime.live_categories[g] || self.usage.category(g).or(self.runtime.estimates[g]).is_some_and(|n| n > 0) };
             if self.category_rows[g].visible {
                 for parent in self.grouping.ancestors(g).skip(1) {
@@ -141,20 +143,23 @@ impl Inspector {
             let Some(node) = candidate else { break 0 };
             if let Some(i) = self.rows.iter().position(|&r| r == node) { break i; }
             if self.chronological {
-                break self.entries.iter().enumerate().position(|(i, e)| node.contains(i, e, &self.grouping)).unwrap_or(0);
+                break self.rows.iter().position(|r| matches!(*r, Node::Entry(i) if node.contains(i, &self.entries[i], &self.grouping))).unwrap_or(0);
             }
             candidate = node.parent(&self.entries, &self.grouping);
         };
         self.focus_row = cursor.and_then(|node| self.rows.iter().position(|&r| r == node));
         if self.focus == 15 && self.focus_row.is_none() { self.focus = 0; }
         if self.selected_node() != selected { self.scroll = 0; }
+        if self.reference_view.as_ref().is_some_and(|(id,_)| self.owner_target() != Some(owner::Target::Entry(*id))) {
+            self.reference_view = None;
+        }
         self.tree_offset = self.tree_offset.min(self.rows.len().saturating_sub(self.tree_slots));
     }
 
     fn append_branch(&mut self, g: usize, tools: &mut std::collections::HashMap<(usize,usize), Vec<usize>>) {
         self.rows.push(Node::Category(g));
         if !self.expanded[g] { return; }
-        if self.grouping.local() {
+        if self.grouping.local() || g >= GROUPS.len() {
             for child in 0..self.expanded.len() {
                 if self.category_rows[child].visible && self.grouping.parent(child) == Some(g) { self.append_branch(child, tools); }
             }
@@ -200,6 +205,17 @@ impl Inspector {
     }
 
     pub(super) fn reveal_tree_selection(&mut self) {
+        if self.auto_tool_tab && self.page == Page::Live {
+            // Preserve the Raw source reader (including its byte selection) everywhere else.
+            let tool = match self.rows.get(self.row) {
+                Some(&Node::Entry(i)) => matches!(self.entries[i].formatted, Some(Presentation::Tool(_))),
+                Some(&Node::Category(g)) => self.runtime.owner_epoch.is_some()
+                    && matches!(self.grouping.id(g), "builtin" | "custom"),
+                _ => false,
+            };
+            let tab = usize::from(!tool);
+            if self.tab != tab { self.set_tab(tab); }
+        }
         self.reveal_tree_row(self.row);
     }
 
@@ -211,7 +227,7 @@ impl Inspector {
 
     pub(super) fn select_tree_row(&mut self, i: usize) {
         let i = i.min(self.rows.len().saturating_sub(1));
-        if self.row != i { self.row = i; self.scroll = 0; }
+        if self.row != i { self.reference_view = None; self.row = i; self.scroll = 0; }
         self.reveal_tree_selection();
     }
 
@@ -259,7 +275,7 @@ impl Inspector {
         if let Node::Category(g) = node && !self.grouping.local() && let Some(tokens) = self.usage.category(g) {
             return (Cow::Owned(tokens.to_string()), self.usage.category_percent(g).map_or(Cow::Borrowed("—"), Cow::Owned));
         }
-        if let Node::Category(g) = node && !self.grouping.local() && let Some(tokens) = self.runtime.estimates[g] {
+        if let Node::Category(g) = node && !self.grouping.local() && let Some(tokens) = self.runtime.estimates.get(g).copied().flatten() {
             let percent = usize::try_from(tokens).ok().and_then(|t| self.usage.percent(t));
             return (Cow::Owned(format!("~{tokens}")), percent.map_or(Cow::Borrowed("—"), |p| Cow::Owned(format!("~{p}"))));
         }
@@ -288,10 +304,11 @@ impl Inspector {
         let divider = |r: Rect| (u32::from(r.bottom()) * 2).saturating_sub(u32::from(!scene.enabled));
         let (title_rule, heading_rule) = (divider(title), divider(heading));
         if title.height > 1 { view::menu_divider_at(f, scene, tree, title_rule); }
-        let [names, counts, percents] = columns(
-            column_slot,
-            self.usage.capacity().is_some(),
-        );
+        let [names, counts, percents] = if self.grouping.session.is_some() && column_slot.width >= 31 {
+            // Leave room for nested authored names; organization rows do not carry token counts.
+            let names = column_slot.width - 12;
+            [slot(column_slot, 0, names), slot(column_slot, names, 7), slot(column_slot, names + 7, 5)]
+        } else { columns(column_slot, self.usage.capacity().is_some()) };
         menu_text(f, scene, inset(names, heading_indent), if self.chronological { "ENTRY" } else { "CATEGORY" }, FG, BG);
         metric_label(f, scene, counts, if counts.width >= 6 { "TOKENS" } else { "TOK" }, BG);
         metric_label(f, scene, percents, if percents.width >= 14 { "% OF CAPACITY" } else { "%" }, BG);

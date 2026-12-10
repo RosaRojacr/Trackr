@@ -1,5 +1,5 @@
 //! Separate task-scoped grant and owner channels. No transcript reader or HTTP mint.
-use std::{collections::HashMap, fs, io::Read, os::unix::fs::MetadataExt, path::{Path, PathBuf}, sync::{LazyLock, Mutex}, time::{Duration, Instant}};
+use std::{collections::HashMap, fs, io::Read, os::unix::fs::MetadataExt, path::{Path, PathBuf}, sync::{Arc, LazyLock, Mutex}, time::{Duration, Instant}};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -14,9 +14,12 @@ pub mod owner;
 mod presets;
 pub fn valid_preset_name(name: &str) -> bool { presets::valid_name(name) }
 
-/// Create the private, workdir-local preset library on backend startup.
+/// Create the separate private, workdir-local preset libraries on backend startup.
 pub fn prepare_context_presets(workdir: &Path) -> anyhow::Result<()> {
-    presets::ensure(workdir).map_err(|_| anyhow::anyhow!("Cannot prepare private ContextPresets directory under {}", workdir.display()))
+    for collection in [presets::Collection::Session, presets::Collection::Category] {
+        presets::ensure(workdir, collection).map_err(|_| anyhow::anyhow!("Cannot prepare private {} directory under {}", collection.dirname(), workdir.display()))?;
+    }
+    Ok(())
 }
 
 const GRANT_TTL: Duration = Duration::from_secs(60);
@@ -185,6 +188,7 @@ fn require_editor_source(endpoint: &str, incarnation: &str) -> Result<()> {
     use crate::native_sources::{Authority, Role};
     match Authority::installation() {
         Authority::Single => Ok(()),
+        Authority::Normal(_) => crate::native_sources::verify_ready_endpoint(endpoint, incarnation).map_err(|_| InspectionError::Denied),
         Authority::Pair(registry) if registry.role(endpoint) == Some(Role::PrivateEditor) =>
             crate::native_sources::verify_ready_endpoint(endpoint, incarnation).map_err(|_| InspectionError::Denied),
         _ => Err(InspectionError::Denied),
@@ -421,19 +425,37 @@ struct MintRequest {
 }
 
 const OWNER_WIRE: &str = "trackr.owner/1";
+pub(crate) const INPUT_EDIT_FRAME: usize = 2 * 1024 * 1024;
+pub(crate) const INPUT_SAMPLE_FRAME: usize = owner::ROOT_SAMPLE_FRAME + 8 * 1024 * 1024;
+
+#[derive(Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) enum OperatorProjection {
+    #[default] #[serde(skip)] Storage,
+    #[serde(rename="paper/1")] Paper,
+    #[serde(rename="paper/2")] RequestInputs,
+    #[serde(rename="paper/3")] RequestObservation,
+}
+
+impl OperatorProjection {
+    pub(crate) fn inputs(self) -> bool { matches!(self, Self::RequestInputs | Self::RequestObservation) }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OwnerEnvelope<'a> {
     v: &'a str,
     api_url: &'a str,
+    #[serde(default)] projection: OperatorProjection,
+    // Existing clients deny unknown receipt fields. They must opt in to the new
+    // directory-bearing full-session list; the new category list always includes it.
+    #[serde(default, deserialize_with = "owner::present")] preset_directory: Option<bool>,
     request: owner::OwnerRequest,
 }
 
 #[derive(Serialize)]
 #[serde(untagged)]
-enum OwnerReply {
-    Document { v: &'static str, document: owner::OwnerDocument },
+enum OwnerReply<T> {
+    Document { v: &'static str, document: T },
     Failure { v: &'static str, error: owner::Error },
 }
 
@@ -442,36 +464,58 @@ enum PeerAccess { Operator(u32), TrustedLocal(u32) }
 
 async fn handle_operator_peer(
     stream: &mut tokio::net::UnixStream, access: PeerAccess, database: &Path, workdir: &Path, api_url: &str, origin: Option<&str>,
+    serial: &tokio::sync::Mutex<()>,
 ) -> Option<()> {
     let (PeerAccess::Operator(uid) | PeerAccess::TrustedLocal(uid)) = access;
     if !stream.peer_cred().is_ok_and(|cred| cred.uid() == uid) { return None; }
-    let bytes = tokio::time::timeout(Duration::from_secs(2), runtime::frame(stream, 64 * 1024 + 1)).await.ok()?.ok()?;
+    let bytes = tokio::time::timeout(Duration::from_secs(2), runtime::frame(stream, INPUT_EDIT_FRAME)).await.ok()?.ok()?;
     // Parse distinct strict envelopes. A versioned request can never fall
     // through to mint: v, api_url and request are unknown fields there.
     let mut response = if let Ok(envelope) = serde_json::from_slice::<OwnerEnvelope<'_>>(&bytes) {
-        let result = if envelope.v != OWNER_WIRE {
+        let version = envelope.request.action.operator_wire();
+        let storage = envelope.projection == OperatorProjection::Storage && envelope.v == OWNER_WIRE;
+        let projection = envelope.projection;
+        let input_edit = matches!(envelope.request.action, owner::Operation::EditRequestInput { .. });
+        let unsupported = storage && match &envelope.request.action {
+            owner::Operation::SavePreset { .. } | owner::Operation::LoadPreset { .. } | owner::Operation::ListCategoryPresets
+                | owner::Operation::SaveCategoryPreset { .. } | owner::Operation::LoadCategoryPreset { .. } => true,
+            owner::Operation::ReadSince { stamp, .. } => !stamp.starts_with("read:"),
+            _ => false,
+        };
+        let unsupported = unsupported || projection == OperatorProjection::RequestObservation && !envelope.request.action.paper_read();
+        let full_listing = matches!(envelope.request.action, owner::Operation::ListPresets);
+        let unsupported = unsupported || envelope.preset_directory.is_some_and(|want| !want || !full_listing || storage);
+        // Both authenticated listeners serve the same database and archive directories.
+        // A second transport cannot interleave an edit or rotate a sample during a preset.
+        let _serial = serial.lock().await;
+        let result = if envelope.v != version || unsupported || (input_edit && !projection.inputs()) || (!input_edit && bytes.len() >= 64*1024) {
             Err(owner::Error::Invalid)
         } else if origin != Some(envelope.api_url) {
             Err(owner::Error::Denied)
         } else if envelope.request.action.is_preset() {
-            owner::preset_operation(database, workdir, envelope.request).await
-        } else if matches!(envelope.request.action, owner::Operation::SaveLive { .. }) {
+            owner::preset_operation(database, workdir, envelope.request).await.map(|mut document| {
+                if full_listing && envelope.preset_directory != Some(true) { document.preset_directory = None; }
+                document
+            })
+        } else if input_edit || matches!(envelope.request.action, owner::Operation::SaveLive { .. }) {
             // The live route owns the send and receipt deadlines. Dropping it
             // after dispatch would misreport a possibly applied save as unavailable.
-            owner::operate(database, envelope.request).await
+            owner::operate(database, envelope.request, projection).await
         } else {
             // A follow timeout is not an affirmative same-occupancy witness.
             let timeout = if matches!(envelope.request.action, owner::Operation::ReadSince { .. }) {
                 owner::Error::Denied
             } else { owner::Error::Unavailable };
-            tokio::time::timeout(Duration::from_secs(5), owner::operate(database, envelope.request))
+            tokio::time::timeout(Duration::from_secs(5), owner::operate(database, envelope.request, projection))
                 .await.unwrap_or(Err(timeout))
         };
-        let reply = match result {
-            Ok(document) => OwnerReply::Document { v: OWNER_WIRE, document },
-            Err(error) => OwnerReply::Failure { v: OWNER_WIRE, error },
-        };
-        serde_json::to_vec(&reply).ok()?
+        match result {
+            Ok(document) if storage => serde_json::to_vec(&OwnerReply::Document { v: version, document: owner::storage_read_view(document) }),
+            Ok(document) => serde_json::to_vec(&OwnerReply::Document { v: version, document }),
+            // A v1 client can only recognize a definite pre-dispatch refusal
+            // in its own reply envelope. Do not report an ambiguous live write.
+            Err(error) => serde_json::to_vec(&OwnerReply::<()>::Failure { v: if envelope.v == OWNER_WIRE { OWNER_WIRE } else { version }, error }),
+        }.ok()?
     } else if let PeerAccess::Operator(uid) = access && bytes.len() + 1 < 8192
         && let Ok(request) = serde_json::from_slice::<MintRequest>(&bytes) {
         let reply = match issue_with_draft(database,request.project_id,request.task_id,&request.owner,
@@ -481,14 +525,14 @@ async fn handle_operator_peer(
         };
         serde_json::to_vec(&reply).ok()?
     } else {
-        serde_json::to_vec(&OwnerReply::Failure { v: OWNER_WIRE, error: owner::Error::Invalid }).ok()?
+        serde_json::to_vec(&OwnerReply::<()>::Failure { v: OWNER_WIRE, error: owner::Error::Invalid }).ok()?
     };
     response.push(b'\n');
     tokio::time::timeout(Duration::from_secs(1), stream.write_all(&response)).await.ok()?.ok()
 }
 
 // A crash leaves the socket in place. Never unlink/rebind an existing pathname.
-struct BoundSocket {
+pub(crate) struct BoundSocket {
     listener: UnixListener,
     _unlink: runtime::SocketFile,
     // For a trusted-local socket, keep its pinned parent through unlink (field drop order).
@@ -502,29 +546,45 @@ impl BoundSocket {
         Ok(Self { listener, _unlink: guard, _parent: parent })
     }
 
-    fn trusted_local(path: &Path) -> anyhow::Result<Self> {
+    pub(crate) fn trusted_local(path: &Path) -> anyhow::Result<Self> {
         let (parent, path) = crate::context_client::trusted_local_target(path)?;
         Ok(Self::bind(&path, 0o600, Some(parent))?)
     }
 
-    fn serve(self, access: PeerAccess, database: &Path, workdir: &Path, api_url: &str) {
+    pub(crate) async fn accept(&self) -> std::io::Result<tokio::net::UnixStream> {
+        self.listener.accept().await.map(|(stream, _)| stream)
+    }
+
+    fn serve(self, access: PeerAccess, database: &Path, workdir: &Path, api_url: &str, serial: Arc<tokio::sync::Mutex<()>>) {
         let database = database.to_owned();
         let workdir = workdir.to_owned();
         let api_url = api_url.to_owned();
         let origin = crate::context_client::origin(&api_url).ok();
         tokio::spawn(async move {
             let socket = self;
-            while let Ok((mut stream, _)) = socket.listener.accept().await {
-                let _ = handle_operator_peer(&mut stream, access, &database, &workdir, &api_url, origin.as_deref()).await;
+            while let Ok(mut stream) = socket.accept().await {
+                let _ = handle_operator_peer(&mut stream, access, &database, &workdir, &api_url, origin.as_deref(), &serial).await;
             }
         });
     }
 }
 
-pub(crate) fn start_operator_listener(database:&Path, workdir:&Path, api_url:&str) {
+/// Witness that *this backend* bound the editor transport; a configured pathname
+/// alone (including another backend's socket) does not authorize native launch.
+pub(crate) struct LocalEditorSocket { path: PathBuf, node: (u64, u64) }
+
+impl LocalEditorSocket {
+    pub(crate) fn available(&self) -> bool {
+        crate::context_client::trusted_local_target(&self.path).ok().is_some_and(|(_dir, target)|
+            fs::symlink_metadata(target).is_ok_and(|m| (m.dev(), m.ino()) == self.node
+                && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o7777 == 0o600 && m.nlink() == 1))
+    }
+}
+
+pub(crate) fn start_operator_listener(database:&Path, workdir:&Path, api_url:&str) -> Option<LocalEditorSocket> {
     let operator = std::env::var_os("TRACKR_CONTEXT_OPERATOR_SOCKET").map(PathBuf::from);
     let local = std::env::var_os(crate::context_client::TRUSTED_LOCAL_SOCKET).map(PathBuf::from);
-    if operator.is_none() && local.is_none() { return; }
+    if operator.is_none() && local.is_none() { return None; }
     let backend=unsafe {libc::geteuid()};
     // A daemon (or tool running under its OS identity) must not be able to
     // bypass the other reader's private file permissions.
@@ -535,25 +595,31 @@ pub(crate) fn start_operator_listener(database:&Path, workdir:&Path, api_url:&st
     });
     if backend == 0 || !unprivileged {
         eprintln!("Context sockets require an unprivileged backend.");
-        return;
+        return None;
     }
+    let mut editor = None;
+    let serial = Arc::new(tokio::sync::Mutex::new(()));
     if let Some(path) = local {
         match BoundSocket::trusted_local(&path) {
-            Ok(socket) => socket.serve(PeerAccess::TrustedLocal(backend), database, workdir, api_url),
+            Ok(socket) => {
+                editor = Some(LocalEditorSocket { path, node: socket._unlink.inode() });
+                socket.serve(PeerAccess::TrustedLocal(backend), database, workdir, api_url, Arc::clone(&serial));
+            }
             Err(_) => eprintln!("Trusted-local Context requires an unused socket path in a private 0700 directory."),
         }
     }
 
     // The original operator authority is independent and always requires a distinct UID.
-    let Some(path) = operator else { return };
+    let Some(path) = operator else { return editor };
     let uid=std::env::var("TRACKR_CONTEXT_OPERATOR_UID").ok().and_then(|s|s.parse::<u32>().ok());
-    let Some(uid)=uid.filter(|uid|*uid!=backend) else {eprintln!("Context operator socket requires a distinct configured operator UID.");return};
-    let Some(dir)=path.parent() else {return};
-    if !path.is_absolute() || fs::canonicalize(dir).ok().as_deref()!=Some(dir) || !fs::symlink_metadata(dir).is_ok_and(|m|m.is_dir()&&m.uid()==backend&&m.mode()&0o022==0) {eprintln!("Unsafe context operator socket directory.");return;}
+    let Some(uid)=uid.filter(|uid|*uid!=backend) else {eprintln!("Context operator socket requires a distinct configured operator UID.");return editor};
+    let Some(dir)=path.parent() else {return editor};
+    if !path.is_absolute() || fs::canonicalize(dir).ok().as_deref()!=Some(dir) || !fs::symlink_metadata(dir).is_ok_and(|m|m.is_dir()&&m.uid()==backend&&m.mode()&0o022==0) {eprintln!("Unsafe context operator socket directory.");return editor;}
     match BoundSocket::bind(&path, 0o660, None) {
-        Ok(socket) => socket.serve(PeerAccess::Operator(uid), database, workdir, api_url),
+        Ok(socket) => socket.serve(PeerAccess::Operator(uid), database, workdir, api_url, serial),
         Err(_) => eprintln!("Context operator socket could not be bound."),
     }
+    editor
 }
 
 /// Expire sensitive memory even when no client ever refreshes its view.
@@ -565,6 +631,39 @@ mod tests {
     use crate::usage::UsageGuard;
 
     #[tokio::test]
+    async fn broker_listener_restarts_after_shutdown_but_never_reclaims_a_replacement() {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launch.sock");
+        let bind = || {
+            let parent = fs::File::open(dir.path()).unwrap();
+            let anchored = PathBuf::from(format!("/proc/self/fd/{}/launch.sock", parent.as_raw_fd()));
+            BoundSocket::bind(&anchored, 0o600, Some(parent))
+        };
+        let socket = bind().unwrap();
+        assert!(bind().is_err(), "live listener must never be replaced");
+        let worker = tokio::spawn(async move { socket.accept().await });
+        tokio::task::yield_now().await;
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        assert!(!path.exists(), "runtime shutdown must remove its own procfd-relative socket");
+
+        let restarted = bind().unwrap();
+        fs::rename(&path, dir.path().join("original")).unwrap();
+        let replacement = bind().unwrap();
+        let inode = fs::symlink_metadata(&path).unwrap().ino();
+        drop(restarted);
+        assert_eq!(fs::symlink_metadata(&path).unwrap().ino(), inode);
+        drop(replacement);
+        // Emulate an unclean exit without a guard: a leftover socket name is
+        // not a provenance record and cannot authorize later removal.
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        let stale = fs::symlink_metadata(&path).unwrap().ino();
+        assert!(bind().is_err());
+        assert_eq!(fs::symlink_metadata(&path).unwrap().ino(), stale);
+    }
+
+    #[tokio::test]
     async fn trusted_local_frames_are_owner_only_and_peer_and_origin_bound() {
         const URL: &str = "http://127.0.0.1:8101";
         async fn exchange(f: &Fixture, uid: u32, payload: &serde_json::Value) -> Option<serde_json::Value> {
@@ -572,7 +671,7 @@ mod tests {
             let mut bytes = serde_json::to_vec(payload).unwrap();
             bytes.push(b'\n');
             client.write_all(&bytes).await.unwrap();
-            handle_operator_peer(&mut server, PeerAccess::TrustedLocal(uid), &f.path, f._dir.path(), URL, Some(URL)).await?;
+            handle_operator_peer(&mut server, PeerAccess::TrustedLocal(uid), &f.path, f._dir.path(), URL, Some(URL), &tokio::sync::Mutex::new(())).await?;
             drop(server);
             serde_json::from_slice(&runtime::frame(&mut client, 8192).await.unwrap()).ok()
         }
@@ -591,6 +690,41 @@ mod tests {
         envelope["api_url"] = URL.into();
         assert_eq!(exchange(&f, uid, &envelope).await.unwrap()["document"]["revision"], 1);
         assert_eq!(exchange(&f, uid, &envelope).await.unwrap()["error"], "conflict");
+
+        let mut input = serde_json::json!({"v":"trackr.owner.request-write/1","api_url":URL,"projection":"paper/1",
+            "request":{"project_id":f.project,"owner":owner,"op":"edit_request_input","session_id":"session","stamp":"loaded",
+                "expected_scope":{"session_id":"session","epoch":Uuid::new_v4()},
+                "request_edit":{"revision":"revision","id":"row","action":"exclude"}}});
+        assert_eq!(exchange(&f, uid, &input).await.unwrap()["error"], "invalid");
+        input["projection"] = "paper/2".into();
+        // A name in the project is not a connected runtime, even on the new protocol.
+        assert_eq!(exchange(&f, uid, &input).await.unwrap()["error"], "unavailable");
+        input["projection"] = "paper/3".into();
+        assert_eq!(exchange(&f, uid, &input).await.unwrap()["error"], "invalid");
+
+        let mut list = serde_json::json!({"v":OWNER_WIRE,"api_url":URL,
+            "request":{"project_id":f.project,"owner":owner,"op":"list_category_presets"}});
+        // The storage-only read frame cannot enumerate category archives.
+        assert_eq!(exchange(&f,uid,&list).await.unwrap()["error"],"invalid");
+        list["projection"] = "paper/2".into();
+        let doc = exchange(&f,uid,&list).await.unwrap();
+        assert_eq!(doc["document"]["presets"],serde_json::json!([]));
+        assert_eq!(doc["document"]["preset_directory"],serde_json::json!(f._dir.path().join("CategoryPresets")));
+        list["preset_directory"] = true.into();
+        assert_eq!(exchange(&f,uid,&list).await.unwrap()["error"],"invalid");
+        list["request"]["op"] = "list_presets".into();
+        assert_eq!(exchange(&f,uid,&list).await.unwrap()["document"]["preset_directory"],serde_json::json!(f._dir.path().join("ContextPresets")));
+        list.as_object_mut().unwrap().remove("preset_directory");
+        assert!(exchange(&f,uid,&list).await.unwrap()["document"].get("preset_directory").is_none());
+        let mut guard = serde_json::json!({"v":OWNER_WIRE,"api_url":URL,
+            "request":{"op":"load_category_preset","project_id":f.project,"owner":owner,"name":"Missing","stamp":"seen",
+                "session_id":"session","expected_revision":1,"expected_scope":{"session_id":"session","epoch":Uuid::new_v4()},
+                "destination":{"kind":"root"}}});
+        assert_eq!(exchange(&f,uid,&guard).await.unwrap()["error"],"invalid");
+        guard["projection"] = "paper/3".into();
+        assert_eq!(exchange(&f,uid,&guard).await.unwrap()["error"],"invalid");
+        guard["projection"] = "paper/2".into();
+        assert_eq!(exchange(&f,uid,&guard).await.unwrap()["error"],"denied");
 
         for draft in [false, true] {
             // The same request would qualify for a grant on the separate operator channel.

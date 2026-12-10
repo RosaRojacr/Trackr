@@ -614,7 +614,7 @@
                 "type": "null"
               }
             ],
-            "description": "Omit to retain the historical primary. Private creation requires source coexistence."
+            "description": "Omit for normal creation. An explicit source must match the installation policy."
           }
         },
         "type": "object"
@@ -725,7 +725,15 @@
             ],
             "default": null
           },
-          "description": {
+          "expected_goals_revision": {
+            "description": "Revision read from the same workspace's goals before opening the editor.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "goals": {
+            "description": "Workspace goals verbatim. Blank requests inference from the current task graph.",
+            "maxLength": 10000,
             "type": "string"
           },
           "model": {
@@ -739,17 +747,14 @@
               "prompt_user_to_complete_task": 0
             }
           },
-          "title": {
-            "type": "string"
-          },
           "usage_policy": {
             "$ref": "#/components/schemas/Request_UsagePolicy",
             "default": "balanced"
           }
         },
         "required": [
-          "title",
-          "description",
+          "goals",
+          "expected_goals_revision",
           "model"
         ],
         "type": "object"
@@ -1118,6 +1123,32 @@
         ],
         "type": "object"
       },
+      "Request_FocusNativeAgent": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_name": {
+            "type": "string"
+          },
+          "expected_occupancy_id": {
+            "description": "Occupancy UUID from the originally selected hierarchy row, not a new lookup.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "tab_id": {
+            "type": "string"
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "tab_id",
+          "expected_name",
+          "expected_occupancy_id"
+        ],
+        "type": "object"
+      },
       "Request_GenerationInput": {
         "additionalProperties": false,
         "properties": {
@@ -1217,28 +1248,8 @@
         ],
         "type": "object"
       },
-      "Request_NativeAgentTarget": {
-        "additionalProperties": false,
-        "properties": {
-          "expected_name": {
-            "type": "string"
-          },
-          "tab_id": {
-            "type": "string"
-          },
-          "workspace_id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "workspace_id",
-          "tab_id",
-          "expected_name"
-        ],
-        "type": "object"
-      },
       "Request_NativeSourceChoice": {
-        "description": "Logical source of a *new* workspace; never an endpoint or authority over existing owners.",
+        "description": "Compatibility assertion for workspace creation; never a source selector or endpoint.",
         "enum": [
           "legacy",
           "private_editor"
@@ -1886,6 +1897,33 @@
         ],
         "type": "object"
       },
+      "Request_SubmitCompletionCandidate": {
+        "additionalProperties": false,
+        "properties": {
+          "candidate_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "expected_candidate_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expected_goals_revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_goals_revision",
+          "expected_candidate_sha256",
+          "candidate_sha256"
+        ],
+        "type": "object"
+      },
       "Request_TaskConfig": {
         "oneOf": [
           {
@@ -2530,6 +2568,25 @@
         ],
         "type": "object"
       },
+      "Request_UpdateProjectGoals": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "goals": {
+            "maxLength": 10000,
+            "type": "string"
+          }
+        },
+        "required": [
+          "goals",
+          "expected_revision"
+        ],
+        "type": "object"
+      },
       "Request_UpdateTask": {
         "additionalProperties": false,
         "properties": {
@@ -2913,6 +2970,12 @@
       },
       "Response_AvailableAgent": {
         "properties": {
+          "context_eligible": {
+            "default": false,
+            "description": "Native Context picker membership: this exact occupation has a registered\nTrackr native Context owner in its bound project. Named managed owners\nuse their separate roster policy. Never an inspection or edit grant.",
+            "readOnly": true,
+            "type": "boolean"
+          },
           "id": {
             "type": "string"
           },
@@ -2962,6 +3025,7 @@
           "name",
           "managed_agent_id",
           "native_mutable",
+          "context_eligible",
           "occupancy_id"
         ],
         "type": "object"
@@ -3225,6 +3289,70 @@
           "message"
         ],
         "type": "object"
+      },
+      "Response_CompletionCheckState": {
+        "additionalProperties": false,
+        "properties": {
+          "candidate_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "checker_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "criteria": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "findings": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "goals_revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/Response_CompletionCheckStatus"
+          }
+        },
+        "required": [
+          "project_id",
+          "goals_revision",
+          "checker_id",
+          "criteria",
+          "candidate_sha256",
+          "status",
+          "findings"
+        ],
+        "type": "object"
+      },
+      "Response_CompletionCheckStatus": {
+        "enum": [
+          "unconfigured",
+          "awaiting_candidate",
+          "pending",
+          "passed",
+          "failed",
+          "inconclusive",
+          "stale"
+        ],
+        "type": "string"
       },
       "Response_Composition": {
         "additionalProperties": false,
@@ -4056,6 +4184,16 @@
         ],
         "type": "object"
       },
+      "Response_EffectClass": {
+        "description": "Authenticated native observation, not a claim by the agent or proof of the goal.",
+        "enum": [
+          "pre_send",
+          "confirmed_failure",
+          "committed_action",
+          "unknown_dispatch"
+        ],
+        "type": "string"
+      },
       "Response_Empty": {
         "additionalProperties": false,
         "type": "object"
@@ -4267,8 +4405,27 @@
             "format": "uuid",
             "type": "string"
           },
+          "checkpoint": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Response_EffectClass"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "diagnostic_readback": {
+            "default": null,
+            "description": "Result of the independent inspect on this attempt; null means not observed.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "disposition": {
-            "description": "achieved, retry_scheduled, escalated, or waiting.",
+            "description": "achieved, retry_scheduled, diagnostic_scheduled, repair_scheduled, prerequisite_wait, escalated, or waiting.",
             "type": "string"
           },
           "execution_error": {
@@ -4281,8 +4438,32 @@
             "description": "Native execution/verification result, not the reported domain outcome.\nFalse includes preparation, verification, or interruption errors.",
             "type": "boolean"
           },
+          "parent_attempt_id": {
+            "default": null,
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "report": {
-            "$ref": "#/components/schemas/Response_GoalReport"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Response_GoalReport"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null when the native goal report was absent. Existing historical synthesized\ndiagnostics are retained verbatim rather than retroactively reclassified."
+          },
+          "wait_prerequisite_ids": {
+            "description": "Exact authored prerequisites that were unmet at prerequisite_wait settlement.\nAbsent for every other disposition; saved/imported evidence never grants replay.",
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -4290,6 +4471,9 @@
           "execution_succeeded",
           "execution_error",
           "report",
+          "parent_attempt_id",
+          "checkpoint",
+          "diagnostic_readback",
           "disposition"
         ],
         "type": "object"
@@ -4521,11 +4705,23 @@
             "maximum": 65535,
             "minimum": 1,
             "type": "integer"
+          },
+          "iteration_elapsed_ms": {
+            "default": null,
+            "description": "Portion of elapsed_ms since admission of this iteration; null in older evidence.",
+            "format": "uint64",
+            "minimum": 0,
+            "readOnly": true,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
           "iteration",
-          "elapsed_ms"
+          "elapsed_ms",
+          "iteration_elapsed_ms"
         ],
         "type": "object"
       },
@@ -4634,7 +4830,7 @@
             "type": "string"
           },
           "agent_name": {
-            "description": "Native runtime label, not a second managed roster identity. Clients display\na corroborated named owner using exact scoped hierarchy/task-binding evidence;\nobservation provenance and read-only execution authority remain unchanged.",
+            "description": "Native runtime label, not a second managed roster identity. Clients display\na named owner only from the current hierarchy's managed_agent_id;\na retained task/pane binding never establishes current ownership.",
             "type": "string"
           },
           "diagnostic": {
@@ -5013,6 +5209,25 @@
         ],
         "type": "string"
       },
+      "Response_ProjectGoals": {
+        "additionalProperties": false,
+        "properties": {
+          "goals": {
+            "maxLength": 10000,
+            "type": "string"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "goals",
+          "revision"
+        ],
+        "type": "object"
+      },
       "Response_ProjectList": {
         "properties": {
           "projects": {
@@ -5043,6 +5258,7 @@
             "$ref": "#/components/schemas/Response_ProjectEditorCapability"
           },
           "private_creation_enabled": {
+            "description": "Historical wire name: the installation is configured to create on Editable.\nThis does not report availability, grant editing, or enable a source picker.",
             "type": "boolean"
           },
           "source": {
@@ -5762,6 +5978,17 @@
               "null"
             ]
           },
+          "elapsed_ms": {
+            "default": null,
+            "description": "Wall time of the latest managed non-loop admission, including waits. A\nnative prompt instead reports its span to the latest observed assistant\nentry on its branch. Null for loops (see loop_progress), no observation,\nor a managed interval interrupted without a known end. Never a run lease.",
+            "format": "uint64",
+            "minimum": 0,
+            "readOnly": true,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "execution_activity": {
             "anyOf": [
               {
@@ -5923,6 +6150,7 @@
           "subtasks",
           "subagents",
           "loop_progress",
+          "elapsed_ms",
           "status",
           "execution_state",
           "execution_activity",
@@ -7445,6 +7673,32 @@
           "reconnect_required"
         ],
         "type": "string"
+      },
+      "Response_WorkspaceGoalReview": {
+        "additionalProperties": false,
+        "description": "A decision concerns only the goals text at this revision in the addressed workspace.",
+        "properties": {
+          "decision_required": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision",
+          "decision_required",
+          "reason"
+        ],
+        "type": "object"
       },
       "Response_WorkspaceOperation": {
         "properties": {
@@ -9387,7 +9641,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Read live workspace/tab/pane/agent hierarchy independently of tasks. focused_agent_id is the exact focused agent or null; Trace Helper is excluded by workspace creation identity. Read-only nullable managed_agent_id identifies an exact named owned runtime. Read-only nullable occupancy_id identifies the exact live occupation of the pane; retain it from selection for rename/delete. native_mutable controls direct rename only. Force deletion independently queue-resolves exact owned managed/shared slots; these annotations never grant adoption"
+        "summary": "Read live workspace/tab/pane/agent hierarchy independently of tasks. focused_agent_id is the exact focused agent or null; Trace Helper is excluded by workspace creation identity. Read-only nullable managed_agent_id identifies an exact named owned runtime. Read-only context_eligible is native Context picker membership for an exact Trackr-registered occupation in its bound project; false for bare Herdr agents, false if omitted by older backends. Named managed owners use their own roster rules. This field does not authorize inspection or editing. Read-only nullable occupancy_id identifies the exact live occupation of the pane; retain it from selection for rename/delete. native_mutable controls direct rename only. Force deletion independently queue-resolves exact owned managed/shared slots; these annotations never grant adoption"
       },
       "head": {
         "operationId": "head_hierarchy",
@@ -9408,7 +9662,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Read live workspace/tab/pane/agent hierarchy independently of tasks. focused_agent_id is the exact focused agent or null; Trace Helper is excluded by workspace creation identity. Read-only nullable managed_agent_id identifies an exact named owned runtime. Read-only nullable occupancy_id identifies the exact live occupation of the pane; retain it from selection for rename/delete. native_mutable controls direct rename only. Force deletion independently queue-resolves exact owned managed/shared slots; these annotations never grant adoption"
+        "summary": "Read live workspace/tab/pane/agent hierarchy independently of tasks. focused_agent_id is the exact focused agent or null; Trace Helper is excluded by workspace creation identity. Read-only nullable managed_agent_id identifies an exact named owned runtime. Read-only context_eligible is native Context picker membership for an exact Trackr-registered occupation in its bound project; false for bare Herdr agents, false if omitted by older backends. Named managed owners use their own roster rules. This field does not authorize inspection or editing. Read-only nullable occupancy_id identifies the exact live occupation of the pane; retain it from selection for rename/delete. native_mutable controls direct rename only. Force deletion independently queue-resolves exact owned managed/shared slots; these annotations never grant adoption"
       },
       "parameters": [
         {
@@ -9540,7 +9794,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Start an OMP agent with the required exact credential-available model selector in a verified workspace pane. project_id is required in coexistence. Names preserve spaces, dots and case, contain 1..=512 characters, and reject surrounding whitespace/control characters"
+        "summary": "Start a bare OMP agent in an exact workspace pane with a credential-available model. Paired creation requires the connected normal two-source Herdr viewer. Paired installations require project_id and reject legacy workspace creation (409); bare launch does not enroll a context editor owner. Names preserve spaces, dots and case, contain 1..=512 characters, and reject surrounding whitespace/control characters"
       }
     },
     "/api/hierarchy/agents/{id}": {
@@ -9831,7 +10085,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/Request_NativeAgentTarget"
+                "$ref": "#/components/schemas/Request_FocusNativeAgent"
               }
             }
           },
@@ -9929,7 +10183,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Focus an exact live agent in the explicitly addressed ready project. Required project_id query and workspace/tab/name guards; same-source physical identity and focused pane confirmed by fresh snapshot. Never replay an uncertain focus"
+        "summary": "Focus an exact live agent in the explicitly addressed ready project. Require project_id query and workspace_id, tab_id, expected_name and expected_occupancy_id from the originally selected hierarchy row. The pinned native receiver must atomically compare occupancy and name at focus; same-source physical identity and focused pane confirmed by fresh snapshot. No unguarded fallback or automatic retry"
       }
     },
     "/api/hierarchy/tabs": {
@@ -10560,7 +10814,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Create an independent named identity with exact credential-available model and lowercase #rrggbb color; immediately provision its idle runtime in the verified workspace/cwd. A full project roster returns 409 managed_agent_conflict before model discovery; capacity is rechecked when inserting the identity. Herdr receives the configured name exactly, without project prefix, sequence suffix or word splitting. Installed Herdr rejects duplicate live names globally: surface the collision, never adopt an existing agent or invent a suffix. Stable UUID ownership and retained metadata never merge by name. Native /exit or closing the exact owned Herdr agent retires that owner instead of restarting it. An unreachable server, changed source, or incomplete identity is not proof of deletion. Errors and unknown outcomes require readback"
+        "summary": "Create an independent named identity with exact credential-available model and lowercase #rrggbb color; immediately provision its idle runtime in the verified workspace/cwd. Paired creation requires the connected normal two-source Herdr viewer. In paired installations a legacy workspace returns 409 without creating or moving an agent. A full project roster returns 409 managed_agent_conflict before model discovery; capacity is rechecked when inserting the identity. Herdr receives the configured name exactly, without project prefix, sequence suffix or word splitting. Installed Herdr rejects duplicate live names globally: surface the collision, never adopt an existing agent or invent a suffix. Stable UUID ownership and retained metadata never merge by name. Native /exit or closing the exact owned Herdr agent retires that owner instead of restarting it. An unreachable server, changed source, or incomplete identity is not proof of deletion. Errors and unknown outcomes require readback"
       }
     },
     "/api/managed-agents/{id}": {
@@ -11002,7 +11256,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Set named-agent permission only (paused = !playing); project Play is still required and quota/project Pause dominate. Pause holds active managed turns at model/tool boundaries without cancellation. Default limit 1 waits behind a paused FIFO owner; parallel limits 2..16 let independent ready owners proceed; stale or cross-project IDs reject"
+        "summary": "Set named-agent permission only (paused = !playing); project Play is still required and quota/project Pause dominate. Pause holds active managed turns at model/tool boundaries without cancellation. Default limit 1 waits behind an ordinary paused FIFO head, but a paused named owner's pending goal retry or repair may yield the free slot to independent eligible work. Prerequisites and ordered barriers remain in force; no owner is substituted. Parallel limits 2..16 let independent ready owners proceed; stale or cross-project IDs reject"
       }
     },
     "/api/models": {
@@ -11564,7 +11818,7 @@
             "description": "Internal Server Error"
           }
         },
-        "summary": "Validate one save filename before workspace discovery or import writes. Import a fresh selected project on the historical primary, with managed Doing paused and archives non-executable. Query selectors reject; never restore a source grant from a file. Once committed, return 201 with its exact UUID, workspace_binding.status and warnings even if native provisioning fails or is uncertain. Read back this UUID via GET /api/projects; do not repeat Load. Only ready confirms a native workspace"
+        "summary": "Validate one save filename, then verify the installation-selected source before committing a fresh selected project: Editable in coexistence, otherwise the sole source. Paired creation requires the connected normal two-source Herdr viewer. No fallback. Managed Doing stays paused and archives are non-executable. Query selectors reject; never restore a source grant, completion-check enrollment, candidate or verdict from a file. Once committed, return 201 with its exact UUID, workspace_binding.status and warnings even if native provisioning fails or is uncertain. Read back this UUID via GET /api/projects; do not repeat Load. Only ready confirms a native workspace"
       }
     },
     "/api/project-native-source": {
@@ -11642,7 +11896,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Read this project's configured native source and editor capability. Public display information, not a live owner attestation or edit grant. Never infer a project from current selection"
+        "summary": "Read this project's configured native source and editor capability. An unbound project in coexistence has no enrollment to report (409). Display information, not a live owner attestation or edit grant. Never infer a project from current selection"
       },
       "head": {
         "operationId": "head_get_project_native_source",
@@ -11669,7 +11923,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Read this project's configured native source and editor capability. Public display information, not a live owner attestation or edit grant. Never infer a project from current selection"
+        "summary": "Read this project's configured native source and editor capability. An unbound project in coexistence has no enrollment to report (409). Display information, not a live owner attestation or edit grant. Never infer a project from current selection"
       },
       "parameters": [
         {
@@ -11927,7 +12181,8 @@
         "operationId": "create_project",
         "parameters": [
           {
-            "description": "Omit for the historical primary. private_editor requires explicitly configured coexistence; no source fallback.",
+            "deprecated": true,
+            "description": "Omit for normal creation. An older client's assertion must match the installation-selected source: private_editor for Editable in coexistence, legacy for a single source. A mismatch returns 409 without mutation.",
             "in": "query",
             "name": "native_source",
             "required": false,
@@ -12028,7 +12283,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Create one project and native workspace. Optional native_source selects legacy or private_editor; omission keeps the historical primary. A private project requires configured coexistence; never fall back after refusal. Omitted/null name allocates Workspace N. Preserve exact source choice, name and operation UUID for retries",
+        "summary": "Create one no-focus workspace on the installation-selected source: Editable in coexistence, otherwise the sole source. Paired creation requires the connected normal two-source Herdr viewer. No fallback. Omitted/null name allocates Workspace N. Retain operation UUID and name for exact retries; an operation recorded on another source returns 409, never a second workspace. Older clients may assert the same source with native_source (private_editor in coexistence, legacy on a single source); a mismatch returns 409 without mutation",
         "x-query-schema": {
           "$ref": "#/components/schemas/Request_CreateProjectQuery"
         }
@@ -12207,7 +12462,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Close the corresponding native workspace and remove its live project after scoped cleanup; preserve history separately, including when deleting the last workspace. Query selectors reject"
+        "summary": "Close the corresponding native workspace and remove its live project after scoped cleanup; preserve history separately, including when deleting the last workspace. A project enrolled in a completion check returns 409 before queue teardown or native close. Query selectors reject"
       },
       "parameters": [
         {
@@ -12667,6 +12922,505 @@
         },
         "summary": "Read the authoritative workspace binding; query selectors reject. After exact Ready readback, a safely closed queue can reopen paused; an existing actor wakes for guarded attempt reconciliation. The wake does not advance watchdog evidence, change Play/Pause intent or release holds. Restore a missing configured directory first. Unknown creation or close outcomes stay quarantined; failed actor ownership is never replaced."
       }
+    },
+    "/api/projects/{project_id}/completion-check": {
+      "get": {
+        "operationId": "get_completion_check",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_CompletionCheckState"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "summary": "Read the explicit project's trusted completion criteria, candidate digest, check status and findings. Query selectors reject. No enrollment or verdict writes"
+      },
+      "head": {
+        "operationId": "head_get_completion_check",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
+          }
+        },
+        "summary": "Read the explicit project's trusted completion criteria, candidate digest, check status and findings. Query selectors reject. No enrollment or verdict writes"
+      },
+      "parameters": [
+        {
+          "description": "Explicit owning project UUID; never selected/default project",
+          "in": "path",
+          "name": "project_id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ]
+    },
+    "/api/projects/{project_id}/completion-check/candidate": {
+      "parameters": [
+        {
+          "description": "Explicit owning project UUID; never selected/default project",
+          "in": "path",
+          "name": "project_id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ],
+      "put": {
+        "operationId": "submit_completion_candidate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Request_SubmitCompletionCandidate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_CompletionCheckState"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Submit an immutable artifact SHA-256 from the checker's artifact store for this explicit project. Supply the observed goals revision and candidate digest (explicit null if none). Digests are 64 lowercase hexadecimal characters. Stale or unconfigured submissions conflict. Never supplies a verdict, executes an artifact, or presses Play; query selectors reject"
+      }
+    },
+    "/api/projects/{project_id}/goals": {
+      "get": {
+        "operationId": "get_project_goals",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ProjectGoals"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "summary": "Read workspace goals and their independent revision for the explicit path project. New workspaces start with empty text at revision 0; query selectors reject"
+      },
+      "head": {
+        "operationId": "head_get_project_goals",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
+          }
+        },
+        "summary": "Read workspace goals and their independent revision for the explicit path project. New workspaces start with empty text at revision 0; query selectors reject"
+      },
+      "parameters": [
+        {
+          "description": "Explicit owning project UUID; never selected/default project",
+          "in": "path",
+          "name": "project_id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ],
+      "put": {
+        "operationId": "set_project_goals",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Request_UpdateProjectGoals"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ProjectGoals"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Replace workspace goals verbatim (up to 10000 Unicode scalar values) at the observed expected_revision. Stale writes and all writes to a project enrolled in a completion check return 409. Empty text clears the goals for fresh inference from the task graph. To resolve a pending decision at its revision, submit substantively rewritten goals or empty text for Auto-fill. Never presses Play; query selectors reject"
+      }
+    },
+    "/api/projects/{project_id}/goals/review": {
+      "get": {
+        "operationId": "get_project_goals_review",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_WorkspaceGoalReview"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Response_ErrorBody"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "summary": "Read the goals revision, whether the workspace requires a Rewrite or Auto-fill decision, and its reason (null without a decision). Explicit path project only; query selectors reject"
+      },
+      "head": {
+        "operationId": "head_get_project_goals_review",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "422": {
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "description": "Internal Server Error"
+          }
+        },
+        "summary": "Read the goals revision, whether the workspace requires a Rewrite or Auto-fill decision, and its reason (null without a decision). Explicit path project only; query selectors reject"
+      },
+      "parameters": [
+        {
+          "description": "Explicit owning project UUID; never selected/default project",
+          "in": "path",
+          "name": "project_id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ]
     },
     "/api/projects/{project_id}/todo-bindings": {
       "get": {
@@ -14306,7 +15060,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Set playback intent. Startup restores previously recorded intent after reconciling owned attempts. Explicit Pause stays paused; shutdown disarms the current actor without recording a Pause. Play does not release waiting or escalated goals or grant a second automatic retry. It cannot bypass admission-only maintenance and waits for its owning operation to release. Play during a quota hold arms automatic resumption, Pause prevents it. Unlike maintenance, ordinary Pause also pauses active managed turns at model/tool boundaries. On Linux the backend best-effort inhibits idle lock and sleep across all projects/workspaces while any ordinary QueueState.playing is true or any orchestration/routing work is active and unpaused. Active/AFK and dashboard visibility do not affect inhibition. Pause, cancel, terminal completion, failure or project closure releases handles only when no other project/scope requests playback; backend shutdown releases them too. D-Bus failures log diagnostics without changing playback. No system timeout changes or forced unlock; explicit user lock remains allowed"
+        "summary": "Set playback intent. Startup restores previously recorded intent after reconciling owned attempts. Explicit Pause stays paused; shutdown disarms the current actor without recording a Pause. Play permits eligible work; it does not change the owner, answer a decision, replenish a retry or repair, or authorize replay of uncertain effects. Read the exact task's goal-attempts and queue idle_wait for the next scoped check. Play cannot bypass admission-only maintenance and waits for its owning operation to release. Play during a quota hold arms automatic resumption, Pause prevents it. Unlike maintenance, ordinary Pause also pauses active managed turns at model/tool boundaries. On Linux the backend best-effort inhibits idle lock and sleep across all projects/workspaces while any ordinary QueueState.playing is true or any orchestration/routing work is active and unpaused. Active/AFK and dashboard visibility do not affect inhibition. Pause, cancel, terminal completion, failure or project closure releases handles only when no other project/scope requests playback; backend shutdown releases them too. D-Bus failures log diagnostics without changing playback. No system timeout changes or forced unlock; explicit user lock remains allowed"
       }
     },
     "/api/screenshots": {
@@ -14903,7 +15657,7 @@
           "required": true
         },
         "responses": {
-          "200": {
+          "201": {
             "content": {
               "application/json": {
                 "schema": {
@@ -14911,7 +15665,7 @@
                 }
               }
             },
-            "description": "OK"
+            "description": "Created"
           },
           "400": {
             "content": {
@@ -14994,7 +15748,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Generate and persist a task list with selected-model workspace agents provisioned for its model-driven tasks; new generation rejects during admission-only maintenance"
+        "summary": "Generate a task list from workspace goals and provision selected-model agents for its model-driven tasks. Requires goals and expected_goals_revision: admission checks the revision and saves nonblank goals verbatim before starting the planner; blank goals request inference from the workspace task graph. Stale revisions conflict. For a project enrolled in a completion check, supply the unchanged goals at the bound revision. New generation rejects during admission-only maintenance"
       }
     },
     "/api/tasks": {
@@ -15042,7 +15796,7 @@
             "description": "Internal Server Error"
           }
         },
-        "summary": "For live Context, native_source.occupancy_id must be non-null and match the scoped hierarchy occupancy; an old or unverified observation cannot identify the selected occupant. UI task numbers start at 1 within each resolved agent's FIFO order across statuses, including native observations and connection-only tasks; ownerless tasks form a separate sequence. Numbers repeat across agents and are not identifiers. UUIDs and the complete persisted list remain authoritative for API identity and reorder requests. Confirmed native terminal errors, aborts and length limits return status=done with execution_state=failed and execution_error; this does not mark their work successful or change managed retry. Read the atomic snapshot in persisted mixed chronological order: managed tasks and read-only native Herdr prompt/steering observations with native_source provenance. New ordinary native prompts follow completed/history observations and precede unfinished managed work, preserving older observed prompt order. Steering follows its observed or corroborated managed parent and earlier steering for that parent, never becoming managed queued work. Every non-null source requires steering:boolean and parent_prompt_id:string|null; legacy missing fields load as false/null (absence of captured classification). Steering means a persisted user-attributed user message explicitly marked steering:true. Its parent is the nearest preceding non-steering native prompt entry ID on the same ancestry, including managed prompts, not a Task UUID; null if none or for ordinary prompts. Native titles use OMP Prompt - Nov 4, 14:32 or OMP Steering - Nov 4, 14:32 (ASCII hyphen): persisted native message creation time in the backend local timezone at projection, English short month, unpadded day, 24-hour HH:MM. Missing/invalid timestamps use the matching OMP Prompt/OMP Steering - time unavailable, never current time. Save/import preserves titles and classification; live observations refresh legacy labels. Managed titles are unchanged. Native descriptions retain exact persisted message text; images retains attachments. Steering is independently visible using existing observation boxes and follows its prompt group's evidence, not a new TaskKind or executable task. Active observations enter Doing directly, outside the managed queue. Nullable native_source.todo contains exact-prompt committed journal checklist phases and initializing/latest source entry IDs; it grants no Todo edit/source authority and never attaches by shared session. Observations never execute or own agents; explicit Duplicate/replay Connect creates separate managed copies. default_model ignores observations. Includes ordering version, exact managed agent bindings and read-only subagents: captured native child identity, role, assignment, status and nullable result, not roster membership or authority to dispatch. Read-only nullable loop_progress reports the current admitted Agentic Loop iteration and elapsed_ms counted by its existing deadline after existing usage-wait exclusion, never child count. Live snapshots advance; persisted iteration-boundary/final evidence freezes after terminal outcome or restart. Fresh attempts/duplicates reset progress; save/import retains historical evidence. Null means no captured progress, not proof of zero iterations. Read-only nullable execution_activity is fresh owned managed execution evidence: running means a model request, tool or owned verifier is in flight, including after Pause is requested; paused means a confirmed boundary hold with no such work; waiting means an active attempt without current work or a hold. It never replaces retained execution_state. Null means unavailable or stale live evidence, never inferred activity from permission, project Play or a historical Running row. Evidence is fenced to the current task/project/owner/admission and native run/session/process identities and is not persisted as execution authority. Save/import clears live activity to null, including historical Task snapshots, instead of reviving or rejecting that read-only evidence"
+        "summary": "For live Context, native_source.occupancy_id must be non-null and match the scoped hierarchy occupancy; an old or unverified observation cannot identify the selected occupant. UI task numbers start at 1 within each resolved agent's FIFO order across statuses, including native observations and connection-only tasks; ownerless tasks form a separate sequence. Numbers repeat across agents and are not identifiers. UUIDs and the complete persisted list remain authoritative for API identity and reorder requests. Confirmed native terminal errors, aborts and length limits return status=done with execution_state=failed and execution_error; this does not mark their work successful or change managed retry. Read the atomic snapshot in persisted mixed chronological order: managed tasks and read-only native Herdr prompt/steering observations with native_source provenance. New ordinary native prompts follow completed/history observations and precede unfinished managed work, preserving older observed prompt order. Steering follows its observed or corroborated managed parent and earlier steering for that parent, never becoming managed queued work. Every non-null source requires steering:boolean and parent_prompt_id:string|null; legacy missing fields load as false/null (absence of captured classification). Steering means a persisted user-attributed user message explicitly marked steering:true. Its parent is the nearest preceding non-steering native prompt entry ID on the same ancestry, including managed prompts, not a Task UUID; null if none or for ordinary prompts. Native titles use OMP Prompt - Nov 4, 14:32 or OMP Steering - Nov 4, 14:32 (ASCII hyphen): persisted native message creation time in the backend local timezone at projection, English short month, unpadded day, 24-hour HH:MM. Missing/invalid timestamps use the matching OMP Prompt/OMP Steering - time unavailable, never current time. Save/import preserves titles and classification; live observations refresh legacy labels. Managed titles are unchanged. Native descriptions retain exact persisted message text; images retains attachments. Steering is independently visible using existing observation boxes and follows its prompt group's evidence, not a new TaskKind or executable task. Active observations enter Doing directly, outside the managed queue. Nullable native_source.todo contains exact-prompt committed journal checklist phases and initializing/latest source entry IDs; it grants no Todo edit/source authority and never attaches by shared session. Observations never execute or own agents; explicit Duplicate/replay Connect creates separate managed copies. default_model ignores observations. Includes ordering version, exact managed agent bindings and read-only subagents: captured native child identity, role, assignment, status and nullable result, not roster membership or authority to dispatch. Read-only nullable elapsed_ms measures the latest managed non-loop admission, including waits, or the observed prompt-to-latest-assistant journal span for a native observation. Missing timing is unknown, not zero. Read-only nullable loop_progress reports the current admitted Agentic Loop iteration and elapsed_ms counted by its existing deadline after existing usage-wait exclusion, never child count. Its nullable iteration_elapsed_ms reports the same clock since the current iteration was admitted (null in older evidence). Live snapshots advance; persisted iteration-boundary/final evidence freezes after terminal outcome or restart. Fresh attempts/duplicates reset progress; save/import retains historical evidence. Null means no captured progress, not proof of zero iterations. Read-only nullable execution_activity is fresh owned managed execution evidence: running means a model request, tool or owned verifier is in flight, including after Pause is requested; paused means a confirmed boundary hold with no such work; waiting means an active attempt without current work or a hold. It never replaces retained execution_state. Null means unavailable or stale live evidence, never inferred activity from permission, project Play or a historical Running row. Evidence is fenced to the current task/project/owner/admission and native run/session/process identities and is not persisted as execution authority. Save/import clears live activity to null, including historical Task snapshots, instead of reviving or rejecting that read-only evidence"
       },
       "head": {
         "operationId": "head_list_tasks",
@@ -15060,7 +15814,7 @@
             "description": "Internal Server Error"
           }
         },
-        "summary": "For live Context, native_source.occupancy_id must be non-null and match the scoped hierarchy occupancy; an old or unverified observation cannot identify the selected occupant. UI task numbers start at 1 within each resolved agent's FIFO order across statuses, including native observations and connection-only tasks; ownerless tasks form a separate sequence. Numbers repeat across agents and are not identifiers. UUIDs and the complete persisted list remain authoritative for API identity and reorder requests. Confirmed native terminal errors, aborts and length limits return status=done with execution_state=failed and execution_error; this does not mark their work successful or change managed retry. Read the atomic snapshot in persisted mixed chronological order: managed tasks and read-only native Herdr prompt/steering observations with native_source provenance. New ordinary native prompts follow completed/history observations and precede unfinished managed work, preserving older observed prompt order. Steering follows its observed or corroborated managed parent and earlier steering for that parent, never becoming managed queued work. Every non-null source requires steering:boolean and parent_prompt_id:string|null; legacy missing fields load as false/null (absence of captured classification). Steering means a persisted user-attributed user message explicitly marked steering:true. Its parent is the nearest preceding non-steering native prompt entry ID on the same ancestry, including managed prompts, not a Task UUID; null if none or for ordinary prompts. Native titles use OMP Prompt - Nov 4, 14:32 or OMP Steering - Nov 4, 14:32 (ASCII hyphen): persisted native message creation time in the backend local timezone at projection, English short month, unpadded day, 24-hour HH:MM. Missing/invalid timestamps use the matching OMP Prompt/OMP Steering - time unavailable, never current time. Save/import preserves titles and classification; live observations refresh legacy labels. Managed titles are unchanged. Native descriptions retain exact persisted message text; images retains attachments. Steering is independently visible using existing observation boxes and follows its prompt group's evidence, not a new TaskKind or executable task. Active observations enter Doing directly, outside the managed queue. Nullable native_source.todo contains exact-prompt committed journal checklist phases and initializing/latest source entry IDs; it grants no Todo edit/source authority and never attaches by shared session. Observations never execute or own agents; explicit Duplicate/replay Connect creates separate managed copies. default_model ignores observations. Includes ordering version, exact managed agent bindings and read-only subagents: captured native child identity, role, assignment, status and nullable result, not roster membership or authority to dispatch. Read-only nullable loop_progress reports the current admitted Agentic Loop iteration and elapsed_ms counted by its existing deadline after existing usage-wait exclusion, never child count. Live snapshots advance; persisted iteration-boundary/final evidence freezes after terminal outcome or restart. Fresh attempts/duplicates reset progress; save/import retains historical evidence. Null means no captured progress, not proof of zero iterations. Read-only nullable execution_activity is fresh owned managed execution evidence: running means a model request, tool or owned verifier is in flight, including after Pause is requested; paused means a confirmed boundary hold with no such work; waiting means an active attempt without current work or a hold. It never replaces retained execution_state. Null means unavailable or stale live evidence, never inferred activity from permission, project Play or a historical Running row. Evidence is fenced to the current task/project/owner/admission and native run/session/process identities and is not persisted as execution authority. Save/import clears live activity to null, including historical Task snapshots, instead of reviving or rejecting that read-only evidence"
+        "summary": "For live Context, native_source.occupancy_id must be non-null and match the scoped hierarchy occupancy; an old or unverified observation cannot identify the selected occupant. UI task numbers start at 1 within each resolved agent's FIFO order across statuses, including native observations and connection-only tasks; ownerless tasks form a separate sequence. Numbers repeat across agents and are not identifiers. UUIDs and the complete persisted list remain authoritative for API identity and reorder requests. Confirmed native terminal errors, aborts and length limits return status=done with execution_state=failed and execution_error; this does not mark their work successful or change managed retry. Read the atomic snapshot in persisted mixed chronological order: managed tasks and read-only native Herdr prompt/steering observations with native_source provenance. New ordinary native prompts follow completed/history observations and precede unfinished managed work, preserving older observed prompt order. Steering follows its observed or corroborated managed parent and earlier steering for that parent, never becoming managed queued work. Every non-null source requires steering:boolean and parent_prompt_id:string|null; legacy missing fields load as false/null (absence of captured classification). Steering means a persisted user-attributed user message explicitly marked steering:true. Its parent is the nearest preceding non-steering native prompt entry ID on the same ancestry, including managed prompts, not a Task UUID; null if none or for ordinary prompts. Native titles use OMP Prompt - Nov 4, 14:32 or OMP Steering - Nov 4, 14:32 (ASCII hyphen): persisted native message creation time in the backend local timezone at projection, English short month, unpadded day, 24-hour HH:MM. Missing/invalid timestamps use the matching OMP Prompt/OMP Steering - time unavailable, never current time. Save/import preserves titles and classification; live observations refresh legacy labels. Managed titles are unchanged. Native descriptions retain exact persisted message text; images retains attachments. Steering is independently visible using existing observation boxes and follows its prompt group's evidence, not a new TaskKind or executable task. Active observations enter Doing directly, outside the managed queue. Nullable native_source.todo contains exact-prompt committed journal checklist phases and initializing/latest source entry IDs; it grants no Todo edit/source authority and never attaches by shared session. Observations never execute or own agents; explicit Duplicate/replay Connect creates separate managed copies. default_model ignores observations. Includes ordering version, exact managed agent bindings and read-only subagents: captured native child identity, role, assignment, status and nullable result, not roster membership or authority to dispatch. Read-only nullable elapsed_ms measures the latest managed non-loop admission, including waits, or the observed prompt-to-latest-assistant journal span for a native observation. Missing timing is unknown, not zero. Read-only nullable loop_progress reports the current admitted Agentic Loop iteration and elapsed_ms counted by its existing deadline after existing usage-wait exclusion, never child count. Its nullable iteration_elapsed_ms reports the same clock since the current iteration was admitted (null in older evidence). Live snapshots advance; persisted iteration-boundary/final evidence freezes after terminal outcome or restart. Fresh attempts/duplicates reset progress; save/import retains historical evidence. Null means no captured progress, not proof of zero iterations. Read-only nullable execution_activity is fresh owned managed execution evidence: running means a model request, tool or owned verifier is in flight, including after Pause is requested; paused means a confirmed boundary hold with no such work; waiting means an active attempt without current work or a hold. It never replaces retained execution_state. Null means unavailable or stale live evidence, never inferred activity from permission, project Play or a historical Running row. Evidence is fenced to the current task/project/owner/admission and native run/session/process identities and is not persisted as execution authority. Save/import clears live activity to null, including historical Task snapshots, instead of reviving or rejecting that read-only evidence"
       },
       "parameters": [
         {
@@ -15178,7 +15932,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Create a task and immediately provision or reuse its assigned workspace agent without executing. trigger_mode accepts fifo (default), fifo_entry_connection_only_exit, connection_only_entry_fifo_exit and connection_only. Null/unknown modes reject. Connection-only entry needs a selected saved Connection, never manual Doing or FIFO retry. A single authorized goal retry may reuse that attempt's still-valid decision, choice and revision without another traversal. A completed Connection-only exit stops automatic continuation on that owner; an explicit manual FIFO-entry start or selected Connection starts a new segment. Selected targets still obey prerequisites, project playback, owner pause and capacity. Optional prerequisite_ids defaults to [], rejects null, and accepts at most 64 unique ordinary-task UUIDs in this project; self/cycles/unknown/foreign/native references reject with 422. blocked_by is read-only; prerequisites must be Done without failed execution and their latest goal disposition, if any, must be achieved. Named agent_id selects an independent durable roster identity and inherits its exact current selected model when model is omitted/null; conflicting models reject. Change an owner's model through the managed-agent update route, preserving its existing native context. Omitted/null agent_id uses Shared model agent mode: omitted/null model inherits default_model, mapping only openai-codex gpt-5.6-luna to gpt-6-luna, gpt-5.6-sol/gpt-6-sol to gpt-6.1-sol and gpt-5.6-terra/gpt-6-terra to gpt-6.1-terra. Explicit selectors stay exact; unavailable preferences fail visibly. First shared-model agent task requires explicit selection. Human-only and Ask User tasks cannot have named assignment. Default (standard) accepts omitted/null task_config for ordinary work or a native configuration: type:todo_list for a checklist, or type:subagents with 1..16 uniquely named child assignments. Neither is a task kind. Configuring children does not dispatch them; admitted execution must prove their native completion. Configured checklists execute sequentially: null/omitted item execution means root-agent work, explicit assignments retain their specialist/model. Success requires all native items completed; explicit phases [] is zero-work native initialization. Optional images is an array of OMP objects with type:image, data:strict standard base64 and mimeType:image/png,image/jpeg,image/gif or image/webp; omitted means [], null rejects. Maximum 20 images, nonempty decoded content, 10 MiB each and 32 MiB total; HTTP body cap 48 MiB. Images persist through duplicate/save/load and managed execution"
+        "summary": "Create a task and immediately provision or reuse its assigned workspace agent without executing. Provisioning a new private runtime requires the connected normal two-source Herdr viewer. trigger_mode accepts fifo (default), fifo_entry_connection_only_exit, connection_only_entry_fifo_exit and connection_only. Null/unknown modes reject. Connection-only entry needs a selected saved Connection, never manual Doing or FIFO retry. A scheduled goal retry or changed-approach repair requires that attempt's still-valid decision, choice and revision; neither creates another traversal. A completed Connection-only exit stops automatic continuation on that owner; an explicit manual FIFO-entry start or selected Connection starts a new segment. Selected targets still obey prerequisites, project playback, owner pause and capacity. Optional prerequisite_ids defaults to [], rejects null, and accepts at most 64 unique ordinary-task UUIDs in this project; self/cycles/unknown/foreign/native references reject with 422. blocked_by is read-only; prerequisites must be Done without failed execution and their latest goal disposition, if any, must be achieved. Named agent_id selects an independent durable roster identity and inherits its exact current selected model when model is omitted/null; conflicting models reject. Change an owner's model through the managed-agent update route, preserving its existing native context. Omitted/null agent_id uses Shared model agent mode: omitted/null model inherits default_model, mapping only openai-codex gpt-5.6-luna to gpt-6-luna, gpt-5.6-sol/gpt-6-sol to gpt-6.1-sol and gpt-5.6-terra/gpt-6-terra to gpt-6.1-terra. Explicit selectors stay exact; unavailable preferences fail visibly. First shared-model agent task requires explicit selection. Human-only and Ask User tasks cannot have named assignment. Default (standard) accepts omitted/null task_config for ordinary work or a native configuration: type:todo_list for a checklist, or type:subagents with 1..16 uniquely named child assignments. Neither is a task kind. Configuring children does not dispatch them; admitted execution must prove their native completion. Configured checklists execute sequentially: null/omitted item execution means root-agent work, explicit assignments retain their specialist/model. Success requires all native items completed; explicit phases [] is zero-work native initialization. Optional images is an array of OMP objects with type:image, data:strict standard base64 and mimeType:image/png,image/jpeg,image/gif or image/webp; omitted means [], null rejects. Maximum 20 images, nonempty decoded content, 10 MiB each and 32 MiB total; HTTP body cap 48 MiB. Images persist through duplicate/save/load and managed execution"
       }
     },
     "/api/tasks/completed": {
@@ -16435,7 +17189,7 @@
             "description": "Internal Server Error"
           }
         },
-        "summary": "Read native execution, goal status and scheduling dispositions, oldest first. Optional recoveries contains attempt-scoped incidents: evidence, actions already taken, remaining uncertainty, reported capabilities and next safe readback for the recovery owner. An open incident is not a user question. Timestamps and elapsed durations are in milliseconds (timestamps since Unix epoch). Read-only: no acknowledgment, stop, approval or retry. Missing or foreign task: 404."
+        "summary": "Read task execution and goal attempts, oldest first. report is null when no structured outcome was received; absence is not replay permission. parent_attempt_id links a continuation. checkpoint is pre_send, confirmed_failure, committed_action, unknown_dispatch, or null without evidence. diagnostic_readback records the restricted check, not a second mutation. retry_scheduled and repair_scheduled identify eligible same-owner work; diagnostic_scheduled permits a fresh read-only reconciliation, not replay. None proves dispatch. prerequisite_wait: recheck every wait_prerequisite_ids task in this project for durable success. For waiting/escalated inspect attempt-scoped recoveries and next_readback. Play cannot release uncertain effects or answer a decision. Times are milliseconds; timestamps are since Unix epoch. Read-only. Missing or foreign task: 404."
       },
       "head": {
         "operationId": "head_list_task_goal_attempts",
@@ -16456,7 +17210,7 @@
             "description": "Internal Server Error"
           }
         },
-        "summary": "Read native execution, goal status and scheduling dispositions, oldest first. Optional recoveries contains attempt-scoped incidents: evidence, actions already taken, remaining uncertainty, reported capabilities and next safe readback for the recovery owner. An open incident is not a user question. Timestamps and elapsed durations are in milliseconds (timestamps since Unix epoch). Read-only: no acknowledgment, stop, approval or retry. Missing or foreign task: 404."
+        "summary": "Read task execution and goal attempts, oldest first. report is null when no structured outcome was received; absence is not replay permission. parent_attempt_id links a continuation. checkpoint is pre_send, confirmed_failure, committed_action, unknown_dispatch, or null without evidence. diagnostic_readback records the restricted check, not a second mutation. retry_scheduled and repair_scheduled identify eligible same-owner work; diagnostic_scheduled permits a fresh read-only reconciliation, not replay. None proves dispatch. prerequisite_wait: recheck every wait_prerequisite_ids task in this project for durable success. For waiting/escalated inspect attempt-scoped recoveries and next_readback. Play cannot release uncertain effects or answer a decision. Times are milliseconds; timestamps are since Unix epoch. Read-only. Missing or foreign task: 404."
       },
       "parameters": [
         {

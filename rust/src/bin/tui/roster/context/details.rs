@@ -3,6 +3,39 @@ use ratatui::widgets::Wrap;
 use std::borrow::Cow;
 
 impl Inspector {
+    pub(super) fn selection_source(&self) -> &'static str {
+        if self.observation_index() { return owner::IN_FLIGHT; }
+        if let Some(source) = self.rows.get(self.row).and_then(|&n| self.owner_tree.source(n)) {
+            return if self.runtime.basis == Some("Read-only · last verified") {
+                "Last verified owner document (read-only; not a current sample)"
+            } else { source };
+        }
+        if self.runtime.basis == Some(UNKNOWN) { return UNKNOWN; }
+        if self.runtime.owner_epoch.is_some() {
+            let row = self.selected();
+            let source = row.and_then(|Row(_, i)| self.entries[i?].local_source());
+            let stale = self.runtime.basis == Some("Read-only · last verified");
+            if source.is_none() && row.is_some_and(|Row(g,_)| Some(g) == runtime::group("builtin") || Some(g) == runtime::group("custom")) {
+                return if stale { "Last verified native tool descriptor (not wire bytes)" }
+                    else { "Loaded native tool descriptor (generated representation, not wire bytes)" };
+            }
+            return match (source.map(|(kind, _)| kind), stale) {
+                (Some(LocalSourceKind::CurrentFile), false) => "Current file at sample time (read-only)",
+                (Some(LocalSourceKind::CurrentFile), true) => "Last verified file snapshot (not current)",
+                (Some(LocalSourceKind::BundledTemplate), false) => "Bundled template reference (not assembled context)",
+                (Some(LocalSourceKind::BundledTemplate), true) => "Last verified bundled template reference",
+                (None, false) => "Assembled OMP context at sample time",
+                (None, true) => "Last verified assembled OMP context (not current)",
+            };
+        }
+        if self.working.has_snapshot() { return "Working copy of historical task snapshot"; }
+        match self.runtime.basis {
+            Some("OMP runtime sample") => "Assembled OMP context (authorized task sample)",
+            Some("Selected task snapshot") => "Historical task snapshot",
+            _ if self.task_id.is_some() => "Historical public task snapshot (not live OMP context)",
+            _ => UNKNOWN,
+        }
+    }
     pub(super) fn draw_details(&self, f: &mut Frame, scene: &mut Scene, panel: Rect) {
         let body = details_panel(f, scene, panel);
         let mut y = body.y;
@@ -24,7 +57,20 @@ impl Inspector {
         };
         let gap = u16::from(body.height >= 20);
         head(f, &mut y, "Source");
-        field(f, &mut y, "Type", self.runtime.basis.unwrap_or(if self.task_id.is_some() { "Public task snapshot" } else { UNKNOWN }));
+        field(f, &mut y, "Type", self.selection_source());
+        if self.page == Page::Live && let Some(owner::Target::Request(_,id)) = self.rows.get(self.row).and_then(|&n| self.owner_tree.target(n))
+            && let Some(inputs) = self.owner_panel.as_ref().and_then(owner::Panel::request_inputs)
+            && let Some(row) = inputs.row(id) {
+            field(f,&mut y,"Kind",owner::kind_label(row.kind));
+            field(f,&mut y,"Effect",row.effect.label());
+            if let Some(media) = &row.media { field(f,&mut y,"Media",&media.mime); }
+            if let Some(reason) = &row.reason { field(f,&mut y,"Reason",reason); }
+            if let Some(receipt) = &inputs.receipt {
+                field(f,&mut y,"Request",&receipt.id);
+                for binding in receipt.bindings.iter().filter(|b| b.row == *id) { field(f,&mut y,"Wire path",&binding.location()); }
+            } else { field(f,&mut y,"Request","Preview · not a sent-request receipt"); }
+            return;
+        }
         // Metadata has the complete session, attempt and task IDs. Use the scoped
         // task title for readable provenance without pushing statistics out of view.
         if self.task_id.is_some() {

@@ -22,6 +22,7 @@ pub enum Field {
     TriggerMode,
     Title,
     Description,
+    WorkspaceGoals,
     Prerequisite,
     TogglePrerequisite,
     LoopPattern,
@@ -205,6 +206,26 @@ pub(super) struct TaskEditBase {
     pub content_digest: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum GoalsBase {
+    Loading,
+    Ready(u64),
+    Reopen,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct OrchestrateGoals {
+    pub project_id: uuid::Uuid,
+    pub session: uuid::Uuid,
+    pub base: GoalsBase,
+    pub input: Input,
+    pub completion: super::completion::Panel,
+}
+
+impl OrchestrateGoals {
+    pub fn editable(&self) -> bool { matches!(self.base, GoalsBase::Ready(_)) && !self.completion.goals_locked }
+}
+
 #[derive(Clone, Debug)]
 pub struct Form {
     pub task_id: Option<String>,
@@ -212,7 +233,7 @@ pub struct Form {
     pub task_kind: TaskKind,
     pub trigger_mode: TaskTriggerMode,
     pub usage_policy: UsagePolicy,
-    pub list_maker: bool,
+    pub(super) goals: Option<Box<OrchestrateGoals>>,
     pub context_only: bool,
     pub task_type_preferences: TaskTypePreferences,
     pub title: Input,
@@ -405,7 +426,7 @@ impl Form {
                 .map(|task| task.trigger_mode)
                 .unwrap_or(TaskTriggerMode::Fifo),
             usage_policy,
-            list_maker: false,
+            goals: None,
             context_only: false,
             task_type_preferences: TaskTypePreferences::default(),
             title: Input::new(edit.map(|task| task.title.clone()).unwrap_or_default()),
@@ -501,6 +522,8 @@ impl Form {
     }
 
     pub fn new_orchestrate(
+        project_id: uuid::Uuid,
+        session: uuid::Uuid,
         default_model: Option<&str>,
         hierarchy: HerdrHierarchy,
         models: &[Model],
@@ -508,7 +531,14 @@ impl Form {
         task_type_preferences: TaskTypePreferences,
     ) -> Self {
         let mut form = Self::new(TaskKind::Standard, None, default_model, hierarchy, models);
-        form.list_maker = true;
+        form.goals = Some(Box::new(OrchestrateGoals {
+            project_id,
+            session,
+            base: GoalsBase::Loading,
+            input: Input::default(),
+            completion: Default::default(),
+        }));
+        form.focus = Field::WorkspaceGoals;
         form.task_kind = TaskKind::Standard;
         form.usage_policy = usage_policy;
         form.task_type_preferences = task_type_preferences;
@@ -537,21 +567,21 @@ impl Form {
     }
 
     pub fn has_task_tabs(&self) -> bool {
-        !self.list_maker && !self.context_only
+        !self.is_list_maker() && !self.context_only
     }
 
     pub fn requires_context(&self) -> bool {
-        self.list_maker || self.task_kind != TaskKind::PromptUserToCompleteTask
+        self.is_list_maker() || self.task_kind != TaskKind::PromptUserToCompleteTask
     }
 
     pub fn requires_target(&self) -> bool {
         !self.context_only
             && (self.task_kind == TaskKind::AskUser
-                || self.list_maker && self.task_type_preferences.ask_user != 1)
+                || self.is_list_maker() && self.task_type_preferences.ask_user != 1)
     }
 
     pub fn uses_model(&self) -> bool {
-        self.list_maker || matches!(self.task_kind, TaskKind::Standard | TaskKind::AgenticLoop)
+        self.is_list_maker() || matches!(self.task_kind, TaskKind::Standard | TaskKind::AgenticLoop)
     }
 
     pub fn uses_managed_agent(&self) -> bool {
@@ -648,7 +678,12 @@ impl Form {
     }
 
     pub fn is_list_maker(&self) -> bool {
-        self.list_maker
+        self.goals.is_some()
+    }
+
+    pub(super) fn same_orchestration(&self, other: &Self) -> bool {
+        self.goals.as_ref().zip(other.goals.as_ref())
+            .is_some_and(|(a, b)| a.session == b.session && a.project_id == b.project_id)
     }
 
     pub fn workspace_key(&self) -> String {
@@ -767,6 +802,8 @@ impl Form {
         if !self.fields().contains(&self.focus) {
             self.focus = if self.context_only {
                 Field::Model
+            } else if self.is_list_maker() {
+                Field::WorkspaceGoals
             } else {
                 Field::Title
             };
@@ -787,7 +824,9 @@ impl Form {
         if self.has_task_tabs() {
             fields.push(Field::Mode);
         }
-        if !self.context_only {
+        if self.is_list_maker() {
+            fields.push(Field::WorkspaceGoals);
+        } else if !self.context_only {
             fields.extend([Field::Title, Field::Description]);
         }
         if !self.context_only && !self.is_list_maker() {
@@ -949,6 +988,7 @@ impl Form {
         match field {
             Field::Title => Some(&self.title),
             Field::Description => Some(&self.description),
+            Field::WorkspaceGoals => self.goals.as_deref().map(|goals| &goals.input),
             Field::EndCondition => Some(&self.end_condition),
             Field::VerificationCommand => Some(&self.verification_command),
             Field::TodoPhaseTitle => self
@@ -967,6 +1007,7 @@ impl Form {
         match field {
             Field::Title => Some(&mut self.title),
             Field::Description => Some(&mut self.description),
+            Field::WorkspaceGoals => self.goals.as_deref_mut().map(|goals| &mut goals.input),
             Field::EndCondition => Some(&mut self.end_condition),
             Field::VerificationCommand => Some(&mut self.verification_command),
             Field::TodoPhaseTitle => self
@@ -985,6 +1026,7 @@ impl Form {
         matches!(
             field,
             Field::Description
+                | Field::WorkspaceGoals
                 | Field::EndCondition
                 | Field::VerificationCommand
                 | Field::TodoItemContent
@@ -994,6 +1036,9 @@ impl Form {
     }
 
     pub fn cancel_input_resize(&mut self) {
+        if let Some(goals) = &mut self.goals {
+            goals.input.cancel_resize();
+        }
         for input in [
             &mut self.description,
             &mut self.end_condition,
@@ -1048,6 +1093,9 @@ impl Form {
     }
 
     pub fn resize(&mut self) {
+        if let Some(goals) = &mut self.goals {
+            goals.input.invalidate_expansion_viewport();
+        }
         for input in [
             &mut self.description,
             &mut self.end_condition,
@@ -1083,6 +1131,7 @@ impl Form {
     pub fn maximum(field: Field) -> usize {
         match field {
             Field::Title => 200,
+            Field::WorkspaceGoals => herdr_trackr::types::MAX_PROJECT_GOALS_CHARS,
             Field::VerificationCommand => 2_000,
             Field::Description | Field::EndCondition => 5_000,
             // Todo text is retained in full; validation rejects over-limit input visibly.
@@ -1127,16 +1176,22 @@ impl Form {
                 );
             }
         }
+        if let Some(goals) = &self.goals {
+            match goals.base {
+                GoalsBase::Loading => return Some("Loading workspace goals…"),
+                GoalsBase::Reopen => return Some("Copy your draft, then reopen Orchestrate to read the current workspace goals."),
+                GoalsBase::Ready(_) => {}
+            }
+            if goals.input.text.chars().count() > Self::maximum(Field::WorkspaceGoals) {
+                return Some("Workspace Goals exceed 10000 characters.");
+            }
+        }
         if self.is_list_maker() && !self.images.is_empty() {
             Some("Orchestration does not accept images. Remove the image tokens or use a task.")
         } else if self.description.expanded_len() > Self::maximum(Field::Description) {
             Some("Description exceeds 5000 characters, including image markers.")
-        } else if !self.context_only && self.title.text.trim().is_empty() {
-            Some(if self.is_list_maker() {
-                "An Orchestration Goal is required."
-            } else {
-                "A title is required."
-            })
+        } else if self.has_task_tabs() && self.title.text.trim().is_empty() {
+            Some("A title is required.")
         } else if self.task_kind == TaskKind::AgenticLoop
             && self.end_condition.text.trim().is_empty()
         {
@@ -1164,8 +1219,6 @@ impl Form {
             Some("Escalation must occur between iteration 1 and the iteration limit minus 1.")
         } else if self.has_checklist() && self.model.is_none() {
             Some("An owning OMP model is required.")
-        } else if self.is_list_maker() && self.description.text.trim().is_empty() {
-            Some("A goal description is required.")
         } else if self.is_list_maker() && self.model.is_none() {
             Some("An Orchestrator model is required.")
         } else if self.requires_context() && !self.project_ready {
@@ -1397,6 +1450,19 @@ impl Form {
     pub fn paste(&mut self, text: &str) {
         use herdr_trackr::task_images::parse_image_paths;
         if self.header_close || matches!(self.stop(), FormStop::Resize(_)) {
+            return;
+        }
+        if self.focus == Field::WorkspaceGoals {
+            let Some(goals) = &mut self.goals else { return };
+            if !goals.editable() || text.is_empty() { return; }
+            match super::project_goals::insert_goals(&mut goals.input, text) {
+                Ok(()) => {
+                    self.error.clear();
+                    self.editing = true;
+                    self.follow_focus = true;
+                }
+                Err(error) => self.error = error.into(),
+            }
             return;
         }
         // Child fields are native text, never parent image attachments.
@@ -2581,6 +2647,8 @@ mod tests {
     #[test]
     fn roster_refresh_cannot_replace_orchestrator_model() {
         let mut form = Form::new_orchestrate(
+            uuid::Uuid::from_u128(1),
+            uuid::Uuid::from_u128(2),
             Some("provider/orchestrator"),
             hierarchy(),
             &[],

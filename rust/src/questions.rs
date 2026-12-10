@@ -575,11 +575,11 @@ fn pending(
         error: None,
     }
 }
-pub(crate) fn recovery_permission(db:&Connection,project:Uuid,source:QuestionSource,task:Uuid,title:&str,retry:bool,follow:bool)->Result<Uuid>{
+pub(crate) fn recovery_permission(db:&Connection,project:Uuid,source:QuestionSource,task:Uuid,title:&str,request:&str,retry:bool,follow:bool)->Result<Uuid>{
     let mut choices=vec!["Leave held".into(),"Close as failed".into()];
     if retry {choices.push("Authorize one retry".into())}
     let explanation=if follow {" To authorize a separate goal in a fresh conversation under the same owner, enter “Follow up: ” followed by the new task. It cannot satisfy the original."}else{""};
-    let question=format!("The native attempt ended without achieving {title}. Its completion is recorded; no further attempt is authorized. Which disposition do you authorize?{explanation}");
+    let question=format!("The native attempt ended without achieving {title}. {request} No automatic attempt remains. Which disposition do you authorize?{explanation}");
     Ok(insert(db,pending(project,source,format!("Recovery permission: {title}"),vec![display_question("decision",question,choices,follow)]),None,Some(task))?.id)
 }
 pub(crate) fn claim_human_db(db: &Connection, task: &Task) -> Result<()> {
@@ -716,6 +716,7 @@ fn source_current(path: &Path, db: &Connection, q: &Question) -> Result<bool> {
             JOIN recovery_owner_turns o USING(operation) JOIN task_worker_incidents i ON i.task_id=k.task_id AND i.attempt_id=k.attempt_id
             JOIN tasks t ON t.id=k.task_id JOIN connection_task_attempts a ON a.task_id=t.id JOIN project_playback_intent p ON p.project_id=t.project_id
             WHERE k.operation=?1 AND k.task_id=?2 AND k.attempt_id=?3 AND a.attempt_id=k.attempt_id AND k.question_id=?4 AND t.project_id=?5
+              AND a.goal_scope_current AND NOT a.worker_cancelled
               AND p.playing AND p.generation=o.play_generation AND i.resolved_ms IS NULL AND k.applied_ms IS NULL AND t.status='todo' AND t.execution_state='failed'",
                 params![operation_id.to_string(),task_id.to_string(),attempt_id.to_string(),q.id.to_string(),project.to_string()],|r|r.get(0)).optional()?;
             if let Some(expected)=scope {

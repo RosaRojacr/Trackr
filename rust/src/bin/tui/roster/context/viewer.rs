@@ -5,6 +5,10 @@ use std::borrow::Cow;
 use unicode_width::UnicodeWidthStr;
 
 mod document;
+mod tool_doc;
+mod tool_edit;
+pub(super) use tool_doc::ToolField;
+pub(super) use tool_edit::FieldEdit;
 pub(super) use document::Document;
 mod paper;
 pub(super) use paper::Paper;
@@ -12,6 +16,37 @@ pub(super) use paper::Paper;
 pub(super) const DOCUMENT_TABS: [[&str; 3]; 3] = [
     ["Formatted", "Fmt", "F"], ["Raw Text", "Raw", "R"], ["Metadata", "Meta", "M"],
 ];
+
+pub(super) const TOOL_FOCUS: usize = 25;
+pub(super) const FIELD_FOCUS: usize = 26;
+pub(super) const REFERENCE_FOCUS: usize = 27;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ToolFold {
+    pub(super) entry: usize,
+    pub(super) section: Option<usize>,
+}
+
+// Attached only to a typed native definition or an explicitly selected private reference.
+// Collapsed tools don't parse or allocate a second representation of their schema.
+#[derive(Default)]
+pub(super) struct ToolView {
+    open: Option<bool>,
+    details: std::cell::OnceCell<Box<ToolDetails>>,
+}
+
+struct ToolDetails {
+    doc: Option<tool_doc::ToolDoc>,
+    sections: Vec<usize>,
+}
+
+impl ToolView {
+    fn details(&self, source: &str) -> &ToolDetails {
+        self.details.get_or_init(|| Box::new(ToolDetails {
+            doc: tool_doc::parse(source), sections: Vec::new(),
+        }))
+    }
+}
 
 pub(super) enum Mark {
     Entry(usize, usize),
@@ -45,6 +80,64 @@ pub(super) fn wrap_button(
         ButtonState::new(focused, wrap), true, pointer)
 }
 impl Inspector {
+    fn selected_reference(&self) -> Option<(usize, Uuid)> {
+        use herdr_trackr::inspection::owner::authored::Effect;
+        if self.page != Page::Live { return None; }
+        let node = *self.rows.get(self.row)?;
+        let Node::Entry(i) = node else { return None };
+        let owner::Target::Entry(id) = self.owner_tree.target(node)? else { return None };
+        self.owner_panel.as_ref()?.document()?.authored.entries.iter()
+            .any(|e| e.id == *id && e.effect == Effect::Reference).then_some((i, *id))
+    }
+    pub(super) fn toggle_reference_docs(&mut self) {
+        let Some((i, id)) = self.selected_reference() else {
+            self.notice = "Tool view is available only for a selected private authored reference.".into(); return;
+        };
+        if self.reference_view.take().is_none() {
+            let tool = ToolView::default();
+            if tool.details(&self.entries[i].text).doc.is_none() {
+                self.notice = "Not a supported tool descriptor. Reference unchanged.".into(); return;
+            }
+            self.reference_view = Some((id, tool));
+            self.notice = if self.owner_panel.as_ref().is_some_and(|p| p.editable_reference(id, &self.entries[i].text)) {
+                "Private tool view · click a field or focus it and press Enter"
+            } else { "Private tool view · read-only" }.into();
+        }
+        self.focus = REFERENCE_FOCUS;
+        self.auto_tool_tab = false;
+        self.focus_field = None;
+        self.set_tab(0);
+        self.document.key = None;
+        self.paper.clear_content();
+    }
+    pub(super) fn edit_tool_field(&mut self, slot: usize) {
+        if self.tab != 0 || self.document.key != Some(self.document_key()) { return; }
+        let Some((i, id)) = self.selected_reference() else { return };
+        if !self.reference_view.as_ref().is_some_and(|v| v.0 == id) { return; }
+        let Some(field) = self.document.field(slot) else { return };
+        let panel = self.owner_panel.as_mut().unwrap();
+        panel.paper_tool_field(id, &self.entries[i].text, field);
+        if panel.paper_active() { self.return_view = None; }
+    }
+    pub(super) fn toggle_tool_fold(&mut self, fold: ToolFold) {
+        if self.tab != 0 || self.document.key != Some(self.document_key()) { return; }
+        let tool = if self.reference_view.is_some() && self.rows.get(self.row) == Some(&Node::Entry(fold.entry)) {
+            &mut self.reference_view.as_mut().unwrap().1
+        } else if let Some(Presentation::Tool(tool)) = self.entries.get_mut(fold.entry).and_then(|e| e.formatted.as_mut()) {
+            tool
+        } else { return };
+        if let Some(section) = fold.section {
+            let Some(details) = tool.details.get_mut() else { return };
+            if let Some(i) = details.sections.iter().position(|&s| s == section) {
+                details.sections.swap_remove(i);
+            } else { details.sections.push(section); }
+        } else {
+            tool.open = Some(!tool.open.unwrap_or(self.document.first_tool == Some(fold.entry)));
+        }
+        self.focus = TOOL_FOCUS;
+        self.focus_fold = Some(fold);
+        self.document.key = None;
+    }
     pub(super) fn toggle_wrap(&mut self) {
         self.paper.restore = self.reading_mark();
         self.working.toggle_wrap();
@@ -64,15 +157,26 @@ impl Inspector {
             else { self.horizontal.saturating_sub(4) };
     }
 
+    /// A group is an index, not a serialization. Never join observed field values
+    /// with invented separators and offer the result as the outgoing request.
+    pub(super) fn observation_index(&self) -> bool {
+        self.page == Page::Live && self.runtime.basis == Some(owner::IN_FLIGHT) && matches!(
+            self.rows.get(self.row).and_then(|&n| self.owner_tree.target(n)), Some(owner::Target::RequestRoot | owner::Target::RequestGroup))
+    }
     pub(super) fn copy_text(&self, formatted: bool) -> Cow<'_, str> {
         let Some(&node) = self.rows.get(self.row) else { return Cow::Borrowed("") };
+        if !formatted && self.observation_index() { return Cow::Borrowed(""); }
         if formatted {
-            return if self.tab == 0 && self.document.key == Some(self.document_key())
+            return if self.tab == 0 && self.document.key == Some(self.document_key()) && self.document.first_tool.is_none()
                 && self.working.paper_version() == (self.document.revision, None) {
                 Cow::Borrowed(&self.document.text)
-            } else { Cow::Owned(Document::build(self, 0).text) };
+            } else { Cow::Owned(Document::formatted_copy(self).text) };
         }
         // The stored bytes, not displayed lines or the gutter, are the clipboard authority.
+        if let Node::Entry(i) = node {
+            let e = &self.entries[i];
+            return Cow::Borrowed(if e.available { self.working.paper_text(i, &e.text) } else { "" });
+        }
         let mut items=self.entries.iter().enumerate().filter(|(i,e)|e.available && node.contains(*i,e,&self.grouping)).map(|(i,e)|self.working.paper_text(i,&e.text));
         let Some(first)=items.next() else{return Cow::Borrowed("");};
         let Some(second)=items.next() else{return Cow::Borrowed(first);};
@@ -126,8 +230,10 @@ impl Inspector {
     }
 
     fn tabs(&mut self, f: &mut Frame, scene: &mut Scene, area: Rect) {
+        let binary = self.page == Page::Live && self.rows.get(self.row).and_then(|&n| self.owner_tree.target(n)).is_some_and(|t|
+            matches!(t,owner::Target::Request(_,id) if self.owner_panel.as_ref().and_then(|p| p.request_row(id)).is_some_and(|r| r.media.is_some())));
         let tabs = std::array::from_fn(|i| view::FooterTab {
-            labels: DOCUMENT_TABS[i], available: true,
+            labels: if binary { [["Preview","View","P"],["Bytes","Hex","B"],DOCUMENT_TABS[2]][i] } else { DOCUMENT_TABS[i] }, available: true,
             state: ButtonState::new(self.reader_focus(1) && self.focused_tab == i, self.tab == i),
         });
         let slots: [Rect; 3] = view::joined_footer_tabs(f, scene, scene.elapsed_ms, area, tabs, |_, r| {
@@ -139,8 +245,17 @@ impl Inspector {
 
     fn viewer_toolbar(&mut self, f: &mut Frame, scene: &mut Scene, area: Rect) {
         let wrap_width = if area.width >= 44 { 15 } else { (area.width / 4).min(10) };
-        let [tabs, wrap] = Layout::horizontal([Constraint::Min(0), Constraint::Length(wrap_width)]).areas(area);
+        let offer_reference = self.selected_reference().is_some();
+        let docs_width = if offer_reference { (area.width / 4).min(16) } else { 0 };
+        let [tabs, docs, wrap] = Layout::horizontal([Constraint::Min(0), Constraint::Length(docs_width), Constraint::Length(wrap_width)]).areas(area);
         self.tabs(f, scene, tabs);
+        if offer_reference {
+            let label = if docs.width >= 11 { "Tool docs" } else { "Docs" };
+            if super::super::roster_button(f, scene, docs, label, Some("T"), view::Target::Edit,
+                ButtonState::new(self.reader_focus(REFERENCE_FOCUS), self.reference_view.is_some()), true, self.pointer) {
+                self.hits.push((docs, Hit::ReferenceDocs));
+            }
+        }
         if wrap_button(f, scene, wrap, !self.working.nowrap, self.reader_focus(14), self.pointer) {
             self.hits.push((wrap, Hit::Wrap));
         }
@@ -174,9 +289,22 @@ impl Inspector {
     }
 
     fn draw_reader(&mut self, f: &mut Frame, scene: &mut Scene, inner: Rect) {
+        if self.page == Page::Live && self.tab < 2 && let Some(owner::Target::Request(_,id)) = self.rows.get(self.row).and_then(|&n| self.owner_tree.target(n))
+            && let Some(max) = self.owner_panel.as_mut().and_then(|p| p.draw_request_media(f,inner,id,self.tab==1,&mut self.scroll)) {
+            scene.native_text = inner; // Preserve pixel half-blocks on terminals with a graphics overlay.
+            self.max_scroll = max;
+            self.max_horizontal = 0;
+            self.paper.clear_content();
+            return;
+        }
         // A projected page already indexes the actual editor buffer, so do not
         // also materialize an independently wrapped copy just to size its gutter.
-        let projected = self.tab < 2 && (self.task_id.is_some() && self.runtime.basis.is_none() || self.tab == 1 && self.runtime.basis.is_some())
+        let target = self.rows.get(self.row).and_then(|&n| self.owner_tree.target(n));
+        let owner_text = self.page == Page::Live && target.is_some_and(|t| matches!(t, owner::Target::Live(_) | owner::Target::Entry(_) | owner::Target::Note(_) | owner::Target::Request(..)));
+        let request_help = self.page == Page::Live && self.tab < 2 && matches!(target, Some(owner::Target::Request(_, id))
+            if self.owner_panel.as_ref().and_then(|p| p.request_row(id)).and_then(|r| document::request_help(r, self.tab)).is_some());
+        let projected = self.tab < 2 && !request_help && !self.observation_index() && !(self.tab == 0 && self.reference_view.is_some())
+            && (self.task_id.is_some() && self.runtime.basis.is_none() || self.tab == 1 && self.runtime.basis.is_some() || owner_text)
             && self.items().next().is_some() && self.items().all(|e| e.available && !e.truncated);
         if !projected { self.prepare_document(); }
         let numbered = if projected { self.tab == 1 } else { self.document.numbered };
@@ -219,8 +347,8 @@ impl Inspector {
         self.viewer_toolbar(f, scene, tabs);
         if self.find.is_some() { self.draw_find(f, scene, body); }
         else {
+            self.hits.push((body, Hit::Body));
             self.draw_reader(f, scene, body);
-            self.hits.push((self.paper.area, Hit::Body));
         }
         let [close, keys] = Layout::horizontal([L(8), M(1)]).areas(footer);
         self.draw_action(f, scene, close, InspectorAction::Close, "Close");
@@ -239,13 +367,31 @@ impl Inspector {
         self.scroll = self.scroll.min(self.max_scroll);
         for y in 0..slots.min(height.saturating_sub(self.scroll)) {
             let (logical, gap, bytes) = self.document.clip(self.scroll + y, self.horizontal, area.width.into());
+            let mut bg = PAPER;
+            let control = self.document.fold_at(logical).map(Hit::ToolFold)
+                .or_else(|| self.document.field_at(logical).map(Hit::ToolField));
+            if let Some(hit) = control {
+                let r = Rect::new(area.x, area.y + y as u16, area.width, 1);
+                if let Some((prior, _)) = self.hits.last_mut().filter(|(_, h)| *h == hit) {
+                    prior.height += 1; // A wrapped field or heading is still one keyboard stop.
+                } else { self.hits.push((r, hit)); }
+                if match hit {
+                    Hit::ToolFold(fold) => self.reader_focus(TOOL_FOCUS) && self.focus_fold == Some(fold),
+                    Hit::ToolField(i) => self.reader_focus(FIELD_FOCUS) && self.focus_field == Some(i),
+                    _ => false,
+                } {
+                    bg = crate::tui::menu::FOCUSED_FILL;
+                    f.render_widget(Block::default().style(Style::default().bg(bg)), r);
+                }
+            }
             if let Some(g) = gutter.filter(|_| self.document.first_segment(self.scroll + y)) {
                 line_number(f, g, area.y + y as u16, logical);
             }
             // SIXEL and native selectable characters share the same clipped and styled row.
             let mut run = |rect: Rect, value: &str, color| {
                 if rect.width == 0 || value.is_empty() { return; }
-                f.buffer_mut().set_stringn(rect.x, area.y + y as u16, value, usize::from(rect.width), Style::default().fg(color).bg(PAPER));
+                f.buffer_mut().set_stringn(rect.x, area.y + y as u16, value, usize::from(rect.width),
+                    Style::default().fg(if bg == PAPER { color } else { view::MENU_SELECTED_BORDER }).bg(bg));
             };
             let mut x = area.x + gap as u16;
             self.document.paint(logical, bytes, |value, ink| {
@@ -260,6 +406,59 @@ impl Inspector {
 mod control_tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn tool_folds_are_real_reader_controls_and_never_change_raw_or_formatted_exports() {
+        use herdr_trackr::inspection::{ContextEntry, owner::LocalSource};
+        let mut v = Inspector::new(Owner::Managed(Uuid::nil(), Uuid::nil()), "Owner".into());
+        v.page = Page::Live;
+        v.runtime.owner_epoch = Some(Uuid::nil());
+        v.runtime.basis = Some("Live OMP context");
+        let first = r#"{"name":"one","description":"First body.\nExamples:\nExample payload."}"#;
+        let second = r#"{"name":"two","description":"Second body."}"#;
+        let entry = |label: &str, raw: &str| ContextEntry { category: "builtin".into(),
+            label: label.into(), raw: Some(raw.into()), timestamp_ms: None, estimate: None, tool: None, truncated: false };
+        let reference = LocalSource { id: "a".repeat(64), kind: LocalSourceKind::BundledTemplate,
+            category: "builtin".into(), label: "one help source".into(), raw: second.into() };
+        v.replace_contents(None, vec![], vec![entry("one", first), entry("two", second)], vec![reference]);
+        v.select_tree_row(v.rows.iter().position(|&r| r == Node::Category(3)).unwrap());
+        v.set_tab(0);
+        let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        let mut c = Clipboard::Memory(String::new());
+        let mut draw = |v: &mut Inspector| {
+            v.hits.clear();
+            term.draw(|f| { let area = f.area(); v.draw_viewer(f, &mut Scene::default(), area, [0; 4]); }).unwrap();
+        };
+        draw(&mut v);
+        assert!(v.document.text.contains("First body."));
+        assert!(!v.document.text.contains("Example payload.") && !v.document.text.contains("Second body."));
+        let fold = ToolFold { entry: 0, section: Some(0) };
+        let at = v.hits.iter().find(|(_, h)| *h == Hit::ToolFold(fold)).unwrap().0;
+        v.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: at.x, row: at.y, modifiers: KeyModifiers::NONE }, &mut c);
+        draw(&mut v);
+        assert!(v.document.text.contains("Example payload."));
+        assert_eq!(v.focus_fold, Some(fold));
+        v.key(KeyEvent::from(KeyCode::Enter), &mut c);
+        draw(&mut v);
+        assert!(!v.document.text.contains("Example payload."));
+        v.key(KeyEvent::from(KeyCode::Char('v')), &mut c);
+        let formatted = c.paste().unwrap();
+        assert!(formatted.contains("Example payload.") && formatted.contains("Second body."));
+        assert!(!formatted.contains('▸') && !formatted.contains('▾'));
+        v.key(KeyEvent::from(KeyCode::Char('c')), &mut c);
+        assert_eq!(c.paste().unwrap(), format!("{first}\n\n{second}"));
+        v.select_tree_row(v.rows.iter().position(|&r| r == Node::Entry(1)).unwrap());
+        v.key(KeyEvent::from(KeyCode::Char('c')), &mut c);
+        assert_eq!(c.paste().unwrap(), second);
+        // Even a valid schema in a packaged help source isn't the active tool descriptor.
+        v.select_tree_row(v.rows.iter().position(|&r| r == Node::Entry(2)).unwrap());
+        draw(&mut v);
+        assert!(v.document.text.contains(second));
+        assert!(!v.hits.iter().any(|(_, h)| matches!(h, Hit::ToolFold(_))));
+        v.set_tab(1);
+        draw(&mut v);
+        assert!(!v.hits.iter().any(|(_, h)| matches!(h, Hit::ToolFold(_))));
+    }
 
     #[test]
     fn wrap_and_raw_share_active_fill_and_label_palette_even_when_focused_or_hovered() {

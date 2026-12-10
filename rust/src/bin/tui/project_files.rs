@@ -70,40 +70,18 @@ impl Focus {
     }
 }
 
-pub(super) enum Listing {
-    Projects(ProjectSaveList),
-    Presets(Vec<String>),
-}
-
-impl Listing {
-    fn len(&self) -> usize {
-        match self { Self::Projects(p) => p.saves.len(), Self::Presets(names) => names.len() }
-    }
-    fn filename(&self, index: usize) -> Option<&str> {
-        match self {
-            Self::Projects(p) => p.saves.get(index).map(|s| s.filename.as_str()),
-            Self::Presets(names) => names.get(index).map(String::as_str),
-        }
-    }
-    fn row(&self, index: usize, selected: usize) -> Paragraph<'static> {
-        let marker = if index == selected { ">" } else { " " };
-        let text = match self {
-            Self::Projects(p) => {
-                let save = &p.saves[index];
-                format!("{marker} {}\n  {} · {} tasks\n  {}", save.filename, save.project_name,
-                    save.task_count, saved_date(save.saved_at_ms))
-            }
-            Self::Presets(names) => format!("{marker} {}", names[index]),
-        };
-        Paragraph::new(text).wrap(Wrap { trim: false })
-    }
+fn project_row(list: &ProjectSaveList, index: usize, selected: usize) -> Paragraph<'static> {
+    let marker = if index == selected { ">" } else { " " };
+    let save = &list.saves[index];
+    Paragraph::new(format!("{marker} {}\n  {} · {} tasks\n  {}", save.filename, save.project_name,
+        save.task_count, saved_date(save.saved_at_ms))).wrap(Wrap { trim: false })
 }
 
 pub(super) struct Dialog {
     request: u64,
-    cancel: Option<Arc<AtomicBool>>,
+    cancel: Arc<AtomicBool>,
     title: String,
-    pub(super) listing: Option<Listing>,
+    pub(super) listing: Option<ProjectSaveList>,
     selected: usize,
     focus: Focus,
     offset: usize,
@@ -117,20 +95,13 @@ pub(super) struct Dialog {
 }
 
 impl Dialog {
-    pub(super) fn presets(names: Vec<String>) -> Self {
-        Self { request: 0, cancel: None, title: "Load Context Preset".into(), listing: Some(Listing::Presets(names)),
-            selected: 0, focus: Focus::File(0), offset: 0, history_lines: 0, history_view_rows: 0,
-            text: "Choose a ZIP to replace the selected agent’s current context and conversation.".into(),
-            pending: false, loading: false, history: false, explorer: true }
-    }
-
     fn max_offset(&self) -> usize {
         self.history_lines.saturating_sub(self.history_view_rows)
     }
 
     fn scroll(&mut self, key: KeyCode, step: usize) {
         let max = if self.history { self.max_offset() } else {
-            let Some(last) = self.listing.as_ref().and_then(|list| list.len().checked_sub(1)) else { return; };
+            let Some(last) = self.listing.as_ref().and_then(|list| list.saves.len().checked_sub(1)) else { return; };
             last
         };
         let position = if self.history { &mut self.offset } else { &mut self.selected };
@@ -155,7 +126,7 @@ impl Dialog {
         let Some(first) = rows.next() else { return; };
         let last = rows.next_back().unwrap_or(first);
         let next = if down { last + 1 } else { first.saturating_sub(last - first + 1) };
-        if self.listing.as_ref().is_some_and(|list| next < list.len()) {
+        if self.listing.as_ref().is_some_and(|list| next < list.saves.len()) {
             self.offset = next;
             self.selected = next;
             self.focus = Focus::File(next);
@@ -165,11 +136,11 @@ impl Dialog {
 
 impl Drop for Dialog {
     fn drop(&mut self) {
-        if let Some(cancel) = &self.cancel { cancel.store(true, Ordering::Relaxed); }
+        self.cancel.store(true, Ordering::Relaxed);
     }
 }
 
-pub(super) enum PickerResult {
+pub(crate) enum PickerResult {
     Selected(String),
     Cancelled,
     Explorer(String),
@@ -197,7 +168,7 @@ impl App {
         let request = self.project_files.serial;
         self.project_files.dialog = Some(Dialog {
             request,
-            cancel: Some(Arc::new(AtomicBool::new(false))),
+            cancel: Arc::new(AtomicBool::new(false)),
             title,
             listing: None,
             selected: 0,
@@ -251,12 +222,12 @@ impl App {
         match result {
             Ok(listing) => {
                 let directory = listing.directory.clone();
-                dialog.listing = Some(Listing::Projects(listing));
-                let cancel = dialog.cancel.as_ref().expect("workspace picker cancellation").clone();
+                dialog.listing = Some(listing);
+                let cancel = Arc::clone(&dialog.cancel);
                 let sender = self.update_sender.clone();
                 // A desktop dialog must not block polling, Save/Load network work, or cancellation.
                 thread::spawn(move || {
-                    let result = pick_file(&directory, &cancel);
+                    let result = pick_file(Path::new(&directory), FileKind::Project, &cancel);
                     let _ = sender.send(Update::ProjectFilePicked(request, result));
                 });
             }
@@ -426,9 +397,11 @@ impl App {
 pub(super) enum PickAction { None, Open, Close }
 
 impl Dialog {
-    pub(super) fn selected_file(&self) -> Option<&str> { self.listing.as_ref()?.filename(self.selected) }
+    fn selected_file(&self) -> Option<&str> {
+        self.listing.as_ref()?.saves.get(self.selected).map(|save| save.filename.as_str())
+    }
 
-    pub(super) fn key(&mut self, key: KeyEvent, geometry: &Geometry) -> PickAction {
+    fn key(&mut self, key: KeyEvent, geometry: &Geometry) -> PickAction {
         if self.loading { return PickAction::None; }
         if key.code == KeyCode::Esc { return PickAction::Close; }
         if !self.history && !self.explorer { return PickAction::None; }
@@ -458,7 +431,7 @@ impl Dialog {
         PickAction::None
     }
 
-    pub(super) fn mouse(&mut self, mouse: MouseEvent, geometry: &Geometry, pressed: &mut Option<bool>) -> PickAction {
+    fn mouse(&mut self, mouse: MouseEvent, geometry: &Geometry, pressed: &mut Option<bool>) -> PickAction {
         let target = geometry.target(mouse.column, mouse.row).map(|(target, _)| target);
         match mouse.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
@@ -470,7 +443,6 @@ impl Dialog {
                 Some(Target::ProjectFile(index)) if !self.loading && !self.pending => {
                     self.selected = index;
                     self.focus = Focus::File(index);
-                    if matches!(self.listing, Some(Listing::Presets(_))) { return PickAction::Open; }
                 }
                 Some(Target::ProjectFileOpen) => return PickAction::Open,
                 Some(Target::ProjectFileCancel) => return PickAction::Close,
@@ -514,7 +486,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
     draw_picker(frame, &mut app.popup_scene, geometry, dialog, app.project_files.pressed_scroll);
 }
 
-pub(super) fn draw_picker(frame: &mut Frame, scene: &mut super::graphics::Scene, geometry: &mut Geometry,
+fn draw_picker(frame: &mut Frame, scene: &mut super::graphics::Scene, geometry: &mut Geometry,
     dialog: &mut Dialog, pressed_scroll: Option<bool>) {
     // Listing, desktop selection and import are modal only for input. Their
     // backdrop remains the ordinary dashboard; only the fallback gets a panel.
@@ -629,7 +601,7 @@ pub(super) fn draw_picker(frame: &mut Frame, scene: &mut super::graphics::Scene,
                 let label = Rect::new(body.x, y, body.width, 1);
                 frame.render_widget(
                     Paragraph::new(view::menu_label(
-                        match listing { Listing::Projects(_) => "Project save", Listing::Presets(_) => "Context preset" },
+                        "Project save",
                         Some("Required"),
                         None,
                         label.width,
@@ -653,7 +625,7 @@ pub(super) fn draw_picker(frame: &mut Frame, scene: &mut super::graphics::Scene,
             frame.render_widget(block, control);
             if entries.height > 0 {
                 frame.render_widget(
-                    Paragraph::new(match listing { Listing::Projects(p) => p.directory.as_str(), Listing::Presets(_) => "ContextPresets" }).style(
+                    Paragraph::new(listing.directory.as_str()).style(
                         view::normal()
                             .fg(view::MAUVE)
                             .bg(selection.bg.unwrap_or(Color::Reset)),
@@ -662,9 +634,9 @@ pub(super) fn draw_picker(frame: &mut Frame, scene: &mut super::graphics::Scene,
                 );
             }
             let rows = entries.height.saturating_sub(1);
-            if listing.len() == 0 && rows > 0 {
+            if listing.saves.is_empty() && rows > 0 {
                 frame.render_widget(
-                    Paragraph::new(match listing { Listing::Projects(_) => "No supported project save files found.", Listing::Presets(_) => "No context presets saved." }),
+                    Paragraph::new("No supported project save files found."),
                     Rect::new(entries.x, entries.y + 1, entries.width, 1),
                 );
             }
@@ -673,19 +645,19 @@ pub(super) fn draw_picker(frame: &mut Frame, scene: &mut super::graphics::Scene,
                     dialog.offset = dialog.selected;
                 }
                 let mut required = 0;
-                for index in dialog.offset..(dialog.selected + 1).min(listing.len()) {
-                    required += listing.row(index, dialog.selected).line_count(entries.width.max(1));
+                for index in dialog.offset..(dialog.selected + 1).min(listing.saves.len()) {
+                    required += project_row(listing, index, dialog.selected).line_count(entries.width.max(1));
                     if required > usize::from(rows) {
                         dialog.offset = dialog.selected;
                         break;
                     }
                 }
                 let mut row_y = entries.y + 1;
-                for index in dialog.offset..listing.len() {
+                for index in dialog.offset..listing.saves.len() {
                     if row_y >= entries.bottom() {
                         break;
                     }
-                    let content = listing.row(index, dialog.selected);
+                    let content = project_row(listing, index, dialog.selected);
                     let height = content
                         .line_count(entries.width.max(1))
                         .min(usize::from(entries.bottom() - row_y))
@@ -699,7 +671,7 @@ pub(super) fn draw_picker(frame: &mut Frame, scene: &mut super::graphics::Scene,
                         .bg(selection.bg.unwrap_or(Color::Reset));
                     frame.render_widget(content.style(style), rect);
                     row_y += height;
-                    next_file_page = index + 1 < listing.len();
+                    next_file_page = index + 1 < listing.saves.len();
                     if !dialog.loading && !dialog.pending {
                         geometry
                             .hits
@@ -710,7 +682,7 @@ pub(super) fn draw_picker(frame: &mut Frame, scene: &mut super::graphics::Scene,
         }
     }
     let has_files = !dialog.history && dialog.explorer && !dialog.loading && !dialog.pending
-        && dialog.listing.as_ref().is_some_and(|listing| listing.len() > 0);
+        && dialog.listing.as_ref().is_some_and(|listing| !listing.saves.is_empty());
     let actions = footer_layout.actions;
     let buttons: &[(Focus, &str, bool)] = if dialog.history {
         &[(Focus::Previous, "Prev", dialog.offset > 0),
@@ -784,44 +756,90 @@ fn executable(name: &str) -> Option<PathBuf> {
         })
 }
 
-fn pick_file(directory: &str, cancel: &AtomicBool) -> PickerResult {
+#[derive(Clone, Copy)]
+enum FileKind {
+    Project,
+    CategoryPreset,
+    SessionPreset,
+}
+
+impl FileKind {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Project => "json",
+            Self::CategoryPreset | Self::SessionPreset => "zip",
+        }
+    }
+}
+
+enum NativeChooser {
+    Zenity(PathBuf),
+    Kdialog(PathBuf),
+}
+
+impl NativeChooser {
+    fn command(self, root: &Path, kind: FileKind) -> Command {
+        let (title, zenity_filter, kdialog_filter) = match kind {
+            FileKind::Project => ("Load Project", "Trackr project saves | *.json", "Trackr project saves (*.json)"),
+            FileKind::CategoryPreset => ("Load Category Preset", "Trackr category presets | *.zip", "Trackr category presets (*.zip)"),
+            FileKind::SessionPreset => ("Load Full Session Preset", "Trackr full-session presets | *.zip", "Trackr full-session presets (*.zip)"),
+        };
+        // A trailing separator opens the folder rather than selecting it in zenity.
+        let directory = root.join("");
+        match self {
+            Self::Zenity(path) => {
+                let mut command = Command::new(path);
+                command.args(["--file-selection", "--title", title, "--file-filter", zenity_filter, "--filename"])
+                    .arg(directory);
+                command
+            }
+            Self::Kdialog(path) => {
+                let mut command = Command::new(path);
+                command.arg("--getopenfilename").arg(directory).arg(kdialog_filter)
+                    .args(["--title", title]);
+                command
+            }
+        }
+    }
+}
+
+pub(crate) fn pick_preset_file(directory: &Path, category: bool, cancel: &AtomicBool) -> PickerResult {
+    pick_file(directory, if category { FileKind::CategoryPreset } else { FileKind::SessionPreset }, cancel)
+}
+
+fn pick_file(directory: &Path, kind: FileKind, cancel: &AtomicBool) -> PickerResult {
     if cancel.load(Ordering::Relaxed) {
         return PickerResult::Cancelled;
     }
     if std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("DISPLAY").is_none() {
         return PickerResult::Explorer("no desktop display is available.".into());
     }
-    let Some(root) = Path::new(directory)
+    let Some(root) = directory
         .canonicalize()
         .ok()
         .filter(|path| path.is_dir())
     else {
         return PickerResult::Explorer(
-            "the API save directory is not accessible on this desktop.".into(),
+            "the selected file directory is not accessible on this desktop.".into(),
         );
     };
-    let root_argument = format!("{}/", root.display());
-    let mut command = if let Some(path) = executable("zenity") {
-        let mut command = Command::new(path);
-        command.args([
-            "--file-selection",
-            "--title=Load Project",
-            "--file-filter=Trackr project saves | *.json",
-            "--filename",
-        ]);
-        command.arg(&root_argument);
-        command
-    } else if let Some(path) = executable("kdialog") {
-        let mut command = Command::new(path);
-        command
-            .arg("--getopenfilename")
-            .arg(&root_argument)
-            .arg("*.json|Trackr project saves")
-            .args(["--title", "Load Project"]);
-        command
-    } else {
+    // Authenticated preset lists name the broker's canonical collection, not a path
+    // relative to this process. Never follow a replaced collection or relax its mode.
+    if !matches!(kind, FileKind::Project) && (root != directory || std::fs::read_dir(&root).is_err()) {
+        return PickerResult::Explorer("the private preset directory is not accessible on this desktop.".into());
+    }
+    let chooser = executable("zenity").map(NativeChooser::Zenity)
+        .or_else(|| executable("kdialog").map(NativeChooser::Kdialog));
+    let Some(chooser) = chooser else {
         return PickerResult::Explorer("neither zenity nor kdialog is installed.".into());
     };
+    run_picker(chooser.command(&root, kind), &root, kind, cancel)
+}
+
+fn run_picker(mut command: Command, root: &Path, kind: FileKind, cancel: &AtomicBool) -> PickerResult {
+    if cancel.load(Ordering::Relaxed) {
+        return PickerResult::Cancelled;
+    }
     let mut child = match command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -853,25 +871,24 @@ fn pick_file(directory: &str, cancel: &AtomicBool) -> PickerResult {
         Ok(output) => output,
         Err(error) => return PickerResult::Explorer(format!("desktop picker failed: {error}")),
     };
+    if cancel.load(Ordering::Relaxed) {
+        return PickerResult::Cancelled;
+    }
     if output.status.code() == Some(1) {
         return PickerResult::Cancelled;
     }
     if !output.status.success() {
         return PickerResult::Explorer("desktop picker is unavailable in this session.".into());
     }
-    let Ok(path) = String::from_utf8(output.stdout) else {
-        return PickerResult::Explorer("picker returned an unsupported filename.".into());
-    };
-    let path = Path::new(path.trim_end_matches(['\n', '\r']));
-    let Ok(path) = path.canonicalize() else {
-        return PickerResult::Explorer("selected file is unavailable.".into());
-    };
-    if path.parent() != Some(root.as_path())
-        || path.extension().is_none_or(|extension| extension != "json")
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+    let path = Path::new(std::ffi::OsStr::from_bytes(bytes));
+    // Do not canonicalize the selection: that would validate a symlink's target,
+    // not the entry the operator selected.
+    if path.parent() != Some(root) || path.extension().is_none_or(|ext| ext != kind.extension())
+        || !path.symlink_metadata().is_ok_and(|meta| meta.is_file())
     {
-        return PickerResult::Explorer(
-            "choose a supported .json save inside the displayed save directory.".into(),
-        );
+        return PickerResult::Explorer(format!("choose a regular .{} file directly inside the displayed directory.", kind.extension()));
     }
     match path.file_name().and_then(|name| name.to_str()) {
         Some(filename) => PickerResult::Selected(filename.to_owned()),
@@ -882,23 +899,96 @@ fn pick_file(directory: &str, cancel: &AtomicBool) -> PickerResult {
 #[cfg(test)]
 mod preset_picker_tests {
     use super::*;
-    use crossterm::event::KeyModifiers;
-    use ratatui::{Terminal, backend::TestBackend};
+    use std::{fs, os::unix::fs::{PermissionsExt, symlink}};
+
+    // Never search PATH or connect to a desktop in tests. Only this recorder
+    // is launched; its environment is local to the child.
+    fn recorder(base: &Path) -> PathBuf {
+        let path = base.join("record-arguments");
+        fs::write(&path, b"#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" > \"$LOG\"\nif [ \"${HOLD:-}\" ]; then exec /bin/sleep 10; fi\nprintf '%s\\n' \"$CHOICE\"\nexit \"$CODE\"\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
 
     #[test]
-    fn selecting_a_zip_submits_once_without_a_confirmation_dialog() {
-        let mut terminal = Terminal::new(TestBackend::new(100, 32)).unwrap();
-        let mut geometry = Geometry::default();
-        let mut picker = Dialog::presets(vec!["first.zip".into(), "second.zip".into()]);
-        terminal.draw(|f| draw_picker(f, &mut Default::default(), &mut geometry, &mut picker, None)).unwrap();
-        assert!(matches!(picker.key(KeyEvent::from(KeyCode::Down), &geometry), PickAction::None));
-        assert!(matches!(picker.key(KeyEvent::from(KeyCode::Enter), &geometry), PickAction::Open));
-        assert_eq!(picker.selected_file(), Some("second.zip"));
-        let first = geometry.hits.iter().find(|h| matches!(h.target, Target::ProjectFile(0))).unwrap().rect;
-        let click = MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: first.x, row: first.y,
-            modifiers: KeyModifiers::NONE };
-        assert!(matches!(picker.mouse(click, &geometry, &mut None), PickAction::Open));
-        assert_eq!(picker.selected_file(), Some("first.zip"));
-        assert!(matches!(picker.key(KeyEvent::from(KeyCode::Esc), &geometry), PickAction::Close));
+    fn records_scoped_folder_title_filter_and_returns_only_the_basename() {
+        let tmp = tempfile::tempdir().unwrap();
+        let helper = recorder(tmp.path());
+        let log = tmp.path().join("args");
+        for (kind, folder, title, label, filename, glob) in [
+            (FileKind::Project, "Saved Projects", "Load Project", "Trackr project saves", "My project.json", "*.json"),
+            (FileKind::CategoryPreset, "Saved Categories", "Load Category Preset", "Trackr category presets", "My category.zip", "*.zip"),
+            (FileKind::SessionPreset, "Saved Sessions", "Load Full Session Preset", "Trackr full-session presets", "My session.zip", "*.zip"),
+        ] {
+            let root = tmp.path().join(folder);
+            fs::create_dir(&root).unwrap();
+            let choice = root.join(filename);
+            fs::write(&choice, []).unwrap();
+            for chooser in [NativeChooser::Zenity(helper.clone()), NativeChooser::Kdialog(helper.clone())] {
+                let expected = match &chooser {
+                    NativeChooser::Zenity(_) => format!("--file-selection\n--title\n{title}\n--file-filter\n{label} | {glob}\n--filename\n{}/\n", root.display()),
+                    NativeChooser::Kdialog(_) => format!("--getopenfilename\n{}/\n{label} ({glob})\n--title\n{title}\n", root.display()),
+                };
+                let mut cmd = chooser.command(&root, kind);
+                cmd.env_clear().env("LOG", &log).env("CHOICE", &choice).env("CODE", "0");
+                assert!(matches!(run_picker(cmd, &root, kind, &AtomicBool::new(false)), PickerResult::Selected(name) if name == filename));
+                assert_eq!(fs::read_to_string(&log).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn refuses_wrong_scope_extension_directory_missing_file_and_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("categories");
+        let nested = root.join("nested.zip");
+        fs::create_dir_all(&nested).unwrap();
+        let inside = root.join("valid.zip");
+        let outside = tmp.path().join("session.zip");
+        let json = root.join("project.json");
+        let deep = nested.join("valid.zip");
+        for path in [&inside, &outside, &json, &deep] { fs::write(path, []).unwrap(); }
+        let link = root.join("alias.zip");
+        symlink(&inside, &link).unwrap();
+        let helper = recorder(tmp.path());
+        for choice in [outside, json, nested, deep, link, root.join("missing.zip"), PathBuf::from("valid.zip")] {
+            let kind = FileKind::CategoryPreset;
+            let mut cmd = NativeChooser::Zenity(helper.clone()).command(&root, kind);
+            cmd.env_clear().env("LOG", tmp.path().join("args")).env("CHOICE", &choice).env("CODE", "0");
+            assert!(matches!(run_picker(cmd, &root, kind, &AtomicBool::new(false)), PickerResult::Explorer(reason) if !reason.is_empty()), "accepted {choice:?}");
+        }
+    }
+
+    #[test]
+    fn cancellation_is_distinct_from_chooser_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let helper = recorder(root);
+        let log = root.join("args");
+        let kind = FileKind::SessionPreset;
+        let command = |code| {
+            let mut cmd = NativeChooser::Kdialog(helper.clone()).command(root, kind);
+            cmd.env_clear().env("LOG", &log).env("CHOICE", "").env("CODE", code);
+            cmd
+        };
+        let cancel = AtomicBool::new(false);
+        assert!(matches!(run_picker(command("1"), root, kind, &cancel), PickerResult::Cancelled));
+        assert!(matches!(run_picker(command("2"), root, kind, &cancel), PickerResult::Explorer(reason) if !reason.is_empty()));
+        fs::remove_file(&log).unwrap();
+        let mut open = command("0");
+        open.env("HOLD", "1");
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| run_picker(open, root, kind, &cancel));
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !log.exists() && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            cancel.store(true, Ordering::Relaxed);
+            assert!(log.exists(), "the recorder did not launch");
+            assert!(matches!(worker.join().unwrap(), PickerResult::Cancelled));
+        });
+        fs::remove_file(&log).unwrap();
+        assert!(matches!(run_picker(command("0"), root, kind, &cancel), PickerResult::Cancelled));
+        assert!(!log.exists(), "a cancelled request launched a chooser");
     }
 }

@@ -36,3 +36,7 @@ This is not a release tag, redistribution decision or deployed-version claim.
 ## Deployment update
 
 Trackr can enable the live editor for new workspaces without moving existing terminal sessions. Editor-enabled backends now drop inherited capabilities at launch so the private editor socket can open under a user service. Existing workspaces stay on their original terminal service; stock sessions do not gain live editing.
+
+## Deployment update
+
+Read and edit supported agent context from the Context menu. Save and load authored categories and their entries as presets. On appropriately configured installations, managed agents can use `trackr-mcp connect alma`; success requires the live agent to verify a translation. ALMA remains optional. Paired upgrades can now verify retained legacy history against the original enrollment backup without granting the new receiver access to old sessions. This update includes the portable installer source and its tests. It does not distribute native companions or a downloadable installer archive.

@@ -121,6 +121,12 @@ impl Working {
 
     pub(in super::super) fn launch(&mut self, command: Command, category_id: Option<&str>, entry: Option<usize>, public: Option<&[Entry]>, mode: usize) {
         if category_id.is_none() && !matches!(command, Command::Browse | Command::New) { return; }
+        // Never seed a working document from a private file, even if a caller
+        // mistakenly passes the live tree. Filtering would also misalign entry indices.
+        if public.is_some_and(|rows| rows.iter().any(|e| e.local_source().is_some())) {
+            self.root_notice = Some("Private sources are read-only and cannot be used in task working copies.".into());
+            return;
+        }
         if public.is_none() && matches!(command, Command::Write | Command::Move) {
             self.root_notice = Some("Select a public snapshot entry. F4 opens a separately authorized working copy.".into());
             return;

@@ -24,6 +24,11 @@ type TodoSourceRegistration = {
 	lastPayload?: string; heartbeatAt: number; polledAt: number;
 };
 
+// Native snapshot protocol v1 supplies text rather than an error code. Only
+// this exact pending observation is transient; storage and transport errors aren't.
+const confirmationRace = "Todo state changed during persistence confirmation.";
+const pendingStatus = "Trackr todos: Waiting to confirm the saved list.";
+const confirmationGraceMs = 10_000;
 class TodoNetworkError extends Error {}
 
 class TodoTransportError extends Error {
@@ -76,22 +81,25 @@ export function installTodos(pi: TodoExtensionAPI, options: TodoBridgeOptions): 
 	let status = "Trackr todos: Not synchronized";
 	let failure: string | undefined;
 	let delegated = false;
+	let pending: { source: TodoSourceRegistration; branch: string; since: number } | undefined;
 
-	const show = (ctx: TodoExtensionContext, text: string, error = false, explicit = false) => {
+	const show = (ctx: TodoExtensionContext, text: string, error = false) => {
 		status = text;
 		ctx.ui.setStatus("trackr-todos", text);
-		if (error && failure !== text) {
+		if (error && failure !== text && text !== pendingStatus) {
 			console.error(text);
 			ctx.ui.notify(text, "error");
-		} else if (explicit) ctx.ui.notify(text, error ? "error" : "info");
+		}
 		failure = error ? text : undefined;
 	};
 	const offline = (ctx: TodoExtensionContext) => {
+		pending = undefined;
 		status = "Trackr todos: Offline; native todos remain available.";
 		failure = status;
 		ctx.ui.setStatus("trackr-todos", undefined);
 	};
 	const failed = (ctx: TodoExtensionContext, error: unknown) => {
+		pending = undefined;
 		show(ctx, `Trackr todos: Not synchronized — ${error instanceof Error ? error.message : String(error)}`, true);
 	};
 	const active = (registration: TodoSourceRegistration, version: number) =>
@@ -274,7 +282,18 @@ export function installTodos(pi: TodoExtensionAPI, options: TodoBridgeOptions): 
 			if (!active(registration, version)) return;
 			snapshot = receipt.snapshot;
 		}
-		show(ctx, snapshot.error ? `Trackr todos: Native ${snapshot.durability} — ${snapshot.error}` : `Trackr todos: Live (${snapshot.durability})`, snapshot.error !== null);
+		if (snapshot.durability === "pending" && snapshot.error === confirmationRace) {
+			const now = Date.now();
+			if (pending?.source !== registration || pending.branch !== snapshot.branchId) {
+				pending = { source: registration, branch: snapshot.branchId, since: now };
+			}
+			// Still a failure for callers that require a committed snapshot.
+			show(ctx, now - pending.since < confirmationGraceMs ? pendingStatus :
+				"Trackr todos: Still unable to confirm the saved list.", true);
+		} else {
+			pending = undefined;
+			show(ctx, snapshot.error ? `Trackr todos: Native ${snapshot.durability} — ${snapshot.error}` : `Trackr todos: Live (${snapshot.durability})`, snapshot.error !== null);
+		}
 	};
 	const controller: Controller = {
 		get apiUrl() { return apiUrl(); },
@@ -313,7 +332,7 @@ export function installTodos(pi: TodoExtensionAPI, options: TodoBridgeOptions): 
 				const pending = running;
 				try { await pending; } finally { if (running === pending) running = undefined; }
 			}
-			if (explicit) ctx.ui.notify(status, failure ? "error" : "info");
+			if (explicit) ctx.ui.notify(status, failure && status !== pendingStatus ? "error" : "info");
 		},
 	};
 	registry.controllers.set(pi, controller);

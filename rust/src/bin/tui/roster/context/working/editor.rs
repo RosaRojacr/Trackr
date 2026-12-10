@@ -51,6 +51,16 @@ impl Editor {
             measure: None, horizontal: 0, widest: 0, rails: scrollbar::Rails::default(), click: None,
         }
     }
+    /// Projection::hit returns the first scalar of the displayed grapheme,
+    /// the same coordinate used by Input (not a UTF-8 byte or terminal cell).
+    pub(in super::super) fn point_scalar(&mut self, at: usize) {
+        self.input.place_text_position(at, None);
+        // The press was handled by the reading projection. The following drag
+        // and release still belong to that same press, now inside the editor.
+        self.drag = true;
+        self.column = None;
+        self.follow();
+    }
 
     fn projection_key(&self, formatted: bool, focused: bool, width: usize) -> LayoutKey {
         // Syntax on the caret line stays visible so it can be directly edited.

@@ -44,7 +44,7 @@ pub enum Request {
 pub enum NativeRequest {
     Edit(String, UpdateNativeAgent),
     Delete(String, NativeAgentTarget, uuid::Uuid),
-    Focus(u64, String, NativeAgentTarget),
+    Focus(u64, String, herdr_trackr::types::FocusNativeAgent),
 }
 
 pub enum Change {
@@ -169,6 +169,7 @@ struct NativeAgent {
     key: NativeKey,
     name: String,
     mutable: bool,
+    context_eligible: bool,
     model: String,
     activity: Option<NativeTaskActivity>,
 }
@@ -186,70 +187,24 @@ impl NativeAgent {
     }
 }
 
-/// Presentation only: task bindings corroborate a current live runtime, never adoption.
+/// Only backend-attested ownership can collapse a live pane into a managed row.
 pub(super) fn live_display_agent<'a>(
     project: &Project,
     hierarchy: &HerdrHierarchy,
-    tasks: &[Task],
     agents: &'a [ManagedAgent],
     live: &AvailableAgent,
 ) -> Option<&'a ManagedAgent> {
-    let binding = &project.workspace_binding;
-    hierarchy.workspaces.iter().find(|workspace| {
-        binding.status == WorkspaceBindingStatus::Ready
-            && binding.workspace_id.as_deref() == Some(workspace.id.as_str())
-            && binding.endpoint.as_deref() == Some(workspace.endpoint.as_str())
-            && binding.server_incarnation.as_deref() == Some(workspace.server_incarnation.as_str())
-            && workspace.id == live.workspace_id
-    })?;
-    let owner = |id| {
-        agents
-            .iter()
-            .find(|agent| agent.project_id == project.id && agent.id == id)
-    };
-    // An explicit annotation is authoritative, including an unknown/foreign owner:
-    // never replace it with conflicting historical task evidence.
-    if let Some(id) = live.managed_agent_id {
-        return owner(id);
+    let id = live.managed_agent_id?;
+    if live.pane_id != live.id || super::focus::workspace(project, hierarchy)? != live.workspace_id {
+        return None;
     }
-    let mut resolved = None;
-    for task in tasks
-        .iter()
-        .filter(|task| task.project_id == project.id && task.native_source.is_none())
-    {
-        let Some(runtime) = task.agent_binding.as_ref() else {
-            continue;
-        };
-        if runtime.agent_id != live.id
-            || runtime.agent_id != live.pane_id
-            || runtime.tab_id != live.tab_id
-        {
-            continue;
-        }
-        let Some(id) = task.agent_id else {
-            continue;
-        };
-        if task
-            .assigned_agent
-            .as_ref()
-            .is_some_and(|agent| agent.id != id || agent.project_id != project.id)
-        {
-            return None;
-        }
-        let candidate = owner(id)?;
-        if resolved.is_some_and(|agent: &ManagedAgent| agent.id != candidate.id) {
-            return None;
-        }
-        resolved = Some(candidate);
-    }
-    resolved
+    agents.iter().find(|agent| agent.project_id == project.id && agent.id == id)
 }
 
 fn native_agents(
     project: Option<&Project>,
     hierarchy: &HerdrHierarchy,
     tasks: &[Task],
-    agents: &[ManagedAgent],
 ) -> Vec<NativeAgent> {
     let Some(project) = project else {
         return Vec::new();
@@ -274,10 +229,7 @@ fn native_agents(
         .collect();
     let excluded: HashSet<_> = live
         .iter()
-        .filter(|agent| {
-            agent.managed_agent_id.is_some()
-                || live_display_agent(project, hierarchy, tasks, agents, agent).is_some()
-        })
+        .filter(|agent| agent.managed_agent_id.is_some())
         .map(|agent| identity(agent))
         .collect();
     let key = |agent: &AvailableAgent| NativeKey {
@@ -300,6 +252,7 @@ fn native_agents(
             key: key(agent),
             name: agent.name.clone(),
             mutable: agent.native_mutable,
+            context_eligible: agent.context_eligible,
             model: String::new(),
             activity: None,
         });
@@ -318,10 +271,13 @@ fn native_agents(
         {
             continue;
         }
-        latest.insert((source.agent_id.as_str(), source.tab_id.as_str()), task);
+        if let Some(occupancy) = source.occupancy_id {
+            latest.insert((source.agent_id.as_str(), source.tab_id.as_str(), occupancy), task);
+        }
     }
     for row in &mut result {
-        let Some(task) = latest.get(&(row.key.agent_id.as_str(), row.key.tab_id.as_str())) else {
+        let Some(occupancy) = row.key.occupancy_id else { continue };
+        let Some(task) = latest.get(&(row.key.agent_id.as_str(), row.key.tab_id.as_str(), occupancy)) else {
             continue;
         };
         let Some(source) = &task.native_source else {
@@ -341,7 +297,7 @@ enum RosterRow<'a> {
 fn roster_rows<'a>(
     agents: &'a [ManagedAgent],
     natives: &'a [NativeAgent],
-) -> impl Iterator<Item = RosterRow<'a>> {
+) -> impl DoubleEndedIterator<Item = RosterRow<'a>> + Clone {
     agents.iter().map(RosterRow::Managed).chain(
         natives
             .iter()
@@ -351,6 +307,22 @@ fn roster_rows<'a>(
 }
 
 impl<'a> RosterRow<'a> {
+    fn matches_owner(&self, owner: &context::Owner) -> bool {
+        match (self, owner) {
+            (Self::Managed(a), context::Owner::Managed(project, id)) => a.project_id == *project && a.id == *id,
+            (Self::Native(a, _), context::Owner::Native(key)) => a.key == *key,
+            _ => false,
+        }
+    }
+
+    fn inspector(&self, api: &str) -> context::Inspector {
+        let owner = match self {
+            Self::Managed(a) => context::Owner::Managed(a.project_id, a.id),
+            Self::Native(a, _) => context::Owner::Native(a.key.clone()),
+        };
+        context::Inspector::roster(owner, self.name().to_owned(), api)
+    }
+
     fn name(&self) -> &'a str {
         match self {
             Self::Managed(agent) => &agent.name,
@@ -710,7 +682,6 @@ impl State {
         project: Option<&Project>,
         hierarchy: &HerdrHierarchy,
         tasks: &[Task],
-        agents: &[ManagedAgent],
     ) {
         if self.native_dirty {
             // A hierarchy/task refresh invalidates index-based mouse hit boxes.
@@ -721,7 +692,7 @@ impl State {
             } else {
                 hierarchy
             };
-            let natives = native_agents(project, hierarchy, tasks, agents);
+            let natives = native_agents(project, hierarchy, tasks);
             if let Some(Action::SelectNative(index)) = self.row_cursor {
                 self.row_cursor = self.natives.get(index).and_then(|previous|
                     natives.iter().position(|agent| agent.key == previous.key)).map(Action::SelectNative);
@@ -855,21 +826,43 @@ impl State {
 
     fn deletable_native(&self) -> Option<&NativeAgent> {
         let key = self.selected_native.as_ref()?;
-        let (project, binding) = self.native_binding.as_ref()?;
-        if self.native_dirty
-            || self.hierarchy_unavailable
-            || self.native_reconcile
-            || self.project != Some(key.project)
-            || *project != key.project
-            || binding.status != WorkspaceBindingStatus::Ready
-            || binding.endpoint.as_deref() != Some(key.endpoint.as_str())
-            || binding.durable_id != key.durable_id
-            || binding.workspace_id.as_deref() != Some(key.workspace_id.as_str())
-            || binding.server_incarnation.as_deref() != Some(key.server_incarnation.as_str())
-        {
-            return None;
-        }
-        self.natives.iter().find(|agent| &agent.key == key && key.occupancy_id.is_some())
+        if !self.native_key_in_scope(key) { return None; }
+        self.natives.iter().find(|agent| &agent.key == key)
+    }
+
+    fn native_key_in_scope(&self, key: &NativeKey) -> bool {
+        self.native_binding.as_ref().is_some_and(|(project, binding)| {
+            !self.native_dirty
+                && self.hierarchy_available()
+                && key.occupancy_id.is_some()
+                && self.project == Some(key.project)
+                && *project == key.project
+                && binding.status == WorkspaceBindingStatus::Ready
+                && binding.endpoint.as_deref() == Some(key.endpoint.as_str())
+                && binding.durable_id == key.durable_id
+                && binding.workspace_id.as_deref() == Some(key.workspace_id.as_str())
+                && binding.server_incarnation.as_deref() == Some(key.server_incarnation.as_str())
+        })
+    }
+
+    fn context_rows<'a>(&'a self, agents: &'a [ManagedAgent]) -> impl DoubleEndedIterator<Item = RosterRow<'a>> + Clone {
+        roster_rows(agents, &self.natives).filter(move |row| match row {
+            RosterRow::Managed(agent) => self.project == Some(agent.project_id),
+            RosterRow::Native(agent, _) => agent.context_eligible && agent.key.durable_id.is_some() && self.native_key_in_scope(&agent.key),
+        })
+    }
+
+    fn selected_context_row<'a>(&'a self, agents: &'a [ManagedAgent]) -> Option<RosterRow<'a>> {
+        self.context_rows(agents).find(|row| match row {
+            RosterRow::Managed(a) => self.selected_native.is_none() && self.selected == Some(a.id),
+            RosterRow::Native(a, _) => self.selected_native.as_ref() == Some(&a.key),
+        })
+    }
+
+    pub(super) fn task_context_available(&self, agents: &[ManagedAgent]) -> bool {
+        // Pinned task history needs no live owner. Disable entry only for a workspace
+        // populated exclusively by native agents outside the Context roster.
+        self.natives.is_empty() || self.context_rows(agents).next().is_some()
     }
 
     fn native_current(&self, target: &NativeAgent) -> bool {
@@ -1386,9 +1379,11 @@ impl State {
         work: &Sender<Work>,
         clipboard: &mut Clipboard,
     ) {
-        if let Some(inspector) = &mut self.inspector {
-            let exit = inspector.key(key, clipboard);
-            self.context_exit(exit, agents);
+        if self.inspector.is_some() {
+            if self.refresh_context_choices(agents) {
+                let exit = self.inspector.as_mut().unwrap().key(key, clipboard);
+                self.context_exit(exit, agents);
+            }
             return;
         }
         if self.pending {
@@ -1625,12 +1620,14 @@ impl State {
         }
     }
 
-    pub fn paste(&mut self, text: &str) {
+    pub fn paste(&mut self, text: &str, agents: &[ManagedAgent]) {
         if self.pending {
             return;
         }
-        if let Some(inspector) = &mut self.inspector {
-            inspector.paste(text);
+        if self.inspector.is_some() {
+            if self.refresh_context_choices(agents) {
+                self.inspector.as_mut().unwrap().paste(text);
+            }
             return;
         }
         if let Some(draft) = &mut self.draft && !self.uncertain {
@@ -1654,25 +1651,50 @@ impl State {
     }
 
     fn inspect_selected(&mut self, agents: &[ManagedAgent]) {
-        let selected = self.selected(agents).filter(|a| self.project == Some(a.project_id))
-            .map(|a| (context::Owner::Managed(a.project_id, a.id), a.name.clone()))
-            .or_else(|| self.selected_native.as_ref().and_then(|key| self.natives.iter()
-                .find(|a| a.key == *key && self.project == Some(key.project))
-                .map(|a| (context::Owner::Native(key.clone()), a.name.clone()))));
-        self.inspector = selected.map(|(owner, name)| context::Inspector::roster(owner, name, &self.context_api));
+        self.inspector = self.selected_context_row(agents).map(|row| row.inspector(&self.context_api));
+    }
+
+    fn refresh_context_choices(&mut self, agents: &[ManagedAgent]) -> bool {
+        let Some(view) = &self.inspector else { return false };
+        let can_switch = match &view.owner {
+            // An already pinned historical snapshot is not a live owner selection.
+            context::Owner::Task { project, .. } => (self.project == Some(*project)).then_some(false),
+            owner => {
+                let mut rows = self.context_rows(agents);
+                rows.position(|row| row.matches_owner(owner))
+                    .map(|index| index > 0 || rows.next().is_some())
+            }
+        };
+        if let Some(can_switch) = can_switch {
+            self.inspector.as_mut().unwrap().set_owner_switching(can_switch);
+            true
+        } else {
+            self.context_exit(context::Exit::Close, agents);
+            false
+        }
     }
 
     fn context_exit(&mut self, exit: context::Exit, agents: &[ManagedAgent]) {
         if let context::Exit::Step(forward) = exit {
-            let count = agents.len() + self.natives.len();
-            if count <= 1 { return; }
-            let Some(current) = self.selected_index(agents) else { return; };
-            let next = if forward { (current + 1) % count } else { (current + count - 1) % count };
-            let page = self.inspector.as_ref().map_or(context::Page::Live, |view| view.page);
-            self.select_index(next, agents);
+            fn adjacent<'a>(mut rows: impl Iterator<Item = RosterRow<'a>> + Clone, owner: &context::Owner) -> Option<RosterRow<'a>> {
+                let mut wrap = rows.clone();
+                rows.find(|row| row.matches_owner(owner))?;
+                rows.next().or_else(|| wrap.next()).filter(|row| !row.matches_owner(owner))
+            }
+            let Some(view) = &self.inspector else { return };
+            let rows = self.context_rows(agents);
+            let next = if forward { adjacent(rows, &view.owner) } else { adjacent(rows.rev(), &view.owner) };
+            let Some(row) = next else { return };
+            let mut next_view = row.inspector(&self.context_api);
+            next_view.page = view.page;
+            next_view.focus_owner();
+            match row {
+                RosterRow::Managed(a) => { self.selected = Some(a.id); self.selected_native = None; }
+                RosterRow::Native(a, _) => { self.selected_native = Some(a.key.clone()); self.selected = None; }
+            }
+            self.row_cursor = None;
             self.row_picked = false; // Inspecting an owner must not focus its live pane.
-            self.inspect_selected(agents);
-            if let Some(view) = &mut self.inspector { view.page = page; view.focus_owner(); }
+            self.inspector = Some(next_view);
             return;
         }
         if matches!(exit, context::Exit::Stay) { return; }
@@ -1684,9 +1706,11 @@ impl State {
     }
 
     pub(super) fn context_mouse(&mut self, mouse: MouseEvent, agents: &[ManagedAgent], clipboard: &mut Clipboard) -> bool {
-        let Some(inspector) = &mut self.inspector else { return false; };
-        let exit = inspector.mouse(mouse, clipboard);
-        self.context_exit(exit, agents);
+        if self.inspector.is_none() { return false; }
+        if self.refresh_context_choices(agents) {
+            let exit = self.inspector.as_mut().unwrap().mouse(mouse, clipboard);
+            self.context_exit(exit, agents);
+        }
         true
     }
 
@@ -1844,14 +1868,8 @@ impl State {
     ) {
         self.clear_hits();
         self.elapsed_ms = scene.elapsed_ms;
-        if let Some(inspector) = &mut self.inspector {
-            let current = match &inspector.owner {
-                context::Owner::Managed(project, id) => self.project == Some(*project) && agents.iter().any(|a| a.project_id == *project && a.id == *id),
-                context::Owner::Native(key) => self.project == Some(key.project) && self.natives.iter().any(|a| a.key == *key),
-                context::Owner::Task { project, .. } => self.project == Some(*project),
-            };
-            if current {
-                inspector.set_owner_choices(agents.len() + self.natives.len());
+        if self.refresh_context_choices(agents) {
+            if let Some(inspector) = &mut self.inspector {
                 inspector.load(tasks, self.context_reader.as_ref());
                 // Resolve by scoped identity each frame so a recolor does not require reopening Context.
                 use herdr_trackr::inspection::ContextOwner;
@@ -1881,7 +1899,6 @@ impl State {
                 context::Inspector::pin_surface(frame, scene);
                 return;
             }
-            self.context_exit(context::Exit::Close, agents);
         }
         if self.draft.as_ref().is_some_and(|draft| draft.name_only) {
             self.draw_rename(frame, scene, agents);
@@ -2441,7 +2458,7 @@ impl State {
         let start = selected.saturating_sub(visible / 2).min(rows.len().saturating_sub(visible));
         if agents.is_empty() && natives.is_empty() {
             frame.render_widget(
-                Paragraph::new("No agents yet. N creates an idle Herdr agent in this workspace without starting tasks or playback.")
+                Paragraph::new("No agents yet. N adds an idle agent here without starting playback. If both sources are configured, open the normal two-source Herdr viewer and select an Editable workspace first.")
                     .style(view::normal())
                     .wrap(Wrap { trim: true }),
                 body,
@@ -2808,8 +2825,7 @@ impl State {
 
     fn button_enabled(&self, action: Action, agents: &[ManagedAgent]) -> bool {
         !self.pending
-            && (action != Action::Details || self.selected(agents).is_some()
-                || self.selected_native.as_ref().is_some_and(|key| self.natives.iter().any(|a| a.key == *key)))
+            && (action != Action::Details || self.selected_context_row(agents).is_some())
             && (!matches!(action, Action::Playback(_, _) | Action::Save | Action::Delete)
                 || !self.uncertain)
             && (!matches!(action, Action::Edit | Action::Delete)
@@ -3061,7 +3077,7 @@ mod tests {
         let owner = super::super::KanbanAgent::Native("native-b".into());
         let mut state = State::default();
         state.sync_project(Some(&project));
-        state.sync_native(Some(&project), &hierarchy, &[], &[]);
+        state.sync_native(Some(&project), &hierarchy, &[]);
         state.context_action(&owner, true, &[], &models(), &work);
         state.draft.as_mut().unwrap().name = Input::new("New native name");
         render_roster(&mut state, &[], &[], (120, 40));
@@ -3078,14 +3094,14 @@ mod tests {
         state.context_action(&owner, true, &[], &models(), &work);
         hierarchy.agents[1].occupancy_id = Some(uuid::Uuid::from_u128(999));
         state.invalidate_native();
-        state.sync_native(Some(&project), &hierarchy, &[], &[]);
+        state.sync_native(Some(&project), &hierarchy, &[]);
         render_roster(&mut state, &[], &[], (120, 40));
         key(&mut state, KeyCode::Enter, &[], &work);
         assert!(requests.try_recv().is_err());
         key(&mut state, KeyCode::Esc, &[], &work);
         hierarchy.agents[1].native_mutable = false;
         state.invalidate_native();
-        state.sync_native(Some(&project), &hierarchy, &[], &[]);
+        state.sync_native(Some(&project), &hierarchy, &[]);
         state.context_action(&owner, true, &[], &models(), &work);
         assert!(state.draft.is_none());
         assert!(requests.try_recv().is_err());
@@ -3516,6 +3532,7 @@ mod tests {
         for mouse in [false, true] {
             let (work, requests) = mpsc::channel();
             let mut state = State {
+                project: Some(agents[1].project_id),
                 selected: Some(agents[1].id),
                 focus: 8,
                 ..Default::default()
@@ -3968,7 +3985,7 @@ mod tests {
         let managed = [owner];
         let mut state = State::default();
         state.sync_project(Some(&project));
-        state.sync_native(Some(&project), &hierarchy, &[], &managed);
+        state.sync_native(Some(&project), &hierarchy, &[]);
         let mut terminal = Terminal::new(TestBackend::new(160, 60)).unwrap();
         for focus in [Action::Select(managed[0].id), Action::SelectNative(0)] {
             state.focus_action(focus);
@@ -4448,6 +4465,7 @@ mod tests {
                 name: "Native workspace".into(),
                 endpoint: "http://native".into(),
                 server_incarnation: "incarnation".into(),
+                native_durable_id: None,
             }],
             agents: vec![
                 AvailableAgent {
@@ -4458,6 +4476,7 @@ mod tests {
                     name: "Live Ada".into(),
                     managed_agent_id: None,
                     native_mutable: true,
+                    context_eligible: true,
                     occupancy_id: Some(uuid::Uuid::from_u128(101)),
                     native_session_file: None,
                 },
@@ -4469,6 +4488,7 @@ mod tests {
                     name: "Live Bex".into(),
                     managed_agent_id: None,
                     native_mutable: true,
+                    context_eligible: true,
                     occupancy_id: Some(uuid::Uuid::from_u128(102)),
                     native_session_file: None,
                 },
@@ -4487,12 +4507,109 @@ mod tests {
             "model": "provider/observed",
             "native_source": {
                 "endpoint": "http://native", "workspace_durable_id": uuid::Uuid::from_u128(100),
+                "occupancy_id": uuid::Uuid::from_u128(101),
                 "session_id": "session", "prompt_id": format!("prompt-{id}"),
                 "session_file": "/native/session.jsonl", "agent_id": native_id,
                 "tab_id": "observed-tab", "agent_name": name, "activity": "offline"
             }
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn independently_started_agents_keep_roster_actions_but_cannot_open_context() {
+        let (project, mut hierarchy) = native_fixture();
+        for live in &mut hierarchy.agents { live.context_eligible = false; }
+        // Even an exact historical observation and current rename/delete rights are not enrollment.
+        let mut task = native_task(90, "native-a", "Live Ada");
+        let source = task.native_source.as_mut().unwrap();
+        source.tab_id = hierarchy.agents[0].tab_id.clone();
+        source.occupancy_id = hierarchy.agents[0].occupancy_id;
+        let tasks = [task];
+        let mut state = State::default();
+        let (work, _) = mpsc::channel();
+        state.sync_project(Some(&project));
+        state.sync_native(Some(&project), &hierarchy, &tasks);
+        state.action(Action::SelectNative(0), &[], &[], &work);
+        let rendered = render_roster(&mut state, &[], &tasks, (160, 50));
+        assert!(rendered.contains("Context") && rendered.contains("Live Ada") && rendered.contains("Live Bex"));
+        assert!(!state.focus_is_reachable(2, &[]) && !state.focus_is_visible(2));
+        for action in [Action::Edit, Action::Delete, Action::SelectNative(0), Action::SelectNative(1)] {
+            assert!(state.hits.iter().any(|(_, a)| *a == action));
+        }
+        key(&mut state, KeyCode::Char('C'), &[], &work);
+        state.action(Action::Details, &[], &[], &work);
+        assert!(state.inspector.is_none());
+
+        // A current enrolled occupant may be anonymous/non-mutable. The other row
+        // stays visible, but must neither enable owner arrows nor be visited by them.
+        hierarchy.agents[0].context_eligible = true;
+        hierarchy.agents[0].native_mutable = false;
+        state.hierarchy_received(true);
+        state.sync_native(Some(&project), &hierarchy, &tasks);
+        key(&mut state, KeyCode::Char('c'), &[], &work);
+        key(&mut state, KeyCode::F(3), &[], &work);
+        state.inspector.as_mut().unwrap().focus_owner();
+        render_roster(&mut state, &[], &tasks, (180, 60));
+        let exit = state.inspector.as_mut().unwrap().key(
+            KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT), &mut Clipboard::Memory(String::new()));
+        assert!(matches!(exit, context::Exit::Stay), "the single owner's switch arrow is disabled");
+
+        // A stale selected key cannot authorize the next occupant of the same pane;
+        // the very next input must dismiss the inspector even before another draw.
+        hierarchy.agents[0].occupancy_id = Some(uuid::Uuid::from_u128(999));
+        state.hierarchy_received(true);
+        state.sync_native(Some(&project), &hierarchy, &tasks);
+        key(&mut state, KeyCode::Char('>'), &[], &work);
+        assert!(state.inspector.is_none() && !state.button_enabled(Action::Details, &[]));
+        state.action(Action::SelectNative(0), &[], &[], &work);
+        state.action(Action::Details, &[], &[], &work);
+        assert!(state.inspector.is_some());
+        hierarchy.agents[0].context_eligible = false;
+        state.hierarchy_received(true);
+        state.sync_native(Some(&project), &hierarchy, &tasks);
+        render_roster(&mut state, &[], &tasks, (160, 50));
+        assert!(state.inspector.is_none() && !state.focus_is_visible(2));
+
+        hierarchy.agents[0].context_eligible = true;
+        hierarchy.agents[0].occupancy_id = None;
+        state.hierarchy_received(true);
+        state.sync_native(Some(&project), &hierarchy, &tasks);
+        state.action(Action::SelectNative(0), &[], &[], &work);
+        assert!(!state.button_enabled(Action::Details, &[]));
+    }
+
+    #[test]
+    fn context_switcher_wraps_among_scoped_managed_and_enrolled_native_rows_only() {
+        let (project, mut hierarchy) = native_fixture();
+        let mut user = hierarchy.agents[0].clone();
+        user.id = "independent".into();
+        user.occupancy_id = Some(uuid::Uuid::from_u128(103));
+        user.context_eligible = false;
+        hierarchy.agents.insert(1, user);
+        let mut foreign = agent(2);
+        foreign.project_id = uuid::Uuid::from_u128(202);
+        let agents = [foreign, agent(1)];
+        let mut state = State::default();
+        let (work, _) = mpsc::channel();
+        state.sync_project(Some(&project));
+        state.sync_native(Some(&project), &hierarchy, &[]);
+        state.action(Action::Select(agents[1].id), &agents, &[], &work);
+        state.take_pick();
+        state.action(Action::Details, &agents, &[], &work);
+        for (forward, native) in [
+            (true, Some("native-a")), (true, Some("native-b")), (true, None),
+            (false, Some("native-b")), (false, Some("native-a")), (false, None),
+        ] {
+            state.context_exit(context::Exit::Step(forward), &agents);
+            let owner = &state.inspector.as_ref().unwrap().owner;
+            if let Some(native) = native {
+                assert!(matches!(owner, context::Owner::Native(key) if key.agent_id == native));
+            } else {
+                assert!(matches!(owner, context::Owner::Managed(p, id) if *p == project.id && *id == agents[1].id));
+            }
+            assert!(state.take_pick().is_none());
+        }
     }
 
     #[test]
@@ -4518,7 +4635,7 @@ mod tests {
         let mut state = State::default();
         state.sync_project(Some(&project));
         state.invalidate_native();
-        state.sync_native(Some(&project), &hierarchy, &tasks, &[]);
+        state.sync_native(Some(&project), &hierarchy, &tasks);
         state.action(Action::SelectNative(0), &[], &[], &work);
         state.action(Action::Details, &[], &[], &work);
         key(&mut state, KeyCode::F(3), &[], &work); // Explicit historical view.
@@ -4544,7 +4661,7 @@ mod tests {
         }
         state.sync_project(Some(&project));
         state.invalidate_native();
-        state.sync_native(Some(&project), &hierarchy, &tasks, &[]);
+        state.sync_native(Some(&project), &hierarchy, &tasks);
         state.action(Action::SelectNative(0), &[], &[], &work);
         state.take_pick();
         key(&mut state, KeyCode::Char('c'), &[], &work);
@@ -4612,7 +4729,7 @@ mod tests {
             hierarchy.agents[0].name = name.into();
             tasks[0].model = (!model.is_empty()).then(|| model.to_owned());
             state.invalidate_native();
-            state.sync_native(Some(&project), &hierarchy, &tasks, &managed);
+            state.sync_native(Some(&project), &hierarchy, &tasks);
             let rendered = render_roster(&mut state, &managed, &tasks, (160, 60));
             assert!(rendered.matches(expected).count() >= 2);
             assert_eq!(state.natives[0].name, name);
@@ -4644,7 +4761,7 @@ mod tests {
         for size in [(120, 40), (60, 40), (80, 24)] {
             let mut state = State::default();
             state.sync_project(Some(&project));
-            state.sync_native(Some(&project), &hierarchy, &[], &[]);
+            state.sync_native(Some(&project), &hierarchy, &[]);
             let rendered = render_roster(&mut state, &[], &[], size);
             assert!(rendered.contains("Live Ada"));
             key(&mut state, KeyCode::PageDown, &[], &work);
@@ -4692,7 +4809,7 @@ mod tests {
         let before = serde_json::to_value(&tasks).unwrap();
         let mut state = State::default();
         state.sync_project(Some(&project));
-        state.sync_native(Some(&project), &hierarchy, &tasks, &[]);
+        state.sync_native(Some(&project), &hierarchy, &tasks);
         assert_eq!(
             state
                 .natives
@@ -4709,7 +4826,7 @@ mod tests {
         assert!(rendered.contains("Live Bex"));
         assert!(!rendered.contains("Historical"));
         state.hierarchy_received(false);
-        state.sync_native(Some(&project), &hierarchy, &tasks, &[]);
+        state.sync_native(Some(&project), &hierarchy, &tasks);
         assert!(
             state.natives.is_empty(),
             "unavailable hierarchy cannot become history-only inventory"
@@ -4730,7 +4847,7 @@ mod tests {
         hierarchy.agents.push(foreign_workspace);
         let mut observation = native_task(1, "native-a", "Old Ada");
         observation.native_source.as_mut().unwrap().tab_id = "tab-a".into();
-        for invalid in 0..6 {
+        for invalid in 0..8 {
             let mut task = observation.clone();
             match invalid {
                 0 => task.project_id = uuid::Uuid::from_u128(999),
@@ -4741,9 +4858,11 @@ mod tests {
                 }
                 3 => task.native_source.as_mut().unwrap().tab_id = "reused-tab".into(),
                 4 => task.native_source.as_mut().unwrap().agent_deleted = true,
+                5 => task.native_source.as_mut().unwrap().occupancy_id = Some(uuid::Uuid::from_u128(999)),
+                6 => task.native_source.as_mut().unwrap().occupancy_id = None,
                 _ => {}
             }
-            let rows = native_agents(Some(&project), &hierarchy, &[task], &[]);
+            let rows = native_agents(Some(&project), &hierarchy, &[task]);
             assert_eq!(
                 rows.iter()
                     .map(|row| row.key.agent_id.as_str())
@@ -4752,7 +4871,7 @@ mod tests {
             );
             assert_eq!(
                 rows[0].activity.is_some(),
-                invalid == 5,
+                invalid == 7,
                 "only exact scoped history may enrich a live row"
             );
         }
@@ -4769,7 +4888,6 @@ mod tests {
                     Some(&scoped),
                     &hierarchy,
                     std::slice::from_ref(&observation),
-                    &[]
                 )
                 .is_empty()
             );
@@ -4783,7 +4901,7 @@ mod tests {
         hierarchy.agents[0].managed_agent_id = Some(uuid::Uuid::from_u128(1));
         let mut state = State::default();
         state.sync_project(Some(&project));
-        state.sync_native(Some(&project), &hierarchy, &[], &[]);
+        state.sync_native(Some(&project), &hierarchy, &[]);
         let rendered = render_roster(&mut state, &[], &[], (160, 60));
         assert!(!rendered.contains("Owned idle agent"));
         assert!(rendered.contains("Live Bex"));
@@ -4810,7 +4928,13 @@ mod tests {
         let tasks = [owned, followup];
         let mut state = State::default();
         state.sync_project(Some(&project));
-        state.sync_native(Some(&project), &hierarchy, &tasks, &managed);
+        // A previous task used exactly this pane/tab/name, but no current owner
+        // was attested. The operator must still see both native occupants.
+        state.sync_native(Some(&project), &hierarchy, &tasks);
+        assert_eq!(state.natives.len(), 2);
+        hierarchy.agents[0].managed_agent_id = Some(managed[0].id);
+        state.invalidate_native();
+        state.sync_native(Some(&project), &hierarchy, &tasks);
         assert_eq!(
             state
                 .natives
@@ -4826,13 +4950,13 @@ mod tests {
         history.native_source.as_mut().unwrap().agent_name = "Historical owner".into();
         let with_history = [tasks[0].clone(), tasks[1].clone(), history];
         state.invalidate_native();
-        state.sync_native(Some(&project), &hierarchy, &with_history, &managed);
+        state.sync_native(Some(&project), &hierarchy, &with_history);
         assert_eq!(state.natives.len(), 1);
         assert_eq!(state.natives[0].key.agent_id, "native-b");
 
         // Missing runtime evidence never removes a durable managed roster owner.
         state.hierarchy_received(false);
-        state.sync_native(Some(&project), &hierarchy, &tasks, &managed);
+        state.sync_native(Some(&project), &hierarchy, &tasks);
         assert!(state.natives.is_empty());
         assert_eq!(roster_rows(&managed, &state.natives).count(), 1);
         assert!(render_roster(&mut state, &managed, &tasks, (160, 60)).contains(&managed[0].name));
@@ -4845,7 +4969,7 @@ mod tests {
         let (work, requests) = mpsc::channel();
         let mut state = State::default();
         state.sync_project(Some(&project));
-        state.sync_native(Some(&project), &hierarchy, &[], &[]);
+        state.sync_native(Some(&project), &hierarchy, &[]);
         render_roster(&mut state, &managed, &[], (160, 60));
         key(&mut state, KeyCode::Down, &managed, &work);
         assert!(state.take_pick().is_none());
@@ -4875,7 +4999,7 @@ mod tests {
         hierarchy.agents[0].name = body.name;
         state.receive_native(&Ok(hierarchy.clone()));
         state.hierarchy_received(true);
-        state.sync_native(Some(&project), &hierarchy, &[], &[]);
+        state.sync_native(Some(&project), &hierarchy, &[]);
         assert_eq!(state.selected_native.as_ref(), Some(&identity));
         for change in 0..7 {
             let mut fresh = hierarchy.clone();
@@ -4898,7 +5022,7 @@ mod tests {
             };
             state.sync_project(Some(&current_project));
             state.invalidate_native();
-            state.sync_native(Some(&current_project), &fresh, &[], &[]);
+            state.sync_native(Some(&current_project), &fresh, &[]);
             if change == 5 {
                 state.reflect_owner(&super::super::KanbanAgent::Native("native-a".into()));
                 assert_eq!(state.selected_native.as_ref(), Some(&identity));
@@ -4910,17 +5034,12 @@ mod tests {
             state.action(Action::Cancel, &managed, &models(), &work);
             state.sync_project(Some(&project));
             state.invalidate_native();
-            state.sync_native(Some(&project), &hierarchy, &[], &[]);
+            state.sync_native(Some(&project), &hierarchy, &[]);
         }
         // Disappearance invalidates selection; history cannot recreate a mutation target.
         hierarchy.agents.clear();
         state.invalidate_native();
-        state.sync_native(
-            Some(&project),
-            &hierarchy,
-            &[native_task(10, "native-a", "Old")],
-            &managed,
-        );
+        state.sync_native(Some(&project), &hierarchy, &[native_task(10, "native-a", "Old")]);
         state.action(Action::SelectNative(0), &managed, &models(), &work);
         for code in [KeyCode::Char('e'), KeyCode::Char(' ')] {
             key(&mut state, code, &managed, &work);
@@ -4938,7 +5057,7 @@ mod tests {
         let (work, requests) = mpsc::channel();
         let mut state = State::default();
         state.sync_project(Some(&project));
-        state.sync_native(Some(&project), &hierarchy, &[], &[]);
+        state.sync_native(Some(&project), &hierarchy, &[]);
         render_roster(&mut state, &managed, &[], (160, 60));
         let click = |rect: Rect| MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
@@ -4974,7 +5093,7 @@ mod tests {
         // A shared worker may not be renamed, but its exact owner can be deleted.
         hierarchy.agents[1].native_mutable = false;
         state.invalidate_native();
-        state.sync_native(Some(&project), &hierarchy, &[], &managed);
+        state.sync_native(Some(&project), &hierarchy, &[]);
         render_roster(&mut state, &managed, &[], (160, 60));
         state.mouse(
             click(hit(&state, Action::Delete)),
@@ -5002,7 +5121,7 @@ mod tests {
         let mut fresh = hierarchy.clone();
         fresh.agents.pop();
         state.hierarchy_received(true);
-        state.sync_native(Some(&project), &fresh, &[], &managed);
+        state.sync_native(Some(&project), &fresh, &[]);
         state.refreshed();
         key(&mut state, KeyCode::Delete, &managed, &work);
         key(&mut state, KeyCode::Char(' '), &managed, &work);
@@ -5013,7 +5132,7 @@ mod tests {
         let mut reused = hierarchy;
         reused.agents[1].tab_id = "different-tab".into();
         state.hierarchy_received(true);
-        state.sync_native(Some(&project), &reused, &[], &managed);
+        state.sync_native(Some(&project), &reused, &[]);
         key(&mut state, KeyCode::Delete, &managed, &work);
         assert!(requests.try_recv().is_err(), "a reused ID in another tab is a different owner");
     }

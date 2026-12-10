@@ -301,7 +301,8 @@ pub fn document() -> Value {
                         operation["parameters"] = json!([{
                             "name": "native_source", "in": "query", "required": false,
                             "schema": requests.schema::<crate::types::NativeSourceChoice>(),
-                            "description": "Omit for the historical primary. private_editor requires explicitly configured coexistence; no source fallback."
+                            "deprecated": true,
+                            "description": "Omit for normal creation. An older client's assertion must match the installation-selected source: private_editor for Editable in coexistence, legacy for a single source. A mismatch returns 409 without mutation."
                         }]);
                     }
                     if native_agent && method == "delete" {

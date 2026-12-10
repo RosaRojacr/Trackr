@@ -1,3 +1,4 @@
+mod completion;
 mod composer;
 mod connection;
 mod form;
@@ -12,12 +13,14 @@ mod menu_layout;
 mod models;
 mod network;
 mod project_files;
+mod project_goals;
 mod resize;
 #[cfg(feature = "private-review")]
 #[allow(dead_code, reason = "Used by the separate trace-helper executable")]
 pub mod review;
 mod focus;
 mod roster;
+mod scrollbar;
 mod todos;
 mod usage_display;
 mod view;
@@ -42,14 +45,14 @@ use crossterm::{
 };
 use herdr_trackr::types::{
     AgenticLoopPattern, CreateProject, ExecutionState, HerdrHierarchy, Project, ProjectChanges,
-    NativeSourceChoice, ProjectEditorCapability, ProjectList, ProjectNativeSource, ProjectSourceKind,
+    ProjectEditorCapability, ProjectList, ProjectNativeSource, ProjectSourceKind,
     QueueState, ReorderTasks, Status, Task, TaskKind, TaskTypePreferences,
     UsagePolicy, UserMode,
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
 
 use self::{
-    form::{Field, Form},
+    form::{Field, Form, GoalsBase},
     models::Model,
     network::{Update, Work},
     view::{Geometry, Target},
@@ -108,7 +111,6 @@ fn owner_task_numbers<'a>(tasks: &[Task], owner: impl Fn(&Task) -> Option<Curren
 
 struct TaskOwners<'a> {
     project: Option<&'a Project>,
-    tasks: &'a [Task],
     managed_agents: &'a [herdr_trackr::types::ManagedAgent],
     hierarchy: &'a HerdrHierarchy,
     hierarchy_available: bool,
@@ -148,8 +150,9 @@ impl<'a> TaskOwners<'a> {
         let live = self.hierarchy.agents.iter().find(|agent| {
             workspace == agent.workspace_id
                 && agent.id == pane && agent.pane_id == pane && agent.tab_id == tab
+                && !source.is_some_and(|s| s.occupancy_id.is_some() && s.occupancy_id != agent.occupancy_id)
         })?;
-        match roster::live_display_agent(project, self.hierarchy, self.tasks, self.managed_agents, live) {
+        match roster::live_display_agent(project, self.hierarchy, self.managed_agents, live) {
             Some(agent) => Some(CurrentOwner::Managed(agent)),
             None if live.managed_agent_id.is_none() => Some(CurrentOwner::Native(&live.id)),
             None => None,
@@ -173,10 +176,10 @@ pub(super) enum ProjectActivity {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ProjectAction {
-    New,
     Menu { id: uuid::Uuid, selected: usize },
     Rename { id: uuid::Uuid },
     Delete { id: uuid::Uuid },
+    Goals { id: uuid::Uuid, session: uuid::Uuid },
 }
 
 struct ProjectDraft {
@@ -201,7 +204,6 @@ impl Default for ProjectDraft {
 
 struct ProjectCreation {
     request: CreateProject,
-    source: Option<NativeSourceChoice>,
     previous_project: Option<uuid::Uuid>,
     pending: bool,
     uncertain: bool,
@@ -542,9 +544,9 @@ pub(super) enum MenuHover {
     UserPresence(UserMode),
     Project(usize),
     ProjectCreate,
-    ProjectSource(NativeSourceChoice),
     ProjectRename,
     ProjectDelete,
+    ProjectGoals,
     ProjectConfirmDelete,
     ProjectCancel,
     ProjectSave,
@@ -787,6 +789,7 @@ pub struct App {
     project_action: Option<ProjectAction>,
     project_context_origin: Option<(u16, u16)>,
     project_files: project_files::State,
+    project_goals: project_goals::Editor,
     project_draft: ProjectDraft,
     project_drafts: HashMap<uuid::Uuid, ProjectDraft>,
     project_creation: Option<ProjectCreation>,
@@ -962,6 +965,7 @@ impl App {
             project_action: None,
             project_context_origin: None,
             project_files: project_files::State::default(),
+            project_goals: Default::default(),
             project_draft: ProjectDraft::default(),
             project_drafts: HashMap::new(),
             project_creation: None,
@@ -1013,7 +1017,6 @@ impl App {
         roster::live_display_agent(
             project,
             &self.hierarchy,
-            &self.tasks,
             &self.managed_agents,
             live,
         )
@@ -1024,7 +1027,6 @@ impl App {
             project: self.projects.iter().find(|project| {
                 Some(project.id) == self.project_id && !self.provisional_project(project.id)
             }),
-            tasks: &self.tasks,
             managed_agents: &self.managed_agents,
             hierarchy: &self.hierarchy,
             hierarchy_available: self.roster.hierarchy_available(),
@@ -1165,11 +1167,11 @@ impl App {
         let focus = self
             .toolbar_selected
             .filter(|control| matches!(control, ToolbarHover::Owner(_)));
+        self.message = next.label;
         if let Some(owner) = next.agent {
             self.pick_owner(owner);
         }
         self.toolbar_selected = focus;
-        self.message = next.label;
     }
 
     fn reveal_task(&mut self, id: uuid::Uuid) {
@@ -1677,6 +1679,7 @@ impl App {
     }
 
     fn reset_project_board(&mut self) {
+        self.interventions.reset_goals_review();
         self.graph_lanes.clear();
         self.supersede_focus();
         self.project_source = None;
@@ -1814,7 +1817,11 @@ impl App {
         });
         if changed_space {
             self.capture_project_navigation();
+            // A background catalog update can remove the active tab while
+            // goals are being edited. Keep that draft bound to its original UUID.
+            let goals = self.project_action.filter(|action| matches!(action, ProjectAction::Goals { .. }));
             self.reset_project_board();
+            self.project_action = goals;
         } else if self.projects.len() != listing.projects.len()
             || !self.projects.iter().zip(&listing.projects).all(|(old, new)| focus::same_source(old, new))
         {
@@ -1962,19 +1969,15 @@ impl App {
         let source = match info.source {
             ProjectSourceKind::Single => "Single",
             ProjectSourceKind::Legacy => "Legacy",
-            ProjectSourceKind::PrivateEditor => "Private editor",
+            ProjectSourceKind::PrivateEditor => "Editable",
         };
         let editor = match (&info.source, &info.editor) {
             (ProjectSourceKind::Legacy, _) | (_, ProjectEditorCapability::NotInstrumented) =>
                 "not instrumented",
             (_, ProjectEditorCapability::RequiresLiveAttestation) =>
-                "requires live attestation of the exact owner",
+                "requires a verified live connection to the exact owner",
         };
         format!("Native source: {source} · Context editor: {editor}")
-    }
-
-    fn offers_private_create(&self) -> bool {
-        !matches!(&self.project_source, Some(Ok(info)) if !info.private_creation_enabled)
     }
 
     fn single_source(&self) -> bool {
@@ -1983,22 +1986,6 @@ impl App {
     }
 
     fn create_next_project(&mut self) {
-        if self.busy || self.project_creation.as_ref().is_some_and(|creation| creation.pending) {
-            return;
-        }
-        // A single-source server keeps the historical one-step create. Without
-        // a selected workspace (or a descriptor), both explicit routes remain
-        // reachable; the server decides whether private creation is configured.
-        if self.project_creation.is_none() && !self.single_source() {
-            self.project_action = Some(ProjectAction::New);
-            self.menu_focus = 0;
-            self.set_menu_hover(None);
-            return;
-        }
-        self.submit_project_create(None);
-    }
-
-    fn submit_project_create(&mut self, source: Option<NativeSourceChoice>) {
         if self.busy
             || self
                 .project_creation
@@ -2008,17 +1995,12 @@ impl App {
             return;
         }
         if self.project_creation.is_none() {
-            if source == Some(NativeSourceChoice::PrivateEditor) && !self.offers_private_create() {
-                self.menu_focus = 0;
-                return;
-            }
             let operation_id = uuid::Uuid::new_v4();
             self.project_creation = Some(ProjectCreation {
                 request: CreateProject {
                     name: None,
                     operation_id,
                 },
-                source,
                 previous_project: self.project_id,
                 pending: false,
                 uncertain: false,
@@ -2039,7 +2021,6 @@ impl App {
         creation.pending = true;
         let request = creation.request.clone();
         let operation_id = request.operation_id;
-        let source = creation.source;
         self.message = if creation.uncertain {
             "Retrying the same workspace creation…".into()
         } else {
@@ -2049,7 +2030,7 @@ impl App {
         self.set_menu_hover(None);
         if self
             .work
-            .send(Work::CreateProject(request, source))
+            .send(Work::CreateProject(request))
             .is_err()
         {
             self.receive_project_creation(
@@ -2076,7 +2057,6 @@ impl App {
         };
         creation.pending = false;
         let previous = creation.previous_project;
-        let source = creation.source.map_or("primary (default)", |choice| choice.as_str());
         let selected_provisional = self.project_id == Some(operation_id);
         let failure = match result {
             Ok(project) => {
@@ -2153,7 +2133,7 @@ impl App {
             "Select + or use Alt+N to start a new request."
         };
         self.message = format!(
-            "{} Source: {source}. {} {outcome}",
+            "{} {} {outcome}",
             if failure.uncertain {
                 "Workspace creation was not confirmed."
             } else {
@@ -2446,6 +2426,10 @@ impl App {
         let Some(action) = self.project_action else {
             return;
         };
+        if let ProjectAction::Goals { id, session } = action {
+            self.project_goals_key(id, session, key);
+            return;
+        }
         if key.code == KeyCode::Esc {
             self.project_action = None;
             self.set_menu_hover(None);
@@ -2469,10 +2453,9 @@ impl App {
         };
         let stops = self.geometry.hits.iter().filter_map(|hit| {
             let index = match (action, &hit.target) {
-                (ProjectAction::New, Target::ProjectSource(NativeSourceChoice::Legacy)) => 0,
-                (ProjectAction::New, Target::ProjectSource(NativeSourceChoice::PrivateEditor)) => 1,
                 (ProjectAction::Menu { .. }, Target::ProjectRename) => 0,
                 (ProjectAction::Menu { .. }, Target::ProjectDelete) if self.project_creation.is_none() => 1,
+                (ProjectAction::Menu { .. }, Target::ProjectGoals) => 2,
                 (ProjectAction::Delete { .. }, Target::ProjectConfirmDelete) if self.project_creation.is_none() => 0,
                 (ProjectAction::Delete { .. }, Target::ProjectCancel) => 1,
                 _ => return None,
@@ -2496,22 +2479,16 @@ impl App {
             return;
         }
         match action {
-            ProjectAction::New if key.code == KeyCode::Enter => {
-                self.submit_project_create(Some(if focus == 0 {
-                    NativeSourceChoice::Legacy
-                } else {
-                    NativeSourceChoice::PrivateEditor
-                }));
-            }
-            ProjectAction::New => {}
             ProjectAction::Menu { id, selected } => match key.code {
                 KeyCode::Char('r' | 'R') => self.begin_project_rename(id),
                 KeyCode::Delete | KeyCode::Char('d' | 'D') => self.begin_project_delete(id),
+                KeyCode::Char('g' | 'G') => self.begin_project_goals(id),
+                KeyCode::Enter if selected == 2 => self.begin_project_goals(id),
                 KeyCode::Enter if selected == 1 => self.begin_project_delete(id),
                 KeyCode::Enter => self.begin_project_rename(id),
                 _ => {}
             },
-            ProjectAction::Rename { .. } => unreachable!(),
+            ProjectAction::Rename { .. } | ProjectAction::Goals { .. } => unreachable!(),
             ProjectAction::Delete { id } => match key.code {
                 KeyCode::Enter if self.menu_focus == 0 => self.confirm_project_delete(id),
                 KeyCode::Char('y' | 'Y') => self.confirm_project_delete(id),
@@ -2532,7 +2509,7 @@ impl App {
         {
             self.busy = false;
             self.drag_snapshot_stale = false;
-            self.message = "Connection-only entry requires a resolved, selected Connection. Its single safe goal retry requires the original selection; FIFO and manual Doing cannot start it.".into();
+            self.message = "Connection-only entry requires a resolved, selected Connection. Goal recovery does not create a new selection; FIFO and manual Doing cannot start it.".into();
             return;
         }
         // Recheck identities at dispatch, including stale drafts and drag snapshots.
@@ -2689,7 +2666,8 @@ impl App {
                                 self.project_forms.insert(id, *form);
                             }
                         },
-                        Update::ListGenerated(mut form, result) => match result {
+                        Update::ListGenerated(mut form, result)
+                            if self.project_forms.get(&id).is_some_and(|open| open.same_orchestration(&form)) => match result {
                             Ok(_) => {
                                 self.project_forms.remove(&id);
                             }
@@ -2742,7 +2720,7 @@ impl App {
                         && (!self.roster.hierarchy_available() || hierarchy != &self.hierarchy)
                 }
                 Update::Connection(response) if settled => !self.connections.unchanged_listing(response),
-                Update::NativeTodos(_) | Update::ProjectActivity(..) if settled => false,
+                Update::NativeTodos(_) | Update::ProjectActivity(..) | Update::GoalsReview(..) if settled => false,
                 Update::Screenshot { release, message } => *release || message.is_some(),
                 _ => true,
             };
@@ -2803,6 +2781,55 @@ impl App {
                 }
                 Update::ProjectRenamed(id, operation_id, result) => {
                     self.receive_project_rename(id, operation_id, result);
+                }
+                Update::ProjectGoals(id, session, result) => self.receive_project_goals(id, session, result),
+                Update::CompletionCheck(id, session, result) => {
+                    if self.project_action == Some(ProjectAction::Goals { id, session }) {
+                        self.project_goals.completion.receive(id, result);
+                    } else {
+                        let form = if self.project_id == Some(id) { self.form.as_mut() } else { self.project_forms.get_mut(&id) };
+                        if let Some(goals) = form.and_then(|f| f.goals.as_mut())
+                            && goals.project_id == id && goals.session == session {
+                            goals.completion.receive(id, result);
+                        }
+                    }
+                }
+                Update::GoalsReview(id, result) => {
+                    if self.project_id == Some(id)
+                        && let Some(project) = self.projects.iter().find(|project| project.id == id) {
+                        match result {
+                            Ok(review) => changed |= self.interventions.review_goals(project, review),
+                            Err(error) => {
+                                let message = format!("Could not review workspace goals: {}", error.message);
+                                changed |= self.message != message;
+                                self.message = message;
+                            }
+                        }
+                    }
+                }
+                Update::OrchestrateGoals(id, session, result) => {
+                    let open = if self.project_id == Some(id) {
+                        self.form.as_mut()
+                    } else {
+                        self.project_forms.get_mut(&id)
+                    };
+                    let Some(form) = open else { continue };
+                    let Some(goals) = &mut form.goals else { continue };
+                    if goals.project_id != id || goals.session != session || goals.base != GoalsBase::Loading {
+                        continue;
+                    }
+                    match result {
+                        Ok(saved) => {
+                            goals.input = input::Input::new(saved.goals);
+                            goals.input.place_text_position(0, None);
+                            goals.base = GoalsBase::Ready(saved.revision);
+                            form.error.clear();
+                        }
+                        Err(error) => {
+                            goals.base = GoalsBase::Reopen;
+                            form.error = format!("Could not load workspace goals: {} Reopen Orchestrate to retry.", error.message);
+                        }
+                    }
                 }
                 Update::ProjectDeleted(id, result) => {
                     self.busy = false;
@@ -3352,6 +3379,7 @@ impl App {
                 }
                 Update::ListGenerated(mut form, result) => {
                     self.busy = false;
+                    let same_form = self.form.as_ref().is_some_and(|open| open.same_orchestration(&form));
                     match result {
                         Ok(list) => {
                             self.default_model = list.default_model;
@@ -3366,8 +3394,10 @@ impl App {
                                     self.tasks.push(task);
                                 }
                             }
-                            self.form = None;
-                            self.set_menu_hover(None);
+                            if same_form {
+                                self.form = None;
+                                self.set_menu_hover(None);
+                            }
                             self.queue.playing = false;
                             self.column = 0;
                             if let Some(first) = first {
@@ -3386,7 +3416,7 @@ impl App {
                             }
                             self.refresh();
                         }
-                        Err(error) => {
+                        Err(error) if same_form => {
                             form.error = error;
                             if form.model.is_none() {
                                 form.model = self.default_model.clone().or_else(|| {
@@ -3399,6 +3429,7 @@ impl App {
                             form.follow_focus = true;
                             self.form = Some(*form);
                         }
+                        Err(error) => self.message = error,
                     }
                 }
                 Update::Duplicated(result) => {
@@ -3641,6 +3672,14 @@ impl App {
             self.select_task_in_view(id, self.dashboard_view);
         }
         self.reconcile_kanban_agent();
+    }
+
+    fn sync_roster_inventory(&mut self) {
+        let project = self.projects.iter().find(|project| {
+            Some(project.id) == self.project_id && !self.provisional_project(project.id)
+        });
+        self.roster.sync_project(project);
+        self.roster.sync_native(project, &self.hierarchy, &self.tasks);
     }
 
     fn hierarchy_unavailable(&mut self) {
@@ -4017,7 +4056,11 @@ impl App {
             self.message = "Loading workspace model defaults; refresh before orchestrating.".into();
             return;
         }
+        let id = self.project_id.expect("confirmed workspace");
+        let session = uuid::Uuid::new_v4();
         let mut form = Form::new_orchestrate(
+            id,
+            session,
             self.default_model.as_deref(),
             self.assignment_hierarchy(),
             &self.models,
@@ -4031,6 +4074,10 @@ impl App {
         );
         if !self.model_error.is_empty() {
             form.notice = self.model_error.clone();
+        }
+        if self.work.send(Work::ReadOrchestrateGoals(id, session)).is_err() {
+            form.goals.as_mut().unwrap().base = GoalsBase::Reopen;
+            form.error = "Could not load workspace goals: the API worker stopped.".into();
         }
         self.form = Some(form);
         self.hovered_task_id = None;
@@ -4101,8 +4148,7 @@ impl App {
                 | "The selected agent requires its exact model. Select the agent again." => {
                     Field::ManagedAgent
                 }
-                "A title is required." | "An Orchestration Goal is required." => Field::Title,
-                "A goal description is required." => Field::Description,
+                "A title is required." => Field::Title,
                 "An Orchestrator model is required." => Field::Model,
                 "An end condition is required." => Field::EndCondition,
                 "An owning OMP model is required." => Field::Model,
@@ -4115,6 +4161,7 @@ impl App {
                 }
                 _ if form.has_checklist() => Field::TodoAddPhase,
                 _ if form.has_subagents() => form.focus_invalid_subagent(),
+                _ if form.is_list_maker() => Field::WorkspaceGoals,
                 _ => Field::Title,
             };
             form.focus_control(field, 0);
@@ -4297,6 +4344,7 @@ impl App {
         self.connections.arrow_hits.clear();
         self.connections.clear_pointer_hover();
         self.connections.resize();
+        self.project_goals.reset_pointer();
         self.interventions.resize();
         if let Some(form) = self.form.as_mut() {
             form.resize();
@@ -4588,13 +4636,12 @@ impl App {
             self.screenshot_action(action);
             return false;
         }
+        if let Some(ProjectAction::Goals { id, session }) = self.project_action {
+            self.project_goals_key(id, session, key);
+            return false;
+        }
         if self.roster.active {
-            let project = self.projects.iter().find(|project| {
-                Some(project.id) == self.project_id && !self.provisional_project(project.id)
-            });
-            self.roster.sync_project(project);
-            self.roster
-                .sync_native(project, &self.hierarchy, &self.tasks, &self.managed_agents);
+            self.sync_roster_inventory();
             self.roster.project_playback_available = self.project_playback_restriction().is_none();
             self.roster.key(
                 key,
@@ -4649,6 +4696,7 @@ impl App {
                 return false;
             }
             if self.interventions.key(key, &self.work, &mut self.clipboard) {
+                self.apply_goals_choice();
                 return false;
             }
         }
@@ -4803,6 +4851,16 @@ impl App {
             && let Some(forward) = view::selector_adjustment(key)
         {
             if !self.busy { self.cycle_agent(!forward); }
+            return false;
+        }
+        if key.code == KeyCode::Menu || key.code == KeyCode::F(10) && key.modifiers == KeyModifiers::SHIFT {
+            let owner = match self.toolbar_selected {
+                Some(ToolbarHover::Header(HeaderControl::Project(id))) => Some(id),
+                _ => self.project_id,
+            };
+            if let Some(index) = self.projects.iter().position(|project| Some(project.id) == owner) {
+                self.open_project_menu(index, None);
+            }
             return false;
         }
         if key.modifiers == KeyModifiers::SHIFT {
@@ -5080,6 +5138,9 @@ impl App {
         if action == 'x' {
             if let Some(form) = self.form.as_mut() {
                 let field = form.focus;
+                if field == Field::WorkspaceGoals && !form.goals.as_ref().is_some_and(|g| g.editable()) {
+                    return;
+                }
                 if let Some(input) = form.input_mut(field) {
                     input.delete_selection();
                     form.sync_images();
@@ -5096,6 +5157,8 @@ impl App {
         if self.busy {
             return;
         }
+        if let Some(goals) = self.form.as_mut().and_then(|f| f.goals.as_mut())
+            && goals.completion.key(key, goals.project_id, goals.session, &self.work, &mut self.clipboard) { return; }
         if self
             .form
             .as_mut()
@@ -5234,6 +5297,21 @@ impl App {
             }
             _ => {
                 let field = form.focus;
+                if field == Field::WorkspaceGoals {
+                    match key.code {
+                        KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                            form.paste(c.encode_utf8(&mut [0; 4]));
+                            return;
+                        }
+                        KeyCode::Enter => {
+                            form.paste("\n");
+                            return;
+                        }
+                        KeyCode::Backspace | KeyCode::Delete
+                            if !form.goals.as_ref().is_some_and(|g| g.editable()) => return,
+                        _ => {}
+                    }
+                }
                 if let Some(input) = form.input_mut(field) {
                     let edits_text = matches!(
                         key.code,
@@ -5258,8 +5336,14 @@ impl App {
 
     fn paste(&mut self, text: &str) {
         self.clear_button_press();
+        if matches!(self.project_action, Some(ProjectAction::Goals { .. })) {
+            if self.project_goals.completion.paste(text) { return; }
+            if self.menu_focus == 0 { self.project_goals.insert(text); }
+            return;
+        }
         if self.roster.active {
-            self.roster.paste(text);
+            self.sync_roster_inventory();
+            self.roster.paste(text, &self.managed_agents);
             return;
         }
         if self.todos.active {
@@ -5296,6 +5380,7 @@ impl App {
             return;
         }
         if let Some(form) = self.form.as_mut() {
+            if let Some(goals) = &mut form.goals && goals.completion.paste(text) { return; }
             form.paste(text);
         }
     }
@@ -5653,9 +5738,9 @@ impl App {
         }
         if mouse.kind == MouseEventKind::Moved {
             let hovered = hit.and_then(|(target, _)| match target {
-                Target::ProjectSource(source) => Some(MenuHover::ProjectSource(source)),
                 Target::ProjectRename | Target::ProjectRenameSave => Some(MenuHover::ProjectRename),
                 Target::ProjectDelete => Some(MenuHover::ProjectDelete),
+                Target::ProjectGoals => Some(MenuHover::ProjectGoals),
                 Target::ProjectConfirmDelete => Some(MenuHover::ProjectConfirmDelete),
                 Target::ProjectCancel => Some(MenuHover::ProjectCancel),
                 _ => None,
@@ -5674,15 +5759,17 @@ impl App {
             return true;
         }
         match hit {
-            Some((Target::ProjectSource(source), _)) if self.project_action == Some(ProjectAction::New) => {
-                self.submit_project_create(Some(source));
-            }
             Some((Target::ProjectRename, _)) => {
                 if let Some(ProjectAction::Menu { id, .. }) = self.project_action {
                     self.begin_project_rename(id);
                     if self.project_action == Some(ProjectAction::Rename { id }) {
                         self.project_context_origin = Some((mouse.column, mouse.row));
                     }
+                }
+            }
+            Some((Target::ProjectGoals, _)) => {
+                if let Some(ProjectAction::Menu { id, .. }) = self.project_action {
+                    self.begin_project_goals(id);
                 }
             }
             Some((Target::ProjectDelete, _)) => {
@@ -5731,6 +5818,10 @@ impl App {
             self.hover_pointer = Some(ratatui::layout::Position::new(mouse.column, mouse.row));
         }
         self.clear_button_press();
+        if let Some(ProjectAction::Goals { id, session }) = self.project_action {
+            self.project_goals_mouse(id, session, mouse);
+            return;
+        }
         if self.suppress_task_release {
             match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) => self.suppress_task_release = false,
@@ -5776,12 +5867,7 @@ impl App {
             }
         }
         if self.roster.active {
-            let project = self.projects.iter().find(|project| {
-                Some(project.id) == self.project_id && !self.provisional_project(project.id)
-            });
-            self.roster.sync_project(project);
-            self.roster
-                .sync_native(project, &self.hierarchy, &self.tasks, &self.managed_agents);
+            self.sync_roster_inventory();
             self.roster.project_playback_available = self.project_playback_restriction().is_none();
             if self.roster.context_mouse(mouse, &self.managed_agents, &mut self.clipboard) { return; }
             self.roster
@@ -5802,6 +5888,7 @@ impl App {
         }
         if interventions::available(self) {
             if self.interventions.mouse(mouse, &self.work) {
+                self.apply_goals_choice();
                 return;
             }
         }
@@ -5813,6 +5900,8 @@ impl App {
             inspector::mouse(self, mouse);
             return;
         }
+        if !self.busy && let Some(goals) = self.form.as_mut().and_then(|f| f.goals.as_mut())
+            && goals.completion.mouse(mouse, &self.geometry.hits, goals.project_id, goals.session, &self.work) { return; }
         if self.connections.modal() && self.form.is_none() {
             self.connections
                 .mouse(mouse, &self.work, &self.models, &self.hierarchy);
@@ -6331,9 +6420,13 @@ impl App {
                         self.dispatch_toolbar(control);
                     }
                     Target::ProjectPopup
-                    | Target::ProjectSource(_)
                     | Target::ProjectRename
                     | Target::ProjectDelete
+                    | Target::ProjectGoals
+                    | Target::ProjectGoalsInput { .. }
+                    | Target::ProjectGoalsRail { .. }
+                    | Target::ProjectGoalsSave
+                    | Target::Completion(_)
                     | Target::ProjectFile(_)
                     | Target::ProjectFileOpen
                     | Target::ProjectFileCancel
@@ -6790,6 +6883,7 @@ mod tests {
             subtasks: Vec::new(),
             subagents: Vec::new(),
             loop_progress: None,
+            elapsed_ms: None,
             status: Status::Todo,
             execution_state: ExecutionState::Idle,
             execution_activity: None,
@@ -7200,6 +7294,7 @@ mod tests {
                 name: "Workspace".into(),
                 endpoint: "http://127.0.0.1:7777".into(),
                 server_incarnation: "test-incarnation".into(),
+                native_durable_id: None,
             }],
             tabs: vec![AvailableTab {
                 id: "tab".into(),
@@ -7214,6 +7309,7 @@ mod tests {
                 name: "Agent".into(),
                 managed_agent_id: None,
                 native_mutable: false,
+                context_eligible: false,
                 occupancy_id: None,
                 native_session_file: None,
             }],
@@ -7311,6 +7407,7 @@ mod tests {
                 project_action: None,
                 project_context_origin: None,
                 project_files: project_files::State::default(),
+                project_goals: Default::default(),
                 project_draft: ProjectDraft::default(),
                 project_drafts: HashMap::new(),
                 project_creation: None,
@@ -7532,7 +7629,7 @@ mod tests {
             }
             for (width, height) in [(40, 16), (120, 50)] {
                 render(&mut app, width, height);
-                let mut reached = vec![FormStop::Field(Field::Title)];
+                let mut reached = vec![FormStop::Field(if variant == 5 { Field::WorkspaceGoals } else { Field::Title })];
                 let mut i = 0;
                 while i < reached.len() {
                     for code in [KeyCode::Up, KeyCode::Down, KeyCode::Left, KeyCode::Right] {
@@ -8916,10 +9013,13 @@ mod tests {
     }
 
     #[test]
-    fn orchestrate_preferences_require_a_goal_and_stay_open_while_generating() {
+    fn orchestrate_waits_for_the_opening_revision_and_retains_verbatim_goals() {
         let (mut app, requests) = app(false);
         app.form = None;
         app.orchestrate();
+        let Some(Work::ReadOrchestrateGoals(id, first)) = requests.try_recv().ok() else { panic!("expected goals read") };
+        app.paste("ignore before load");
+        assert!(app.form.as_ref().unwrap().goals.as_ref().unwrap().input.text.is_empty());
         assert_eq!(
             app.form
                 .as_ref()
@@ -8936,15 +9036,39 @@ mod tests {
         assert_eq!(app.orchestrate_preferences.prompt_user_to_complete_task, 1);
         app.form = None;
         app.orchestrate();
+        let session = std::iter::from_fn(|| requests.try_recv().ok()).find_map(|work| match work {
+            Work::ReadOrchestrateGoals(project, session) if project == id => Some(session),
+            _ => None,
+        }).unwrap();
+        let send = |app: &App, session, revision, text: &str| {
+            app.update_sender.send(Update::OrchestrateGoals(id, session, Ok(herdr_trackr::types::ProjectGoals {
+                revision, goals: text.into(),
+            }))).unwrap();
+        };
+        send(&app, first, 3, "canceled opening");
+        app.receive();
+        assert_eq!(app.form.as_ref().unwrap().validation(), Some("Loading workspace goals…"));
+        send(&app, session, 5, "  Ship\t🎯\n");
+        app.receive();
         let form = app.form.as_mut().unwrap();
         assert_eq!(form.preference(TaskKind::PromptUserToCompleteTask), 1);
-        assert_eq!(
-            form.validation(),
-            Some("An Orchestration Goal is required.")
-        );
-        form.title.text = "Ship the release".into();
-        assert_eq!(form.validation(), Some("A goal description is required."));
-        form.description.text = "Plan every verified step required to ship safely.".into();
+        assert_eq!(form.focus, Field::WorkspaceGoals);
+        assert!(!form.fields().contains(&Field::Title));
+        assert!(!form.fields().contains(&Field::Description));
+        let goals = form.goals.as_ref().unwrap();
+        assert_eq!(goals.base, GoalsBase::Ready(5));
+        assert_eq!(goals.input.text, "  Ship\t🎯\n");
+        app.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        key(&mut app, KeyCode::Backspace);
+        assert_eq!(app.form.as_ref().unwrap().validation(), None, "blank requests graph-informed inference");
+        let expected = format!(" \t{}\r\n", "界".repeat(9_996));
+        app.paste(&expected);
+        app.paste("over limit");
+        assert!(app.form.as_ref().unwrap().error.contains("10000"));
+        send(&app, session, 6, "late refresh");
+        app.receive();
+        let form = app.form.as_ref().unwrap();
+        assert_eq!(form.goals.as_ref().unwrap().input.text, expected);
         assert_eq!(form.validation(), None);
 
         app.save();
@@ -8952,7 +9076,8 @@ mod tests {
         assert!(app.form.as_ref().unwrap().is_list_maker());
         assert!(
             std::iter::from_fn(|| requests.try_recv().ok())
-                .any(|work| matches!(work, Work::GenerateList(_)))
+                .any(|work| matches!(work, Work::GenerateList(form)
+                    if form.goals.as_ref().is_some_and(|g| g.base == GoalsBase::Ready(5) && g.input.text == expected)))
         );
 
         let mut terminal = Terminal::new(TestBackend::new(120, 50)).unwrap();
@@ -13297,53 +13422,48 @@ mod tests {
     }
 
     #[test]
-    fn empty_workspace_picker_releases_rejected_private_create_and_accepts_legacy() {
+    fn empty_board_shortcut_and_plus_create_directly_without_a_descriptor() {
         let (mut app, requests, _, _) = project_tabs_app();
         app.reset_project_board();
         app.project_id = None;
         app.projects.clear();
         app.key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT));
-        assert_eq!(app.project_action, Some(ProjectAction::New));
-        render(&mut app, 80, 24);
-        key(&mut app, KeyCode::Right);
-        key(&mut app, KeyCode::Enter);
+        assert!(app.project_action.is_none());
         let first = requests.try_iter().find_map(|work| match work {
-            Work::CreateProject(body, Some(NativeSourceChoice::PrivateEditor)) => Some(body),
+            Work::CreateProject(body) => Some(body),
             _ => None,
         }).unwrap();
         app.receive_project_creation(first.operation_id, Err(network::Failure {
-            message: "Private source is not configured".into(), uncertain: false,
+            message: "Editable source unavailable".into(), uncertain: false,
         }));
         assert!(app.project_id.is_none() && app.project_creation.is_none());
+        assert!(!requests.try_iter().any(|work| matches!(work, Work::CreateProject(_))));
         key(&mut app, KeyCode::Esc);
+        assert!(!app.inspector.modal());
         render(&mut app, 80, 24);
         let plus = app.geometry.hits.iter().find(|h| matches!(h.target, Target::ProjectCreate)).unwrap().content;
         click(&mut app, plus.x, plus.y);
-        render(&mut app, 80, 24);
-        let legacy = app.geometry.hits.iter().find(|h|
-            matches!(h.target, Target::ProjectSource(NativeSourceChoice::Legacy))).unwrap().content;
-        click(&mut app, legacy.x, legacy.y);
+        assert!(app.project_action.is_none());
         let second = requests.try_iter().find_map(|work| match work {
-            Work::CreateProject(body, Some(NativeSourceChoice::Legacy)) => Some(body),
+            Work::CreateProject(body) => Some(body),
             _ => None,
         }).unwrap();
         assert_ne!(first.operation_id, second.operation_id);
     }
 
     #[test]
-    fn private_create_retries_original_source_after_navigation_and_capability_change() {
+    fn paired_workspace_create_retries_the_original_request_after_navigation() {
         let (mut app, requests, _, _) = project_tabs_app();
         app.project_source = Some(Ok(ProjectNativeSource {
             source: ProjectSourceKind::Legacy, editor: ProjectEditorCapability::NotInstrumented,
             private_creation_enabled: true,
         }));
-        app.create_next_project();
         render(&mut app, 80, 24);
-        let private = app.geometry.hits.iter().find(|h|
-            matches!(h.target, Target::ProjectSource(NativeSourceChoice::PrivateEditor))).unwrap().content;
-        click(&mut app, private.x, private.y);
+        let plus = app.geometry.hits.iter().find(|h| matches!(h.target, Target::ProjectCreate)).unwrap().content;
+        click(&mut app, plus.x, plus.y);
+        assert!(app.project_action.is_none());
         let sent = requests.try_iter().find_map(|w| match w {
-            Work::CreateProject(body, Some(NativeSourceChoice::PrivateEditor)) => Some(body), _ => None,
+            Work::CreateProject(body) => Some(body), _ => None,
         }).unwrap();
         app.select_project(1);
         app.receive_project_creation(sent.operation_id, Err(network::Failure { message: "Disconnected".into(), uncertain: true }));
@@ -13351,9 +13471,9 @@ mod tests {
         app.project_source = Some(Err("Descriptor unavailable".into()));
         app.create_next_project();
         let retry = requests.try_iter().find_map(|w| match w {
-            Work::CreateProject(body, source) => Some((body, source)), _ => None,
+            Work::CreateProject(body) => Some(body), _ => None,
         }).unwrap();
-        assert_eq!(retry, (sent, Some(NativeSourceChoice::PrivateEditor)));
+        assert_eq!(retry, sent);
     }
 
     #[test]
@@ -13400,14 +13520,14 @@ mod tests {
         app.update_sender.send(Update::ProjectNativeSource(second, current, descriptor(
             ProjectSourceKind::PrivateEditor, ProjectEditorCapability::RequiresLiveAttestation))).unwrap();
         app.receive();
-        assert!(app.native_source_summary().contains("Private editor · Context editor: requires live attestation"));
+        assert!(app.native_source_summary().contains("Editable · Context editor: requires a verified live connection"));
         app.update_sender.send(Update::ProjectNativeSource(second, current, Ok(ProjectNativeSource {
             source: ProjectSourceKind::Single, editor: ProjectEditorCapability::RequiresLiveAttestation,
             private_creation_enabled: false,
         }))).unwrap();
         app.receive();
         assert!(app.single_source());
-        assert!(app.native_source_summary().contains("Single · Context editor: requires live attestation"));
+        assert!(app.native_source_summary().contains("Single · Context editor: requires a verified live connection"));
     }
 
     #[test]
@@ -13425,7 +13545,7 @@ mod tests {
         let body = requests
             .try_iter()
             .find_map(|work| match work {
-                Work::CreateProject(body, None) => Some(body),
+                Work::CreateProject(body) => Some(body),
                 Work::ProjectScope(None, _) => None,
                 _ => panic!("provisional creation must not dispatch project work"),
             })
@@ -13462,7 +13582,7 @@ mod tests {
         app.begin_project_rename(second);
         key(&mut app, KeyCode::Esc);
         app.create_next_project();
-        let Work::CreateProject(retry, None) = requests.try_recv().unwrap() else {
+        let Work::CreateProject(retry) = requests.try_recv().unwrap() else {
             panic!("retry expected")
         };
         assert_eq!(retry, body);
@@ -13480,7 +13600,7 @@ mod tests {
         app.receive();
         while requests.try_recv().is_ok() {}
         app.create_next_project();
-        let Work::CreateProject(retry, None) = requests.try_recv().unwrap() else {
+        let Work::CreateProject(retry) = requests.try_recv().unwrap() else {
             panic!("same uncertain operation expected")
         };
         assert_eq!(retry, body);
@@ -13526,11 +13646,11 @@ mod tests {
                 .try_iter()
                 .all(|work| !matches!(work, Work::SelectProject(id) if id == created.id))
         );
-        app.submit_project_create(Some(NativeSourceChoice::Legacy));
+        app.create_next_project();
         let next = requests
             .try_iter()
             .find_map(|work| match work {
-                Work::CreateProject(body, Some(NativeSourceChoice::Legacy)) => Some(body),
+                Work::CreateProject(body) => Some(body),
                 _ => None,
             })
             .expect("a resolved operation permits a new workspace");
@@ -13800,13 +13920,13 @@ mod tests {
             let (mut app, requests, _, _) = project_tabs_app();
             app.open_project_files();
             let Work::ProjectSaves(request) = requests.try_recv().unwrap() else { panic!("missing listing") };
-            app.project_files.dialog.as_mut().unwrap().listing = Some(project_files::Listing::Projects(ProjectSaveList {
+            app.project_files.dialog.as_mut().unwrap().listing = Some(ProjectSaveList {
                 directory: "saves".into(),
                 saves: (0..count).map(|i| SavedProject {
                     filename: format!("save-{i}.json"), project_name: format!("Project {i}"),
                     saved_at_ms: 0, task_count: 2,
                 }).collect(),
-            }));
+            });
             app.receive_project_picker(request, project_files::PickerResult::Explorer("test".into()));
             render(&mut app, 120, 40);
             let mut expected = 1;
@@ -13867,7 +13987,358 @@ mod tests {
     }
 
     #[test]
-    fn workspace_context_has_two_actions_and_visible_retry_controls() {
+    fn workspace_goal_decisions_follow_scope_and_bind_both_choices_to_the_review_revision() {
+        use herdr_trackr::types::{ProjectGoals, WorkspaceGoalReview};
+        let (mut app, requests, first, second) = project_tabs_app();
+        let send = app.update_sender.clone();
+        let report = |app: &mut App, id, epoch, revision| {
+            send.send(Update::ProjectRead(id, epoch, Box::new(Update::GoalsReview(id, Ok(WorkspaceGoalReview {
+                revision, decision_required: true, reason: Some("No actionable objective.".into()),
+            }))))).unwrap();
+            app.receive();
+            render(app, 100, 40);
+        };
+        let epoch = app.project_request;
+        report(&mut app, second, epoch, 8);
+        assert!(!app.interventions.has_pending());
+        report(&mut app, first, epoch, 4);
+        assert!(app.interventions.modal());
+        key(&mut app, KeyCode::Enter); // Rewrite
+        let Work::ReadProjectGoals(id, session) = requests.try_recv().unwrap() else { panic!("missing rewrite GET"); };
+        assert_eq!(id, first);
+        app.receive_project_goals(id, session, Ok(ProjectGoals { revision: 4, goals: "unclear".into() }));
+        assert!(!app.project_goals.can_save(), "unchanged is not a rewrite");
+        key(&mut app, KeyCode::Esc);
+        render(&mut app, 100, 40);
+        assert!(app.interventions.modal(), "canceling the editor leaves the same decision open");
+        key(&mut app, KeyCode::Right);
+        report(&mut app, first, epoch, 4); // duplicate read must preserve focused choice
+        key(&mut app, KeyCode::Enter); // Auto-fill
+        let Work::SaveProjectGoals(id, session, body) = requests.try_recv().unwrap() else { panic!("missing clear PUT"); };
+        assert_eq!((id, body.expected_revision, body.goals.as_str()), (first, 4, ""));
+        key(&mut app, KeyCode::Enter);
+        assert!(requests.try_recv().is_err(), "do not resubmit a pending choice");
+        app.receive_project_goals(id, session, Err(network::Failure { message: "Goals changed.".into(), uncertain: false }));
+        assert!(!app.project_goals.can_save());
+        key(&mut app, KeyCode::Esc);
+        report(&mut app, first, epoch, 5);
+        key(&mut app, KeyCode::Enter);
+        let Work::ReadProjectGoals(id, session) = requests.try_recv().unwrap() else { panic!("missing new GET"); };
+        app.receive_project_goals(id, session, Ok(ProjectGoals { revision: 6, goals: "newer".into() }));
+        assert!(!app.project_goals.editable(), "a newer GET must not silently rebase a decision");
+        key(&mut app, KeyCode::Esc);
+        report(&mut app, first, epoch, 6);
+        key(&mut app, KeyCode::Enter);
+        let Work::ReadProjectGoals(id, session) = requests.try_recv().unwrap() else { panic!("missing current GET"); };
+        app.receive_project_goals(id, session, Ok(ProjectGoals { revision: 6, goals: "newer".into() }));
+        app.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        app.paste("  Build a reproducible test suite.\n");
+        app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        let Work::SaveProjectGoals(id, session, body) = requests.try_recv().unwrap() else { panic!("missing rewrite PUT"); };
+        assert_eq!((id, body.expected_revision, body.goals.as_str()), (first, 6, "  Build a reproducible test suite.\n"));
+        app.receive_project_goals(id, session, Ok(ProjectGoals { revision: 7, goals: body.goals }));
+        report(&mut app, first, epoch, 6);
+        assert!(!app.interventions.has_pending(), "a poll started before the save cannot resurrect its decision");
+        report(&mut app, first, epoch, 8);
+        app.select_project(1);
+        report(&mut app, first, epoch, 9);
+        assert_eq!(app.project_id, Some(second));
+        assert!(!app.interventions.modal() && !app.interventions.has_pending());
+    }
+
+    #[test]
+    fn goals_and_orchestrate_scope_candidate_submission_to_the_displayed_check() {
+        use completion::Control;
+        use herdr_trackr::types::{CompletionCheckState, CompletionCheckStatus as Verdict};
+        for orchestrate in [false, true] {
+            let (mut app, requests, active, other) = project_tabs_app();
+            let project = if orchestrate { app.orchestrate(); active } else { app.begin_project_goals(other); other };
+            let session = match requests.try_recv().unwrap() {
+                Work::ReadProjectGoals(id, session) | Work::ReadOrchestrateGoals(id, session) if id == project => session,
+                _ => panic!("expected a session-scoped goals read"),
+            };
+            while requests.try_recv().is_ok() {} // Ordinary board refreshes from opening Orchestrate.
+            let read = |app: &mut App, session, state| {
+                app.update_sender.send(Update::CompletionCheck(project, session, Ok(state))).unwrap();
+                app.receive();
+            };
+            let mut state = CompletionCheckState { project_id: project, goals_revision: 7, checker_id: None,
+                criteria: None, status: Verdict::Unconfigured, candidate_sha256: None, findings: None };
+            read(&mut app, session, state.clone());
+            render(&mut app, 120, 44);
+            assert!(!app.geometry.hits.iter().any(|h| matches!(h.target, Target::Completion(_))));
+            state.checker_id = Some("opaque-checker".into());
+            state.criteria = Some("Exact criterion".into());
+            state.findings = Some("Checker unavailable".into());
+            state.status = Verdict::Inconclusive;
+            read(&mut app, uuid::Uuid::new_v4(), state.clone());
+            render(&mut app, 120, 44);
+            assert!(!app.geometry.hits.iter().any(|h| matches!(h.target, Target::Completion(_))));
+            let previous = "c".repeat(64);
+            if orchestrate { state.candidate_sha256 = Some(previous); }
+            read(&mut app, session, state.clone());
+            let saved = herdr_trackr::types::ProjectGoals { revision: 7, goals: "Bound goal".into() };
+            if orchestrate {
+                app.update_sender.send(Update::OrchestrateGoals(project, session, Ok(saved))).unwrap();
+            } else {
+                app.update_sender.send(Update::ProjectGoals(project, session, Ok(saved))).unwrap();
+            }
+            app.receive();
+            app.paste("unauthorized rewrite");
+            if orchestrate {
+                assert_eq!(app.form.as_ref().unwrap().goals.as_ref().unwrap().input.text, "Bound goal");
+            } else {
+                assert_eq!(app.project_goals.input.text, "Bound goal");
+                assert!(!app.project_goals.can_save());
+            }
+            render(&mut app, 120, 44);
+            let entry = app.geometry.hits.iter().find(|h| matches!(h.target, Target::Completion(Control::Open))).unwrap().rect;
+            if orchestrate { click(&mut app, entry.x, entry.y); } else { key(&mut app, KeyCode::F(6)); }
+            let surface = |app: &mut App| {
+                let mut terminal = Terminal::new(TestBackend::new(120, 44)).unwrap();
+                terminal.draw(|f| view::draw(f, app)).unwrap();
+                terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect::<String>()
+            };
+            let text = surface(&mut app);
+            for expected in ["Checker: opaque-checker", "Criteria: Exact criterion", "Verdict: inconclusive", "Findings: Checker unavailable"] {
+                assert!(text.contains(expected), "missing {expected}");
+            }
+            app.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+            app.paste(&"A".repeat(64));
+            key(&mut app, KeyCode::Enter);
+            assert!(requests.try_recv().is_err(), "invalid digest cannot mutate the check");
+            let next = "b".repeat(64);
+            app.paste(&next);
+            key(&mut app, KeyCode::Enter);
+            let Work::SubmitCompletionCandidate(id, opening, body) = requests.try_recv().unwrap() else { panic!("expected candidate PUT") };
+            assert_eq!((id, opening, body.expected_goals_revision, body.expected_candidate_sha256, body.candidate_sha256),
+                (project, session, 7, state.candidate_sha256.clone(), next));
+            key(&mut app, KeyCode::Enter);
+            assert!(requests.try_recv().is_err());
+            app.update_sender.send(Update::CompletionCheck(project, session, Err(network::Failure {
+                uncertain: false, message: "Candidate changed".into(),
+            }))).unwrap();
+            app.receive();
+            assert!(surface(&mut app).contains("Candidate rejected: Candidate changed"));
+            key(&mut app, KeyCode::Enter);
+            assert!(requests.try_recv().is_err(), "a rejected write cannot silently rebase");
+            key(&mut app, KeyCode::F(5));
+            assert!(matches!(requests.try_recv(), Ok(Work::ReadCompletionCheck(id, s)) if (id, s) == (project, session)));
+            state.status = Verdict::Failed;
+            read(&mut app, session, state);
+            assert!(surface(&mut app).contains("Verdict: failed"));
+            key(&mut app, KeyCode::Esc);
+            render(&mut app, 120, 44);
+            assert!(app.geometry.hits.iter().any(|h| matches!(h.target, Target::Completion(Control::Open))));
+        }
+    }
+
+    #[test]
+    fn workspace_goals_field_fills_body_and_keeps_hit_regions_separate() {
+        use herdr_trackr::types::ProjectGoals;
+        let (mut app, requests, id, _) = project_tabs_app();
+        app.begin_project_goals(id);
+        let Work::ReadProjectGoals(_, session) = requests.try_recv().unwrap() else { panic!("expected GET"); };
+        app.receive_project_goals(id, session, Ok(ProjectGoals { revision: 0, goals: String::new() }));
+        for height in [40, 80] {
+            let mut terminal = Terminal::new(TestBackend::new(120, height)).unwrap();
+            terminal.draw(|f| view::draw(f, &mut app)).unwrap();
+            let text = app.geometry.hits.iter().find(|h| matches!(h.target, Target::ProjectGoalsInput { .. })).unwrap().rect;
+            let save = app.geometry.hits.iter().find(|h| matches!(h.target, Target::ProjectGoalsSave)).unwrap().rect;
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(text.x - 1, text.y - 2)].symbol(), "W", "label directly above the field border");
+            let label: String = (0..buffer.area.width)
+                .map(|x| buffer[(x, text.y - 2)].symbol()).collect();
+            assert!(label.contains("Workspace Goals (Leave blank to auto-fill): 0/10000"));
+            let reference = menu::editor_footer(buffer.area, "Create Task", "", "");
+            assert_eq!(buffer[(text.x, text.bottom())].symbol(), "─");
+            assert_eq!(save.y - text.bottom(), reference.save.y - reference.divider.y,
+                "goals lower border to button upper border matches the Create Task footer");
+            assert!(text.intersection(save).is_empty());
+            assert_eq!(buffer[(text.right(), text.y)].symbol(), "▲");
+            assert_eq!(buffer[(text.right(), text.bottom() - 1)].symbol(), "▼");
+            assert!(!app.geometry.hits.iter().any(|h| matches!(h.target, Target::ProjectGoalsRail { .. })));
+            key(&mut app, KeyCode::Tab);
+            for (x, y) in [(text.x - 1, text.y), (text.x, text.bottom()),
+                (text.right(), text.y), (text.right(), text.bottom())] {
+                click(&mut app, x, y);
+                assert_eq!(app.menu_focus, 1, "inert rail and chrome are not text targets");
+            }
+            click(&mut app, text.right() - 1, text.bottom() - 1);
+            assert_eq!(app.menu_focus, 0);
+            app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
+            app.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+            terminal.draw(|f| view::draw(f, &mut app)).unwrap();
+            assert!(app.geometry.hits.iter().any(|h| matches!(h.target, Target::ProjectGoalsInput { .. }) && h.rect == text));
+        }
+        app.paste("1\n2\n3\n4");
+        render(&mut app, 20, 8);
+        let text = app.geometry.hits.iter().find(|h| matches!(h.target, Target::ProjectGoalsInput { .. })).unwrap().rect;
+        assert!(!text.is_empty() && text.height < 3);
+        assert!(!app.geometry.hits.iter().any(|h| matches!(h.target, Target::ProjectGoalsRail { .. })));
+        let first = app.project_goals.first_row;
+        left_mouse(&mut app, MouseEventKind::ScrollUp, text.x, text.y);
+        assert!(app.project_goals.first_row < first, "wheel still works without room for arrows");
+    }
+
+    #[test]
+    fn workspace_goals_scrolls_wrapped_rows_without_moving_the_caret() {
+        use herdr_trackr::types::ProjectGoals;
+        use ratatui::backend::Backend;
+        let (mut app, requests, id, _) = project_tabs_app();
+        app.begin_project_goals(id);
+        let Work::ReadProjectGoals(_, session) = requests.try_recv().unwrap() else { panic!("expected GET"); };
+        let goals = format!("{}\n{}", "w".repeat(145), "line\n".repeat(90));
+        app.receive_project_goals(id, session, Ok(ProjectGoals { revision: 0, goals }));
+        let mut terminal = Terminal::new(TestBackend::new(96, 38)).unwrap();
+        terminal.draw(|f| view::draw(f, &mut app)).unwrap();
+        let (text, rows) = app.geometry.hits.iter().find_map(|h| match &h.target {
+            Target::ProjectGoalsInput { lines } => Some((h.rect, lines.len())), _ => None,
+        }).unwrap();
+        let (rail, maximum) = app.geometry.hits.iter().find_map(|h| match h.target {
+            Target::ProjectGoalsRail { maximum } => Some((h.rect, maximum)), _ => None,
+        }).unwrap();
+        assert_eq!((rail.x, rail.y, rail.width, rail.height), (text.right(), text.y, 1, text.height));
+        assert!(rows > app.project_goals.input.text.split('\n').count());
+        assert_eq!(maximum, rows - usize::from(rail.height));
+        left_mouse(&mut app, MouseEventKind::ScrollDown, text.x, text.y);
+        assert_eq!(app.project_goals.first_row, 3);
+        left_mouse(&mut app, MouseEventKind::ScrollUp, rail.x, rail.y);
+        assert_eq!(app.project_goals.first_row, 0);
+        click(&mut app, rail.x, rail.bottom() - 1);
+        assert_eq!(app.project_goals.first_row, 1);
+        click(&mut app, rail.x, rail.y);
+        click(&mut app, rail.x, rail.bottom() - 2);
+        assert_eq!(app.project_goals.first_row, usize::from(rail.height));
+        terminal.draw(|f| view::draw(f, &mut app)).unwrap();
+        assert_eq!(app.project_goals.input.cursor, 0);
+        assert_eq!(app.project_goals.first_row, usize::from(rail.height));
+        let mut hidden = terminal.backend().clone();
+        hidden.hide_cursor().unwrap();
+        assert!(terminal.backend() == &hidden, "manual scrolling hides an offscreen caret");
+
+        let thumb = (rail.y + 1..rail.bottom() - 1)
+            .find(|&y| terminal.backend().buffer()[(rail.x, y)].symbol() == "█").unwrap();
+        click(&mut app, rail.x, thumb);
+        left_mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), text.x, rail.bottom() + 1);
+        assert_eq!(app.project_goals.first_row, maximum, "drag continues outside the rail");
+        terminal.draw(|f| view::draw(f, &mut app)).unwrap();
+        let last = &terminal.backend().buffer()[(rail.x, rail.bottom() - 2)];
+        assert_eq!((last.symbol(), last.fg), ("█", view::MAUVE));
+        left_mouse(&mut app, MouseEventKind::Up(MouseButton::Left), text.x, rail.bottom() + 1);
+        left_mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), rail.x, rail.y);
+        assert_eq!(app.project_goals.first_row, maximum, "release ends pointer capture");
+        let last_start = app.geometry.hits.iter().find_map(|h| match &h.target {
+            Target::ProjectGoalsInput { lines } => Some(lines[maximum].start), _ => None,
+        }).unwrap();
+        click(&mut app, text.x, text.y);
+        assert_eq!(app.project_goals.input.cursor, last_start);
+        app.key(KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL));
+        terminal.draw(|f| view::draw(f, &mut app)).unwrap();
+        assert_eq!(app.project_goals.first_row, 0);
+        terminal.backend_mut().assert_cursor_position((text.x, text.y));
+        key(&mut app, KeyCode::PageDown);
+        terminal.draw(|f| view::draw(f, &mut app)).unwrap();
+        assert_eq!(app.project_goals.first_row, usize::from(text.height - 1));
+        terminal.backend_mut().assert_cursor_position((text.x, text.y));
+        app.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::SHIFT));
+        terminal.draw(|f| view::draw(f, &mut app)).unwrap();
+        assert_eq!((app.project_goals.first_row, app.project_goals.input.cursor), (0, 0));
+        assert!(app.project_goals.input.selection().is_some());
+        app.key(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL));
+        terminal.draw(|f| view::draw(f, &mut app)).unwrap();
+        assert_eq!(app.project_goals.first_row, maximum);
+        terminal.backend_mut().assert_cursor_position((text.x, text.bottom() - 1));
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn workspace_goals_bind_reads_and_writes_to_the_open_editor() {
+        use herdr_trackr::types::ProjectGoals;
+        let (mut app, requests, first, second) = project_tabs_app();
+        let save = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        app.key(KeyEvent::new(KeyCode::F(10), KeyModifiers::SHIFT));
+        render(&mut app, 120, 40);
+        key(&mut app, KeyCode::End);
+        key(&mut app, KeyCode::Enter);
+        let Work::ReadProjectGoals(id, old_session) = requests.try_recv().unwrap() else { panic!("expected GET"); };
+        assert_eq!(id, first);
+        app.paste("not loaded yet");
+        app.key(save);
+        assert!(requests.try_recv().is_err());
+        key(&mut app, KeyCode::Esc);
+
+        // Right-clicking another tab does not change the active board.
+        render(&mut app, 120, 40);
+        let tab = app.geometry.hits.iter().find(|h| matches!(h.target, Target::Project(1))).unwrap().content;
+        app.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Right),
+            column: tab.x + 1, row: tab.y, modifiers: KeyModifiers::NONE });
+        render(&mut app, 120, 40);
+        let action = app.geometry.hits.iter().find(|h| matches!(h.target, Target::ProjectGoals)).unwrap().rect;
+        click(&mut app, action.x, action.y);
+        let Work::ReadProjectGoals(id, session) = requests.try_recv().unwrap() else { panic!("expected GET"); };
+        assert_eq!(id, second);
+        assert_eq!(app.project_id, Some(first));
+        app.receive_project_goals(first, old_session, Ok(ProjectGoals { revision: 3, goals: "wrong".into() }));
+        assert!(!app.project_goals.editable());
+        app.receive_project_goals(second, session, Ok(ProjectGoals { revision: 7, goals: "saved".into() }));
+        for (w, h) in [(120, 40), (38, 16), (20, 8)] {
+            render(&mut app, w, h);
+            let panel = app.geometry.hits.iter().find(|h| matches!(h.target, Target::ProjectPopup)).unwrap().rect;
+            assert!(panel.width < w && panel.width > w / 2 && panel.height > h / 2);
+            assert_eq!((panel.x, panel.y), ((w - panel.width) / 2, (h - panel.height) / 2));
+            assert!(app.geometry.hits.iter().any(|h| matches!(h.target, Target::ProjectGoalsInput { .. })));
+        }
+        app.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        app.paste("  café\t雪");
+        key(&mut app, KeyCode::Enter);
+        app.paste("第二🎯  ");
+        let draft = "  café\t雪\n第二🎯  ";
+        app.key(save);
+        let Work::SaveProjectGoals(id, write_session, body) = requests.try_recv().unwrap() else { panic!("expected PUT"); };
+        assert_eq!((id, write_session, body.expected_revision, body.goals.as_str()), (second, session, 7, draft));
+        app.key(save);
+        key(&mut app, KeyCode::Esc);
+        assert!(requests.try_recv().is_err());
+        app.receive_project_goals(second, session, Err(network::Failure { uncertain: false, message: "Goals changed.".into() }));
+        assert!(app.project_goals.status.contains("Goals changed."));
+        assert_eq!(app.project_goals.input.text, draft);
+        app.key(save);
+        assert!(requests.try_recv().is_err(), "a stale or unconfirmed request cannot be replayed");
+        key(&mut app, KeyCode::Esc);
+        app.begin_project_goals(second);
+        let Work::ReadProjectGoals(_, next_session) = requests.try_recv().unwrap() else { panic!("expected fresh GET"); };
+        app.receive_project_goals(second, session, Ok(ProjectGoals { revision: 8, goals: "late".into() }));
+        assert!(!app.project_goals.editable());
+        app.receive_project_goals(second, next_session, Err(network::Failure { uncertain: false, message: "Unavailable".into() }));
+        app.key(save);
+        assert!(!app.project_goals.editable() && requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn workspace_goals_limit_and_clear_use_exact_unicode_text() {
+        use herdr_trackr::types::{MAX_PROJECT_GOALS_CHARS, ProjectGoals};
+        let (mut app, requests, first, _) = project_tabs_app();
+        app.begin_project_goals(first);
+        let Work::ReadProjectGoals(_, session) = requests.try_recv().unwrap() else { panic!("expected GET"); };
+        app.receive_project_goals(first, session, Ok(ProjectGoals { revision: 1, goals: String::new() }));
+        let limit = "🎯".repeat(MAX_PROJECT_GOALS_CHARS);
+        app.paste(&limit);
+        app.paste("a");
+        assert_eq!(app.project_goals.input.text, limit);
+        app.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        key(&mut app, KeyCode::Backspace);
+        render(&mut app, 90, 24);
+        key(&mut app, KeyCode::Tab);
+        key(&mut app, KeyCode::Enter);
+        let Work::SaveProjectGoals(id, _, body) = requests.try_recv().unwrap() else { panic!("expected clear PUT"); };
+        assert_eq!((id, body.expected_revision, body.goals), (first, 1, String::new()));
+        app.receive_project_goals(first, session, Ok(ProjectGoals { revision: 2, goals: String::new() }));
+        assert!(app.project_action.is_none());
+    }
+
+    #[test]
+    fn workspace_context_has_three_actions_and_visible_retry_controls() {
         let (mut app, requests, first, _) = project_tabs_app();
         app.open_project_menu(0, None);
         render(&mut app, 120, 40);
@@ -13877,16 +14348,18 @@ mod tests {
             assert!(requests.try_recv().is_err());
         }
         key(&mut app, KeyCode::End);
-        assert_eq!(app.project_action, Some(ProjectAction::Menu { id: first, selected: 1 }));
+        assert_eq!(app.project_action, Some(ProjectAction::Menu { id: first, selected: 2 }));
         key(&mut app, KeyCode::Down);
+        assert_eq!(app.project_action, Some(ProjectAction::Menu { id: first, selected: 2 }));
+        key(&mut app, KeyCode::Up);
         assert_eq!(app.project_action, Some(ProjectAction::Menu { id: first, selected: 1 }));
         key(&mut app, KeyCode::Up);
         assert_eq!(app.project_action, Some(ProjectAction::Menu { id: first, selected: 0 }));
         render(&mut app, 120, 40);
         let popup = app.geometry.hits.iter().find(|hit| matches!(hit.target, Target::ProjectPopup)).unwrap().rect;
-        assert_eq!(popup.height, 4);
+        assert_eq!(popup.height, 5);
         assert_eq!(app.geometry.hits.iter().filter(|hit|
-            matches!(hit.target, Target::ProjectRename | Target::ProjectDelete)).count(), 2);
+            matches!(hit.target, Target::ProjectRename | Target::ProjectDelete | Target::ProjectGoals)).count(), 3);
         key(&mut app, KeyCode::Enter);
         for size in [(120, 40), (38, 16), (20, 8)] {
             render(&mut app, size.0, size.1);
@@ -14077,11 +14550,13 @@ mod tests {
         app.hierarchy.workspaces = vec![AvailableSpace {
             id: "isolated-workspace".into(), name: "Isolated workspace".into(),
             endpoint: "http://isolated-native".into(), server_incarnation: "isolated-incarnation".into(),
+            native_durable_id: None,
         }];
         app.hierarchy.agents = vec![AvailableAgent {
             id: "native-context".into(), pane_id: "focus-pane-differs".into(),
             workspace_id: "isolated-workspace".into(), tab_id: "native-context-tab".into(),
             name: "Context fixture".into(), managed_agent_id: None, native_mutable: true,
+            context_eligible: false,
             occupancy_id: Some(uuid::Uuid::from_u128(991)), native_session_file: None,
         }];
         render(&mut app, 120, 40);
@@ -14094,6 +14569,9 @@ mod tests {
         assert!(requests.try_recv().is_err());
         app.mouse(right_click);
         assert!(!app.graph_lane_menu_key(KeyEvent::from(KeyCode::Null)));
+        click(&mut app, title.x, title.y);
+        key(&mut app, KeyCode::Delete);
+        assert!(requests.try_recv().is_err(), "stale rendered lane cannot select a replacement for deletion");
         render(&mut app, 120, 40);
         let title = app.geometry.dag_context_headers[0].0;
         app.mouse(MouseEvent { column: title.x, row: title.y, ..right_click });
@@ -14728,6 +15206,8 @@ mod tests {
         let live = &mut app.hierarchy.agents[0];
         live.pane_id = live.id.clone();
         live.name = "Trackr Dev.Trackr Dev Orchestrator 1".into();
+        live.managed_agent_id = completed.agent_id;
+        live.occupancy_id = Some(uuid::Uuid::from_u128(901));
         completed.agent_binding = Some(herdr_trackr::types::TaskAgentBinding {
             agent_id: live.id.clone(),
             tab_id: live.tab_id.clone(),
@@ -14755,6 +15235,8 @@ mod tests {
         let managed = app.hierarchy.agents[0].clone();
         let mut native = managed.clone();
         native.id = "pane-direct".into();
+        native.managed_agent_id = None;
+        native.occupancy_id = Some(uuid::Uuid::from_u128(902));
         native.pane_id = native.id.clone();
         native.tab_id = "tab-direct".into();
         native.name = "Direct test session".into();
@@ -14789,6 +15271,7 @@ mod tests {
             assert_eq!(target.workspace_id, expected.workspace_id);
             assert_eq!(target.tab_id, expected.tab_id);
             assert_eq!(target.expected_name, expected.name);
+            assert_eq!(Some(target.expected_occupancy_id), expected.occupancy_id);
             epoch
         };
         let epoch = expect_pick(&managed);
@@ -14843,6 +15326,7 @@ mod tests {
         let mut live = hierarchy.agents[0].clone();
         live.id = "pane-b".into();
         live.pane_id = live.id.clone();
+        live.managed_agent_id = None;
         live.tab_id = "tab-b".into();
         live.workspace_id = "workspace-b".into();
         hierarchy.focused_agent_id = Some(live.id.clone());
@@ -14921,7 +15405,7 @@ mod tests {
 
     #[test]
     fn native_display_owner_rejects_identity_conflicts_and_history_without_live_evidence() {
-        for boundary in [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14] {
+        for boundary in [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11] {
             let (mut app, _) = completed_owner_followup_app();
             match boundary {
                 0 => app.tasks[1].native_source.as_mut().unwrap().endpoint = "http://other".into(),
@@ -14940,20 +15424,11 @@ mod tests {
                 }
                 6 => app.hierarchy.agents[0].workspace_id = "other-workspace".into(),
                 7 => app.hierarchy.agents.clear(),
-                8 => app.tasks[0].project_id = uuid::Uuid::from_u128(999),
+                8 => app.hierarchy.agents[0].managed_agent_id = None,
                 9 => app.managed_agents[0].project_id = uuid::Uuid::from_u128(999),
                 10 => app.hierarchy.agents[0].managed_agent_id = Some(uuid::Uuid::from_u128(999)),
                 11 => app.hierarchy.agents[0].pane_id = "other-pane".into(),
-                12 => app.tasks[0].agent_binding.as_mut().unwrap().tab_id = "other-tab".into(),
-                13 => app.tasks[0].assigned_agent.as_mut().unwrap().id = uuid::Uuid::from_u128(999),
-                _ => {
-                    let mut conflicting = app.tasks[0].clone();
-                    let other = assigned_task(4, 42).assigned_agent.unwrap();
-                    conflicting.agent_id = Some(other.id);
-                    conflicting.assigned_agent = Some(other.clone());
-                    app.managed_agents.push(other);
-                    app.tasks.push(conflicting);
-                }
+                _ => unreachable!(),
             }
             assert!(
                 app.task_display_agent(&app.tasks[1]).is_none(),
@@ -14974,6 +15449,7 @@ mod tests {
         let retired = app.managed_agents[0].id;
         let task = app.tasks[0].id;
         app.select_task_in_view(task, DashboardView::Kanban);
+        app.hierarchy.agents[0].managed_agent_id = None; // independent replacement
         app.update_sender.send(Update::Snapshot(Ok(TaskList {
             managed_agents: vec![], tasks: app.tasks.clone(), ordering_version: 1,
             default_model: None, afk_deletions: vec![],

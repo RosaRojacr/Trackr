@@ -29,7 +29,7 @@ use crate::{
 pub const MAX_SAVE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_ROWS: usize = 200_000;
 const FORMAT: &str = "herdr-trackr-project";
-const VERSION: u32 = 14;
+const VERSION: u32 = 16;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SaveError {
@@ -137,6 +137,7 @@ struct Archive {
 #[serde(deny_unknown_fields)]
 struct ProjectData {
     project: Project,
+    goals: String,
     #[serde(default)]
     binding_history: Value,
     ordering_version: u64,
@@ -420,6 +421,10 @@ fn read_archives(db: &Connection, project: Uuid) -> Result<Vec<Archive>> {
     archive_rows(db, project, |mut archive| {
         if let Some(data) = archive.get_mut("data") {
             normalize_retired_fields(data)?;
+            // Before v16 database archives had no goals field or format version.
+            if let Some(fields) = data.as_object_mut() {
+                fields.entry("goals").or_insert_with(|| Value::String(String::new()));
+            }
         }
         Ok(serde_json::from_value(archive)?)
     })
@@ -487,11 +492,11 @@ fn normalize_retired_fields(data: &mut Value) -> Result<()> {
     Ok(())
 }
 fn read_data(db: &Connection, project_id: Uuid) -> Result<ProjectData> {
-    let ordering_version = db
+    let (ordering_version, goals) = db
         .query_row(
-            "SELECT ordering_version FROM projects WHERE id=?1",
+            "SELECT ordering_version,goals FROM projects WHERE id=?1",
             [project_id.to_string()],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?
         .ok_or_else(|| SaveError::NotFound("Project not found".into()))?;
@@ -501,10 +506,11 @@ fn read_data(db: &Connection, project_id: Uuid) -> Result<ProjectData> {
         project_id,
         |row| Ok((sql_id(row, 0)?, row.get(1)?)),
     )?;
+    let sampled_at = crate::execution_support::now_ms();
     let tasks = task_ids
         .into_iter()
         .map(|(id, ordering_position)| {
-            let task = store::get_connection_in(db, project_id, id)
+            let task = store::get_connection_in_at(db, project_id, id, Some(sampled_at))
                 .map_err(|error| SaveError::Internal(error.to_string()))?;
             Ok(TaskRow {
                 task,
@@ -630,6 +636,7 @@ fn read_data(db: &Connection, project_id: Uuid) -> Result<ProjectData> {
     let mut data = ProjectData {
         project: crate::project_binding::project_db(db, project_id)
             .map_err(|error| SaveError::Internal(error.to_string()))?,
+        goals,
         binding_history: crate::project_binding::archive_db(db, project_id)
             .map_err(|error| SaveError::Internal(error.to_string()))?,
         ordering_version,
@@ -664,14 +671,16 @@ fn read_data(db: &Connection, project_id: Uuid) -> Result<ProjectData> {
         task_attempts,
         goal_attempts: rows(
             db,
-            "SELECT g.task_id,g.attempt_id,g.report_json,g.disposition,g.execution_output,g.execution_succeeded,g.execution_error
+            "SELECT g.task_id,g.attempt_id,g.report_json,g.disposition,g.execution_output,g.execution_succeeded,g.execution_error,g.wait_prerequisite_ids_json,
+                json_quote(g.parent_attempt_id),json_quote(json_extract(g.effect_checkpoint_json,'$.class')),g.diagnostic_readback
              FROM task_goal_attempts g JOIN tasks t ON t.id=g.task_id
              WHERE t.project_id=?1 ORDER BY g.sequence",
             project_id,
             |r| Ok(GoalHistoryRow {
                 task_id: sql_id(r, 0)?,
                 attempt: GoalAttempt { attempt_id: sql_id(r, 1)?, report: sql_json(r, 2)?, disposition: r.get(3)?,
-                    execution_succeeded: r.get(5)?, execution_error: r.get(6)? },
+                    execution_succeeded: r.get(5)?, execution_error: r.get(6)?, wait_prerequisite_ids: sql_json(r, 7)?,
+                    parent_attempt_id: sql_json(r,8)?, checkpoint: sql_json(r,9)?, diagnostic_readback: r.get(10)? },
                 execution_output: r.get(4)?,
             }),
         )?,
@@ -848,7 +857,14 @@ fn read_snapshot(directory: &Directory, filename: &str) -> Result<Snapshot> {
         }
         persisted["version"] = json!(11);
     }
-    if matches!(persisted["version"].as_u64(), Some(11..=13)) {
+    if matches!(persisted["version"].as_u64(), Some(11..=15)) {
+        // Legacy snapshots have no goals. Do not coerce any explicit value.
+        persisted["data"].as_object_mut().expect("checked data")
+            .entry("goals").or_insert_with(|| Value::String(String::new()));
+        for archive in persisted["archives"].as_array_mut().expect("checked archives") {
+            archive["data"].as_object_mut().expect("checked archive data")
+                .entry("goals").or_insert_with(|| Value::String(String::new()));
+        }
         persisted["version"] = json!(VERSION);
     }
     if persisted["version"] == json!(VERSION) {
@@ -1124,6 +1140,11 @@ fn validate_task(
         return Err(invalid("native observations cannot be prerequisites"));
     }
     validate_agent_assignment(task.agent_id, task.owns_agent(), agents)?;
+    if task.elapsed_ms.is_some_and(|ms| ms > i64::MAX as u64 || task.task_kind == crate::types::TaskKind::AgenticLoop)
+        || task.loop_progress.is_some_and(|p| p.iteration_elapsed_ms.is_some_and(|ms| ms > p.elapsed_ms))
+    {
+        return Err(invalid("saved task elapsed time exceeds its clock's range"));
+    }
     if let Some(source) = &task.native_source {
         if source.endpoint.is_empty()
             || source.session_id.is_empty()
@@ -1346,6 +1367,7 @@ fn indexed<'a, K: Ord, V: 'a>(
     Ok(index)
 }
 fn validate_data(data: &ProjectData) -> Result<()> {
+    checked(crate::types::validate_project_goals(&data.goals))?;
     checked(
         crate::types::ProjectParallelism {
             max_parallel_tasks: data.project.max_parallel_tasks,
@@ -1689,14 +1711,40 @@ fn validate_data(data: &ProjectData) -> Result<()> {
         }
     }
     unique(data.goal_attempts.iter().map(|row| row.attempt.attempt_id), "goal attempt")?;
+    let mut goal_history=std::collections::HashMap::new();
+    let mut spent=std::collections::HashSet::new();
     for row in &data.goal_attempts {
-        let report = &row.attempt.report;
-        checked(report.validate())?;
+        let report = row.attempt.report.as_ref();
+        if let Some(report)=report { checked(report.validate())?; }
+        let parent=row.attempt.parent_attempt_id.and_then(|id|goal_history.get(&(row.task_id,id))).copied();
+        let diagnostic_class=match parent {Some(("diagnostic_scheduled",class))=>class,_=>None};
+        if row.attempt.parent_attempt_id.is_some_and(|id| parent.is_none() || !spent.insert(id))
+            || row.attempt.diagnostic_readback.is_some() && diagnostic_class.is_none() {
+            return Err(invalid("invalid goal attempt lineage"));
+        }
+        goal_history.insert((row.task_id,row.attempt.attempt_id),(row.attempt.disposition.as_str(),row.attempt.checkpoint));
+        // These are historical identities, not grants. A formerly required
+        // task may have been removed after the observed wait.
+        let blockers = &row.attempt.wait_prerequisite_ids;
+        if blockers.len() > crate::types::MAX_TASK_PREREQUISITES
+            || (row.attempt.disposition == "prerequisite_wait") == blockers.is_empty()
+            || blockers.iter().any(|id| id.is_nil() || *id == row.task_id)
+        {
+            return Err(invalid("invalid captured goal prerequisites"));
+        }
+        unique(blockers.iter().copied(), "captured goal prerequisite")?;
         if !tasks.get(&row.task_id).is_some_and(|row| row.task.native_source.is_none())
             || !match row.attempt.disposition.as_str() {
-                "achieved" => row.attempt.execution_succeeded && report.outcome == GoalOutcome::Succeeded,
-                "retry_scheduled" => row.attempt.execution_succeeded && report.replay_safe && matches!(report.outcome, GoalOutcome::Partial | GoalOutcome::Failed),
-                "escalated" => row.attempt.execution_succeeded && matches!(report.outcome, GoalOutcome::Partial | GoalOutcome::Failed),
+                "achieved" => row.attempt.execution_succeeded && report.is_some_and(|r| r.outcome==GoalOutcome::Succeeded)
+                    && diagnostic_class.is_none_or(|class|class==crate::types::EffectClass::CommittedAction && row.attempt.diagnostic_readback==Some(true)),
+                "diagnostic_scheduled" => row.attempt.checkpoint.is_some() && (report.is_none()
+                    || row.attempt.checkpoint==Some(crate::types::EffectClass::CommittedAction) && row.attempt.execution_succeeded
+                        && report.is_some_and(|r|r.replay_safe && matches!(r.outcome,GoalOutcome::Partial|GoalOutcome::Failed))),
+                "retry_scheduled" | "repair_scheduled" | "prerequisite_wait" => report.is_some_and(|r|r.replay_safe && matches!(r.outcome, GoalOutcome::Partial | GoalOutcome::Failed))
+                    && (row.attempt.execution_succeeded || row.attempt.disposition=="retry_scheduled")
+                    && diagnostic_class.is_none_or(|class| class==crate::types::EffectClass::PreSend && row.attempt.diagnostic_readback==Some(true)
+                        && row.attempt.disposition=="repair_scheduled"),
+                "escalated" => row.attempt.execution_succeeded && report.is_some_and(|r|matches!(r.outcome, GoalOutcome::Partial | GoalOutcome::Failed)),
                 "waiting" => true, // an otherwise successful report may contradict native evidence
                 _ => false,
             }
@@ -1992,6 +2040,10 @@ impl Ids {
         for row in &mut data.goal_attempts {
             row.task_id = mapped(&mut self.tasks, row.task_id);
             row.attempt.attempt_id = mapped(&mut self.attempts, row.attempt.attempt_id);
+            row.attempt.parent_attempt_id = row.attempt.parent_attempt_id.map(|id|mapped(&mut self.attempts,id));
+            for id in &mut row.attempt.wait_prerequisite_ids {
+                *id = mapped(&mut self.tasks, *id);
+            }
         }
         for id in &mut data.dialog_bindings {
             *id = mapped(&mut self.tasks, *id);
@@ -2233,13 +2285,15 @@ pub(crate) fn import_prepared(database: &Path, prepared: PreparedImport) -> Resu
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     data.project.name = unique_name(&transaction, "projects", &data.project.name)?;
     transaction.execute(
-        "INSERT INTO projects(id,name,selected,ordering_version,max_parallel_tasks,max_agents) VALUES (?1,?2,0,?3,?4,?5)",
+        "INSERT INTO projects(id,name,selected,ordering_version,max_parallel_tasks,max_agents,goals)
+         VALUES (?1,?2,0,?3,?4,?5,?6)",
         params![
             project_id.to_string(),
             data.project.name,
             data.ordering_version,
             data.project.max_parallel_tasks,
-            data.project.max_agents
+            data.project.max_agents,
+            data.goals
         ],
     )?;
     data.project.workspace_binding = crate::project_binding::quarantine_import_db(
@@ -2310,13 +2364,14 @@ pub(crate) fn import_prepared(database: &Path, prepared: PreparedImport) -> Resu
             task.execution_state = ExecutionState::Failed;
             task.execution_error = Some("Imported goal history; inspect and explicitly start this task to run again.".into());
         }
-        transaction.execute("INSERT INTO tasks(id,title,description,model,space_id,space_name,task_kind,task_config_json,subtasks_json,status,execution_state,execution_error,execution_output,project_id,ordering_position,native_source_json,images_json,loop_progress_json,agent_id,prerequisite_ids_json,trigger_mode,subagents_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+        transaction.execute("INSERT INTO tasks(id,title,description,model,space_id,space_name,task_kind,task_config_json,subtasks_json,status,execution_state,execution_error,execution_output,project_id,ordering_position,native_source_json,images_json,loop_progress_json,agent_id,prerequisite_ids_json,trigger_mode,subagents_json,elapsed_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
             params![task.id.to_string(),task.title,task.description,task.model,task.space_id,task.space_name,task.task_kind.as_str(),
                 task.task_config.as_ref().map(serde_json::to_string).transpose()?,serde_json::to_string(&task.subtasks)?,
                 task.status.as_str(),task.execution_state.as_str(),task.execution_error,task.execution_output,project_id.to_string(),row.ordering_position,
                 task.native_source.as_ref().map(serde_json::to_string).transpose()?,serde_json::to_string(&task.images)?,
                 task.loop_progress.as_ref().filter(|_| task.task_kind == crate::types::TaskKind::AgenticLoop && task.native_source.is_none()).map(serde_json::to_string).transpose()?,
-                task.agent_id.map(|id| id.to_string()),serde_json::to_string(&task.prerequisite_ids)?,task.trigger_mode.as_str(),serde_json::to_string(&task.subagents)?])?;
+                task.agent_id.map(|id| id.to_string()),serde_json::to_string(&task.prerequisite_ids)?,task.trigger_mode.as_str(),serde_json::to_string(&task.subagents)?,
+                task.elapsed_ms])?;
         if matches!(task.task_config, Some(TaskConfig::AskUser { .. })) {
             transaction.execute(
                 "INSERT INTO imported_dialog_bindings(project_id,task_id) VALUES (?1,?2)",
@@ -2327,11 +2382,14 @@ pub(crate) fn import_prepared(database: &Path, prepared: PreparedImport) -> Resu
     }
     for row in &data.goal_attempts {
         transaction.execute(
-            "INSERT INTO task_goal_attempts(task_id,attempt_id,report_json,execution_output,disposition,execution_succeeded,execution_error,imported)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,1)",
+            "INSERT INTO task_goal_attempts(task_id,attempt_id,report_json,execution_output,disposition,execution_succeeded,execution_error,imported,wait_prerequisite_ids_json,
+                parent_attempt_id,effect_checkpoint_json,diagnostic_readback)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,1,?8,?9,?10,?11)",
             params![row.task_id.to_string(), row.attempt.attempt_id.to_string(),
                 serde_json::to_string(&row.attempt.report)?, row.execution_output, row.attempt.disposition,
-                row.attempt.execution_succeeded, row.attempt.execution_error],
+                row.attempt.execution_succeeded, row.attempt.execution_error, serde_json::to_string(&row.attempt.wait_prerequisite_ids)?,
+                row.attempt.parent_attempt_id.map(|id|id.to_string()),row.attempt.checkpoint.map(|class|json!({"class":class}).to_string()),
+                row.attempt.diagnostic_readback],
         )?;
     }
     for id in &data.deleted_native_task_ids {
@@ -2434,6 +2492,32 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn goals_roundtrip_uses_new_revision_and_legacy_absence_means_empty() {
+        let root = tempfile::tempdir().unwrap();
+        let database = root.path().join("tasks.db");
+        let saves = root.path().join("saves");
+        store::test_initialize(&database).unwrap();
+        let text = "  Ship\n🎯\r\n";
+        store::set_project_goals(&database, DEFAULT_PROJECT_ID, crate::types::UpdateProjectGoals {
+            goals: text.into(), expected_revision: 0,
+        }).unwrap();
+        let saved = save(&database, &saves, DEFAULT_PROJECT_ID).unwrap();
+        let loaded = load(&database, &saves, &saved.filename).unwrap();
+        let goals = store::project_goals(&database, loaded.project.id).unwrap();
+        assert_eq!((goals.goals.as_str(), goals.revision), (text, 0));
+
+        let file = saves.join(&saved.filename);
+        let mut legacy: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        legacy["data"].as_object_mut().unwrap().remove("goals");
+        fs::write(&file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert!(matches!(load(&database, &saves, &saved.filename), Err(SaveError::Invalid(_))));
+        legacy["version"] = json!(15);
+        fs::write(&file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let loaded = load(&database, &saves, &saved.filename).unwrap();
+        assert!(store::project_goals(&database, loaded.project.id).unwrap().goals.is_empty());
     }
 
     #[test]
@@ -3318,7 +3402,7 @@ mod tests {
         assert_eq!(copied.execution_state, ExecutionState::Failed);
         let history = store::goal_attempts_in(&database, loaded.project.id, copied.id).unwrap();
         assert_eq!(history.len(), 1);
-        assert_eq!(history[0].report, report);
+        assert_eq!(history[0].report.as_ref(), Some(&report));
         assert_eq!(history[0].disposition, "retry_scheduled");
         assert_ne!(history[0].attempt_id, admitted.execution_attempt.unwrap());
         crate::project_binding::test_authorize(&database, loaded.project.id).unwrap();
@@ -3326,6 +3410,69 @@ mod tests {
         let source_retry = store::claim_task(&database, false).unwrap().unwrap();
         assert_eq!(source_retry.id, task.id);
         assert!(store::goal_retry_summary(&database, &source_retry).unwrap().is_some());
+    }
+
+    #[test]
+    fn saved_diagnostic_remaps_history_but_omits_private_evidence_and_grants() {
+        let root=tempfile::tempdir().unwrap();
+        let db=root.path().join("diagnostic.sqlite");
+        let saves=root.path().join("saves");
+        store::test_initialize(&db).unwrap();
+        let task=task(&db,"Scoped diagnostic");
+        let original=Uuid::new_v4();
+        let inspect=Uuid::new_v4();
+        let c=connect(&db).unwrap();
+        c.execute("INSERT INTO task_goal_attempts(task_id,attempt_id,report_json,execution_output,disposition,execution_succeeded,
+            replay_attempt_id,effect_checkpoint_json) VALUES(?1,?2,'null','','diagnostic_scheduled',0,?3,?4)",
+            params![task.id.to_string(),original.to_string(),inspect.to_string(),
+                json!({"class":"committed_action","target":"private-checkpoint-path","sha256":"ab".repeat(32)}).to_string()]).unwrap();
+        c.execute("INSERT INTO task_goal_attempts(task_id,attempt_id,report_json,execution_output,disposition,execution_succeeded,
+            parent_attempt_id,diagnostic_readback) VALUES(?1,?2,'null','','waiting',0,?3,0)",
+            params![task.id.to_string(),inspect.to_string(),original.to_string()]).unwrap();
+        let saved=save(&db,&saves,task.project_id).unwrap();
+        let bytes=fs::read_to_string(saves.join(&saved.filename)).unwrap();
+        assert!(!bytes.contains("private-checkpoint-path") && !bytes.contains(&"ab".repeat(32)));
+        let project=load(&db,&saves,&saved.filename).unwrap().project.id;
+        let copy=store::list_in(&db,project).unwrap().remove(0);
+        let history=store::goal_attempts_in(&db,project,copy.id).unwrap();
+        assert_eq!(history.len(),2);
+        assert_eq!(history[0].checkpoint,Some(crate::types::EffectClass::CommittedAction));
+        assert!(history[0].report.is_none() && history[1].report.is_none());
+        assert_ne!(history[0].attempt_id,original);
+        assert_eq!(history[1].parent_attempt_id,Some(history[0].attempt_id));
+        assert_eq!(history[1].diagnostic_readback,Some(false));
+        crate::project_binding::test_authorize(&db,project).unwrap();
+        assert!(store::claim_task_in(&db,project,true).unwrap().is_none());
+    }
+
+    #[test]
+    fn imported_prerequisite_wait_remaps_history_without_arming_the_monitor() {
+        let root = tempfile::tempdir().unwrap();
+        let database = root.path().join("prerequisite-history.db");
+        let saves = root.path().join("saves");
+        store::test_initialize(&database).unwrap();
+        let card = |title| store::create(&database, serde_json::from_value(json!({"title":title})).unwrap()).unwrap();
+        let goal = card("Waiting goal");
+        let required = card("Measured prerequisite");
+        let report = json!({"outcome":"partial","reason":"fixture not ready","evidence":"read status","replay_safe":true});
+        let conn = Connection::open(&database).unwrap();
+        conn.execute(
+            "INSERT INTO task_goal_attempts(task_id,attempt_id,report_json,execution_output,disposition,execution_succeeded,wait_prerequisite_ids_json,replay_pending)
+             VALUES(?1,?2,?3,'','prerequisite_wait',1,?4,1)",
+            params![goal.id.to_string(), Uuid::new_v4().to_string(), report.to_string(), json!([required.id]).to_string()],
+        ).unwrap();
+        let saved = save(&database, &saves, goal.project_id).unwrap();
+        let loaded = load(&database, &saves, &saved.filename).unwrap();
+        let tasks = store::list_in(&database, loaded.project.id).unwrap();
+        let copied = tasks.iter().find(|t| t.title == "Waiting goal").unwrap();
+        let prerequisite = tasks.iter().find(|t| t.title == "Measured prerequisite").unwrap();
+        assert_ne!(prerequisite.id, required.id);
+        let history = store::goal_attempts_in(&database, loaded.project.id, copied.id).unwrap();
+        assert_eq!(history[0].wait_prerequisite_ids, [prerequisite.id]);
+        assert_eq!(conn.query_row(
+            "SELECT imported AND NOT replay_pending FROM task_goal_attempts WHERE task_id=?1",
+            [copied.id.to_string()], |r| r.get::<_,bool>(0),
+        ).unwrap(), true);
     }
 
     #[test]
@@ -3347,6 +3494,7 @@ mod tests {
         let observed = crate::types::LoopProgress {
             iteration: 7,
             elapsed_ms: 42_000,
+            iteration_elapsed_ms: Some(7_000),
         };
         let admitted = store::claim_task(&database, false).unwrap().unwrap();
         let attempt = admitted.execution_attempt.unwrap();

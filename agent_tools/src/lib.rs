@@ -143,6 +143,23 @@ impl ApiClient {
         self.request(Method::DELETE, path, Some(body))
     }
 
+    /// Read plain-text goals without inheriting the current project pin.
+    pub fn get_project_goals(&self, id: uuid::Uuid) -> ApiResult<Value> {
+        self.get(&format!("/api/projects/{id}/goals"))
+    }
+
+    /// Read the explicit workspace's revision-bound Rewrite or Auto-fill decision.
+    pub fn get_project_goals_review(&self, id: uuid::Uuid) -> ApiResult<Value> {
+        self.get(&format!("/api/projects/{id}/goals/review"))
+    }
+
+    /// Save only against the goals revision observed for this explicit project.
+    pub fn set_project_goals(&self, id: uuid::Uuid, update: herdr_trackr::types::UpdateProjectGoals) -> ApiResult<Value> {
+        herdr_trackr::types::validate_project_goals(&update.goals)
+            .map_err(|error| ApiError::new(error.to_string()))?;
+        self.put(&format!("/api/projects/{id}/goals"), &serde_json::json!(update))
+    }
+
     /// Read backend-wide presence without attaching a project selector.
     pub fn get_user_presence(&self) -> ApiResult<Value> {
         self.get("/api/presence")
@@ -581,6 +598,27 @@ mod tests {
         let error = ApiClient::new(&url).unwrap().get("/api/tasks").unwrap_err();
         assert_eq!(error.status(), Some(422));
         assert_eq!(error.message(), "Bad input");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn review_ignores_project_pin_and_stale_decisions_surface_as_conflicts() {
+        let project = uuid::Uuid::new_v4();
+        let (url, server) = one_response("200 OK", r#"{"revision":7,"decision_required":true,"reason":"Rewrite or Auto-fill"}"#);
+        let mut api = ApiClient::new(&url).unwrap();
+        api.project_id = Some(OsString::from("invalid inherited pin"));
+        let review = api.get_project_goals_review(project).unwrap();
+        assert_eq!(review, json!({"revision":7,"decision_required":true,"reason":"Rewrite or Auto-fill"}));
+        server.join().unwrap();
+
+        let (url, server) = one_response("409 Conflict", r#"{"detail":"Workspace goals changed"}"#);
+        let error = ApiClient::new(&url).unwrap().set_project_goals(project, herdr_trackr::types::UpdateProjectGoals {
+            goals: String::new(),
+            expected_revision: review["revision"].as_u64().unwrap(),
+        }).unwrap_err();
+        assert_eq!(error.status(), Some(409));
+        assert_eq!(error.message(), "Workspace goals changed");
+        assert!(!error.is_uncertain());
         server.join().unwrap();
     }
 

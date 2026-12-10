@@ -1,113 +1,154 @@
 use super::*;
 use crate::tui::{menu::ButtonState, roster::roster_button};
-use ratatui::widgets::Wrap;
+use paper::Control;
 
 impl Panel {
-    pub(in super::super) fn draw(&mut self, f: &mut Frame, scene: &mut Scene, body: Rect, actions: Rect,
-        feedback: Rect, hints: Rect, pointer: Option<(u16,u16)>) {
+    /// Only the right-hand paper changes; the owner, tree and selection remain visible.
+    pub(in super::super) fn draw_paper(&mut self, f: &mut Frame, scene: &mut Scene, area: Rect) {
         self.hits.clear();
-        let [left, right] = inspector_columns(body);
-        let list = panel(f, scene, left, BG, EDGE);
-        let [head, list] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(list);
-        menu_text(f, scene, head, "Owner entries", LILAC, BG);
-        self.slots = usize::from(list.height);
-        let start = (self.row + 1).saturating_sub(self.slots);
-        if let Some(doc) = &self.doc {
-            for (slot, index) in (start..len(doc)).take(self.slots).enumerate() {
-                let entry = item(doc,index).unwrap();
-                let (kind, name) = match entry {
-                    Item::Live(_, e) => ("Live", e.label.as_str()),
-                    Item::Note(n) => ("Policy note", n.text.as_str()),
-                    Item::Origin(o) => ("Policy origin", o.text.as_str()),
-                    Item::Excluded(e) => ("Policy exclusion", e.origin_id.as_str()),
-                };
-                let a = Action::Select(index);
-                let bg = if self.focus == Some(a) { crate::tui::menu::FOCUSED_FILL } else if self.row == index { ACTIVE } else { BG };
-                let rect = Rect::new(list.x, list.y + slot as u16, list.width, 1);
-                f.render_widget(Block::default().style(Style::default().bg(bg)), rect);
-                let title = view::ellipsis(name.lines().next().unwrap_or(""), usize::from(list.width).saturating_sub(kind.len()+2));
-                menu_text(f, scene, rect, &format!("{kind}: {title}"), FG, bg);
-                if self.action_allowed(a) { self.hits.push((rect, a)); }
-            }
-        }
-        let inside = panel(f, scene, right, PAPER, if self.editing() { view::MENU_SELECTED_BORDER } else { EDGE });
-        let [head, tabs, paper] = Layout::vertical([Constraint::Length(1),
-            Constraint::Length(if inside.height >= 9 { 3 } else { 1 }), Constraint::Min(0)]).areas(inside);
-        let caption = match &self.mode {
-            Mode::Edit(t) if t.id.is_none() => "Add text to current OMP context · unsaved",
-            Mode::Edit(_) => "Edit current OMP entry · unsaved",
-            Mode::RemoveLive(_) => "Remove this entry from the current OMP context?",
-            Mode::ConfirmPolicy(Action::Restore) => "Restore disclosed original to future policy?",
-            Mode::ConfirmPolicy(_) if matches!(self.selected(), Some(Item::Note(_))) => "Remove this future-policy note?",
-            Mode::ConfirmPolicy(_) => "Exclude this original from future requests?",
-            Mode::Read => match self.selected() {
-                Some(Item::Live(..)) if self.stale => "Last verified OMP context · read-only",
-                Some(Item::Live(..)) => "Current OMP context · editable entry",
-                Some(Item::Note(_)) => "Future policy · saved note", Some(Item::Origin(_)) => "Future policy · disclosed original",
-                Some(Item::Excluded(_)) => "Future policy · saved exclusion", None => "Current OMP context",
+        self.controls.clear();
+        let area = panel(f, scene, area, PAPER, view::MENU_SELECTED_BORDER);
+        let [head, effect, body, status, footer] = Layout::vertical([
+            Constraint::Length(1), Constraint::Length(1), Constraint::Min(1),
+            Constraint::Length(1), Constraint::Length(if area.height > 12 { 3 } else { 1 }),
+        ]).areas(area);
+        let intent = self.form.as_ref().map(|form| form.intent);
+        let (caption, description) = match (&self.mode, intent) {
+            (Mode::Edit(t), _) if t.id.is_none() => ("Add live text", "Append to the current OMP context · not a policy note"),
+            (Mode::Edit(t), _) if t.id.as_deref() == Some("message_tip") =>
+                ("Replace active tip · operator user message", "New sibling branch; the original message and any signature are preserved."),
+            (Mode::Edit(_), _) => ("Edit live text", "Changes the current OMP context"),
+            (Mode::RemoveLive(t), _) if t.id.as_deref() == Some("message_tip") =>
+                ("Remove active tip?", "Moves the active branch; the original message is retained."),
+            (Mode::RemoveLive(_), _) => ("Remove live entry?", "Changes the current OMP context"),
+            (Mode::Request(d), _) => match d.action {
+                RequestAction::Replace if d.image => ("Replace request image", "Enter a local PNG, JPEG, GIF or WebP path. Only its bytes go to the selected owner."),
+                RequestAction::Replace => ("Replace request input", "Changes only this source in future requests, not its historical record."),
+                RequestAction::Exclude => ("Exclude request input?", "Omit the selected source from future requests. No tool is replayed."),
+                RequestAction::Restore if d.expired => ("Discard expired request edit?", "The source grant expired. Only the pending override will be cleared."),
+                RequestAction::Restore => ("Restore request input?", "Use the original source on future requests. No history changes."),
             },
+            (_, Some(Intent::Choose)) if self.form.as_ref().is_some_and(|f| f.target == Target::Generated) =>
+                ("New owner content", "Generated content is read-only; add independent owner content."),
+            (_, Some(Intent::Choose)) => ("New owner content", "Choose what to create and where it takes effect"),
+            (_, Some(Intent::Category)) => ("New category", "Organizes owner content only · not sent to the provider"),
+            (_, Some(Intent::Entry)) => ("New entry", "Named authored content · choose its effect below"),
+            (_, Some(Intent::Rename)) => ("Rename", "Changes only the name · no provider effect"),
+            (_, Some(Intent::Body)) => ("Edit authored entry", "Change the body or its future-request effect"),
+            (_, Some(Intent::ToolField)) => ("Edit tool field", "Private reference only · no changes to the registered tool"),
+            (_, Some(Intent::Note)) => ("New policy note", "Adds an independent instruction for an eligible future request"),
+            (_, Some(Intent::PolicyBody)) => ("Edit policy note", "Changes a future-request instruction · not live OMP text"),
+            (_, Some(Intent::Move)) => ("Move · choose destination", "Organizes owner content only · Enter confirms"),
+            (_, Some(Intent::Delete)) => ("Remove selected owner content?", "No cascade · removal of an opted-in body changes future policy"),
+            (_, Some(Intent::Exclude)) => ("Exclude this origin?", "Future policy only · current message is not edited"),
+            (_, Some(Intent::Restore)) => ("Restore this origin?", "Removes the future-policy exclusion · no history rewritten"),
+            _ => return,
         };
-        menu_text(f, scene, head, caption, LILAC, PAPER);
-        let opts = std::array::from_fn(|i| view::FooterTab { labels: viewer::DOCUMENT_TABS[i], available: true,
-            state: ButtonState::new(self.focus == Some(Action::Tab(i)), self.tab == i) });
-        let slots: [Rect; 3] = view::joined_footer_tabs(f, scene, scene.elapsed_ms, tabs, opts, |_, r| pointer.is_some_and(|(x,y)| view::contains(r,x,y)));
-        self.hits.extend(slots.into_iter().enumerate().filter(|(_,r)| !r.is_empty()).map(|(i,r)| (r, Action::Tab(i))));
-        let focused = self.editing() && !self.writing() && !self.conflict_open();
-        if self.tab == 2 {
-            let mut meta = match &self.target {
-                Some((project, OwnerKey::Managed { agent_id })) => format!("Project: {project}\nManaged agent: {agent_id}"),
-                Some((project, OwnerKey::Native { agent_id, occupancy_id })) => format!("Project: {project}\nNative agent: {agent_id}\nOccupancy: {occupancy_id}"),
-                None => "No verified native occupancy".into(),
-            };
-            use std::fmt::Write;
-            if self.live().is_some() { let _ = write!(meta, "\n{}", self.status()); }
-            match (&self.mode, self.selected()) {
-                (Mode::Edit(t) | Mode::RemoveLive(t), _) => {
-                    let _ = write!(meta, "\nLive OMP session: {}\nEntry: {}", t.session_id, t.id.as_deref().unwrap_or("Add text"));
+        menu_text(f,scene,head,caption,LILAC,PAPER);
+        text(f,effect,description,FG,PAPER);
+        let editable = !self.writing() && !self.conflict_open();
+        let parent = self.form.as_ref().and_then(|f| f.parent);
+        match intent {
+            Some(Intent::Choose) => {
+                for (i,(label,ctl)) in [
+                    ("C  Category · organize only", Control::Choice(Intent::Category)),
+                    ("E  Entry · reference or next request", Control::Choice(Intent::Entry)),
+                    ("P  Policy note · next request", Control::Choice(Intent::Note)),
+                    ("L  Live text · append to OMP", Control::Live),
+                ].into_iter().take(body.height.into()).enumerate() {
+                    let enabled = editable && !self.locked() && (ctl != Control::Live || self.live().is_some_and(|l| self.has_live_guard(l,"add")));
+                    let r = Rect::new(body.x,body.y+i as u16,body.width,1);
+                    menu_text(f,scene,r,label,if enabled { FG } else { LINE_NUMBER },PAPER);
+                    if enabled { self.controls.push((r,ctl)); }
                 }
-                (_, Some(Item::Live(session, e))) => { let _ = write!(meta, "\nLive OMP session: {session}\nEntry: {}", e.id); }
-                (_, Some(Item::Note(n))) => { let _ = write!(meta, "\nFuture-policy note ID: {}", n.id); }
-                (_, Some(Item::Origin(o))) => { let _ = write!(meta, "\nSession: {}\nPolicy origin: {}", o.session_id, o.origin_id); }
-                (_, Some(Item::Excluded(e))) => { let _ = write!(meta, "\nSession: {}\nExcluded origin: {}", e.session_id, e.origin_id); }
-                _ => {}
             }
-            f.render_widget(Paragraph::new(meta).wrap(Wrap { trim: false }).style(view::normal().bg(PAPER)), paper);
-        } else if let Some(edit) = &mut self.editor {
-            edit.draw(f,scene,paper,self.tab == 0,focused,true);
-        } else {
-            let info = match self.selected() {
-                Some(Item::Excluded(e)) => format!("Session: {}\nExcluded origin: {}\nThe exclusion stores an identity, not a transcript copy.", e.session_id, e.origin_id),
-                _ if self.live().is_some() => "No editable entries in the current OMP context. Press N to add text.".into(),
-                _ if self.doc.is_some() => "Live editing requires one verified, idle OMP session. F2 refreshes without making a change.".into(),
-                _ if self.pending.is_some() => "Reading selected owner's private context…".into(),
-                _ => self.message.clone(),
-            };
-            f.render_widget(Paragraph::new(info).wrap(Wrap { trim: false }).style(view::normal().bg(PAPER)), paper);
-        }
-        let controls: &[(&str, Action)] = match self.mode {
-            Mode::Read => &[("Add live", Action::Add), ("Edit live", Action::Edit),
-                match self.selected() {
-                    Some(Item::Excluded(_)) => ("Restore policy", Action::Restore),
-                    Some(Item::Origin(_)) => ("Exclude (policy)", Action::Remove),
-                    Some(Item::Note(_)) => ("Remove policy", Action::Remove),
-                    _ => ("Remove live", Action::Remove),
-                }, ("Refresh", Action::Refresh), ("Close", Action::Close)],
-            Mode::Edit(_) => &[("Save live", Action::Save), ("Discard", Action::Cancel)],
-            Mode::RemoveLive(_) | Mode::ConfirmPolicy(_) => &[("Confirm", Action::Confirm), ("Cancel", Action::Cancel)],
-        };
-        let slots = Layout::horizontal(std::iter::repeat_n(Constraint::Fill(1), controls.len())).split(actions);
-        for (&(label, a), &r) in controls.iter().zip(slots.iter()) {
-            let target = match a { Action::Add => view::Target::New, Action::Edit => view::Target::Edit,
-                Action::Remove => view::Target::Delete, _ => view::Target::Cancel };
-            if roster_button(f,scene,r,label,None,target,ButtonState::new(self.focus == Some(a),false),self.action_allowed(a),pointer) {
-                self.hits.push((r,a));
+            Some(Intent::Move) => {
+                let form = self.form.as_ref().unwrap();
+                let first = (form.index+1).saturating_sub(usize::from(body.height));
+                for (i,(_,label)) in form.destinations.iter().enumerate().skip(first).take(body.height.into()) {
+                    let r = Rect::new(body.x,body.y+(i-first) as u16,body.width,1);
+                    let bg = if i == form.index { ACTIVE } else { PAPER };
+                    f.render_widget(Block::default().style(Style::default().bg(bg)),r);
+                    menu_text(f,scene,r,label,FG,bg);
+                    if editable { self.controls.push((r,Control::Destination(i))); }
+                }
+            }
+            Some(Intent::Delete | Intent::Exclude | Intent::Restore) | None if self.editor.is_none() => {
+                let identity = match (&self.mode, self.form.as_ref().map(|f| &f.target)) {
+                    (Mode::RemoveLive(t), _) => format!("Session: {}\nLive target: {}",t.session_id,t.id.as_deref().unwrap_or("")),
+                    (Mode::Request(d), _) => format!("Request source: {}\nSession: {}", d.label, d.scope.session_id),
+                    (_,Some(Target::Origin(s,o) | Target::Exclusion(s,o))) => format!("Session: {s}\nOrigin: {o}"),
+                    (_,Some(Target::Category(id) | Target::Entry(id) | Target::Note(id))) => format!("Stable owner ID: {id}"),
+                    _ => String::new(),
+                };
+                f.render_widget(Paragraph::new(identity).wrap(ratatui::widgets::Wrap { trim:false }).style(Style::default().fg(FG).bg(PAPER)),body);
+            }
+            _ => {
+                let name = self.form.as_ref().is_some_and(|f| f.name.is_some());
+                let effect_choice = matches!(intent,Some(Intent::Entry | Intent::Body));
+                let placement = matches!(intent, Some(Intent::Category | Intent::Entry));
+                let [dest,label,name_rect,choice,body_label,body_rect] = Layout::vertical([
+                    Constraint::Length(u16::from(placement)), Constraint::Length(u16::from(name)),
+                    Constraint::Length(u16::from(name)), Constraint::Length(u16::from(effect_choice)),
+                    Constraint::Length(u16::from(self.editor.is_some())), Constraint::Min(0),
+                ]).areas(body);
+                if placement {
+                    if let Some(c) = parent.and_then(|id| self.doc.as_ref()?.authored.categories.iter().find(|c| c.id == id)) {
+                        text(f,dest,&format!("Destination: {} · {}",c.name,c.id),LINE_NUMBER,PAPER);
+                    } else { text(f,dest,"Destination: Root",LINE_NUMBER,PAPER); }
+                }
+                let name_focus = self.name_focus();
+                if let Some(n) = self.form.as_mut().and_then(|f| f.name.as_mut()) {
+                    text(f,label,"Name",if name_focus { LILAC } else { LINE_NUMBER },PAPER);
+                    n.draw(f,scene,name_rect,false,editable && name_focus,true);
+                    self.controls.push((name_rect,Control::Name));
+                }
+                if effect_choice {
+                    let next = self.form.as_ref().is_some_and(|f| f.effect == Effect::NextRequest);
+                    menu_text(f,scene,choice,if next { "F4  Effect: Next request · adds instruction" } else { "F4  Effect: Reference · not sent" },LILAC,PAPER);
+                    self.controls.push((choice,Control::Effect));
+                }
+                if let Some(ed) = self.editor.as_mut() {
+                    let field = self.form.as_ref().and_then(|form| form.field.as_ref());
+                    let [raw,formatted] = Layout::horizontal([Constraint::Fill(1),Constraint::Length(if field.is_some() { 0 } else { body_label.width / 2 })]).areas(body_label);
+                    let image_path = matches!(&self.mode, Mode::Request(d) if d.image);
+                    for (rect,label,ctl,selected) in [(raw,field.map_or(if image_path { "Local replacement image path" } else { "Body · Raw (F6)" }, |f| f.label.as_str()),Control::Raw,!self.formatted),
+                        (formatted,"Formatted (F5)",Control::Formatted,self.formatted)] {
+                        if rect.is_empty() || image_path && ctl == Control::Formatted { continue; }
+                        text(f,rect,label,if selected && !name_focus { LILAC } else { LINE_NUMBER },PAPER);
+                        self.controls.push((rect,ctl));
+                    }
+                    ed.draw(f,scene,body_rect,self.formatted,editable && !name_focus,true);
+                    self.controls.push((body_rect,Control::Body));
+                }
             }
         }
-        let status = if self.pending.as_ref().is_some_and(|p| p.write) {
-            if matches!(self.mode, Mode::Edit(_) | Mode::RemoveLive(_)) { "Saving current OMP context…" } else { "Saving future policy…" }
-        } else if self.stale { self.status() } else { &self.message };
-        if !status.is_empty() { text(f, if feedback.is_empty() { hints } else { feedback }, status, LILAC, BG); }
-        if status.is_empty() || !feedback.is_empty() { crate::tui::keycaps::draw_scene_hint(f, scene, hints, self.hint()); }
+        let message = if self.writing() { "Saving · awaiting selected owner's readback…" }
+            else if !self.message.is_empty() { &self.message } else { self.hint() };
+        text(f,status,message,LILAC,PAPER);
+        let confirm = matches!(self.mode,Mode::RemoveLive(_)) || matches!(&self.mode,Mode::Request(d) if d.action != RequestAction::Replace)
+            || matches!(intent,Some(Intent::Delete | Intent::Exclude | Intent::Restore | Intent::Move));
+        let rename = intent == Some(Intent::Body);
+        let save = intent != Some(Intent::Choose);
+        let slots = Layout::horizontal(std::iter::repeat_n(Constraint::Fill(1),usize::from(save)+usize::from(rename)+1)).split(footer);
+        let mut slots = slots.iter().copied();
+        if save {
+            let r = slots.next().unwrap();
+            let (caption,action) = if confirm { ("Confirm",Action::Confirm) } else { ("Save",Action::Save) };
+            if roster_button(f,scene,r,caption,None,view::Target::Edit,ButtonState::new(false,false),self.action_allowed(action),None) {
+                self.hits.push((r,action));
+            }
+        }
+        if rename {
+            let r = slots.next().unwrap();
+            if roster_button(f,scene,r,"Rename (F2)",None,view::Target::Edit,ButtonState::new(false,false),editable && !self.locked(),None) {
+                self.controls.push((r,Control::Rename));
+            }
+        }
+        let r = slots.next().unwrap();
+        if roster_button(f,scene,r,"Cancel",None,view::Target::Cancel,ButtonState::new(false,false),self.action_allowed(Action::Cancel),None) {
+            self.hits.push((r,Action::Cancel));
+        }
     }
 
     pub(in super::super) fn draw_conflict(&mut self, f: &mut Frame, scene: &mut Scene, pointer: Option<(u16, u16)>) {

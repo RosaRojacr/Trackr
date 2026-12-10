@@ -1,10 +1,11 @@
-//! Immutable Context inspection and a separate operator working copy.
+//! Context paper: attested owner authoring and independently scoped historical working copies.
 mod runtime;
 mod composition;
 mod scrollbar;
 mod viewer;
 mod working;
 mod owner;
+mod owner_tree;
 mod presets;
 mod markdown;
 mod category_menu;
@@ -18,6 +19,7 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use herdr_trackr::types::Task;
+use herdr_trackr::inspection::owner::LocalSourceKind;
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Margin, Rect},
@@ -135,6 +137,9 @@ impl Owner {
 enum Presentation {
     Message,
     Checklist(String),
+    Tool(viewer::ToolView),
+    // An independently attested source, never an assembled entry or an edit target.
+    LocalSource { kind: LocalSourceKind, id: String },
 }
 struct Entry {
     group: usize,
@@ -147,14 +152,22 @@ struct Entry {
     truncated: bool,
     timestamp_ms: Option<u64>,
 }
+impl Entry {
+    fn local_source(&self) -> Option<(LocalSourceKind, &str)> {
+        match &self.formatted {
+            Some(Presentation::LocalSource { kind, id }) => Some((*kind, id.as_str())),
+            _ => None,
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum InspectorAction { SavePreset, LoadPreset, CopyRaw, CopyFormatted, Editor, History, Close }
+enum InspectorAction { SavePreset, LoadPreset, CopyRaw, CopyFormatted, Move, History, Close }
 
 impl InspectorAction {
     const FOOTER: [Self; 5] = [Self::SavePreset, Self::LoadPreset, Self::CopyRaw, Self::CopyFormatted, Self::Close];
     const fn focus(self) -> usize {
         match self { Self::SavePreset => 23, Self::LoadPreset => 24, Self::CopyRaw => 5, Self::CopyFormatted => 12,
-            Self::Editor => 21, Self::History => 22, Self::Close => 6 }
+            Self::Move => 21, Self::History => 22, Self::Close => 6 }
     }
 }
 
@@ -169,8 +182,12 @@ enum Hit {
     FindStep(bool),
     Summary,
     Work(working::Command),
+    RestoreRequest,
     Tab(usize),
     Body,
+    ToolFold(viewer::ToolFold),
+    ReferenceDocs,
+    ToolField(usize),
     Wrap,
     Action(InspectorAction),
 }
@@ -183,12 +200,14 @@ pub(super) enum Exit {
 struct Row(usize, Option<usize>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Page { Live, Editor, History }
+pub(super) enum Page { Live, History }
 
 pub(super) struct Inspector {
     pub(super) owner: Owner,
     owner_panel: Option<owner::Panel>,
+    owner_tree: owner_tree::OwnerTree,
     preset: Option<Box<presets::Dialog>>,
+    rendered_preset: Option<owner::PresetGuard>,
     pub(super) page: Page,
     agent: String,
     pub(super) agent_ink: Color,
@@ -216,9 +235,13 @@ pub(super) struct Inspector {
     tree_slots: usize,
     row: usize,
     tab: usize,
+    auto_tool_tab: bool, // private reader only, until the operator explicitly chooses a presentation
     focused_tab: usize,
     focus: usize,
     focus_row: Option<usize>,
+    focus_fold: Option<viewer::ToolFold>,
+    reference_view: Option<(Uuid, viewer::ToolView)>,
+    focus_field: Option<usize>,
     scroll: usize,
     max_scroll: usize,
     document: viewer::Document,
@@ -251,7 +274,9 @@ impl Inspector {
         Self {
             owner,
             owner_panel: None,
+            owner_tree: Default::default(),
             preset: None,
+            rendered_preset: None,
             page: Page::History,
             agent: name,
             agent_ink: Color::White,
@@ -276,12 +301,16 @@ impl Inspector {
             grouping: grouping::Grouping::default(),
             collapsed_tools: Vec::new(),
             tree_offset: 0,
+            auto_tool_tab: false,
             tree_slots: 0,
             row: 5,
             tab: 1,
             focused_tab: 1,
             focus: 0,
             focus_row: None,
+            focus_fold: None,
+            reference_view: None,
+            focus_field: None,
             scroll: 0,
             max_scroll: 0,
             document: viewer::Document::default(),
@@ -301,18 +330,17 @@ impl Inspector {
     }
     pub(super) fn roster(owner: Owner, name: String, api: &str) -> Self {
         let panel = owner::Panel::new(&owner, api);
-        Self { owner_panel: Some(panel), page: Page::Live, ..Self::new(owner, name) }
+        Self { owner_panel: Some(panel), page: Page::Live, auto_tool_tab: true, ..Self::new(owner, name) }
     }
 
     pub(super) fn focus_owner(&mut self) { self.focus = 8; }
-    pub(super) fn set_owner_choices(&mut self, count: usize) { self.multiple_owners = count > 1 && !matches!(self.owner, Owner::Task { .. }); }
+    pub(super) fn set_owner_switching(&mut self, enabled: bool) { self.multiple_owners = enabled && !matches!(self.owner, Owner::Task { .. }); }
     pub(super) fn load(&mut self, tasks: &[Task], reader: Option<&(String, std::path::PathBuf)>) {
         if self.page != Page::History {
+            // Do not race a submitted mutation's receipt with a pre-write projection.
+            // Otherwise incorporate any new sample before processing chooser results.
+            if !self.preset.as_ref().is_some_and(|dialog| dialog.submitted()) { self.poll_owner(); }
             self.poll_preset();
-            // A private write may already have committed. Wait for its receipt,
-            // then reread, rather than racing it with a pre-write projection.
-            if self.preset.as_ref().is_some_and(|dialog| dialog.submitted()) { return; }
-            self.poll_owner();
             if self.find.is_some() { self.refresh_find(&[]); }
             return;
         }
@@ -388,6 +416,7 @@ impl Inspector {
 
     fn reset_sample(&mut self) {
         let (multiple, focus, tab) = (self.multiple_owners, self.focus, self.tab);
+        let auto_tool_tab = self.auto_tool_tab;
         let (chosen, steps) = (self.chosen_task, self.task_steps);
         let ink = self.agent_ink;
         let panel = self.owner_panel.take();
@@ -401,6 +430,7 @@ impl Inspector {
         self.multiple_owners = multiple;
         self.focus = focus;
         self.set_tab(tab);
+        self.auto_tool_tab = auto_tool_tab;
     }
     fn back(&mut self) -> Exit {
         if let Some(saved) = self.return_view.take() {
@@ -446,6 +476,10 @@ impl Inspector {
                 if let Some(find) = &mut self.find { find.click_step(forward); }
             }
             Hit::Tree => self.focus = 0,
+            Hit::RestoreRequest => {
+                self.focus = 28;
+                if let Some(t) = self.owner_target() && let Some(panel) = &mut self.owner_panel { panel.restore_request(&t); }
+            }
             Hit::Work(command) => {
                 self.focus = match command {
                     working::Command::New => 9, working::Command::Edit => 10,
@@ -457,11 +491,15 @@ impl Inspector {
             Hit::Summary => self.focus = 7,
             Hit::Tab(n) => {
                 self.focus = 1;
+                self.auto_tool_tab = false;
                 self.set_tab(n);
             }
             Hit::Body if self.tab != 2 && self.return_view.is_none() && self.runtime.basis.is_none()
                 && self.task_id.is_some() && self.items().next().is_some() => self.open_work(working::Command::Write),
             Hit::Body => self.focus = 2,
+            Hit::ToolFold(fold) => self.toggle_tool_fold(fold),
+            Hit::ReferenceDocs => self.toggle_reference_docs(),
+            Hit::ToolField(field) => self.edit_tool_field(field),
             Hit::Wrap => {
                 self.focus = 14;
                 self.toggle_wrap();
@@ -475,23 +513,34 @@ impl Inspector {
             Hit::Action(InspectorAction::LoadPreset) => self.open_preset(false),
             Hit::Action(InspectorAction::CopyRaw) => self.copy(false, clipboard),
             Hit::Action(InspectorAction::CopyFormatted) => self.copy(true, clipboard),
-            Hit::Action(InspectorAction::Editor) => self.change_page(Page::Editor),
+            Hit::Action(InspectorAction::Move) => self.open_work(working::Command::Move),
             Hit::Action(InspectorAction::History) => self.change_page(Page::History),
             Hit::Action(InspectorAction::Close) => return self.back(),
         }
         Exit::Stay
     }
     fn copy(&mut self, formatted: bool, clipboard: &mut Clipboard) {
-        if self.items().next().is_none() {
-            self.notice = "No public content to copy".into();
+        if self.observation_index() {
+            self.notice = "Select one in-flight request input to copy. The index is not the request body.".into();
             return;
         }
-        if self.items().any(|entry| !entry.available || entry.truncated) {
-            self.notice = "Cannot copy: selection includes withheld or truncated content.".into();
+        let (readable, missing, truncated) = self.items().fold((0, 0, false), |(r, m, t), e| {
+            (r + usize::from(e.available), m + usize::from(!e.available), t || e.truncated)
+        });
+        if truncated {
+            self.notice = "Cannot copy: selection includes truncated content.".into();
+            return;
+        }
+        if readable == 0 {
+            self.notice = if missing == 0 { "No content to copy" } else { "No text disclosed; clipboard unchanged" }.into();
             return;
         }
         let value = self.copy_text(formatted);
-        self.notice = clipboard.copy(&value).map_or_else(|e| e, |()| "Copied".into());
+        self.notice = clipboard.copy(&value).map_or_else(|e| e, |()| match (readable, missing) {
+            (_, n) if n > 0 => format!("Partial copy: {readable} readable, {missing} metadata-only."),
+            (1, _) => "Copied".into(),
+            _ => format!("Copied {readable} items, separated by blank lines."),
+        });
     }
     fn append_query(input: &mut String, chars: impl Iterator<Item = char>) {
         for ch in chars.take_while(|ch| !ch.is_control()) {
@@ -502,7 +551,7 @@ impl Inspector {
 
     pub(super) fn paste(&mut self, text: &str) {
         if let Some(dialog) = &mut self.preset { dialog.paste(text); return; }
-        if self.page == Page::Editor && let Some(panel) = &mut self.owner_panel {
+        if let Some(panel) = self.owner_panel.as_mut().filter(|p| p.paper_active()) {
             panel.paste(text);
             return;
         }
@@ -516,7 +565,17 @@ impl Inspector {
 
     fn open_work(&mut self, command: working::Command) {
         if self.page == Page::Live {
-            self.notice = "F9 opens the owner editor. F3 opens task history and its separate working copies.".into();
+            if self.selected().and_then(|Row(_,i)| i).is_some_and(|i| self.entries[i].local_source().is_some())
+                && command != working::Command::New {
+                self.notice = "Source reference is read-only. New creates separate owner content; it does not change the file.".into();
+                return;
+            }
+            let target = self.owner_target().unwrap_or(owner::Target::Generated);
+            if let Some(panel) = &mut self.owner_panel {
+                if panel.observing() { self.notice.clear(); }
+                panel.paper_view(self.tab == 0);
+                panel.paper_command(target, command);
+            }
             return;
         }
         if self.task_id.is_none() && command != working::Command::Browse { return; }
@@ -555,21 +614,13 @@ impl Inspector {
             self.preset_action(action);
             return Exit::Stay;
         }
-        if matches!(k.code, KeyCode::F(3) | KeyCode::F(9)) && self.owner_panel.is_some() && !self.working.active
-            && self.find.is_none() {
-            let page = match (k.code, self.page) {
-                (KeyCode::F(3), Page::History) | (KeyCode::F(9), Page::Editor) => Page::Live,
-                (KeyCode::F(3), _) => Page::History,
-                _ => Page::Editor,
-            };
-            self.change_page(page);
+        if let Some(panel) = self.owner_panel.as_mut().filter(|p| p.paper_active()) {
+            panel.paper_key(k, c);
             return Exit::Stay;
         }
-        if self.page == Page::Editor && let Some(panel) = &mut self.owner_panel {
-            if self.multiple_owners && panel.can_leave() && let Some(forward) = view::selector_adjustment(k) {
-                return Exit::Step(forward);
-            }
-            return panel.key(k, c);
+        if k.code == KeyCode::F(3) && self.owner_panel.is_some() && !self.working.active && self.find.is_none() {
+            self.change_page(if self.page == Page::History { Page::Live } else { Page::History });
+            return Exit::Stay;
         }
         if self.category_menu_key(k) { return Exit::Stay; }
         if let Some(find) = &self.find && focus::motion(k) && !find.edits_arrow(k) {
@@ -622,17 +673,32 @@ impl Inspector {
             return Exit::Stay;
         }
         match k.code {
-            KeyCode::F(4) if self.return_view.is_none() => self.open_work(working::Command::Browse),
+            KeyCode::Char('t' | 'T') if self.page == Page::Live && !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                self.toggle_reference_docs();
+            }
+            KeyCode::F(4) if self.page == Page::History && self.return_view.is_none() => self.open_work(working::Command::Browse),
+            KeyCode::Char('r' | 'R') if self.page == Page::Live && matches!(self.focus, 0 | 15) && k.modifiers.is_empty() => {
+                if let Some(row) = self.focus_row.take() { self.select_tree_row(row); }
+                if let Some(t @ owner::Target::Request(..)) = self.owner_target() && let Some(panel) = &mut self.owner_panel { panel.restore_request(&t); }
+            }
             KeyCode::Char('n' | 'N' | 'm' | 'M') | KeyCode::Delete if matches!(self.focus, 0 | 15) => {
                 if let Some(row) = self.focus_row.take() { self.select_tree_row(row); }
                 match k.code {
                     KeyCode::Delete => self.open_work(working::Command::Delete),
                     KeyCode::Char('n' | 'N') => self.open_work(working::Command::New),
-                    _ if self.runtime.basis.is_none() && matches!(self.selected(), Some(Row(_, Some(_)))) => self.open_work(working::Command::Move),
+                    _ if self.page == Page::Live || self.runtime.basis.is_none() && matches!(self.selected(), Some(Row(_, Some(_)))) => self.open_work(working::Command::Move),
                     _ => {}
                 }
             }
-            KeyCode::Char('e' | 'E') if self.return_view.is_none() => self.open_work(working::Command::Write),
+            KeyCode::Char('e' | 'E') if self.focus == viewer::FIELD_FOCUS => {
+                if let Some(i) = self.focus_field && self.hits.iter().any(|(_,h)| *h == Hit::ToolField(i)) {
+                    self.edit_tool_field(i);
+                }
+            }
+            KeyCode::Char('e' | 'E') if self.return_view.is_none() => {
+                if matches!(self.focus, 0 | 15) && let Some(row) = self.focus_row.take() { self.select_tree_row(row); }
+                self.open_work(working::Command::Write);
+            }
             KeyCode::F(2) if self.page == Page::Live => self.owner_panel.as_mut().unwrap().refresh(),
             KeyCode::F(2) if self.runtime.basis.is_some() => self.runtime.request_refresh(),
             KeyCode::Esc if self.return_view.is_some() => return self.back(),
@@ -661,10 +727,15 @@ impl Inspector {
                 self.focus_row = None;
                 self.select_tree_row(row);
             }
-            KeyCode::PageDown if self.focus <= 2 => self.scroll = self.scroll.saturating_add(self.paper.area.height.max(1).into()).min(self.max_scroll),
-            KeyCode::PageUp if self.focus <= 2 => self.scroll = self.scroll.saturating_sub(self.paper.area.height.max(1).into()),
-            KeyCode::Home if self.focus <= 2 => self.scroll = 0,
-            KeyCode::End if self.focus <= 2 => self.scroll = self.max_scroll,
+            KeyCode::PageDown | KeyCode::PageUp | KeyCode::Home | KeyCode::End
+                if matches!(self.focus, 0..=2 | viewer::FIELD_FOCUS | viewer::TOOL_FOCUS) => {
+                let page = self.paper.area.height.max(1).into();
+                self.scroll = match k.code {
+                    KeyCode::PageDown => self.scroll.saturating_add(page).min(self.max_scroll),
+                    KeyCode::PageUp => self.scroll.saturating_sub(page),
+                    KeyCode::Home => 0, _ => self.max_scroll,
+                };
+            }
             KeyCode::Left | KeyCode::Right if self.focus == 2 && self.working.nowrap && k.modifiers == KeyModifiers::ALT => self.pan(k.code == KeyCode::Right),
             KeyCode::Left | KeyCode::Right if matches!(self.focus, 0 | 15) && k.modifiers == KeyModifiers::SHIFT => {
                 if let Some(row) = self.focus_row.take() { self.select_tree_row(row); }
@@ -707,15 +778,10 @@ impl Inspector {
             self.preset_action(action);
             return Exit::Stay;
         }
-        if self.page == Page::Editor && self.owner_panel.is_some() {
+        if let Some(panel) = self.owner_panel.as_mut().filter(|p| p.paper_active()) {
             self.pointer = Some((m.column, m.row));
-            let hit = self.hit_at(m.column, m.row);
-            let panel = self.owner_panel.as_mut().unwrap();
-            if m.kind == MouseEventKind::Down(MouseButton::Left) && panel.can_leave()
-                && let Some(Hit::Owner(Some(forward))) = hit {
-                return Exit::Step(forward);
-            }
-            return panel.mouse(m);
+            panel.paper_mouse(m);
+            return Exit::Stay;
         }
         if m.kind == MouseEventKind::Moved {
             self.pointer = Some((m.column, m.row));
@@ -775,7 +841,7 @@ impl Inspector {
         let down = match kind {
             MouseEventKind::ScrollDown => true,
             MouseEventKind::ScrollUp => false,
-            MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight if hit == Hit::Body && self.working.nowrap => {
+            MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight if matches!(hit, Hit::Body | Hit::ToolFold(_) | Hit::ToolField(_)) && self.working.nowrap => {
                 self.notice.clear();
                 self.pan(kind == MouseEventKind::ScrollRight);
                 return true;
@@ -789,7 +855,7 @@ impl Inspector {
             }
             Hit::Summary => self.legend_scroll = if down { (self.legend_scroll + 1).min(self.legend_max) }
                     else { self.legend_scroll.saturating_sub(1) },
-            Hit::Body => self.scroll = if down { (self.scroll + 3).min(self.max_scroll) }
+            Hit::Body | Hit::ToolFold(_) | Hit::ToolField(_) => self.scroll = if down { (self.scroll + 3).min(self.max_scroll) }
                     else { self.scroll.saturating_sub(3) },
             _ => return false,
         }
@@ -804,7 +870,7 @@ impl Inspector {
             let available = usize::from(available);
             let label = [label, if save { "Save Preset" } else { "Load Preset" }, if save { "Save" } else { "Load" },
                 if save { "S" } else { "L" }, ""].into_iter().find(|s| s.len() + 3 <= available).unwrap_or("");
-            let enabled = self.page == Page::Live && self.owner_panel.as_ref().is_some_and(owner::Panel::presets_available);
+            let enabled = self.rendered_preset.as_ref().is_some_and(|g| !save || g.target != owner::PresetTarget::Root);
             view::preset_button(f, scene, view::Segment { rect, label, icon: Some(if save { IconKind::Save } else { IconKind::Load }),
                 hovered: self.pointer.is_some_and(|(x, y)| view::contains(rect, x, y)), state, available: enabled,
                 rounded_left: true, rounded_right: true });
@@ -822,7 +888,9 @@ impl Inspector {
             }
             _ => (label, None),
         };
-        if super::roster_button(f, scene, rect, label, key, view::Target::Cancel, state, true, self.pointer) {
+        let enabled = self.owner_panel.as_ref().is_none_or(|p| !p.paper_active())
+            && (action != InspectorAction::Move || self.owner_command_allowed(working::Command::Move));
+        if super::roster_button(f, scene, rect, label, key, view::Target::Cancel, state, enabled, self.pointer) {
             self.hits.push((rect, Hit::Action(action)));
         }
     }
@@ -862,10 +930,10 @@ impl Inspector {
 
     pub(super) fn draw_dialog(&mut self, f: &mut Frame, scene: &mut Scene) {
         if let Some(dialog) = &mut self.preset {
-            if let Some(panel) = dialog.draw(f, scene, self.pointer) { Self::pin_region(f, scene, panel, Color::Reset); }
+            if let Some(panel) = dialog.draw(f, scene, self.pointer) { Self::pin_region(f, scene, panel, BG); }
             return;
         }
-        if self.page == Page::Editor
+        if self.page == Page::Live
             && let Some(owner) = self.owner_panel.as_mut().filter(|p| p.conflict_open())
         {
             owner.draw_conflict(f, scene, self.pointer);
@@ -891,7 +959,7 @@ impl Inspector {
         if scene.enabled { scene.extend_clip(area); }
         f.render_widget(Block::default().style(Style::default().bg(Color::Rgb(16, 15, 20))), area);
         self.working.begin_frame();
-        if self.page != Page::Editor { self.sync_grouping(); }
+        if self.page == Page::History { self.sync_grouping(); }
         if self.return_view.is_some() {
             scene.native_captions = area;
             self.draw_expanded(f, scene, area);
@@ -903,13 +971,17 @@ impl Inspector {
         scene.native_captions = inside;
         if inside.is_empty() { return; }
         let compact = summary::compact(inside);
-        let owner = self.owner_panel.as_ref().filter(|_| self.page == Page::Editor);
+        let owner = self.owner_panel.as_ref().filter(|p| self.page == Page::Live && p.paper_active());
         let hint = if let Some(panel) = owner {
             panel.hint()
+        } else if self.page == Page::Live && self.owner_panel.as_ref().is_some_and(owner::Panel::observing) {
+            "In-flight request · read-only · F2: refresh · F3: task history · Esc: close"
+        } else if self.page == Page::Live && matches!(self.rows.get(self.row).and_then(|&n| self.owner_tree.target(n)), Some(owner::Target::Request(..))) {
+            "E: replace or restore excluded · Del: exclude · R: restore original · F2: refresh · Esc: close"
         } else if self.page == Page::Live && self.find.is_none() {
-            "F9: owner editor · F3: task history · F2: refresh · Ctrl+F: find · Esc: close"
+            "N: new · E: edit · M: move · Del: delete · F3: task history · F2: refresh · Ctrl+F: find · Esc: close"
         } else if self.owner_panel.is_some() && !self.working.active && self.find.is_none() {
-            "Task inspection · F3: live context · F9: owner editor · F4: working copy · Esc: close"
+            "Task inspection · F3: live context · F4: working copy · Esc: close"
         } else if self.find.is_some() {
             "Enter: next · Shift+Enter: previous · Esc: close Find"
         } else if self.working.inline() {
@@ -947,12 +1019,15 @@ impl Inspector {
         let capacity = number(self.usage.capacity());
         let (saved, applied);
         let fields = if let Some(panel) = owner {
-            saved = number(panel.revision());
+            saved = number(panel.policy_revision());
             applied = panel.applied_revision().map_or_else(|| "Unconfirmed".into(), |n| n.to_string());
             [("Agent", self.agent.as_str()), ("Scope", panel.kind()), ("Policy revision", saved.as_str()),
                 ("Policy witnessed", applied.as_str()), ("Connection", panel.connection())]
         } else if self.page == Page::Live {
-            [("Agent", self.agent.as_str()), ("Source", self.runtime.basis.unwrap_or(UNKNOWN)), ("Context used", used.as_str()),
+            let source = if self.owner_tree.is_private(self.rows.get(self.row).copied()) || matches!(self.selected(), Some(Row(_, Some(i))) if self.entries[i].local_source().is_some()) {
+                self.selection_source()
+            } else { self.runtime.basis.unwrap_or(UNKNOWN) };
+            [("Agent", self.agent.as_str()), ("Source", source), ("Context used", used.as_str()),
                 ("Until compaction", until_compaction.as_str()), ("Capacity", capacity.as_str())]
         } else {
             [("Agent", self.agent.as_str()), ("Task", self.task.as_str()), ("Context used", used.as_str()),
@@ -1025,10 +1100,6 @@ impl Inspector {
             } else { menu_text(f, scene, label, value, FG, BG); }
         }
         band.divider(f, scene);
-        if self.page == Page::Editor && let Some(panel) = &mut self.owner_panel {
-            panel.draw(f, scene, body, actions, footer.feedback, hints, self.pointer);
-            return;
-        }
         if self.working.active && !self.working.inline() && !self.working.original_under_dialog() {
             if self.find.is_some() {
                 self.draw_find(f, scene, body);
@@ -1052,8 +1123,28 @@ impl Inspector {
             (controls[1], working::Command::Edit, "Edit", 10, view::Target::Edit),
             (controls[2], working::Command::Delete, "Delete", 11, view::Target::Delete),
         ] {
-            let enabled = self.task_id.is_some() && (cmd == working::Command::New || self.selected().is_some_and(|Row(g, _)|
-                cmd != working::Command::Delete || self.grouping.id(g) != herdr_trackr::inspection::draft::UNCATEGORIZED));
+            if self.page == Page::Live && let Some(t @ owner::Target::Request(_, id)) = self.rows.get(self.row).and_then(|&n| self.owner_tree.target(n)) {
+                let Some(p) = self.owner_panel.as_ref() else { continue };
+                let (caption,hit,enabled,focus) = match cmd {
+                    working::Command::New => ("Restore", Hit::RestoreRequest, p.can_restore(t), 28),
+                    working::Command::Edit => (if p.request_row(id).is_some_and(|r| r.effect == herdr_trackr::inspection::owner::RequestEffect::Excluded) { "Restore" } else { "Replace" },
+                        Hit::Work(cmd), p.paper_allowed(t,cmd), focus),
+                    _ => ("Exclude", Hit::Work(cmd), p.paper_allowed(t,cmd), focus),
+                };
+                if super::roster_button(f, scene, rect, caption, None, target, crate::tui::menu::ButtonState::new(self.reader_focus(focus),false), enabled, self.pointer) {
+                    self.hits.push((rect,hit));
+                }
+                continue;
+            }
+            let label = match (cmd, self.rows.get(self.row).and_then(|&n| self.owner_tree.target(n))) {
+                (working::Command::Delete, Some(owner::Target::Origin(_, _))) => "Exclude",
+                (working::Command::Edit | working::Command::Delete, Some(owner::Target::Exclusion(_, _))) => "Restore",
+                _ => label,
+            };
+            let enabled = if self.page == Page::Live {
+                self.owner_command_allowed(cmd)
+            } else { self.task_id.is_some() && (cmd == working::Command::New || self.selected().is_some_and(|Row(g, _)|
+                cmd != working::Command::Delete || self.grouping.id(g) != herdr_trackr::inspection::draft::UNCATEGORIZED)) };
             if super::roster_button(f, scene, rect, label, None, target, crate::tui::menu::ButtonState::new(self.reader_focus(focus), false), enabled, self.pointer) {
                 self.hits.push((rect, Hit::Work(cmd)));
             }
@@ -1065,7 +1156,9 @@ impl Inspector {
         let [heading, bar, legend] = composition_slots(f, scene, summary, edge);
         self.draw_composition_panel(f, scene, heading, bar, legend, cell);
         if self.find.is_some() { self.draw_find(f, scene, reader); }
-        else { self.draw_viewer(f, scene, reader, body_edges); }
+        else if let Some(panel) = self.owner_panel.as_mut().filter(|p| p.paper_active()) {
+            panel.draw_paper(f, scene, reader);
+        } else { self.draw_viewer(f, scene, reader, body_edges); }
         if !details.is_empty() {
             self.draw_details(f, scene, details);
         }
@@ -1083,6 +1176,7 @@ impl Inspector {
         let compact_footer = actions.height < view::MENU_CONTROL_HEIGHT && actions.width < 64;
         let padding = u16::from(!compact_footer && actions.width < 96);
         let area = actions.inner(Margin::new(padding, 0));
+        self.bind_preset_footer();
         if self.page == Page::Live {
             // Reserve full preset names before spending spare columns on the other
             // actions. At compact widths keep all seven pointer/keyboard slots.
@@ -1092,7 +1186,7 @@ impl Inspector {
             let slots = super::roster_action_slots(area, [preset, preset, width, formatted, width, width, width], 0, compact_footer);
             for ((action, label), rect) in [(InspectorAction::SavePreset, "Save Context Preset"), (InspectorAction::LoadPreset, "Load Context Preset"),
                 (InspectorAction::CopyRaw, "Copy Raw"), (InspectorAction::CopyFormatted, "Copy Formatted"),
-                (InspectorAction::Editor, if width < 9 { "Ed" } else if width < 16 { "Editor" } else { "Owner editor" }),
+                (InspectorAction::Move, if width < 7 { "M" } else { "Move" }),
                 (InspectorAction::History, if width < 10 { "Hist" } else if width < 16 { "History" } else { "Task history" }), (InspectorAction::Close, "Close")].into_iter().zip(slots) {
                 self.draw_action(f, scene, rect, action, label);
             }
@@ -1107,9 +1201,18 @@ impl Inspector {
             }
         }
         let message = if feedback { footer.feedback } else { hints };
-        let status = if self.page == Page::Live && let Some(panel) = &self.owner_panel
-            && (feedback || self.runtime.basis != Some("Live OMP context")) && self.notice.is_empty() {
-            panel.status()
+        let status = if self.page == Page::Live && self.notice.is_empty() && self.find.is_none()
+            && self.runtime.basis == Some("Live OMP context")
+            && self.owner_panel.as_ref().is_some_and(|p| p.preset_available(owner::PresetTarget::Session) && p.feedback().is_empty()) {
+            match self.preset_target(false) {
+                Some(owner::PresetTarget::Category(_)) => "Save this category and its contents · Load a category inside it.",
+                Some(owner::PresetTarget::Root) => "Load a category at the top level of Authored context.",
+                Some(owner::PresetTarget::Session) => "Save or replace the full session, including its conversation.",
+                None => "Select an authored category or Agent context to use presets.",
+            }
+        } else if self.page == Page::Live && let Some(panel) = &self.owner_panel
+            && (feedback || !panel.feedback().is_empty() || self.runtime.basis != Some("Live OMP context")) && self.notice.is_empty() {
+            if panel.feedback().is_empty() { panel.status() } else { panel.feedback() }
         } else { &self.notice };
         if let Some(s) = &self.jump {
             text(f, message, &format!("Jump to line: {s}▏"), LILAC, BG);
@@ -1295,7 +1398,7 @@ mod tests {
             let mut policy = State { project: Some(Uuid::nil()), capacity: Some(7), focus: 5,
                 project_playback_available: true, ..State::default() };
             let mut reader = Inspector::new(Owner::Managed(Uuid::nil(), Uuid::nil()), "Owner".into());
-            reader.set_owner_choices(2);
+            reader.set_owner_switching(true);
             reader.task_steps = [Some(Uuid::from_u128(1)), Some(Uuid::from_u128(2))];
             reader.focus = 8;
             let mut roster = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -1521,7 +1624,7 @@ mod tests {
         viewer.key(KeyEvent::from(KeyCode::Enter), &mut clipboard);
         terminal.draw(|f| viewer.draw(f, &mut scene)).unwrap();
         let frame = terminal.backend().buffer();
-        let body = viewer.hits.iter().find(|(_, hit)| *hit == Hit::Body).unwrap().0;
+        let body = viewer.paper.area; // text viewport excludes the line-number gutter
         let first: String = (body.x..body.x+6).map(|x| frame[(x,body.y)].symbol()).collect();
         assert_eq!(first, "TARGET");
         viewer.key(KeyEvent::from(KeyCode::Char('c')), &mut clipboard);

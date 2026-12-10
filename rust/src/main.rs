@@ -1,11 +1,7 @@
 use std::{
     env,
-    fs::{self, File, OpenOptions},
+    fs,
     net::SocketAddr,
-    os::{
-        fd::AsRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt},
-    },
     path::{Path, PathBuf},
 };
 
@@ -14,7 +10,7 @@ use clap::Parser;
 use herdr_trackr::{
     api::{self, AppState},
     idle_inhibit,
-    launcher::prepare_save_directory,
+    launcher::{DatabaseLock, prepare_save_directory},
     store,
 };
 
@@ -24,9 +20,21 @@ struct Args {
     /// Print the supported installation source contract and exit without opening sockets or databases.
     #[arg(long, exclusive = true)]
     native_source_contract: bool,
+    /// Print support for witnessed single-source native launch; no database or service is opened.
+    #[arg(long, exclusive = true)]
+    normal_native_contract: bool,
+    /// Print support for the pinned, named installation client; no database or service is opened.
+    #[arg(long, exclusive = true)]
+    installation_client_contract: bool,
+    /// Print support for pinned private runtime + broker on an already-enrolled pair; no database or socket I/O.
+    #[arg(long, exclusive = true)]
+    paired_runtime_contract: bool,
     /// Print the pre-write check for a queued launcher using obsolete source settings.
     #[arg(long, exclusive = true)]
     launcher_profile_fence_contract: bool,
+    /// Print the signed external completion-check contract without opening sockets or databases.
+    #[arg(long, exclusive = true)]
+    completion_check_contract: bool,
     /// Absolute SQLite path (or TASK_TRACKER_DB); database and .lock must be private, user-owned, singly linked regular files (use 0600).
     #[arg(long)]
     database: Option<PathBuf>,
@@ -54,63 +62,6 @@ struct Args {
           conflicts_with_all = ["migrate_database_only", "recover_prelaunch_runtimes", "extension_state", "workdir", "save_directory"])]
     reattest_cold_legacy: Option<PathBuf>,
 }
-struct DatabaseLock {
-    // Retain both descriptors: closing them releases their advisory locks.
-    _database: File,
-    _sidecar: File,
-}
-
-impl DatabaseLock {
-    fn acquire(database: &Path) -> anyhow::Result<Self> {
-        let database_file = Self::open_private(database)?;
-        Self::lock(&database_file)?;
-        let mut path = database.as_os_str().to_owned();
-        path.push(".lock");
-        let sidecar = Self::open_private(Path::new(&path))?;
-        Self::lock(&sidecar)?;
-        Ok(Self {
-            _database: database_file,
-            _sidecar: sidecar,
-        })
-    }
-
-    fn open_private(path: &Path) -> anyhow::Result<File> {
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-            .with_context(|| {
-                format!(
-                    "Open database ownership file without following symlinks: {}",
-                    path.display()
-                )
-            })?;
-        let metadata = file.metadata()?;
-        ensure!(
-            metadata.is_file()
-                && metadata.uid() == unsafe { libc::geteuid() }
-                && metadata.mode() & 0o077 == 0
-                && metadata.nlink() == 1,
-            "Database and .lock must be user-owned, singly linked regular files with no group/other permissions (use mode 0600): {}",
-            path.display()
-        );
-        Ok(file)
-    }
-
-    fn lock(file: &File) -> anyhow::Result<()> {
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::WouldBlock {
-                bail!("Another Trackr backend owns this database");
-            }
-            return Err(error).context("Lock backend database ownership");
-        }
-        Ok(())
-    }
-}
 
 fn migrate_database(database: &Path) -> anyhow::Result<()> {
     let _lock = DatabaseLock::acquire(database)?;
@@ -135,8 +86,24 @@ async fn serve() -> anyhow::Result<()> {
         println!("trackr.native_sources/1");
         return Ok(());
     }
+    if args.normal_native_contract {
+        println!("trackr.normal_native/1");
+        return Ok(());
+    }
+    if args.installation_client_contract {
+        println!("trackr.installation_client/1");
+        return Ok(());
+    }
+    if args.paired_runtime_contract {
+        println!("trackr.paired_runtime/1");
+        return Ok(());
+    }
     if args.launcher_profile_fence_contract {
         println!("trackr.launcher_profile_fence/1");
+        return Ok(());
+    }
+    if args.completion_check_contract {
+        println!("trackr.completion_check/1");
         return Ok(());
     }
     if !args.migrate_database_only && !args.listen.ip().is_loopback() {
@@ -206,7 +173,7 @@ async fn serve() -> anyhow::Result<()> {
             )
     };
     let _lock = DatabaseLock::acquire(&database)?;
-    herdr_trackr::retain_command_database_lock(&_lock._database)?;
+    herdr_trackr::retain_command_database_lock(_lock.database_file())?;
     let workdir = args
         .workdir
         .or_else(|| env::var_os("TASK_TRACKER_WORKDIR").map(PathBuf::from))
@@ -227,17 +194,15 @@ async fn serve() -> anyhow::Result<()> {
         eprintln!("Context presets unavailable: {error}");
     }
     store::initialize(&database)?;
-    herdr_trackr::questions::recover(&database)?;
-    herdr_trackr::todos::recover(&database)?;
-    let api_url = format!("http://{}", listener.local_addr()?);
-    println!("Trackr listening on {api_url}");
+    let address = listener.local_addr()?;
     let state = AppState::new(
         database,
         workdir,
         save_directory,
-        api_url,
+        format!("http://{address}"),
         args.extension_state,
-    );
+    )?;
+    println!("Trackr listening on http://{address}");
     let queue = state.queue.clone();
     let usage = state.usage.clone();
     let (release_inhibitors, inhibitor_stop) = tokio::sync::oneshot::channel();

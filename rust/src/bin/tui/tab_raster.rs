@@ -1387,6 +1387,7 @@ pub(super) fn paint_icons(
                 (6.0 / 24.0, 5.0 / 24.0, 8.0 / 24.0, 5.0 / 24.0),
             ],
             IconKind::Completion(_)
+            | IconKind::Target
             | IconKind::UsagePie(_)
             | IconKind::Radio(_)
             | IconKind::ColorSwatch
@@ -1411,6 +1412,11 @@ pub(super) fn paint_icons(
                 (6.0, 18.0, 2.0, -1.0, 1.0),
             ],
             IconKind::TaskLoop => &[(12.0, 12.0, 9.0, 0.0, 0.0)],
+            IconKind::Target => &[
+                (12.0, 12.0, 10.0, 0.0, 0.0),
+                (12.0, 12.0, 6.0, 0.0, 0.0),
+                (12.0, 12.0, 2.0, 0.0, 0.0),
+            ],
             IconKind::Search => &[(10.5, 10.5, 7.5, 0.0, 0.0)],
             IconKind::RotateClockwise | IconKind::RotateCounterclockwise => &[
                 (6.0, 7.0, 2.0, -1.0, -1.0),

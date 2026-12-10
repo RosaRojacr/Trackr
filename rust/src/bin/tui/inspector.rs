@@ -313,20 +313,46 @@ impl State {
             Ok(list) => {
                 for attempt in list.attempts {
                     use herdr_trackr::types::GoalOutcome::*;
-                    let report = attempt.report;
-                    let outcome = match report.outcome {
-                        Succeeded => "succeeded",
-                        Partial => "partial",
-                        Failed => "failed",
-                        NeedsInput => "needs_input",
-                    };
+                    let disposition = &attempt.disposition;
                     let execution = if attempt.execution_succeeded { "succeeded" } else { "failed" };
                     let _ = writeln!(overlay.text, "{}\nExecution: {execution}", attempt.attempt_id);
                     if let Some(error) = attempt.execution_error {
                         let _ = writeln!(overlay.text, "Execution error: {error}");
                     }
-                    let _ = writeln!(overlay.text, "Goal: {outcome} · {}\nReason: {}\nEvidence: {}\nReplay safe: {}\n",
-                        attempt.disposition, report.reason, report.evidence, report.replay_safe);
+                    if let Some(parent) = attempt.parent_attempt_id {
+                        let _ = writeln!(overlay.text, "Continues attempt: {parent}");
+                    }
+                    if let Some(checkpoint) = attempt.checkpoint {
+                        let _ = writeln!(overlay.text, "Effect checkpoint: {}", checkpoint.as_str());
+                    }
+                    if let Some(observed) = attempt.diagnostic_readback {
+                        let _ = writeln!(overlay.text, "Diagnostic readback: {observed}");
+                    }
+                    match attempt.report {
+                        Some(report) => {
+                            let outcome = match report.outcome {
+                                Succeeded => "succeeded", Partial => "partial", Failed => "failed", NeedsInput => "needs_input",
+                            };
+                            let _ = writeln!(overlay.text, "Goal: {outcome} · {disposition}\nReason: {}\nEvidence: {}\nReplay safe: {}",
+                                report.reason, report.evidence, report.replay_safe);
+                        }
+                        None => { let _ = writeln!(overlay.text, "Goal: no structured report · {disposition}\nNo replay permission."); }
+                    }
+                    match attempt.disposition.as_str() {
+                        "retry_scheduled" => overlay.text.push_str("Queue decision: one retry scheduled, not proof of dispatch. Reopen these Task Details to check the next attempt ID and report.\n"),
+                        "repair_scheduled" => overlay.text.push_str("Queue decision: changed-approach repair scheduled for the same owner, not proof of dispatch. Compare the linked evidence and reopen these Task Details for the repair attempt ID and result.\n"),
+                        "diagnostic_scheduled" => overlay.text.push_str("Queue decision: read-only reconciliation scheduled. Inspect the linked attempt’s fresh readback. Do not repeat the original action.\n"),
+                        "prerequisite_wait" => {
+                            overlay.text.push_str("Queue decision: waiting for prerequisite success. No dispatch or user decision while waiting. Recheck these exact prerequisite tasks in this project:\n");
+                            for id in &attempt.wait_prerequisite_ids {
+                                let _ = writeln!(overlay.text, "  {id}");
+                            }
+                            overlay.text.push_str("After all succeed, the original admission guards still apply. Reopen this task’s history for the next attempt and its result. Play or elapsed time does not clear this wait.\n");
+                        }
+                        "waiting" | "escalated" => overlay.text.push_str("Queue decision: held at this attempt. Check this task’s recovery incident and any decision bound to this attempt before acting. Play does not release the hold.\n"),
+                        _ => {}
+                    }
+                    overlay.text.push('\n');
                 }
                 for recovery in list.recoveries {
                     let open = recovery.resolved_ms.is_none();
@@ -717,6 +743,20 @@ pub(super) fn prerequisite_details(app: &App, task: &Task) -> String {
     text
 }
 
+fn timing_rows(task: &Task) -> impl Iterator<Item = (&'static str, Cow<'static, str>)> {
+    let rows = if task.native_source.is_some() {
+        [Some(("Observed span", task.elapsed_ms)), None]
+    } else if task.task_kind == herdr_trackr::types::TaskKind::AgenticLoop {
+        [Some(("Loop total", task.loop_progress.map(|p| p.elapsed_ms))),
+         Some(("This iteration", task.loop_progress.and_then(|p| p.iteration_elapsed_ms)))]
+    } else {
+        [Some(("Task elapsed", task.elapsed_ms)), None]
+    };
+    rows.into_iter().flatten().map(|(label, ms)| {
+        (label, ms.map_or(Cow::Borrowed("Not recorded"), |ms| Cow::Owned(view::elapsed_duration(ms))))
+    })
+}
+
 fn details_body(app: &App, task: &Task, width: u16, height: u16) -> view::Body {
     let wide = width >= 72;
     let (left, right) = split_body(width, height, 55);
@@ -787,11 +827,13 @@ fn details_body(app: &App, task: &Task, width: u16, height: u16) -> view::Body {
     } else if task.native_source.is_some() {
         18
     } else {
-        14
+        16 // "This iteration" plus a two-cell gutter before its value.
     };
     let value_width = metadata_width.saturating_sub(label_width);
     let row_gap = u16::from(wide && height >= 10);
-    let mut fields = vec![
+    let mut fields = Vec::with_capacity(11);
+    fields.extend(timing_rows(task).map(|(label, value)| (label, Line::raw(value), false)));
+    fields.extend([
         (
             "◇  Model",
             Line::raw(task.model.as_deref().unwrap_or("Not selected")),
@@ -836,7 +878,7 @@ fn details_body(app: &App, task: &Task, width: u16, height: u16) -> view::Body {
             }),
             false,
         ),
-    ];
+    ]);
     if let Some(summary) = view::subagent_summary(task) {
         fields.push(("OMP children", Line::raw(format!("{summary} · Open Details for assignments and results.")), false));
     }
@@ -1314,6 +1356,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, geometry: &mut 
         return;
     }
     let index = task_id.and_then(|id| app.tasks.iter().position(|t| t.id == id));
+    let context_available = task_context_available(app, index);
     let connection_count = index.map_or(0, |index| connection_count(app, &app.tasks[index]));
     let boxed = area.height >= 9 && inner.width >= 21;
     let tab_height = if boxed { 3 } else { 1 };
@@ -1342,7 +1385,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, geometry: &mut 
                 state: super::menu::ButtonState::new(
                     app.inspector.focused_control() == Some(&Action::Tab(tab)), app.inspector.tab == tab,
                 ),
-                available: tab != Tab::Context || index.is_some(),
+                available: tab != Tab::Context || context_available,
             }
         });
         let slots = view::footer_tabs::<4>(
@@ -1351,7 +1394,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, geometry: &mut 
             |i, _| app.inspector.hovered_tab == Some(Tab::ALL[i]),
         );
         for (rect, tab) in slots.into_iter().zip(Tab::ALL) {
-            if (tab != Tab::Context || index.is_some()) && !rect.is_empty() {
+            if (tab != Tab::Context || context_available) && !rect.is_empty() {
                 app.inspector.tab_areas.push((rect, tab));
                 geometry.hits.push(view::Hit::segment(rect, Target::Dock(Action::Tab(tab))));
             }
@@ -1577,6 +1620,11 @@ pub(super) fn action(app: &mut App, action: Action) {
             if let Some(task) = app.selected_task() {
                 let mut text = format!("{}\n{}\n\n{}", task.title, task.id, task.description.as_deref().unwrap_or("No description."));
                 text.push_str("\n\n");
+                for (label, value) in timing_rows(task) {
+                    use std::fmt::Write;
+                    let _ = writeln!(text, "{label}: {value}");
+                }
+                text.push('\n');
                 text.push_str(&prerequisite_details(app, task));
                 text.push('\n');
                 if let Some(details) = app.native_todos.details(task) {
@@ -1594,7 +1642,7 @@ pub(super) fn action(app: &mut App, action: Action) {
                 let id = task.id;
                 let managed = task.native_source.is_none();
                 if managed {
-                    text.push_str("\nGoal attempts and worker recovery (oldest first; separate from execution state)\n");
+                    text.push_str("\nGoal attempts and worker recovery (oldest first; separate from execution state)\nPlay permits eligible work. It does not change the owner, answer a decision or authorize replay of uncertain effects.\n");
                 }
                 app.inspector.open("Task Details", None, text);
                 let overlay = app.inspector.overlay.as_mut().unwrap();
@@ -1730,7 +1778,6 @@ pub(super) fn action(app: &mut App, action: Action) {
                 ("Task/project operation", app.message.as_str()),
                 ("Connection operation", app.connections.message.as_str()),
                 ("Queue diagnostic", app.queue.error.as_deref().unwrap_or("")),
-                ("Idle admission", app.queue.idle_wait.as_ref().map(|w|w.next_readback.as_str()).unwrap_or("")),
                 (
                     "Usage diagnostic",
                     app.queue.usage.error.as_deref().unwrap_or(""),
@@ -1739,6 +1786,15 @@ pub(super) fn action(app: &mut App, action: Action) {
                 if !value.is_empty() {
                     text.push_str(&format!("\n\n{label}:\n{value}"));
                 }
+            }
+            if let Some(wait) = &app.queue.idle_wait {
+                use std::fmt::Write;
+                let _ = write!(text, "\n\nIdle admission: {}\nTask: {}\nNamed owner: ", wait.stage, wait.task_id);
+                match wait.owner_id {
+                    Some(id) => { let _ = write!(text, "{id}"); }
+                    None => text.push_str("none recorded"),
+                }
+                let _ = write!(text, "\nSince (Unix ms): {}\nNext readback: {}", wait.since_ms, wait.next_readback);
             }
             text.push_str(&format!(
                 "\n\nPlayback requested: {} · quota hold: {}",
@@ -1754,9 +1810,18 @@ pub(super) fn action(app: &mut App, action: Action) {
     }
 }
 
+fn task_context_available(app: &mut App, index: Option<usize>) -> bool {
+    if !index.is_some_and(|i| Some(app.tasks[i].project_id) == app.project_id) {
+        return false;
+    }
+    app.sync_roster_inventory();
+    app.roster.task_context_available(&app.managed_agents)
+}
+
 fn open_task_context(app: &mut App, id: uuid::Uuid) {
-    if let Some(task) = app.tasks.iter().find(|t| t.id == id && Some(t.project_id) == app.project_id) {
-        app.roster.inspect_task(task);
+    let index = app.tasks.iter().position(|t| t.id == id);
+    if let Some(index) = index && task_context_available(app, Some(index)) {
+        app.roster.inspect_task(&app.tasks[index]);
     }
 }
 
@@ -2104,6 +2169,9 @@ pub(super) fn draw_overlay(frame: &mut Frame, app: &mut App, geometry: &mut view
         app.inspector.menu.as_mut().unwrap().viewport = inner;
         return;
     }
+    let context_task = app.inspector.overlay.as_ref().and_then(|overlay| overlay.context_task);
+    let index = context_task.and_then(|id| app.tasks.iter().position(|task| task.id == id));
+    let context_available = task_context_available(app, index);
     let Some(overlay) = app.inspector.overlay.as_mut() else {
         return;
     };
@@ -2131,7 +2199,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, app: &mut App, geometry: &mut view
     let close = view::menu_close_at(panel);
     let context_label = "C Context";
     let context_row = u16::from(overlay.context_task.is_some() && inner.height > 2 && inner.width >= 3);
-    overlay.context_focused &= context_row > 0;
+    overlay.context_focused &= context_row > 0 && context_available;
     view::window_control_icon(frame, &mut app.popup_scene, close, super::graphics::IconKind::Close,
         "x", !overlay.context_focused, super::menu::ButtonState::from(!overlay.context_focused));
     let hint = "↑↓ / PageUp/PageDown scroll · Ctrl+C copy · Esc close";
@@ -2159,9 +2227,13 @@ pub(super) fn draw_overlay(frame: &mut Frame, app: &mut App, geometry: &mut view
     if context_row > 0 {
         let width = (context_label.width() as u16 + 2).min(inner.width);
         let rect = Rect::new(inner.right() - width, inner.bottom() - 1, width, 1);
-        super::menu::scene_button(frame, &mut app.popup_scene, Line::raw(context_label), rect,
-            overlay.context_focused, true, true);
-        geometry.hits.push(view::Hit::plain(rect, Target::Dock(Action::OverlayContext)));
+        let label = if context_available { Line::raw(context_label) }
+            else { Line::styled(context_label, view::normal().fg(view::PLACEHOLDER)) };
+        super::menu::scene_button(frame, &mut app.popup_scene, label, rect,
+            overlay.context_focused, context_available, true);
+        if context_available {
+            geometry.hits.push(view::Hit::plain(rect, Target::Dock(Action::OverlayContext)));
+        }
     }
     if hint_rows > 0 {
         let hint_rect = Rect::new(
@@ -2416,12 +2488,13 @@ const HELP: &str = concat!(
     "CLEAN-UP\nShift+U Clean-up: delete all Done tasks in the active project, across owners. Herdr history is unchanged.\n\n",
     "SCREENSHOTS\nAlt+Shift+Z Take Screenshot: native-resolution full-screen PNG into Screenshots/Armed.\nAlt+Shift+X Prompt Agent with Screenshots: image-only native input to the main-header owner, then archive that batch.\nAlt+Shift+C Clear Screenshots: move all Armed PNGs to Screenshots/Archived without sending or deleting.\nHyprland Lua registers and verifies these keys globally while the launcher-owned Foot dashboard runs, delivering Take/Prompt/Clear directly to that dashboard's private action socket without key synthesis or foreground changes. Startup waits up to five seconds off the render thread for that window to map. Registration failures are logged to the dashboard journal. Existing Alt+Shift bindings disable global registration; local TUI shortcuts remain available.\nPlain F10 retains checklist disclosure.\nRequires grim/Wayland for capture and this Screenshots connector in the selected OMP root.\nRejected input stays Armed; unconfirmed prompts are never retried automatically.\n\n",
     "BOARD\nN New task · A Agents · E Edit task/connection · D Duplicate · Del Delete\nC / F8 Pick connection endpoints · Enter selects · Esc cancels\nSpace Project Play/Pause · R Refresh · V Kanban/Graph · Q / Esc Quit\nB / Shift+B or ‹ / › selects a managed agent or observed native identity\nSelecting an owner filters Kanban tasks and counters and centers its Graph lane\nGraph retains every project lane; selecting any task follows its owner\nNew managed tasks default to the selected managed agent and its exact model\nNative or unowned selections require explicitly choosing a named New Task owner\nThe initial owner stays first; remaining choices follow lane order\nShared model agent is not selectable; empty rosters require creating an agent\nExisting model-owned edits preserve ownership unless explicitly reassigned\nDuplicate preserves ownership; deleted owners reconcile without retargeting stale drafts\nTask numbers, IDs and persisted order do not change with selection\nB or selector arrows can change owners while picking a Connection destination\nFollowing a linked endpoint selects that exact task and its owner without execution\nConditional Connection sources remain routing barriers until resolved\nArrows move focus; Tab / Shift+Tab select tasks or columns\nPgUp/PgDn scroll inspector · Graph wheel zooms (50–300%) · blank drag pans · 0 resets\nG or the Lucide control beneath zoom switches Top to bottom / Left to right\nEach agent has an independent ordered lane; implicit arrows never cross owners\nLane labels show agent name and exact model; exterior tint continues beyond content\nCards, checklists, loops and explicit saved connections retain their behavior\nDrag managed cards/order arrows to reorder; native positions stay fixed\nNative cards and display-order arrows are read-only, not execution dependencies\nF6 Select/cycle saved connection · Enter edits selected route\nF7 Task/Routing inspector · J Review decision · Y Retry · X Cancel decision\n[ / ] Decision history · H Routing history · Alt+S Full application status\nHover usage bars/reset timers for provider, quota window and reset details\n",
-    "\nPLAYBACK\nPlay/Pause is project-wide; selecting an agent never plays it\nStartup restores recorded Play intent; explicit Pause stays paused\nAgent Pause holds only that owner in parallel mode; project Pause holds all new admission\nThe Linux backend best-effort inhibits idle lock/sleep while ordinary playback,\nqueue or orchestration/routing work remains active across any project\nQuota waits retain the inhibitor; Active/AFK and dashboard visibility do not affect it\nClosing the dashboard does not release it; pause/completion/failure/closure releases\nonly when no other project requests playback. Shutdown releases all owned handles\nUnavailable D-Bus logs diagnostics without altering playback; no forced unlock or timeout changes\n",
+    "\nPLAYBACK\nPlay/Pause is project-wide; selecting an agent never plays it\nStartup restores recorded Play intent; explicit Pause stays paused\nPlay does not change owners, answer decisions or authorize uncertain replay\nTask Details shows each goal attempt, decision and next check\nAt limit 1, an ordinary paused FIFO head waits. A paused named owner's pending\ngoal retry or repair can yield the free slot to independent eligible work.\nPrerequisites and ordered route barriers still apply; no owner is substituted.\nAgent Pause holds only that owner in parallel mode; project Pause holds all new admission\nThe Linux backend best-effort inhibits idle lock/sleep while ordinary playback,\nqueue or orchestration/routing work remains active across any project\nQuota waits retain the inhibitor; Active/AFK and dashboard visibility do not affect it\nClosing the dashboard does not release it; pause/completion/failure/closure releases\nonly when no other project requests playback. Shutdown releases all owned handles\nUnavailable D-Bus logs diagnostics without altering playback; no forced unlock or timeout changes\n",
     "\nHUMAN TASKS & DECISIONS\nDecisions / Alt+D reopens pending human tasks, dialogues and routing decisions\nLater / Esc closes without resolving; execution remains paused\nDone completes a human task; dialogue text answers only the current prompt\nRouting choices show destinations and require explicit confirmation\n",
     "\nINSPECTOR\nF4 Focus inspector/board · Alt+1 Details · Alt+2 Connections · Alt+4 Activity\nArrows focus nearby tabs, links and actions without opening them. Enter opens the focused control. Tab switches tabs.\nPgUp/PgDn scroll · Home/End first/last · Esc returns\nAlt+Up/Down resize; or drag the centered grip on the top divider\nWhen the divider is focused, Up/Down resize; Left/Right move focus\nAlt+3 opens Context for the selected task; C opens it from full Task details. F2 refreshes a delegated read.\nClick task heading for full title; status for full diagnostics\n",
-    "\nPROJECTS\nShift+Left/Right Switch project · Alt+N or + New · Alt+R Rename\nNew offers Legacy (primary) and Private editor sources in coexistence or on an empty board. Confirm with arrows and Enter; Esc cancels. The single-source server keeps one-step creation. An unresolved create retries the exact same source and operation.\nHover or focus the selected project tab for its native source and editor capability. This information does not grant editor access.\nAlt+Delete Delete with confirmation · Alt+H Imported history\nCtrl+S Save project · Ctrl+O Load project · Esc cancels picker",
+    "\nPROJECTS\nShift+Left/Right Switch project · Alt+N or + New Workspace · Alt+R Rename\nNew Workspace creates immediately on the Editable source when configured, or on the sole source of a single-source installation. Paired creation requires the connected normal two-source Herdr viewer. Existing conversations stay in their original workspace. An unresolved create retries the same operation.\nHover or focus the selected project tab for its native source and editor capability. Editing requires a verified live connection to the exact owner; source alone grants no access.\nAlt+Delete Delete with confirmation · Alt+H Imported history\nCtrl+S Save project · Ctrl+O Load project · Esc cancels picker",
+    "\nRight-click a workspace tab, or press Menu / Shift+F10 for the focused or active workspace. Choose Set Workspace Goals (G) to edit optional plain text, up to 5000 characters. Enter adds a line; Ctrl+S saves, Esc cancels. Save an empty field to clear it.",
     "\n\nGRAPH TASK OWNERSHIP\nDrag a task or any attached todo node to move the group. Click a todo without dragging to inspect it. Drop an inactive Default or Agentic Loop group in another named agent lane before, between or after its tasks to set its FIFO position and assign that agent and its exact model together. An empty lane accepts its first task. Within the original lane, drop on a task or FIFO arrow to reorder. Native observations, human tasks and active work cannot be reassigned. Esc cancels.",
-    "\n\nAGENTS & LIMITS\nA opens roster · N New · E Edit · Space Agent Play/Pause\nD/Delete immediately removes the selected agent, including its active work; task and session history remain\nNew is disabled at capacity; backend rejects creation atomically; raise limit to add agents\nCapacity cannot be reduced below the existing roster count\nArrows move focus; Enter activates the focused button\nName, color and model are editable; HEX requires lowercase #rrggbb\nShift+Left/Right or ‹ / › on Color cycles the shared pastel palette\nNamed same-model identities retain independent conversations",
+    "\n\nAGENTS & LIMITS\nA opens roster · N New · E Edit · Space Agent Play/Pause\nWhen both sources are configured, open the normal two-source Herdr viewer and select an Editable workspace to add an agent. Existing agents stay in their original workspace.\nD/Delete immediately removes the selected agent, including its active work; task and session history remain\nNew is disabled at capacity; backend rejects creation atomically; raise limit to add agents\nCapacity cannot be reduced below the existing roster count\nArrows move focus; Enter activates the focused button\nName, color and model are editable; HEX requires lowercase #rrggbb\nShift+Left/Right or ‹ / › on Color cycles the shared pastel palette\nNamed same-model identities retain independent conversations",
     "\n\nFORMS\nOne scrollable body; fixed header and footer remain reachable on resize\n↑↓←→ Focus · Enter Activate · Tab / Shift+Tab Fields · Ctrl+S Save · Esc Cancel\nCtrl+C Copy selection · Ctrl+V Paste · mouse Select/text · wheel Scroll\nDefault / Agentic Loop / Prompt User to Complete Task / Ask User preserve draft fields\n? / F1 opens this help. Existing playback, routing and validation semantics remain authoritative.",
     "\n\nMULTILINE EDITORS\nDrag a field's centered bottom-border grip down to expand or up to shrink.\nAlt+Up/Down in a field, or Up/Down on its focused grip, resizes one row at a time.\nCtrl+E maximizes/retracts without changing text, cursor, selection or validation.\nDescriptions, prompts, checklist content/instructions, routing criteria, reconciliation evidence, JSON drafts and read-only Information boxes share this presentation control.\nSingle-line Title, name, path and scalar fields have no grips. Disabled fields stay disabled.\nPreferred heights survive polls and temporary window shrinkage; rendering stays inside the footer-safe body. Retracting a task or Connection field restores its previous body viewport.\nThe centered inspector top-border grip and Alt+Up/Down continue to resize the whole inspector without changing board selection."
 );
@@ -2480,10 +2553,27 @@ mod tests {
         let mut state = State::default();
         let request = Uuid::new_v4();
         let attempt = Uuid::new_v4();
+        let prerequisite = Uuid::new_v4();
         let list = serde_json::from_value(serde_json::json!({"attempts":[{
+            "attempt_id":Uuid::new_v4(),"disposition":"retry_scheduled",
+            "execution_succeeded":true,"execution_error":null,
+            "report":{"outcome":"partial","reason":"One file remains","evidence":"2/3 finished","replay_safe":true}
+        },{
+            "attempt_id":Uuid::new_v4(),"disposition":"repair_scheduled",
+            "execution_succeeded":true,"execution_error":null,
+            "report":{"outcome":"partial","reason":"Still missing a file","evidence":"2/3 finished","replay_safe":true}
+        },{
+            "attempt_id":Uuid::new_v4(),"disposition":"prerequisite_wait","wait_prerequisite_ids":[prerequisite],
+            "execution_succeeded":true,"execution_error":null,
+            "report":{"outcome":"partial","reason":"Input changed","evidence":"Required source no longer complete","replay_safe":true}
+        },{
             "attempt_id":attempt,"disposition":"waiting",
             "execution_succeeded":true,"execution_error":null,
             "report":{"outcome":"needs_input","reason":"Missing decision","evidence":"No approved target","replay_safe":false}
+        },{
+            "attempt_id":Uuid::new_v4(),"parent_attempt_id":attempt,"checkpoint":"unknown_dispatch",
+            "diagnostic_readback":null,"report":null,"execution_succeeded":false,
+            "execution_error":"provider disconnected","disposition":"diagnostic_scheduled"
         }]})).unwrap();
         state.open("Task Details", None, "Execution: failed\n".into());
         let overlay = state.overlay.as_mut().unwrap();
@@ -2492,10 +2582,16 @@ mod tests {
         assert!(!state.receive_goal_attempts(Uuid::new_v4(), Err("stale".into())));
         assert!(state.receive_goal_attempts(request, Ok(list)));
         let text = &state.overlay.as_ref().unwrap().text;
-        for expected in ["Execution: failed", "Execution: succeeded", "Goal: needs_input · waiting", "Missing decision", "No approved target", "Replay safe: false"] {
+        for expected in ["Execution: failed", "Execution: succeeded", "Goal: needs_input · waiting", "Missing decision", "No approved target", "Replay safe: false",
+            "Goal: partial · repair_scheduled", "Still missing a file", "changed-approach repair scheduled for the same owner",
+            "Goal: partial · prerequisite_wait", "waiting for prerequisite success",
+            "Goal: no structured report · diagnostic_scheduled", "Effect checkpoint: unknown_dispatch",
+            "Continues attempt:", "read-only reconciliation scheduled", "Do not repeat the original action",
+            "not proof of dispatch", "repair attempt ID and result", "Play does not release the hold"] {
             assert!(text.contains(expected));
         }
         assert!(text.contains(&attempt.to_string()));
+        assert!(text.contains(&prerequisite.to_string()));
         assert!(!text.contains("Reading") && !text.contains("stale"));
         assert!(!state.receive_goal_attempts(request, Err("duplicate".into())));
     }
@@ -2532,6 +2628,21 @@ mod tests {
         }
         assert!(text.contains(&attempt.to_string()) && text.contains(&run.to_string()));
         assert_eq!(text.matches("Next safe readback").count(), 1);
+    }
+
+    #[test]
+    fn details_timing_distinguishes_observed_zero_from_an_unknown_interval() {
+        let mut task = super::super::tests::observed_task(1);
+        let rows = |task: &Task| timing_rows(task).map(|(label, value)| format!("{label}: {value}")).collect::<Vec<_>>();
+        assert_eq!(rows(&task), ["Observed span: Not recorded"]);
+        task.native_source = None;
+        task.elapsed_ms = Some(3_661_000);
+        assert_eq!(rows(&task), ["Task elapsed: 1:01:01"]);
+        task.task_kind = herdr_trackr::types::TaskKind::AgenticLoop;
+        task.loop_progress = serde_json::from_value(serde_json::json!({"iteration":2,"elapsed_ms":42000})).unwrap();
+        assert_eq!(rows(&task), ["Loop total: 00:42", "This iteration: Not recorded"]);
+        task.loop_progress.as_mut().unwrap().iteration_elapsed_ms = Some(0);
+        assert_eq!(rows(&task), ["Loop total: 00:42", "This iteration: 00:00"]);
     }
 
     #[test]
@@ -2722,6 +2833,85 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         assert!(app.roster.active);
         assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn context_dock_and_task_details_follow_current_workspace_membership() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (mut app, _requests) = super::super::tests::app(false);
+        app.form = None;
+        let space = &app.hierarchy.workspaces[0];
+        let binding = &mut app.projects[0].workspace_binding;
+        binding.endpoint = Some(space.endpoint.clone());
+        binding.server_incarnation = Some(space.server_incarnation.clone());
+        binding.durable_id = Some(Uuid::from_u128(501));
+        app.hierarchy.agents[0].occupancy_id = Some(Uuid::from_u128(503));
+        app.hierarchy.agents[0].context_eligible = true;
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        let dock = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
+            let mut geometry = view::Geometry::default();
+            terminal.draw(|frame| draw(frame, app, frame.area(), &mut geometry)).unwrap();
+            app.geometry = geometry;
+            app.geometry.hits.iter().find_map(|hit|
+                matches!(hit.target, Target::Dock(Action::Tab(Tab::Context))).then_some(hit.rect))
+        };
+        let rect = dock(&mut app, &mut terminal).unwrap();
+        app.hierarchy.agents[0].context_eligible = false;
+        app.roster.hierarchy_received(true);
+        // The stale on-screen button must not dispatch against the previous inventory.
+        mouse(&mut app, MouseEvent { kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x, row: rect.y, modifiers: KeyModifiers::NONE });
+        assert!(!app.roster.active);
+        assert!(dock(&mut app, &mut terminal).is_none());
+        assert!(terminal.backend().buffer().content.iter().any(|cell|
+            cell.symbol() == "▤" && cell.fg == view::PLACEHOLDER));
+        assert!(key(&mut app, KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT)));
+        assert!(!app.roster.active);
+
+        action(&mut app, Action::Details);
+        let task = app.selected_task().unwrap().clone();
+        assert_eq!(app.inspector.overlay.as_ref().unwrap().context_task, Some(task.id));
+        let mut geometry = view::Geometry::default();
+        terminal.draw(|frame| draw_overlay(frame, &mut app, &mut geometry)).unwrap();
+        assert!(!geometry.hits.iter().any(|hit| matches!(hit.target, Target::Dock(Action::OverlayContext))));
+        let label = terminal.backend().buffer().content.windows("C Context".len())
+            .find(|cells| cells.iter().zip("C Context".chars()).all(|(cell, ch)| cell.symbol().starts_with(ch)))
+            .expect("disabled Task Details Context is still visible");
+        assert!(label.iter().filter(|c| c.symbol() != " ").all(|c| c.fg == view::PLACEHOLDER));
+        assert!(key(&mut app, KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE)));
+        action(&mut app, Action::OverlayContext);
+        assert!(!app.roster.active);
+
+        // Adding a different enrolled occupant unblocks the pinned task even while its
+        // overlay is open. Removing that row again does not inherit its membership.
+        let mut enrolled = app.hierarchy.agents[0].clone();
+        enrolled.id = "enrolled".into();
+        enrolled.occupancy_id = Some(Uuid::from_u128(504));
+        enrolled.context_eligible = true;
+        app.hierarchy.agents.push(enrolled);
+        app.roster.hierarchy_received(true);
+        assert!(key(&mut app, KeyEvent::new(KeyCode::Char('C'), KeyModifiers::SHIFT)));
+        assert!(app.roster.active);
+        app.hierarchy.agents.pop();
+
+        let mut other = app.projects[0].clone();
+        other.id = Uuid::from_u128(505);
+        other.workspace_binding.workspace_id = Some("history-only".into());
+        other.workspace_binding.durable_id = Some(Uuid::from_u128(506));
+        let mut empty_space = app.hierarchy.workspaces[0].clone();
+        empty_space.id = "history-only".into();
+        app.hierarchy.workspaces.push(empty_space);
+        app.projects.push(other);
+        for (project_index, enabled) in [(1, true), (0, false)] {
+            app.select_project(project_index);
+            let mut historical = task.clone();
+            historical.project_id = app.project_id.unwrap();
+            app.tasks.push(historical);
+            app.reveal_task(task.id);
+            assert_eq!(dock(&mut app, &mut terminal).is_some(), enabled);
+            assert!(key(&mut app, KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT)));
+            assert_eq!(app.roster.active, enabled);
+        }
     }
 
     #[test]

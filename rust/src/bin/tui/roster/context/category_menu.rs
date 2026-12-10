@@ -35,8 +35,10 @@ impl Menu {
 
 impl Inspector {
     fn root_menu(&self, row: usize, x: u16, y: u16) -> Option<Menu> {
-        if self.task_id.is_none() { return None; }
         let Node::Category(group) = *self.rows.get(row)? else { return None };
+        if self.page == Page::Live {
+            if !matches!(self.owner_tree.target(Node::Category(group)), Some(owner::Target::Category(_))) { return None; }
+        } else if self.task_id.is_none() { return None; }
         Some(Menu::new(self.grouping.id(group), false, self.grouping.parent(group).is_some(), x, y))
     }
 

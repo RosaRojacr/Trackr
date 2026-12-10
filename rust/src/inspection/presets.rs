@@ -1,9 +1,7 @@
-//! Operator-selected context archives are portable input, not credentials. Only the
-//! authenticated operator path may call these functions; the native importer validates
-//! the enclosed context against its own schema before replacing live state.
+//! Operator-selected archives are portable input, not credentials. Isolate full-session
+//! and authored-category archives at both the checked directory and ZIP-member boundaries.
 use super::owner::Error;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fs::{self, DirBuilder, File, Metadata, OpenOptions},
     io::{self, BufReader, BufWriter, Write},
@@ -14,6 +12,22 @@ use std::{
 
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 const VERSION: u32 = 1;
+
+#[derive(Clone, Copy)]
+pub(super) enum Collection { Session, Category }
+
+impl Collection {
+    pub(super) fn dirname(self) -> &'static str {
+        match self { Self::Session => "ContextPresets", Self::Category => "CategoryPresets" }
+    }
+    fn member(self) -> &'static str {
+        match self { Self::Session => "context-preset.json", Self::Category => "category-preset.json" }
+    }
+    fn limit(self) -> u64 {
+        // An entire validated owner document is <= 48 KiB. Leave room for the ZIP and envelope.
+        match self { Self::Session => MAX_BYTES, Self::Category => 64 * 1024 }
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,7 +68,7 @@ fn open_dir(path: &Path, flags: i32) -> Result<File, Error> {
         .open(path).map_err(io_error)
 }
 
-fn directory(workdir: &Path) -> Result<File, Error> {
+fn directory(workdir: &Path, collection: Collection) -> Result<File, Error> {
     let mut parts = workdir.components();
     if parts.next() != Some(Component::RootDir) { return Err(Error::Invalid); }
     // Pin each ancestor before opening the next. A check-then-open canonicalization
@@ -66,7 +80,7 @@ fn directory(workdir: &Path) -> Result<File, Error> {
         let Component::Normal(name) = part else { return Err(Error::Invalid); };
         dir = open_dir(&anchored(&dir).join(name), libc::O_PATH)?;
     }
-    let path = anchored(&dir).join("ContextPresets");
+    let path = anchored(&dir).join(collection.dirname());
     match DirBuilder::new().mode(0o700).create(&path) {
         Ok(()) => (),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
@@ -77,12 +91,12 @@ fn directory(workdir: &Path) -> Result<File, Error> {
     Ok(result)
 }
 
-pub(super) fn ensure(workdir: &Path) -> Result<(), Error> {
-    directory(workdir).map(drop)
+pub(super) fn ensure(workdir: &Path, collection: Collection) -> Result<(), Error> {
+    directory(workdir, collection).map(drop)
 }
 
-pub(super) fn list(workdir: &Path) -> Result<Vec<String>, Error> {
-    let dir = directory(workdir)?;
+pub(super) fn list(workdir: &Path, collection: Collection) -> Result<Vec<String>, Error> {
+    let dir = directory(workdir, collection)?;
     let mut names = Vec::new();
     for entry in fs::read_dir(anchored(&dir)).map_err(io_error)? {
         let entry = entry.map_err(io_error)?;
@@ -107,7 +121,7 @@ pub(super) fn list(workdir: &Path) -> Result<Vec<String>, Error> {
 const ZIP_CODEC: &str = r#"
 import hashlib, os, stat, struct, sys, zipfile
 
-name = 'context-preset.json'
+name = sys.argv[3]
 limit = int(sys.argv[2])
 comment_prefix = b'sha256:'
 comment_len = len(comment_prefix) + 64
@@ -173,10 +187,10 @@ except (ValueError, EOFError, struct.error, zipfile.BadZipFile, zipfile.LargeZip
     sys.exit(2)
 "#;
 
-fn codec(action: &str) -> Command {
+fn codec(action: &str, collection: Collection) -> Command {
     let mut cmd = Command::new("/usr/bin/python3");
     cmd.current_dir("/").env_clear().args(["-I", "-S", "-B", "-c", ZIP_CODEC, action])
-        .arg(MAX_BYTES.to_string()).stderr(Stdio::null());
+        .arg(collection.limit().to_string()).arg(collection.member()).stderr(Stdio::null());
     cmd
 }
 
@@ -186,19 +200,39 @@ fn completion(child: &mut std::process::Child) -> Result<(), Error> {
     }
 }
 
-pub(super) fn save<T: Serialize>(workdir: &Path, name: &str, preset: &T) -> Result<(), Error> {
+pub(super) struct StagedPreset {
+    // Drop the temporary entry before closing the directory descriptor anchoring its path.
+    tmp: tempfile::NamedTempFile,
+    target: PathBuf,
+    collection: Collection,
+    dir: File,
+}
+
+impl StagedPreset {
+    pub(super) fn publish(self) -> Result<(), Error> {
+        match self.collection {
+            // Session save intentionally replaces the directory entry, not its old inode.
+            Collection::Session => self.tmp.persist(self.target),
+            Collection::Category => self.tmp.persist_noclobber(self.target),
+        }.map_err(|e| if e.error.kind() == io::ErrorKind::AlreadyExists { Error::Conflict } else { io_error(e.error) })?;
+        self.dir.sync_all().map_err(|_| Error::Unknown)
+    }
+}
+
+pub(super) fn stage<T: Serialize>(workdir: &Path, collection: Collection, name: &str, preset: &T) -> Result<StagedPreset, Error> {
     if !valid_name(name) { return Err(Error::Invalid); }
-    let dir = directory(workdir)?;
+    let dir = directory(workdir, collection)?;
     let root = anchored(&dir);
     let target = root.join(format!("{name}.zip"));
     match fs::symlink_metadata(&target) {
         Ok(meta) if !private_file(&meta) => return Err(Error::Denied),
+        Ok(_) if matches!(collection, Collection::Category) => return Err(Error::Conflict),
         Ok(_) => (),
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
         Err(e) => return Err(io_error(e)),
     }
     let tmp = tempfile::NamedTempFile::new_in(root).map_err(io_error)?;
-    let mut child = codec("save").stdin(Stdio::piped())
+    let mut child = codec("save", collection).stdin(Stdio::piped())
         .stdout(tmp.as_file().try_clone().map_err(io_error)?).spawn().map_err(io_error)?;
     let written = {
         let mut stream = BufWriter::new(child.stdin.take().expect("piped preset input"));
@@ -208,21 +242,19 @@ pub(super) fn save<T: Serialize>(workdir: &Path, name: &str, preset: &T) -> Resu
     completion(&mut child)?;
     written?;
     tmp.as_file().sync_all().map_err(io_error)?;
-    // rename replaces the directory entry, never writes through the old inode.
-    tmp.persist(target).map_err(|e| io_error(e.error))?;
-    dir.sync_all().map_err(|_| Error::Unknown)
+    Ok(StagedPreset { dir, target, collection, tmp })
 }
 
-pub(super) fn load(workdir: &Path, name: &str) -> Result<Value, Error> {
+pub(super) fn load<T: DeserializeOwned>(workdir: &Path, collection: Collection, name: &str) -> Result<T, Error> {
     if !valid_name(name) { return Err(Error::Invalid); }
-    let dir = directory(workdir)?;
+    let dir = directory(workdir, collection)?;
     let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(anchored(&dir).join(format!("{name}.zip"))).map_err(io_error)?;
     let meta = file.metadata().map_err(io_error)?;
     if !private_file(&meta) { return Err(Error::Denied); }
-    if meta.len() > MAX_BYTES { return Err(Error::Invalid); }
-    let mut child = codec("load").stdin(file).stdout(Stdio::piped()).spawn().map_err(io_error)?;
-    let parsed = serde_json::from_reader::<_, Envelope<Value>>(BufReader::new(
+    if meta.len() > collection.limit() { return Err(Error::Invalid); }
+    let mut child = codec("load", collection).stdin(file).stdout(Stdio::piped()).spawn().map_err(io_error)?;
+    let parsed = serde_json::from_reader::<_, Envelope<T>>(BufReader::new(
         child.stdout.take().expect("piped preset output"),
     ));
     // No value leaves storage until both the ZIP checksum and SHA-256 have passed.
@@ -236,8 +268,16 @@ pub(super) fn load(workdir: &Path, name: &str) -> Result<Value, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::os::unix::fs::symlink;
+
+    fn save(p: &Path, name: &str, value: &Value) -> Result<(), Error> {
+        stage(p, Collection::Session, name, value)?.publish()
+    }
+
+    fn load(p: &Path, name: &str) -> Result<Value, Error> {
+        super::load(p, Collection::Session, name)
+    }
 
     fn zip(root: &Path, filename: &str) -> PathBuf {
         root.join("ContextPresets").join(filename)
@@ -250,10 +290,14 @@ mod tests {
         let original = json!({"history":[{"role":"user","content":"first"}],"notes":[]});
         save(p, "Beta", &original).unwrap();
         save(p, "Alpha ①", &original).unwrap();
-        assert_eq!(list(p).unwrap(), ["Alpha ①.zip", "Beta.zip"]);
+        assert_eq!(list(p, Collection::Session).unwrap(), ["Alpha ①.zip", "Beta.zip"]);
         let archive = zip(p, "Alpha ①.zip");
         let old = File::open(&archive).unwrap();
         let new = json!({"history":[{"role":"assistant","content":"second"}]});
+        // An owner revision conflict after ZIP staging must leave no private orphan or replacement.
+        drop(stage(p, Collection::Session, "Alpha ①", &new).unwrap());
+        assert_eq!(load(p, "Alpha ①").unwrap(), original);
+        assert_eq!(fs::read_dir(zip(p, "")).unwrap().count(), 2);
         save(p, "Alpha ①", &new).unwrap();
         assert_eq!(load(p, "Alpha ①").unwrap(), new);
         assert_eq!(load(p, "Beta").unwrap(), original);
@@ -282,16 +326,16 @@ with zipfile.ZipFile(sys.stdin.buffer) as z:
             assert!(save(p, name, &value).is_err());
             assert!(load(p, name).is_err());
         }
-        assert!(ensure(Path::new("relative")).is_err());
-        assert!(ensure(&p.join("..")).is_err());
+        assert!(ensure(Path::new("relative"), Collection::Session).is_err());
+        assert!(ensure(&p.join(".."), Collection::Session).is_err());
         let elsewhere = tempfile::tempdir().unwrap();
         symlink(elsewhere.path(), p.join("workdir-link")).unwrap();
-        assert!(ensure(&p.join("workdir-link")).is_err());
+        assert!(ensure(&p.join("workdir-link"), Collection::Session).is_err());
         symlink(elsewhere.path(), p.join("ContextPresets")).unwrap();
-        assert!(ensure(p).is_err());
+        assert!(ensure(p, Collection::Session).is_err());
         assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
         fs::remove_file(p.join("ContextPresets")).unwrap();
-        ensure(p).unwrap();
+        ensure(p, Collection::Session).unwrap();
         let victim = tempfile::NamedTempFile::new_in(elsewhere.path()).unwrap();
         fs::write(victim.path(), b"untouched").unwrap();
         symlink(victim.path(), zip(p, "sym.zip")).unwrap();
@@ -301,7 +345,7 @@ with zipfile.ZipFile(sys.stdin.buffer) as z:
             assert!(save(p, name, &value).is_err());
             assert!(load(p, name).is_err());
         }
-        assert!(list(p).unwrap().is_empty());
+        assert!(list(p, Collection::Session).unwrap().is_empty());
         assert_eq!(fs::read(victim.path()).unwrap().as_slice(), b"untouched");
     }
 
@@ -321,7 +365,7 @@ with zipfile.ZipFile(sys.stdin.buffer) as z:
     fn rejects_damaged_oversize_or_noncanonical_archives() {
         let root = tempfile::tempdir().unwrap();
         let p = root.path();
-        ensure(p).unwrap();
+        ensure(p, Collection::Session).unwrap();
         let archive = zip(p, "test.zip");
         // Independently constructed ZIP fixtures: CRC alone is insufficient, and
         // a syntactically valid archive/digest is not enough for a schema match.

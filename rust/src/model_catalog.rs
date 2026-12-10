@@ -24,12 +24,14 @@ const USER_BIN_DIRS: [&str; 4] = [
     ".local/share/npm/bin",
 ];
 
+pub(crate) const PREFERRED_ASTRA: &str = "openai-codex/gpt-6-astra";
+
 /// Preferred menu order, restricted to identities advertised by live discovery.
 pub const PREFERRED_MODELS: [&str; 4] = [
     "openai-codex/gpt-6-luna",
     "openai-codex/gpt-6.1-sol",
     "openai-codex/gpt-6.1-terra",
-    "openai-codex/gpt-6-astra",
+    PREFERRED_ASTRA,
 ];
 
 /// Upgrade only inherited new-task defaults, never persisted or explicit selections.
@@ -43,14 +45,17 @@ pub fn preferred_default(selector: &str) -> &str {
     }
 }
 
-/// Compact UI-only family names; exact selectors remain authoritative in storage and APIs.
-pub fn model_display_name(selector: &str) -> &str {
-    match selector
-        .strip_prefix("openai-codex/gpt-")
+/// Recognize a Codex model by advertised selector, not display name or price.
+pub(crate) fn codex_family(selector: &str) -> Option<&str> {
+    selector.strip_prefix("openai-codex/gpt-")
         .and_then(|model| model.rsplit_once('-'))
         .filter(|(version, _)| !version.is_empty() && !version.contains('/'))
         .map(|(_, family)| family)
-    {
+}
+
+/// Compact UI-only family names; exact selectors remain authoritative in storage and APIs.
+pub fn model_display_name(selector: &str) -> &str {
+    match codex_family(selector) {
         Some("astra") => "Astra",
         Some("sol") => "Sol",
         Some("luna") => "Luna",
@@ -103,7 +108,7 @@ pub(crate) async fn discover_for(
     cwd: Option<&Path>,
     cancellation: Option<watch::Receiver<bool>>,
 ) -> Result<Value, String> {
-    if source.is_coexistence() {
+    if source.requires_source_witness() {
         source.binding_connection().await.map_err(|e| e.to_string())?;
     }
     let bytes = omp_command_for(&["models", "--json"], cwd, cancellation, Some(source)).await?;
@@ -124,7 +129,7 @@ pub(crate) async fn omp_command(
 fn selected_omp(source: Option<&crate::herdr::Herdr>) -> Result<Option<std::ffi::OsString>, String> {
     let key = if source.is_some_and(|s| s.is_private_editor()) { "TRACKR_PRIVATE_OMP_BIN" } else { "TRACKR_OMP_BIN" };
     let value = env::var_os(key);
-    if source.is_some_and(|s| s.is_coexistence())
+    if source.is_some_and(|s| s.requires_source_witness())
         && !value.as_ref().is_some_and(|p| Path::new(p).is_absolute() && is_executable(Path::new(p)))
     {
         return Err(format!("Selected source requires an executable absolute {key}."));
@@ -135,7 +140,8 @@ fn selected_omp(source: Option<&crate::herdr::Herdr>) -> Result<Option<std::ffi:
 /// Ordinary subprocesses get their project's socket/programs, never the backend's
 /// source registry or operator socket. This is routing, not a shell sandbox.
 pub(crate) fn scope_native_child(command: &mut Command, source: &crate::herdr::Herdr) -> Result<(), String> {
-    if !source.is_coexistence() { return Ok(()); }
+    command.env_remove(crate::native_launch::SOCKET).env_remove(crate::native_launch::MODEL);
+    if !source.requires_source_witness() { return Ok(()); }
     let endpoint = source.configured_endpoint().ok_or("Missing native source endpoint.")?;
     let herdr = source.configured_program().ok_or("Missing native source program.")?;
     let omp = PathBuf::from(selected_omp(Some(source))?.ok_or("Missing native source OMP.")?);
@@ -159,6 +165,18 @@ async fn omp_command_for(
     cancellation: Option<watch::Receiver<bool>>,
     source: Option<&crate::herdr::Herdr>,
 ) -> Result<Vec<u8>, String> {
+    let (command, program, cwd) = prepare_omp(args, cwd, source)?;
+    // The detached process owner kills/reaps even if the client drops its future.
+    tokio::spawn(async move { run(command, &program, &cwd, cancellation, TIMEOUT).await })
+        .await
+        .map_err(|_| "Oh My Pi command stopped unexpectedly.".to_owned())?
+}
+
+pub(crate) fn prepare_omp(
+    args: &[&str],
+    cwd: Option<&Path>,
+    source: Option<&crate::herdr::Herdr>,
+) -> Result<(Command, PathBuf, PathBuf), String> {
     let cwd = cwd
         .map(Path::to_path_buf)
         .map_or_else(env::current_dir, Ok)
@@ -210,17 +228,17 @@ async fn omp_command_for(
         .stderr(Stdio::piped());
     if let Some(source) = source {
         scope_native_child(&mut command, source)?;
+    } else {
+        command.env_remove(crate::native_launch::SOCKET).env_remove(crate::native_launch::MODEL)
+            .env_remove(crate::native_sources::ENV).env_remove("TRACKR_PRIVATE_OMP_BIN")
+            .env_remove(crate::context_client::TRUSTED_LOCAL_SOCKET);
     }
     if env::var_os("HOME").is_none() {
         if let Some(home) = home {
             command.env("HOME", home);
         }
     }
-    // Like process::command, the detached owner always kills/reaps descendants,
-    // even if the requesting HTTP client disappears while discovery is running.
-    tokio::spawn(async move { run(command, &program, &cwd, cancellation).await })
-        .await
-        .map_err(|_| "Oh My Pi command stopped unexpectedly.".to_owned())?
+    Ok((command, program, cwd))
 }
 
 fn resolve_executable(
@@ -261,11 +279,12 @@ fn is_executable(path: &Path) -> bool {
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
-async fn run(
+pub(crate) async fn run(
     mut command: Command,
     program: &Path,
     cwd: &Path,
     cancellation: Option<watch::Receiver<bool>>,
+    timeout: Duration,
 ) -> Result<Vec<u8>, String> {
     if cancellation
         .as_ref()
@@ -313,7 +332,7 @@ async fn run(
             .await?;
         Ok::<_, std::io::Error>(bytes)
     });
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let completed = loop {
         match child.exited() {
             Ok(true) => break Ok(()),
@@ -321,7 +340,7 @@ async fn run(
             Ok(false) => {}
         }
         if Instant::now() >= deadline {
-            break Err("Oh My Pi command timed out after 15 seconds. Check provider connectivity, command-backed credentials, and project extensions.".to_owned());
+            break Err(format!("Oh My Pi command timed out after {} seconds. Check provider connectivity, command-backed credentials, and project extensions.", timeout.as_secs()));
         }
         tokio::select! {
             _ = &mut cancelled => break Err("Oh My Pi command was cancelled.".to_owned()),

@@ -146,16 +146,41 @@ impl GoalReport {
         goal_text(&self.evidence, 5_000, "evidence")
     }
 
-    pub(crate) fn missing(detail: &str) -> Self {
-        let evidence = detail.trim();
-        let evidence = if evidence.is_empty() { "No authenticated evidence was available." } else { evidence };
-        Self {
-            outcome: GoalOutcome::NeedsInput,
-            reason: "No valid goal report.".into(),
-            evidence: evidence[..evidence.floor_char_boundary(5_000)].into(),
-            replay_safe: false,
+}
+
+/// Authenticated native observation, not a claim by the agent or proof of the goal.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectClass {
+    PreSend,
+    ConfirmedFailure,
+    CommittedAction,
+    UnknownDispatch,
+}
+
+impl EffectClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PreSend => "pre_send",
+            Self::ConfirmedFailure => "confirmed_failure",
+            Self::CommittedAction => "committed_action",
+            Self::UnknownDispatch => "unknown_dispatch",
         }
     }
+}
+
+/// Private, executor-issued identity of the effect. Never include the target or digest
+/// in public task history, project saves or the diagnostic command prompt.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EffectCheckpoint {
+    pub class: EffectClass,
+    pub target: Option<String>,
+    pub sha256: Option<String>,
+    /// Affirmative before/after observation for this same operation. A no-op
+    /// may be read back as state but must not buy another execution turn.
+    #[serde(default)]
+    pub changed: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
@@ -166,9 +191,22 @@ pub struct GoalAttempt {
     /// False includes preparation, verification, or interruption errors.
     pub execution_succeeded: bool,
     pub execution_error: Option<String>,
-    pub report: GoalReport,
-    /// achieved, retry_scheduled, escalated, or waiting.
+    /// Null when the native goal report was absent. Existing historical synthesized
+    /// diagnostics are retained verbatim rather than retroactively reclassified.
+    pub report: Option<GoalReport>,
+    #[serde(default)]
+    pub parent_attempt_id: Option<Uuid>,
+    #[serde(default)]
+    pub checkpoint: Option<EffectClass>,
+    /// Result of the independent inspect on this attempt; null means not observed.
+    #[serde(default)]
+    pub diagnostic_readback: Option<bool>,
+    /// achieved, retry_scheduled, diagnostic_scheduled, repair_scheduled, prerequisite_wait, escalated, or waiting.
     pub disposition: String,
+    /// Exact authored prerequisites that were unmet at prerequisite_wait settlement.
+    /// Absent for every other disposition; saved/imported evidence never grants replay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wait_prerequisite_ids: Vec<Uuid>,
 }
 
 /// Read-only evidence; an incident never grants a task admission.
@@ -249,9 +287,8 @@ impl TaskKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
-#[cfg_attr(feature = "openapi", derive(schemars::JsonSchema))]
 pub enum UsagePolicy {
     LunaOnly,
     Economy,
@@ -472,9 +509,8 @@ fn normalize_todo_phases(
     Ok(phases)
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[cfg_attr(feature = "openapi", derive(schemars::JsonSchema))]
 pub struct TaskTypePreferences {
     pub agentic_loop: u8,
     pub prompt_user_to_complete_task: u8,
@@ -510,9 +546,8 @@ impl TaskTypePreferences {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[cfg_attr(feature = "openapi", derive(schemars::JsonSchema))]
 pub struct DialogTarget {
     pub tab_id: String,
     pub agent_id: String,
@@ -1410,8 +1445,8 @@ pub struct NativeTaskSource {
     pub agent_id: String,
     pub tab_id: String,
     /// Native runtime label, not a second managed roster identity. Clients display
-    /// a corroborated named owner using exact scoped hierarchy/task-binding evidence;
-    /// observation provenance and read-only execution authority remain unchanged.
+    /// a named owner only from the current hierarchy's managed_agent_id;
+    /// a retained task/pane binding never establishes current ownership.
     pub agent_name: String,
     /// Required response boolean: deleted owners leave the roster, not task/session history.
     /// Legacy persisted omission defaults to false. Current reads use tombstones scoped
@@ -1445,6 +1480,10 @@ pub struct LoopProgress {
     pub iteration: u16,
     /// Milliseconds counted by the loop deadline, excluding only existing usage waits.
     pub elapsed_ms: u64,
+    /// Portion of elapsed_ms since admission of this iteration; null in older evidence.
+    #[serde(default)]
+    #[cfg_attr(feature = "openapi", schemars(required, extend("readOnly" = true, "type" = ["integer", "null"])))]
+    pub iteration_elapsed_ms: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1552,6 +1591,13 @@ pub struct Task {
     #[serde(default)]
     #[cfg_attr(feature = "openapi", schemars(extend("readOnly" = true)))]
     pub loop_progress: Option<LoopProgress>,
+    /// Wall time of the latest managed non-loop admission, including waits. A
+    /// native prompt instead reports its span to the latest observed assistant
+    /// entry on its branch. Null for loops (see loop_progress), no observation,
+    /// or a managed interval interrupted without a known end. Never a run lease.
+    #[serde(default)]
+    #[cfg_attr(feature = "openapi", schemars(required, extend("readOnly" = true, "type" = ["integer", "null"])))]
+    pub elapsed_ms: Option<u64>,
     pub status: Status,
     pub execution_state: ExecutionState,
     /// Read-only live model/tool activity, never durable execution or permission authority.
@@ -1807,18 +1853,20 @@ pub struct AssignContextSpace {
     pub context_space_id: Uuid,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[cfg_attr(feature = "openapi", derive(schemars::JsonSchema))]
 pub struct CreateTaskList {
-    pub title: String,
-    pub description: String,
+    /// Workspace goals verbatim. Blank requests inference from the current task graph.
+    #[schemars(length(max = 10000))]
+    pub goals: String,
+    /// Revision read from the same workspace's goals before opening the editor.
+    pub expected_goals_revision: u64,
     pub model: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    #[cfg_attr(feature = "openapi", schemars(skip_deserializing))]
+    #[schemars(skip_deserializing)]
     pub space_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schemars(skip_deserializing))]
+    #[schemars(skip_deserializing)]
     pub space_name: Option<String>,
     #[serde(default)]
     pub usage_policy: UsagePolicy,
@@ -1830,8 +1878,7 @@ pub struct CreateTaskList {
 
 impl CreateTaskList {
     pub fn normalize(mut self) -> Result<Self, ValidationError> {
-        self.title = normalized_required(self.title, 200, "title")?;
-        self.description = normalized_required(self.description, 5_000, "description")?;
+        validate_project_goals(&self.goals)?;
         self.model = normalize_model(Some(self.model))?
             .ok_or_else(|| ValidationError::new("model is required"))?;
         self.task_type_preferences = self.task_type_preferences.normalize()?;
@@ -1972,6 +2019,9 @@ pub fn validate_authoring_scope(
     }
     match type_name.rsplit("::").next().unwrap_or(type_name) {
         "ReorderTasks" if !value.is_object() => Err(ValidationError::new("order must be an object")),
+        "UpdateProjectGoals" if !value.is_object() => Err(ValidationError::new("goals update must be an object")),
+        "CreateTaskList" if !value.is_object() => Err(ValidationError::new("task list request must be an object")),
+        "SubmitCompletionCandidate" if !value.is_object() => Err(ValidationError::new("completion candidate must be an object")),
         "CreateTask" | "UpdateTask" | "CreateTaskList" => task(value),
         "Configuration" => {
             if value.get("space_id").is_some() {
@@ -2003,6 +2053,112 @@ pub struct Project {
     #[serde(default = "default_max_agents")]
     #[cfg_attr(feature = "openapi", schemars(required, range(min = 1, max = 65535)))]
     pub max_agents: u16,
+}
+
+pub const MAX_PROJECT_GOALS_CHARS: usize = 10_000;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ProjectGoals {
+    #[cfg_attr(feature = "openapi", schemars(length(max = 10000)))]
+    pub goals: String,
+    pub revision: u64,
+}
+
+/// A decision concerns only the goals text at this revision in the addressed workspace.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceGoalReview {
+    pub revision: u64,
+    pub decision_required: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CompletionCheckStatus {
+    Unconfigured,
+    AwaitingCandidate,
+    Pending,
+    Passed,
+    Failed,
+    Inconclusive,
+    Stale,
+}
+
+impl std::fmt::Display for CompletionCheckStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unconfigured => "unconfigured",
+            Self::AwaitingCandidate => "awaiting_candidate",
+            Self::Pending => "pending",
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::Inconclusive => "inconclusive",
+            Self::Stale => "stale",
+        })
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CompletionCheckState {
+    pub project_id: Uuid,
+    pub goals_revision: u64,
+    #[schemars(required, extend("type" = ["string", "null"]))]
+    pub checker_id: Option<String>,
+    #[schemars(required, extend("type" = ["string", "null"]))]
+    pub criteria: Option<String>,
+    #[schemars(required, extend("type" = ["string", "null"], "pattern" = "^[0-9a-f]{64}$"))]
+    pub candidate_sha256: Option<String>,
+    pub status: CompletionCheckStatus,
+    #[schemars(required, extend("type" = ["string", "null"]))]
+    pub findings: Option<String>,
+}
+
+pub(crate) fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn check_digest<E: serde::de::Error>(s: String) -> Result<String, E> {
+    if is_sha256(&s) { Ok(s) } else { Err(E::custom("expected 64 lowercase hexadecimal digits")) }
+}
+
+fn digest<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    check_digest(String::deserialize(d)?)
+}
+
+fn nullable_digest<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(d)?.map(check_digest).transpose()
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitCompletionCandidate {
+    pub expected_goals_revision: u64,
+    #[serde(deserialize_with = "nullable_digest")]
+    #[schemars(required, extend("type" = ["string", "null"], "pattern" = "^[0-9a-f]{64}$"))]
+    pub expected_candidate_sha256: Option<String>,
+    #[serde(deserialize_with = "digest")]
+    #[schemars(extend("pattern" = "^[0-9a-f]{64}$"))]
+    pub candidate_sha256: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct UpdateProjectGoals {
+    #[cfg_attr(feature = "openapi", schemars(length(max = 10000)))]
+    pub goals: String,
+    pub expected_revision: u64,
+}
+
+pub fn validate_project_goals(goals: &str) -> Result<(), ValidationError> {
+    if goals.chars().nth(MAX_PROJECT_GOALS_CHARS).is_some() {
+        return Err(ValidationError::new("Workspace goals must be at most 10000 Unicode scalar values."));
+    }
+    Ok(())
 }
 
 pub const fn default_max_parallel_tasks() -> u16 {
@@ -2073,30 +2229,20 @@ pub struct ProjectChangesQuery {
     pub after: Option<Uuid>,
 }
 
-/// Logical source of a *new* workspace; never an endpoint or authority over existing owners.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, clap::ValueEnum)]
+/// Compatibility assertion for workspace creation; never a source selector or endpoint.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-#[value(rename_all = "snake_case")]
 #[cfg_attr(feature = "openapi", derive(schemars::JsonSchema))]
 pub enum NativeSourceChoice {
     Legacy,
     PrivateEditor,
 }
 
-impl NativeSourceChoice {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Legacy => "legacy",
-            Self::PrivateEditor => "private_editor",
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "openapi", derive(schemars::JsonSchema))]
 pub struct CreateProjectQuery {
-    /// Omit to retain the historical primary. Private creation requires source coexistence.
+    /// Omit for normal creation. An explicit source must match the installation policy.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_source: Option<NativeSourceChoice>,
 }
@@ -2132,6 +2278,8 @@ pub enum ProjectEditorCapability {
 pub struct ProjectNativeSource {
     pub source: ProjectSourceKind,
     pub editor: ProjectEditorCapability,
+    /// Historical wire name: the installation is configured to create on Editable.
+    /// This does not report availability, grant editing, or enable a source picker.
     pub private_creation_enabled: bool,
 }
 
@@ -2235,6 +2383,10 @@ pub struct AvailableSpace {
     pub name: String,
     pub endpoint: String,
     pub server_incarnation: String,
+    /// Persisted identity from this native snapshot, for server-side enrollment checks.
+    #[serde(skip)]
+    #[cfg_attr(feature = "openapi", schemars(skip))]
+    pub native_durable_id: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -2280,6 +2432,12 @@ pub struct AvailableAgent {
     #[serde(default)]
     #[cfg_attr(feature = "openapi", schemars(extend("readOnly" = true)))]
     pub native_mutable: bool,
+    /// Native Context picker membership: this exact occupation has a registered
+    /// Trackr native Context owner in its bound project. Named managed owners
+    /// use their separate roster policy. Never an inspection or edit grant.
+    #[serde(default)]
+    #[cfg_attr(feature = "openapi", schemars(extend("readOnly" = true)))]
+    pub context_eligible: bool,
     /// Exact live Herdr occupancy UUID from the pane and agent records, or null
     /// when it cannot be verified. Retain this value from the selected row.
     #[cfg_attr(feature = "openapi", schemars(extend("readOnly" = true)))]
@@ -2327,6 +2485,17 @@ pub struct NativeAgentTarget {
     pub workspace_id: String,
     pub tab_id: String,
     pub expected_name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(schemars::JsonSchema))]
+pub struct FocusNativeAgent {
+    pub workspace_id: String,
+    pub tab_id: String,
+    pub expected_name: String,
+    /// Occupancy UUID from the originally selected hierarchy row, not a new lookup.
+    pub expected_occupancy_id: Uuid,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -3226,8 +3395,8 @@ mod tests {
     #[test]
     fn list_preferences_accept_supported_boundary_and_reject_out_of_range() {
         let request: CreateTaskList = serde_json::from_value(serde_json::json!({
-            "title":"Plan",
-            "description":"Create the work list",
+            "goals":"Create the work list",
+            "expected_goals_revision":0,
             "model":"provider/model",
             "space_id":"workspace",
             "task_type_preferences":{
@@ -3239,8 +3408,8 @@ mod tests {
         .unwrap();
         assert!(request.normalize().is_ok());
         let invalid: CreateTaskList = serde_json::from_value(serde_json::json!({
-            "title":"Plan",
-            "description":"Create the work list",
+            "goals":"Create the work list",
+            "expected_goals_revision":0,
             "model":"provider/model",
             "space_id":"workspace",
             "task_type_preferences":{
@@ -3251,6 +3420,53 @@ mod tests {
         }))
         .unwrap();
         assert!(invalid.normalize().is_err());
+    }
+
+    #[test]
+    fn orchestration_preserves_goals_and_requires_a_revision() {
+        let text = format!(" \n{}\r\n", "🦀".repeat(9_996));
+        let mut body = serde_json::json!({
+            "goals":text, "expected_goals_revision":17, "model":"provider/model",
+            "task_type_preferences":{"agentic_loop":0,"prompt_user_to_complete_task":0,"ask_user":1}
+        });
+        let parse = |value| serde_json::from_value::<CreateTaskList>(value);
+        let accepted = parse(body.clone()).unwrap().normalize().unwrap();
+        assert_eq!(accepted.goals, text);
+        assert_eq!(accepted.expected_goals_revision, 17);
+        body["goals"] = serde_json::json!(text + "!");
+        assert!(parse(body.clone()).unwrap().normalize().is_err());
+        body["goals"] = serde_json::json!("");
+        assert_eq!(parse(body.clone()).unwrap().normalize().unwrap().goals, "");
+
+        for field in ["goals", "expected_goals_revision"] {
+            let mut missing = body.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(parse(missing).is_err(), "{field}");
+        }
+        for field in ["title", "description"] {
+            let mut obsolete = body.clone();
+            obsolete[field] = serde_json::json!("not a workspace goal");
+            assert!(parse(obsolete).is_err(), "{field}");
+        }
+        for invalid in [serde_json::json!(null), serde_json::json!("17"), serde_json::json!(-1), serde_json::json!(1.5)] {
+            body["expected_goals_revision"] = invalid;
+            assert!(parse(body.clone()).is_err());
+        }
+        assert!(validate_authoring_scope("CreateTaskList", &serde_json::json!(["", 0, "provider/model"])).is_err());
+    }
+
+    #[test]
+    fn goal_review_reports_its_revision_and_nullable_reason_without_goals_text() {
+        for reason in [None, Some("No identifiable goal".to_owned())] {
+            let review = WorkspaceGoalReview {
+                revision: 42,
+                decision_required: reason.is_some(),
+                reason: reason.clone(),
+            };
+            assert_eq!(serde_json::to_value(review).unwrap(), serde_json::json!({
+                "revision":42, "decision_required":reason.is_some(), "reason":reason
+            }));
+        }
     }
 
     #[test]

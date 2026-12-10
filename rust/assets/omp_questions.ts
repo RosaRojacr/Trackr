@@ -218,7 +218,8 @@ function trackrAnswer(question: Question, result: ExtensionAskDialogResult): Que
 
 /** Each agent UI owns its lease; duplicate extensions in one session share its controller. */
 export function installQuestions(pi: ExtensionAPI, initialOptions: QuestionOptions,
-	notePolicyNotice?: (sessionId: string, payload: object) => void): QuestionBridge {
+	notePolicyNotice?: (sessionId: string, payload: object) => void,
+	noteAskDeclaration?: (native: object, definition: object) => void): QuestionBridge {
 	// v1 belongs to the retired public-UI adapter, not this native-policy ABI.
 	const key = Symbol.for("herdr-trackr.questions.v2");
 	type AskExecution = ToolDefinition<InstanceType<ExtensionAPI["pi"]["AskTool"]>["parameters"]>["execute"];
@@ -920,10 +921,13 @@ export function installQuestions(pi: ExtensionAPI, initialOptions: QuestionOptio
 				throw error;
 			} finally { asksWaiting--; }
 	};
-	if (!initialOptions.enrollmentOnly) pi.registerTool({
-		name: "ask", label: native.label, description: native.description, parameters: native.parameters,
-		approval: native.approval, strict: native.strict, loadMode: native.loadMode,
-		execute: executeAsk,
-	});
+	if (!initialOptions.enrollmentOnly) {
+		const declaration = {
+			name: "ask", label: native.label, description: native.description, parameters: native.parameters,
+			approval: native.approval, strict: native.strict, loadMode: native.loadMode, execute: executeAsk,
+		};
+		pi.registerTool(declaration);
+		noteAskDeclaration?.(native, declaration);
+	}
 	return controller;
 }

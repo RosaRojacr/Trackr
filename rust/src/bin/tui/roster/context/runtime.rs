@@ -1,6 +1,6 @@
 //! A scoped, as-of read. The worker receives a selection, never an OMP session path.
 use super::*;
-use herdr_trackr::{context_client::PrivateGrant, inspection::{ContextBasis, ContextCategory, ContextEntry, ContextReport, ContextWindow}, types::ExecutionState};
+use herdr_trackr::{context_client::PrivateGrant, inspection::{ContextBasis, ContextCategory, ContextEntry, ContextReport, ContextWindow, owner::LocalSource}, types::ExecutionState};
 use std::{path::PathBuf, sync::mpsc::{self, Receiver, TryRecvError}, time::{Duration, Instant}};
 
 #[derive(Default)]
@@ -117,23 +117,25 @@ impl Inspector {
         });
         self.notice = report.reason.unwrap_or_else(|| format!("{} (as of {} ms UTC)", self.runtime.basis.unwrap(), report.sampled_at_ms.map_or_else(|| "unknown".into(), |n| n.to_string())));
         if report.basis == ContextBasis::Unavailable {
-            self.replace_contents(None, vec![], vec![]);
+            self.replace_contents(None, vec![], vec![], vec![]);
             return;
         }
-        self.replace_contents(report.window, report.categories, report.entries);
+        self.replace_contents(report.window, report.categories, report.entries, vec![]);
     }
 
-    pub(super) fn replace_contents(&mut self, window: Option<ContextWindow>, categories: Vec<ContextCategory>, entries: Vec<ContextEntry>) {
+    pub(super) fn replace_contents(&mut self, window: Option<ContextWindow>, categories: Vec<ContextCategory>, entries: Vec<ContextEntry>, local_sources: Vec<LocalSource>) {
+        self.without_owner_rows();
         if let Some(find) = &mut self.find { find.invalidate(); }
         let old_entries = std::mem::take(&mut self.entries);
         let old_tools = std::mem::take(&mut self.tools);
         let previous = self.rows.get(self.row).copied();
         let scroll = self.scroll;
+        self.focus_fold = None;
+        if self.focus == viewer::TOOL_FOCUS { self.focus = 2; }
         self.rows.clear();
         self.runtime.estimates.fill(None);
         self.runtime.live_categories.fill(false);
         self.document = viewer::Document::default();
-        self.paper = Default::default();
         self.usage.reported = window;
         for category in categories {
             if let Some(index) = group(&category.id) {
@@ -153,24 +155,67 @@ impl Inspector {
             }
             self.entries.push(Entry {
                 group, label: entry.label.into(), tool, available: entry.raw.is_some(), text: entry.raw.unwrap_or_default(),
-                formatted: matches!(group, 5 | 6).then_some(Presentation::Message),
+                formatted: match entry.category.as_str() {
+                    "builtin" | "custom" if self.page == Page::Live && self.runtime.owner_epoch.is_some() && !entry.truncated =>
+                        Some(Presentation::Tool(viewer::ToolView::default())),
+                    "user" | "assistant" => Some(Presentation::Message),
+                    _ => None,
+                },
                 estimate: entry.estimate.and_then(|n| n.try_into().ok()), timestamp_ms: entry.timestamp_ms, truncated: entry.truncated,
             });
         }
         self.captured = composition::CapturedText::from_entries(&self.entries);
+        for source in local_sources {
+            let Some(group) = group(&source.category) else { continue };
+            if old_entries.is_empty() && self.entries.is_empty() { self.expanded[group] = true; }
+            let origin = match source.kind {
+                LocalSourceKind::CurrentFile => "Current file",
+                LocalSourceKind::BundledTemplate => "Bundled template reference",
+            };
+            self.entries.push(Entry {
+                group, label: format!("{origin}: {}", source.label).into(), tool: None,
+                text: source.raw, formatted: Some(Presentation::LocalSource { kind: source.kind, id: source.id }),
+                estimate: None, timestamp_ms: None, available: true, truncated: false,
+            });
+        }
         if old_tools != self.tools { self.collapsed_tools.clear(); }
         self.chronological &= !self.entries.is_empty();
         let target = match previous {
             Some(Node::Category(g)) if !old_entries.is_empty() => Node::Category(g),
             Some(Node::Tool(g, n)) if old_tools == self.tools => Node::Tool(g,n),
-            Some(Node::Entry(n)) if let Some(old) = old_entries.get(n) => self.entries.iter().position(|e|
-                e.group == old.group && e.timestamp_ms == old.timestamp_ms && e.label == old.label && e.text == old.text
-                && e.tool.and_then(|i| self.tools.get(i)) == old.tool.and_then(|i| old_tools.get(i)))
-                .map_or(Node::Category(old.group), Node::Entry),
+            Some(Node::Entry(n)) if let Some(old) = old_entries.get(n) => {
+                let found = if let Some(identity) = old.local_source() {
+                    self.entries.iter().position(|e| e.local_source() == Some(identity))
+                } else if self.page == Page::Live {
+                    // Only a producer target with its original fence can identify this
+                    // row in a newer sample. The owner projection restores those below.
+                    None
+                } else {
+                    self.entries.iter().position(|e| e.local_source().is_none() && e.group == old.group
+                        && e.timestamp_ms == old.timestamp_ms && e.label == old.label && e.text == old.text
+                        && e.available == old.available && e.truncated == old.truncated
+                        && e.tool.and_then(|i| self.tools.get(i)) == old.tool.and_then(|i| old_tools.get(i)))
+                };
+                found.map_or(Node::Category(old.group), Node::Entry)
+            }
             _ => Node::Entry(0),
         };
+        // If the selected file disappeared, its category is the safe fallback, not
+        // whichever chronological row happens to occupy the old position.
+        if let (Some(Node::Entry(old)), Node::Category(_)) = (previous, target)
+            && old_entries[old].local_source().is_some() { self.chronological = false; }
+        if let (Some(Node::Entry(old)), Node::Entry(new)) = (previous, target)
+            && old_entries.get(old).is_some_and(|e| e.local_source().is_some()) && !self.chronological {
+            self.expanded[self.entries[new].group] = true;
+        }
         self.rebuild();
         self.row = self.rows.iter().position(|n| *n == target).unwrap_or(0);
+        let retain_paper = if let (Some(Node::Entry(old)), Node::Entry(new)) = (previous, target)
+            && self.rows.get(self.row) == Some(&target) && self.tab == 1
+            && old_entries.get(old).is_some_and(|e| e.local_source().is_some()) {
+            self.paper.rebind_source_leaf(old, new, &old_entries[old].text, &self.entries[new].text)
+        } else { false };
+        if !retain_paper { self.paper = Default::default(); }
         if self.rows.get(self.row) == Some(&target) && previous.is_some() && !old_entries.is_empty()
             && !(matches!(previous, Some(Node::Entry(_))) && !matches!(target, Node::Entry(_))) {
             self.scroll = scroll;
@@ -186,6 +231,53 @@ impl Inspector {
 mod tests {
     use super::*;
     use herdr_trackr::inspection::{ContextEntry, ContextOwner};
+
+    #[test]
+    fn tool_default_keeps_other_sources_raw_and_honors_an_explicit_tab_choice() {
+        let id = Uuid::from_u128(1);
+        let mut v = Inspector::roster(Owner::Managed(id, id), "Reader".into(), "");
+        v.runtime.owner_epoch = Some(id);
+        let leaf = |category: &str, text: &str| ContextEntry {
+            category: category.into(), label: "Item".into(), raw: Some(text.into()),
+            timestamp_ms: None, estimate: None, tool: None, truncated: false,
+        };
+        v.replace_contents(None, vec![], vec![leaf("instructions", "alpha  \r\n\tβ\r\n"),
+            leaf("custom", r#"{"name":"demo","description":"description"}"#)], vec![]);
+        v.set_tree_view(true);
+        v.select_tree_row(1);
+        assert_eq!(v.tab, 0);
+        v.select_tree_row(0);
+        assert_eq!(v.tab, 1);
+        v.select_tree_row(1);
+        v.activate(Hit::Tab(1), &mut Clipboard::Memory(String::new()));
+        v.select_tree_row(0);
+        v.select_tree_row(1);
+        assert_eq!(v.tab, 1);
+    }
+
+    #[test]
+    fn formatted_copy_treats_a_descriptor_as_documentation_only_from_the_owner_tool_source() {
+        let raw = r#"{"name":"example","description":"first\nsecond","parameters":{"type":"object"}}"#;
+        for (page, category, is_documentation) in [
+            (Page::Live, "custom", true),
+            (Page::Live, "tool_results", false),
+            (Page::Live, "system_context", false),
+            (Page::History, "custom", false),
+        ] {
+            let id = Uuid::from_u128(1);
+            let mut view = Inspector::new(Owner::Managed(id, id), "Reader".into());
+            view.page = page;
+            view.runtime.owner_epoch = Some(id);
+            view.replace_contents(None, vec![], vec![ContextEntry {
+                category: category.into(), label: "example".into(), raw: Some(raw.into()),
+                timestamp_ms: None, estimate: None, tool: None, truncated: false,
+            }], vec![]);
+            assert_eq!(view.copy_text(false), raw);
+            let formatted = view.copy_text(true);
+            if is_documentation { assert!(formatted.contains("Description") && !formatted.contains(raw)); }
+            else { assert!(formatted.contains(raw), "lost literal {category} body: {formatted}"); }
+        }
+    }
 
     #[test]
     fn new_confirmed_managed_attempt_replaces_only_the_private_scope() {
@@ -254,6 +346,11 @@ mod tests {
         assert_eq!(view.scroll, 4);
         assert_eq!(view.entries.iter().map(|e|e.text.as_str()).collect::<Vec<_>>(), ["retained","new"]);
         view.select_tree_row(1);
+        assert_eq!(view.copy_text(false), "new");
+        let mut retained = sample(&[("new", 30)]);
+        retained.basis = ContextBasis::TaskSnapshot;
+        view.show_sample(retained);
+        assert_eq!(view.selection_source(), "Historical task snapshot");
         assert_eq!(view.copy_text(false), "new");
         let mut unavailable = sample(&[]);
         unavailable.basis = ContextBasis::Unavailable;

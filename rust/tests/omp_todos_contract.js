@@ -326,6 +326,44 @@ try {
 		await original.emit("session_shutdown");
 	}
 
+	// A busy journal can invalidate a background read without invalidating
+	// any writes. Don't flash an error or pass a durability guard for that read.
+	const busy = fixture();
+	const observerBusy = busy.extension();
+	const stable = busy.snapshot;
+	const race = { ...stable, durability: "pending", error: "Todo state changed during persistence confirmation." };
+	busy.snapshot = race;
+	const diagnosticStart = diagnostics.length;
+	await observerBusy.emit("session_start");
+	assert.equal([...busy.sources.values()][0].snapshot.error, race.error);
+	assert.ok(observerBusy.bridge.failure);
+	assert.equal(observerBusy.bridge.connected(busy.ctx), false);
+	assert.ok(busy.statuses.get("trackr-todos"));
+	now += 9999;
+	await observerBusy.emit("tool_execution_end");
+	assert.deepEqual(busy.notifications, []);
+	assert.equal(diagnostics.length, diagnosticStart);
+	now++;
+	await observerBusy.emit("agent_end");
+	await observerBusy.bridge.sync(busy.ctx);
+	assert.equal(busy.notifications.length, 1, "one alert for a sustained confirmation race");
+	assert.equal(diagnostics.length, diagnosticStart + 1);
+	busy.snapshot = stable;
+	await observerBusy.bridge.sync(busy.ctx);
+	assert.equal(observerBusy.bridge.failure, undefined);
+	assert.equal(observerBusy.bridge.connected(busy.ctx), true);
+	busy.snapshot = race;
+	await observerBusy.bridge.sync(busy.ctx);
+	now += 10000;
+	busy.snapshot = { ...race, branchId: "different-branch" };
+	await observerBusy.bridge.sync(busy.ctx);
+	assert.equal(busy.notifications.length, 1, "new branch does not inherit the old race");
+	busy.snapshot = { ...busy.snapshot, error: "Todo session persistence could not be confirmed." };
+	await observerBusy.bridge.sync(busy.ctx);
+	assert.equal(busy.notifications.length, 2, "storage failure alerts on its first observation");
+	assert.ok(busy.notifications[1].includes(busy.snapshot.error));
+	await observerBusy.emit("session_shutdown");
+
 	const optional = fixture();
 	let offline = true;
 	const observer = optional.extension(optional.ctx, undefined, transportFailed => offline || transportFailed);

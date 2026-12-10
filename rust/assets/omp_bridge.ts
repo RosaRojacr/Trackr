@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { dlopen, FFIType, ptr } from "bun:ffi";
-import { installContext, type ContextHost, type ContextConnection } from "./context.ts";
+import { installContext, type AlmaProfile, type ContextHost, type ContextConnection } from "./context.ts";
 import { chmodSync, closeSync, existsSync, fstatSync, lstatSync, openSync, readFileSync, readSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { agentPauseGate as NativePauseGate } from "@oh-my-pi/pi-agent-core";
@@ -9,7 +9,7 @@ import { installQuestions } from "./questions.ts";
 import { installSubagentObserver, installTodos } from "./todos.ts";
 import { installScreenshots } from "./screenshots.ts";
 
-type Config = { directory: string; apiUrl: string; dashboardUnit: string | null; backendPid?: number; backendStartTicks?: string; recovery?: boolean };
+type Config = { directory: string; apiUrl: string; dashboardUnit: string | null; backendPid?: number; backendStartTicks?: string; contextVerifyKey?: string; recovery?: boolean; alma?: AlmaProfile };
 type TodoGuard = Pick<NativeTodoSnapshot, "sourceInstanceId" | "sessionId" | "branchId" | "generationId" | "revision" | "sourceEntryId">;
 type TodoProof = TodoGuard & { generationId: string; sourceEntryId: string };
 type NativePlan = { phase: string; items: string[] }[];
@@ -28,13 +28,72 @@ type ChildDispatch = {
 	confirmed: Map<string, ChildConfirmation>;
 };
 type TaskImage = { type: "image"; data: string; mimeType: "image/png" | "image/jpeg" | "image/gif" | "image/webp" };
+type EffectClass = "pre_send" | "confirmed_failure" | "committed_action" | "unknown_dispatch";
+type Checkpoint = { class: EffectClass; target?: string | null; sha256?: string | null; changed?: boolean };
+type Readback = { classification: EffectClass; observed: "matches" | "not_applicable" | "unverified"; target?: string };
+const diagnosticTools = ["inspect_attempt_checkpoint", "submit_goal_outcome"] as const;
+const safeTarget = (path: unknown): path is string => typeof path === "string" && path.length <= 512 &&
+	path.split("/").every(part => /^[A-Za-z0-9_-][A-Za-z0-9._ -]{0,127}$/.test(part));
+// Pin each directory descriptor; never follow symlinks, block on special files,
+// or hash a linked, growing or changing file. Never store or return its bytes.
+function compareFile(ctx: ExtensionContext, point: Checkpoint): "matches" | "differs" | "unverified" {
+	const file = point.target, hash = point.sha256;
+	if (!safeTarget(file) || typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash)) return "unverified";
+	const fds: number[] = [];
+	try {
+		const permitted = () => ctx.inspectFileApproval?.("read", file)?.policy === "allow";
+		if (!permitted()) return "unverified";
+		const parts = file.split("/");
+		const pin = 0o10000000 | 0o400000; // Linux O_PATH | O_NOFOLLOW, including the leaf.
+		const directory = pin | 0o200000;   // O_DIRECTORY
+		fds.push(openSync(ctx.cwd, directory));
+		const namesIntact = (count: number) => {
+			const root = lstatSync(ctx.cwd,{bigint:true}), enrolled = fstatSync(fds[0],{bigint:true});
+			if (root.dev !== enrolled.dev || root.ino !== enrolled.ino) return false;
+			for (let i = 0; i < count; ++i) {
+				const linked = lstatSync(`/proc/self/fd/${fds[i]}/${parts[i]}`, {bigint:true});
+				const pinned = fstatSync(fds[i+1], {bigint:true});
+				if (linked.dev !== pinned.dev || linked.ino !== pinned.ino) return false;
+			}
+			return true;
+		};
+		for (let i = 0; i < parts.length; i++) {
+			const leaf = i === parts.length-1;
+			try { fds.push(openSync(`/proc/self/fd/${fds.at(-1)}/${parts[i]}`, leaf ? pin : directory)); }
+			catch (e) {
+				// ENOENT for a validated leaf of the exact existing parent proves absence.
+				return leaf && (e as NodeJS.ErrnoException).code === "ENOENT" && namesIntact(i) && permitted() ? "differs" : "unverified";
+			}
+		}
+		const leaf = fds.at(-1)!;
+		const before = fstatSync(leaf, {bigint:true});
+		if (!before.isFile() || before.nlink !== 1n || before.size > 1048576n || !permitted()) return "unverified";
+		const fd = openSync(`/proc/self/fd/${leaf}`, 0o4000);
+		fds.push(fd);
+		const bytes = Buffer.alloc(16384), digest = createHash("sha256");
+		let offset = 0;
+		while (offset < Number(before.size)) {
+			const n = readSync(fd, bytes, 0, Math.min(bytes.length, Number(before.size)-offset), offset);
+			if (!n) return "unverified";
+			digest.update(bytes.subarray(0,n)); offset += n;
+		}
+		const after = fstatSync(fd, {bigint:true});
+		if (!namesIntact(parts.length) || before.ctimeNs !== after.ctimeNs || before.size !== after.size || !permitted())
+			return "unverified";
+		return digest.digest("hex") === hash ? "matches" : "differs";
+	} catch { return "unverified"; }
+	finally { for (const fd of fds.reverse()) closeSync(fd); }
+}
+const fileMatches = (ctx: ExtensionContext, point: Checkpoint) => compareFile(ctx,point) === "matches";
 type Command = {
 	runId: string; taskId: string; sessionId: string; pid: number; model: string;
 	projectId?: string; agentId?: string; attemptId?: string; disclosedPrompt?: string; ownerPublicPrompt?:boolean;
+	requestBodyStart?: number | null;
 	runtimeId?: string; occupancyId?: string;
 	goalReportRequired?: boolean;
 	prompt: string; images: TaskImage[]; expiresAt: number; allowHumanInput: boolean;
 } & ({ mode: "task" | "list" | "loop" | "recovery" } |
+	{ mode: "diagnostic"; originalAttempt: string; checkpoint: Checkpoint } |
 	{ mode: "subagents"; agents: Assignment[] } |
 	{ mode: "todo_setup"; todoPlan: NativePlan } |
 	{ mode: "todo_item"; todoProof: TodoProof; todoItem: { content: string; context: string; execution: ItemAssignment | null } });
@@ -77,6 +136,11 @@ type ActiveCommand = Command & {
 	taskList?: { items: ListItem[] };
 	loopStatus?: LoopStatus;
 	goalReport?: GoalReport;
+	effect?: Checkpoint;
+	writeWitness?: { call: string; point: Checkpoint };
+	diagnosis?: Readback;
+	restoreTools?: string[];
+	providerCalls?: number;
 	todoGuard?: TodoGuard;
 	todoPending?: NativeTodoTransitionRequest;
 	todoCompletion?: Record<string, unknown>;
@@ -97,9 +161,10 @@ const ticks = (pid: number) => {
 // another same-UID process cannot impersonate either endpoint of a mutation.
 // Poll bounded nonblocking descriptors with the existing bridge timer.
 interface WatchListener { poll(): void; close(): void }
-function watchListener(directory: string, handle: (request: Record<string, unknown>, pid: number) => object): WatchListener | undefined {
+function watchListener(directory: string, handle: (request: Record<string, unknown>, pid: number) => object | Promise<object>,
+	filename = "watch.sock", version = watchVersion): WatchListener | undefined {
 	if (process.platform !== "linux") return;
-	const path = join(directory, "watch.sock"), bytes = Buffer.from(path);
+	const path = join(directory, filename), bytes = Buffer.from(path);
 	if (bytes.length >= 108) return;
 	const libc = dlopen("libc.so.6", {
 		socket: { args: [FFIType.i32, FFIType.i32, FFIType.i32], returns: FFIType.i32 },
@@ -123,7 +188,7 @@ function watchListener(directory: string, handle: (request: Record<string, unkno
 			chmodSync(`/proc/self/fd/${node}`, 0o600);
 		} finally { closeSync(node); }
 		if (libc.symbols.listen(listener, 4) !== 0) throw Error();
-		const clients = new Map<number, { pid: number; data: Buffer; end: number; until: number }>();
+		const clients = new Map<number, { pid: number; data: Buffer; end: number; until: number; busy?: boolean }>();
 		return {
 			poll() {
 				for (let count = 0; count < 4 && clients.size < 4; ++count) {
@@ -137,6 +202,7 @@ function watchListener(directory: string, handle: (request: Record<string, unkno
 				for (const [fd, c] of clients) {
 					try {
 						if (performance.now() >= c.until) throw Error();
+						if (c.busy) continue;
 						const n = readSync(fd, c.data, c.end, c.data.length - c.end, null);
 						if (!n) throw Error();
 						c.end += n;
@@ -144,10 +210,19 @@ function watchListener(directory: string, handle: (request: Record<string, unkno
 						if (eol < 0 && c.end < c.data.length) continue;
 						if (eol !== c.end - 1) throw Error();
 						const req = JSON.parse(c.data.toString("utf8", 0, eol));
-						if (!record(req) || req.v !== watchVersion) throw Error();
-						const reply = Buffer.from(JSON.stringify({ v: watchVersion, nonce: req.nonce, ...handle(req, c.pid) }));
-						// MSG_NOSIGNAL: losing a reader must never signal the root.
-						libc.symbols.send(fd, ptr(reply), BigInt(reply.length), 0x4000);
+						if (!record(req) || req.v !== version) throw Error();
+						const send = (response: object) => {
+							const reply = Buffer.from(JSON.stringify({ v: version, nonce: req.nonce, ...response }) + (filename === "watch.sock" ? "" : "\n"));
+							libc.symbols.send(fd, ptr(reply), BigInt(reply.length), 0x4000); // MSG_NOSIGNAL
+						};
+						const response = handle(req, c.pid);
+						if (response instanceof Promise) {
+							c.busy = true; c.until = performance.now() + 30000;
+							void response.then(value => { if (clients.get(fd) === c) send(value); })
+								.catch(() => {}).finally(() => { if (clients.get(fd) === c) { clients.delete(fd); closeSync(fd); } });
+							continue;
+						}
+						send(response);
 					} catch (error) {
 						if ((error as NodeJS.ErrnoException).code === "EAGAIN" && c.end < c.data.length && c.data.subarray(0,c.end).indexOf(10) < 0) continue;
 						// A missing or partial response is not an acknowledgement.
@@ -157,6 +232,7 @@ function watchListener(directory: string, handle: (request: Record<string, unkno
 			},
 			close() {
 				for (const fd of clients.keys()) closeSync(fd);
+				clients.clear();
 				closeSync(listener); libc.close();
 				try {
 					const now = lstatSync(path, { bigint: true });
@@ -175,10 +251,11 @@ type ModelReceipt = ModelCommand & {
 	runId: string | null; taskId: string | null; contextPreserved: boolean; error: string | null;
 };
 
-type SessionActivity = { runId: string; model: boolean; tools: Set<string>; child?: { session: string; id: string; parent: string } };
+type SessionActivity = { runId: string; model: boolean; retryOwner?: object; retryWaiting?: boolean; tools: Set<string>; child?: { session: string; id: string; parent: string } };
 type ActivityScope = {
-	runId: string; configuredChildren: boolean; sessions: Set<SessionActivity>;
+	runId: string; configuredChildren: boolean; diagnosticActive(): boolean; sessions: Set<SessionActivity>;
 	sequence: number; actions: WatchAction[]; toolSeen: boolean; continuation: boolean;
+	retryState(): "ready" | "held" | "gone";
 	// Validates only the live parent's run, role and lease; policy is always queried in the caller's session.
 	childInspectionOwner: (agent: ExtensionContext["agent"], signal?: AbortSignal) => Promise<ActiveCommand>;
 	rootAgentId?: string;
@@ -305,6 +382,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
     installScreenshots(pi);
 	let sessionId: string | undefined;
 	let questionInstanceId: string | undefined;
+	let contextHeartbeatMissing = false;
 	let active: ActiveCommand | undefined;
 	let pending: Command | undefined;
 	const dispatchedRuns = new Set<string>();
@@ -315,6 +393,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 	let stopping = false;
 	let disposed = false;
 	let listener: WatchListener | undefined;
+	let connector: WatchListener | undefined;
 	let retired: { command: ActiveCommand; sequence: number; toolSeen: boolean } | undefined;
 	let timer: Timer | undefined;
 	let unsubscribePause: (() => void) | undefined;
@@ -354,17 +433,18 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 		allowAsk: () => !failed && !stopping && active?.allowHumanInput === true,
 		canContinue: () => active?.started === true && !failed && !stopping && !holdDesired &&
 			!quotaPaused && !dispatchPaused && !agentPauseGate.paused &&
-			active.mode !== "todo_setup" && active.mode !== "todo_item" && active.mode !== "subagents" &&
+			active.mode !== "diagnostic" && active.mode !== "todo_setup" && active.mode !== "todo_item" && active.mode !== "subagents" &&
 			active.taskList === undefined && active.loopStatus === undefined && active.goalReport === undefined,
 	}, (session, message) => {
 		if (active && !failed && !stopping && !disposed && session === sessionId)
 			host?.notePolicyNotice?.(session, active.runId, message);
-	});
+	}, host?.noteAskDeclaration);
 	const todos = installTodos(pi, {
 		get apiUrl() { return questions.apiUrl; }, nativeOffline: questions.nativeOffline,
 		questionIdentity: ctx => questions.currentIdentity(ctx),
 	});
 	const publish = (name: string, value: object) => {
+		// Each receipt is local to the enrolled command directory.
 		const path = join(config.directory, name);
 		writeFileSync(`${path}.tmp`, JSON.stringify(value), { mode: 0o600 });
 		renameSync(`${path}.tmp`, path);
@@ -374,6 +454,26 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 		// Publish rights only after the real receipt was committed, for that receipt's exact message.
 		try { command.discloseCompletion?.(value.message); } catch { /* Unavailable disclosure cannot invalidate a committed task receipt. */ }
 		command.discloseCompletion=undefined;
+	};
+	const writeEffect = (cmd: ActiveCommand, point: Checkpoint) => {
+		publish(`effect-${cmd.runId}.json`, { runId:cmd.runId, taskId:cmd.taskId, attemptId:cmd.attemptId,
+			projectId:cmd.projectId, runtimeId:cmd.runtimeId, occupancyId:cmd.occupancyId,
+			sessionId:cmd.sessionId, pid:cmd.pid, checkpoint:point });
+	};
+	const publishEffect = (cmd: ActiveCommand, point: Checkpoint) => {
+		cmd.effect = point;
+		writeEffect(cmd, point);
+	};
+	const refuseBeforePrompt = (cmd: Command) => {
+		// Exclusive claim rules out prior sends, including a reloaded bridge.
+		writeFileSync(join(config.directory,`dispatch-${cmd.runId}.json`),
+			JSON.stringify({taskId:cmd.taskId,sessionId,pid:process.pid}), {flag:"wx",mode:0o600});
+		publish(`effect-${cmd.runId}.json`,{runId:cmd.runId,taskId:cmd.taskId,attemptId:cmd.attemptId,
+			projectId:cmd.projectId,runtimeId:cmd.runtimeId,occupancyId:cmd.occupancyId,
+			sessionId:cmd.sessionId,pid:cmd.pid,refusedBeforePrompt:true,checkpoint:{class:"pre_send"}});
+		dispatchedRuns.add(cmd.runId);
+		pending = undefined;
+		releaseHold(cmd);
 	};
 	const setHold = (desired: boolean) => {
 		if (disposed && desired) return;
@@ -400,7 +500,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
             modelRequestsInFlight = 0;
             toolsInFlight = 0;
             for (const session of scope.sessions) {
-                modelRequestsInFlight += Number(session.model);
+                modelRequestsInFlight += Number(session.model && !session.retryWaiting);
                 toolsInFlight += session.tools.size;
             }
         }
@@ -502,15 +602,19 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 				typeof image.data === "string" && image.data.length > 0 &&
 				["image/png", "image/jpeg", "image/gif", "image/webp"].includes(image.mimeType)) ||
 			!Number.isSafeInteger(value?.expiresAt) || typeof value?.allowHumanInput !== "boolean" ||
-			!["task", "list", "loop", "todo_setup", "todo_item", "subagents", "recovery"].includes(value?.mode) ||
+			!["task", "list", "loop", "todo_setup", "todo_item", "subagents", "recovery", "diagnostic"].includes(value?.mode) ||
 			(value.mode === "recovery") !== (config.recovery === true)) {
 			throw new Error("Invalid managed task command; restart the task with a fresh Trackr agent.");
 		}
 		if (value.goalReportRequired !== undefined && typeof value.goalReportRequired !== "boolean")
 			throw new Error("Invalid goal-report admission flag.");
-		if (value.goalReportRequired === true && (!["task", "subagents"].includes(value.mode) ||
+		if (value.goalReportRequired === true && (!["task", "subagents", "diagnostic"].includes(value.mode) ||
 			typeof value.attemptId !== "string" || !value.attemptId.trim()))
-			throw new Error("Goal reporting requires an identified ordinary or configured-subagent attempt.");
+			throw new Error("Goal reporting requires an identified task attempt.");
+		if (value.mode === "diagnostic" && (!value.goalReportRequired || typeof value.originalAttempt !== "string" ||
+			!value.runtimeId || !value.occupancyId || value.allowHumanInput || value.images.length ||
+			!["pre_send","confirmed_failure","committed_action","unknown_dispatch"].includes(value.checkpoint?.class)))
+			throw new Error("Read-only reconciliation requires the original scoped checkpoint.");
 		if (value.mode === "subagents" && (!Array.isArray(value.agents) || !value.agents.length || value.agents.length > 16 ||
 			!value.agents.every((row: unknown) => record(row) && onlyKeys(row, ["name", "agent", "task"]) &&
 				typeof row.name === "string" && /^[A-Za-z][A-Za-z0-9]{0,31}$/.test(row.name) &&
@@ -537,7 +641,15 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 	};
     const beginActivity = (command: ActiveCommand, root: ExtensionContext) => {
         if (activityScopes.get(config.directory)?.runId === command.runId) return;
-        activityScopes.set(config.directory, { runId: command.runId, configuredChildren: command.mode === "subagents", sessions: new Set(),
+        activityScopes.set(config.directory, { runId: command.runId, configuredChildren: command.mode === "subagents",
+            diagnosticActive: () => command.mode === "diagnostic" && active === command, sessions: new Set(),
+            retryState: () => {
+                if (active !== command || !command.started || failed || disposed || stopping ||
+                    command.pid !== process.pid || root.sessionManager.getSessionId() !== command.sessionId ||
+                    existsSync(join(config.directory, "stop")) || !ownsCurrentPrompt(root, command)) return "gone";
+                const lease = readLease(command);
+                return !lease || lease.dispatchPaused || lease.quotaPaused || holdDesired || agentPauseGate.paused ? "held" : "ready";
+            },
             rootAgentId: root.agent?.id, childInspectionOwner: async (agent, signal) => {
                 if (active !== command) throw new Error("The child's owning run is no longer active.");
                 if (command.mode === "subagents" && !(agent.parentId === root.agent?.id && command.agents.some(child =>
@@ -599,7 +711,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 	};
 	const goalOwner = (ctx: ExtensionContext, signal?: AbortSignal) => {
 		const command = managedOwner(ctx, signal);
-		if (!command.goalReportRequired || (command.mode !== "task" && command.mode !== "subagents"))
+		if (!command.goalReportRequired || !["task","subagents","diagnostic"].includes(command.mode))
 			throw new Error("No matching goal-report attempt is active in this root session.");
 		return command;
 	};
@@ -615,7 +727,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 	const rootInspectionOwner = async (ctx: ExtensionContext, pathQuery: boolean, child: boolean, signal?: AbortSignal): Promise<ActiveCommand> => {
 		const command = liveInspectionRoot(ctx, signal);
 		if (!pathQuery && !command.goalReportRequired) throw new Error("Name-only inspection requires the owning goal-report root.");
-		if (command.mode === "recovery" || command.mode === "todo_setup") throw new Error("This mode does not permit file work.");
+		if (command.mode === "recovery" || command.mode === "diagnostic" || command.mode === "todo_setup") throw new Error("This mode does not permit file work.");
 		if (command.mode === "todo_item") {
 			if (!command.todoStartConfirmed || (child ? !command.todoChildDispatched || command.todoItem.execution === null : command.todoItem.execution !== null))
 				throw new Error("Only the active file-work owner of this confirmed TODO item may inspect file approval.");
@@ -689,7 +801,8 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 		const phase = (): WatchPhase => {
 			if (holdDesired || quotaPaused || dispatchPaused || agentPauseGate.paused) return "paused";
 			for (const session of scope.sessions) if (session.tools.size) return "tool";
-			for (const session of scope.sessions) if (session.model) return "model";
+			for (const session of scope.sessions) if (session.model && !session.retryWaiting) return "model";
+			for (const session of scope.sessions) if (session.retryWaiting) return "wait";
 			if (ctx.hasPendingMessages() || scope.continuation || command.childDispatch?.terminal ||
 				command.todoPending || command.todoCompletion || command.goalReport || command.loopStatus || command.taskList ||
 				[...scope.sessions].some(session => session !== sessionActivity)) return "wait";
@@ -802,16 +915,34 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 		const instructions: string[] = [];
 		if (command.goalReportRequired) instructions.push(
 			`Before finishing, the owning root must call submit_goal_outcome with attempt_id ${command.attemptId}. Verify observed results: task completion requires evidence, not plans, exit status, or a last line. Use succeeded only for a demonstrated completed goal, partial for demonstrable partial work, failed for an unsuccessful goal, and needs_input for missing authority or required input. Include a concise reason and concrete evidence. Set replay_safe false for any unknown side effects; true means the work can safely be repeated. For configured children wait for every native completion before reporting.`,
+			command.mode === "diagnostic" ? "Use only inspect_attempt_checkpoint and this attempt's goal report. Never repeat the original operation." :
 			"Before claiming a tool is unavailable or authority is missing, use inspect_tool_access({tool}) for its exact name. Use needs_input only for genuinely missing required input or authority and state the evidence or precise uncertainty.");
-		if (command.mode !== "recovery" && command.mode !== "todo_setup" && (command.mode !== "todo_item" || command.todoItem.execution === null))
+		if (command.mode !== "recovery" && command.mode !== "diagnostic" && command.mode !== "todo_setup" && (command.mode !== "todo_item" || command.todoItem.execution === null))
 			instructions.push(fileInspectionGuidance);
 		if (command.mode === "subagents") {
 			if (command.childDispatch) command.childDispatch.terminal = undefined;
 			instructions.push("This is execution of a human-authored Trackr plan, not autonomous selection of delegation. The exact configured children (even one child) are required external assignments. General advice against discretionary or one-off delegation does not apply to these explicit assignments. Preserve all approval, safety, role and tool policies. Use native task calls for these exact assignments, native wait if needed, then report actual results. Never substitute inline work or label a scheduling acknowledgement complete.");
 		}
-		if (instructions.length) return { systemPrompt: [...event.systemPrompt, ...instructions] };
+		if (instructions.length) return { systemPrompt: host?.appendRequestDirectives?.(event.systemPrompt, instructions) ?? [...event.systemPrompt, ...instructions] };
 	});
 	const z = pi.zod;
+	if (!config.recovery) pi.registerTool({
+		name: "inspect_attempt_checkpoint", label: "Inspect original checkpoint", loadMode: "essential", approval: "read",
+		description: "Read back only the effect bound to this read-only diagnostic attempt. No target selection, mutation, file contents or delegation.",
+		parameters: z.object({}).strict(),
+		async execute(_id, _params, signal, _update, ctx) {
+			const cmd = goalOwner(ctx, signal);
+			if (cmd.mode !== "diagnostic" || cmd.goalReport || !refreshPause(cmd) || holdDesired || agentPauseGate.paused)
+				throw new Error("No active read-only checkpoint lease.");
+			const classification = cmd.checkpoint.class;
+			const observed = classification === "committed_action" && fileMatches(ctx,cmd.checkpoint) ? "matches" :
+				classification === "pre_send" || classification === "confirmed_failure" ? "not_applicable" : "unverified";
+			const result: Readback = { classification, observed };
+			if (observed === "matches") result.target = cmd.checkpoint.target!;
+			cmd.diagnosis = result;
+			return {content:[{type:"text",text:JSON.stringify(result)}],details:result};
+		},
+	});
 	let recoveryAction: string | undefined;
 	if (config.recovery) pi.registerTool({
 		name: "recover_attempt", label: "Recover enrolled Trackr attempt", loadMode: "essential",
@@ -964,6 +1095,12 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 	// The native pre-spawn hook covers both task and eval spawns and sees the
 	// actual role selected by OMP. Refusals tighten policy; we never set a model.
 	pi.on("before_subagent_spawn", (event, ctx) => {
+		if (active?.mode === "diagnostic" || pending?.mode === "diagnostic" || activityScopes.get(config.directory)?.diagnosticActive())
+			return {block:true, reason:"Read-only reconciliation cannot spawn a child."};
+		if (active?.started && active.mode === "task" && active.goalReportRequired) {
+			active.writeWitness = undefined;
+			publishEffect(active, {class:"unknown_dispatch"});
+		}
 		if (config.recovery) return {block:true, reason:"The recovery seat has no delegation authority."};
 		const observed = activityScope(ctx);
 		if (observed) observed.toolSeen = true; // A native spawn admission can escape the turn.
@@ -1011,7 +1148,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 			? conditional("Human input also depends on the current presence and native interaction policies.")
 			: blocked("This unattended attempt does not allow human input.");
 		if (name === "submit_goal_outcome") return conditional("The report must match this attempt and pass outcome validation.");
-		if (["initialize_todo_list", "transition_todo_item", "submit_task_list", "submit_loop_status", "recover_attempt"].includes(name))
+		if (["initialize_todo_list", "transition_todo_item", "submit_task_list", "submit_loop_status", "recover_attempt", "inspect_attempt_checkpoint"].includes(name))
 			return blocked("This tool belongs to another Trackr execution mode.");
 		return { trackr_gate: "no_role_restriction", reason: "No Trackr root role restriction; native tool, approval and target checks still apply." };
 	};
@@ -1058,6 +1195,14 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 		},
 	});
 	pi.on("tool_call", async (event, ctx) => {
+		if (active?.mode === "diagnostic" || pending?.mode === "diagnostic" || activityScopes.get(config.directory)?.diagnosticActive()) {
+			if (!ctx.hasUI || !active?.started || !diagnosticTools.some(name => event.toolName === name) ||
+				!ownsCurrentPrompt(ctx,active) || !refreshPause(active) || holdDesired || agentPauseGate.paused ||
+				pi.getAllTools().filter(t => t.name === event.toolName).length !== 1 ||
+				!pi.getAllTools().some(t => t.name === event.toolName && t.sourceInfo?.path === privateBridgePath))
+				return {block:true, reason:"This read-only diagnostic permits only the original checkpoint inspection and a goal report."};
+			return;
+		}
 		if (config.recovery && (!ctx.hasUI || active?.mode !== "recovery" || event.toolName !== "recover_attempt"))
 			return {block:true, reason:"Only the incident-scoped recovery tool is available in this seat."};
 		const observed = activityScope(ctx);
@@ -1065,6 +1210,27 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 		const command = active;
 		if (ctx.hasUI && command?.goalReport && event.toolName !== "submit_goal_outcome")
 			return { block: true, reason: "The goal report is final for this attempt. Finish the turn without further work." };
+		if (ctx.hasUI && command?.started && command.mode === "task" && command.goalReportRequired &&
+			event.toolName !== "submit_goal_outcome" && event.toolName !== accessProbe) {
+			const prior = command.effect;
+			command.writeWitness = undefined;
+			// Commit uncertainty before admission; a crash, failed tool or unobserved
+			// response cannot leave an earlier positive checkpoint replayable.
+			publishEffect(command, {class:"unknown_dispatch"});
+			const input: unknown = event.input;
+			if (!prior && event.toolName === "write" && nativeRoster("write").builtin &&
+				record(input) && safeTarget(input.path) && typeof input.content === "string" &&
+				Buffer.byteLength(input.content) <= 1048576 && ownsCurrentPrompt(ctx,command)) {
+				if (ctx.inspectFileApproval?.("write", input.path)?.policy === "deny") {
+					publishEffect(command,{class:"confirmed_failure"});
+					return {block:true,reason:"Native policy explicitly denies the requested file write."};
+				}
+				const point: Checkpoint = {class:"committed_action", target:input.path,
+					sha256:createHash("sha256").update(input.content).digest("hex")};
+				point.changed = compareFile(ctx,point) === "differs";
+				command.writeWitness = {call:event.toolCallId, point};
+			}
+		}
 		if (event.toolName === accessProbe) {
 			try {
 				await inspectionOwner(ctx, event.input);
@@ -1125,6 +1291,13 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 	});
 	pi.on("tool_execution_end", (event, ctx) => {
 		const command = active;
+		const witness = command?.writeWitness;
+		if (command && witness && event.toolCallId === witness.call) {
+			command.writeWitness = undefined;
+			if (ctx.hasUI && !failed && !stopping && command.started && event.toolName === "write" &&
+				event.isError === false && ownsCurrentPrompt(ctx,command) && fileMatches(ctx,witness.point))
+				publishEffect(command,witness.point);
+		}
 		if (ctx.hasUI && command?.mode === "subagents" && !failed && !stopping && ctx.sessionManager.getSessionId() === sessionId &&
 			event.toolName === "wait" && command.childDispatch?.waits.delete(event.toolCallId) && !event.isError) {
 			const result = event.result;
@@ -1174,6 +1347,17 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 				evidence: params.evidence.trim(), replay_safe: params.replay_safe };
 			if (!report.reason || Buffer.byteLength(report.reason) > 500 || !report.evidence || Buffer.byteLength(report.evidence) > 5000)
 				throw new Error("Reason and evidence must be nonblank and within 500 and 5000 UTF-8 bytes respectively.");
+			if (command.mode === "diagnostic") {
+				const seen = command.diagnosis;
+				if ([command.checkpoint.target,command.checkpoint.sha256].some(secret => secret &&
+					(report.reason.includes(secret) || report.evidence.includes(secret))))
+					throw new Error("Omit private checkpoint locators and digests from public goal evidence.");
+				if (!seen || (report.outcome === "succeeded" && seen.observed !== "matches") ||
+					(seen.classification === "confirmed_failure" && report.outcome !== "needs_input") ||
+					(report.replay_safe && seen.classification !== "pre_send") ||
+					(seen.observed === "matches" && !fileMatches(ctx,command.checkpoint)))
+					throw new Error("This report is not supported by the original effect readback. A committed operation is never replay-safe.");
+			}
 			const previous = command.goalReport;
 			if (previous && (previous.outcome !== report.outcome || previous.reason !== report.reason ||
 				previous.evidence !== report.evidence || previous.replay_safe !== report.replay_safe))
@@ -1256,17 +1440,49 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
     // agent_start/turn_start (which can park before spending) or message_start
     // (which also replays history and is absent until the first stream event).
     // Requests stay in flight through response headers and the entire stream.
-    pi.on("before_provider_request", (_event, ctx) => {
+    pi.on("before_provider_request", (event, ctx) => {
         const scope = activityScope(ctx);
         if (!scope || !sessionActivity) return;
+		const worker = ctx.hasUI && active?.mode === "task" && active.goalReportRequired ? active : undefined;
+		if (worker) {
+			worker.providerCalls = (worker.providerCalls ?? 0) + 1;
+			if (worker.providerCalls > 1 && !worker.effect) writeEffect(worker,{class:"unknown_dispatch"});
+		}
         if (!sessionActivity.model) {
             sessionActivity.model = true;
             scope.changed("model_started");
         }
+        const activity = sessionActivity;
+        if (ctx.model?.provider !== "openai-codex" || ctx.model.api !== "openai-codex-responses" || !record(event.payload) ||
+            Object.getOwnPropertyDescriptor(event.payload, Symbol.for("trackr.codex.primary/1"))?.value !== true) return;
+        const validSession = () => scope === activityScopes.get(config.directory) && scope.sessions.has(activity) &&
+            activity.model && !disposed && (ctx.hasUI ? active?.runId === scope.runId && ctx.sessionManager.getSessionId() === sessionId :
+                inheritedScope === scope && !!activity.child && activity.child.session === ctx.sessionManager.getSessionId() &&
+                ctx.agent?.kind === "sub" && activity.child.id === ctx.agent.id && activity.child.parent === ctx.agent.parentId);
+        if (!validSession() || scope.retryState() === "gone") return;
+        const owner = {
+            state: () => validSession() && activity.retryOwner === owner ? scope.retryState() : "gone",
+            waiting(value: boolean) {
+                if (activity.retryOwner !== owner || !scope.sessions.has(activity)) return;
+				// The pinned fresh-TLS transport invokes waiting(true) only for its
+				// proven unsent payload or parked *unsent* retry. Never extrapolate
+				// that proof to a previous model call, tool, child, or another run.
+				// Clear before the transport is allowed to send again.
+				if (worker && active === worker && worker.providerCalls === 1 && !worker.effect && !scope.toolSeen &&
+					(!value || validSession())) writeEffect(worker,{class:value ? "pre_send" : "unknown_dispatch"});
+                activity.retryWaiting = value;
+                scope.changed(); // Counts only: a timer is not evidence of model or tool progress.
+            },
+        };
+        activity.retryOwner = owner;
+        activity.retryWaiting = false;
+        Object.defineProperty(event.payload, Symbol.for("trackr.codex.tls-retry/1"), { value: owner, configurable: true });
     });
     const modelSettled = (ctx: ExtensionContext) => {
         const scope = activityScope(ctx);
         if (!scope || !sessionActivity?.model) return;
+        sessionActivity.retryOwner = undefined;
+        sessionActivity.retryWaiting = false;
         sessionActivity.model = false;
         scope.changed("model_finished");
     };
@@ -1328,11 +1544,71 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 			const identity = questions.currentIdentity(ctx);
 			// Every pinned provider boundary, including the private recovery
 			// occupancy, must authenticate its own owner's current policy.
-			try { closeContext = installContext(config, host, () => !failed && !stopping && !disposed ? questions.currentIdentity(ctx) : undefined); } catch { /* unavailable */ }
+			// A private display request must not bypass the tool_call admission policy.
+			// Configured TODO ownership needs an async native-plan proof; a synchronous
+			// sample cannot establish it. Keep loaded spans, omit separate disk reads.
+			const allowSourceRead = () => {
+				if (config.recovery || failed || stopping || disposed || pending || holdDesired ||
+					quotaPaused || dispatchPaused || agentPauseGate.paused || !ctx.hasUI ||
+					ctx.agent?.kind === "sub" || ctx.sessionManager.getSessionId() !== sessionId ||
+					!nativeRoster("read").builtin) return false;
+				if (!active) return true;
+				try {
+					const command = liveInspectionRoot(ctx);
+					return command.mode === "task" || command.mode === "list" || command.mode === "loop";
+				} catch { return false; }
+			};
+			try { closeContext = installContext(config, host, () => !failed && !stopping && !disposed ? questions.currentIdentity(ctx) : undefined, allowSourceRead); } catch { /* unavailable */ }
 			if (!identity) throw new Error("Managed root has no exact live Trackr question enrollment.");
 			if (config.backendPid && config.backendStartTicks) {
 				try { listener = watchListener(config.directory, (req, peer) => watchRequest(ctx, req, peer)); }
 				catch { /* Omit the optional capability; ordinary dispatch remains unaffected. */ }
+			}
+			if (!config.recovery && host?.installMcpConnect && host.connectAlma && host.available()) {
+				const version = "trackr.mcp-connect/1", socket = join(config.directory, "mcp-connect.sock");
+				let grant: {cap:string; until:number; command:ActiveCommand|undefined; instance:string} | undefined;
+				let busy = false;
+				const permitted = () => {
+					if (disposed || stopping || failed || pending || holdDesired || agentPauseGate.paused || !ctx.hasUI ||
+						ctx.agent?.kind === "sub" || ctx.sessionManager.getSessionId() !== sessionId || !questions.currentIdentity(ctx)) return false;
+					try { if (!config.backendPid || ticks(config.backendPid)!==config.backendStartTicks) return false; } catch { return false; }
+					if (!active) return true;
+					try { const c = liveInspectionRoot(ctx); return c.mode === "task" || c.mode === "list" || c.mode === "loop" ||
+						(c.mode === "todo_item" && c.todoStartConfirmed === true && c.todoItem.execution === null); } catch { return false; }
+				};
+				const descendant = (pid:number) => {
+					for (let i=0; i<128 && pid>1; ++i) {
+						if (pid===process.pid) return true;
+						const stat=readFileSync(`/proc/${pid}/stat`,"utf8"), fields=stat.slice(stat.lastIndexOf(")")+2).split(" ");
+						if (fields[0]==="Z" || fields[0]==="X") return false;
+						pid=Number(fields[1]);
+					}
+					return false;
+				};
+				connector = watchListener(config.directory, async (req,peer) => {
+					const reject = (error:string) => ({provider:"alma",ok:false,error});
+					if (!onlyKeys(req,["v","nonce","provider","cap"]) || typeof req.nonce !== "string" || !/^[0-9a-f]{32}$/.test(req.nonce) ||
+						req.provider !== "alma" || !grant || grant.cap !== req.cap || busy) return reject("No matching native shell grant.");
+					const proof=grant; grant=undefined;
+					const current=()=>{ try { return performance.now()<proof.until && active===proof.command && permitted() &&
+						questions.currentIdentity(ctx)?.instance_id===proof.instance && descendant(peer); } catch { return false; } };
+					if (!current()) return reject("The calling role or root is no longer eligible.");
+					if (!config.alma) return reject("ALMA is not approved for this workspace.");
+					busy=true;
+					try {
+						await host.connectAlma!(config.alma,current);
+						return current() ? {provider:"alma",ok:true,tool:"translate_latex"} : reject("Calling authority changed.");
+					} catch { return reject("The approved ALMA installation did not complete a verified call through this session."); }
+					finally { busy=false; }
+				},"mcp-connect.sock",version);
+				if (connector) host.installMcpConnect(() => {
+					if (!permitted() || busy) return;
+					const instance=questions.currentIdentity(ctx)?.instance_id;
+					if (!instance) return;
+					grant={cap:randomBytes(32).toString("hex"),until:performance.now()+30000,command:active,instance};
+					return {TRACKR_MCP_SOCKET:socket,TRACKR_MCP_ROOT_PID:String(process.pid),
+						TRACKR_MCP_ROOT_START_TICKS:ticks(process.pid),TRACKR_MCP_CAP:grant.cap};
+				},permitted);
 			}
 			publish("ready.json", {
 				sessionId, questionInstanceId: identity.instance_id, sessionFile: identity.session_file,
@@ -1340,6 +1616,8 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 				...(listener ? { watchCapability: watchVersion } : {}),
 				...(closeContext ? {contextCapability:"trackr.context/1"} : {}),
 				...(closeContext?.owner ? {ownerContextCapability:"trackr.owner/1"} : {}),
+				...(closeContext?.reconnect ? {contextReconnectCapability:"trackr.context-reconnect/1",contextEnrollmentId:identity.instance_id} : {}),
+				...(closeContext?.requestInputs ? {requestInputsCapability:"trackr.request-input/1"} : {}),
 				modelSwitchSupported: modelSwitchSupported(ctx),
 			});
 			questionInstanceId = identity.instance_id;
@@ -1350,6 +1628,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 			polling = true;
 			try {
 				listener?.poll();
+				connector?.poll();
 				let backendGone = false;
 				if (config.recovery && config.backendPid && config.backendStartTicks) {
 					try { backendGone = ticks(config.backendPid) !== config.backendStartTicks; }
@@ -1377,7 +1656,12 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 					publish("ready.json", { ...ready, questionInstanceId: identity.instance_id });
 					questionInstanceId = identity.instance_id;
 					void closeContext?.enroll();
+				} else if (identity?.session_id === sessionId && contextHeartbeatMissing) {
+					// The replacement socket may have appeared while currentIdentity()
+					// was unavailable. Retry the proof on recovery of the same lease.
+					void closeContext?.enroll();
 				}
+				contextHeartbeatMissing = !identity;
 				if (!active && !pending) {
 					const candidate = readCommand();
 					if (candidate && !dispatchedRuns.has(candidate.runId)) pending = candidate;
@@ -1400,6 +1684,8 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 				}
 				// Use OMP's native capability metadata before its provider boundary can omit images.
 				if (!active && command.images.length && !ctx.model?.input.includes("image")) {
+					if (command.mode === "task" && command.goalReportRequired && command.runtimeId && command.occupancyId && refreshPause(command) &&
+						!holdDesired && !agentPauseGate.paused) { refuseBeforePrompt(command); return; }
 					throw new Error("The selected OMP model does not support image input; task attachments were not sent or discarded. Select an image-capable model before manually retrying.");
 				}
 				if (!active && Date.now() >= command.expiresAt) {
@@ -1442,21 +1728,27 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 					...command, subtasks: [], promptObserved: false, started: false,
 					marker: `[Trackr managed run ${command.runId} task ${command.taskId}]\n\n`,
 				};
-                beginActivity(active, ctx);
+				beginActivity(active, ctx);
+				if (active.mode === "diagnostic") {
+					const previous = pi.getActiveTools();
+					if (!diagnosticTools.every(name => previous.includes(name) && pi.getAllTools().filter(t => t.name === name).length === 1 &&
+						pi.getAllTools().find(t => t.name === name)?.sourceInfo?.path === privateBridgePath))
+						throw new Error("Cannot verify the private read-only diagnostic tools.");
+					// The genuine read builtin stays registered only for native file-approval
+					// inspection. tool_call rejects even read: its URI surface is not scoped.
+					const allowed = [...diagnosticTools, ...(nativeRoster("read").builtin ? ["read"] : [])];
+					active.restoreTools = previous;
+					await pi.setActiveTools(allowed);
+					if (pi.getActiveTools().some(name => !allowed.includes(name)) || !diagnosticTools.every(name => pi.getActiveTools().includes(name)))
+						throw new Error("Cannot restrict this command to read-only checkpoint reconciliation.");
+				}
+				if (active.goalReportRequired || active.mode === "subagents") {
+					const claim = join(config.directory, `dispatch-${active.runId}.json`);
+					writeFileSync(claim, JSON.stringify({taskId:active.taskId, sessionId, pid:process.pid}), {flag:"wx",mode:0o600});
+				}
 				if (active.mode === "subagents") {
 					if (!nativeRoster("task").builtin)
 						throw new Error("The owning session does not expose the genuine, enabled OMP task tool.");
-					// Reloading this extension discards its in-memory run set. An already
-					// issued prompt may have reached OMP even without a start receipt.
-					// Exclusive creation precedes delivery: never re-send that command.
-					const claim = join(config.directory, `dispatch-${active.runId}.json`);
-					try {
-						writeFileSync(claim, JSON.stringify({ taskId: active.taskId, sessionId, pid: process.pid }), { flag: "wx", mode: 0o600 });
-					} catch (error) {
-						if ((error as NodeJS.ErrnoException).code === "EEXIST")
-							throw new Error("Configured native dispatch was already claimed; its acceptance is uncertain and will not be replayed.");
-						throw error;
-					}
 					active.childDispatch = { claimed: new Set(), spawning: new Map(), calls: new Map(), confirmed: new Map(), detached: new Map(), waits: new Set() };
 				}
 				if (active.mode === "todo_setup") {
@@ -1478,10 +1770,13 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 				// dismissing UI, clearing a draft, or interrupting an active turn.
 				// This API returns void; only agent_start can acknowledge acceptance.
 				const text = active.marker + command.prompt;
-				if (closeContext && host && typeof command.projectId === "string" && typeof command.agentId === "string" && typeof command.attemptId === "string") {
+				if (command.mode !== "diagnostic" && closeContext && host && typeof command.projectId === "string" && typeof command.agentId === "string" && typeof command.attemptId === "string") {
 					// Carry provenance out of band on this exact submission, not via the marker.
 					void host.send({runId:command.runId,projectId:command.projectId,taskId:command.taskId,agentId:command.agentId,attemptId:command.attemptId,
 						ownerPublicPrompt:command.ownerPublicPrompt===true && command.mode==="task" && command.images.length===0,
+						...(command.mode === "task" && typeof command.requestBodyStart === "number" && Number.isSafeInteger(command.requestBodyStart) &&
+							command.requestBodyStart >= 0 && command.requestBodyStart < command.prompt.length ?
+							{requestBodyStart:active.marker.length + command.requestBodyStart} : {}),
 						disclosedPrompt:typeof command.disclosedPrompt === "string" ? command.disclosedPrompt : null},text,command.images).catch(fail);
 				} else pi.sendUserMessage(command.images.length ? [{type:"text",text},...command.images] : text);
 			} catch (error) {
@@ -1506,6 +1801,8 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 		closeContext = undefined;
 		listener?.close();
 		listener = undefined;
+		connector?.close();
+		connector = undefined;
 		stopping = true;
 		if (timer !== undefined) ctx.clearTimer(timer);
 		timer = undefined;
@@ -1554,7 +1851,9 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 		const message = event.messages.findLast((entry) => entry.role === "assistant");
 		const content: { type: "text"; text: string }[] = [];
 		let remaining = 64 * 1024;
-		if (message) for (const block of message.content) {
+		// Diagnostic transcript and file locators remain private. Only its
+		// validated, explicitly submitted goal report crosses to public history.
+		if (message && command.mode !== "diagnostic") for (const block of message.content) {
 			if (block.type !== "text" || remaining === 0) continue;
 			// Bound actual UTF-8 bytes, never split a code point.
 			const bytes = Buffer.from(block.text, "utf8");
@@ -1571,13 +1870,17 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 			projectId: command.projectId ?? null, runtimeId: command.runtimeId ?? null,
 			occupancyId: command.occupancyId ?? null,
 			attemptId: command.attemptId ?? null, goalReport: command.goalReport ?? null,
+			effectCheckpoint: command.mode === "task" && command.goalReportRequired ?
+				(command.effect ?? {class:"unknown_dispatch"}) : null,
+			diagnostic: command.mode === "diagnostic" && command.diagnosis ? { originalAttempt:command.originalAttempt,
+				matched:command.diagnosis.observed !== "unverified" && (command.diagnosis.observed !== "matches" || fileMatches(ctx,command.checkpoint)) } : null,
 			pid: process.pid, terminal: true, subtasks: command.subtasks,
 			taskList: command.taskList ?? null,
 			loopStatus: command.loopStatus ?? null,
 			todoProof: null, todoChildVerified: false,
 			message: message ? { role: "assistant", provider: message.provider, model: message.model, stopReason: message.stopReason, content } : null,
 			};
-			if (closeContext && host && message?.stopReason === "stop" && content.length === 1 && command.projectId && command.agentId && command.attemptId) {
+			if (command.mode !== "diagnostic" && closeContext && host && message?.stopReason === "stop" && content.length === 1 && command.projectId && command.agentId && command.attemptId) {
 				const target = {runId:command.runId,projectId:command.projectId,taskId:command.taskId,agentId:command.agentId,attemptId:command.attemptId};
 				command.discloseCompletion = receipt => {
 					if (receipt === completion.message) host.publish(target,message,content);
@@ -1605,6 +1908,13 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 					throw new Error("Configured native completion requires a successful terminal turn from the selected root model; no staged completion was applied.");
 				command.todoCompletion = completion;
 				return;
+			}
+			if (command.mode === "diagnostic" && command.restoreTools) {
+				// Keep the admission hook closed until the tool roster is restored.
+				const current = pi.getActiveTools();
+				if (diagnosticTools.every(name => current.includes(name)) &&
+					current.every(name => name === "read" || diagnosticTools.some(tool => name === tool)))
+					await pi.setActiveTools(command.restoreTools);
 			}
 			publishCompletion(command, completion);
 			releaseHold(command);

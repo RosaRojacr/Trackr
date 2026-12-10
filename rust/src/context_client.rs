@@ -45,6 +45,13 @@ fn at(dir: &File, name: &OsStr) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(name)
 }
 
+/// Open a native inode without following a symlink in any component.
+pub(crate) fn open_native_file(path: &Path, flags: i32) -> Result<File> {
+    let (dir, name) = pinned_parent(path)?;
+    Ok(OpenOptions::new().read(true).custom_flags(flags | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(at(&dir, name))?)
+}
+
 pub(crate) const TRUSTED_LOCAL_SOCKET: &str = "TRACKR_CONTEXT_TRUSTED_LOCAL_SOCKET";
 
 /// Keep the returned directory open while using its procfd-relative socket path.
@@ -296,6 +303,8 @@ pub enum OwnerFailure {
 }
 
 fn validate_owner_document(doc: &OwnerDocument, action: &Operation) -> Result<()> {
+    ensure!(doc.policy_revision <= doc.revision && doc.applied_revision.is_none_or(|r| r <= doc.policy_revision)
+        && doc.authored.valid(), "Invalid authored context document or revision");
     // An absent body is never "same revision" unless this exact conditional
     // request was confirmed inside the same root authority lifetime.
     if let Operation::ReadSince { epoch, session_id, .. } = action
@@ -303,11 +312,18 @@ fn validate_owner_document(doc: &OwnerDocument, action: &Operation) -> Result<()
         return Err(OwnerFailure::Denied.into());
     }
     match action {
-        Operation::ListPresets => ensure!(doc.preset.is_none() && doc.presets.as_ref().is_some_and(|names|
-            names.iter().all(|n| n.strip_suffix(".zip").is_some_and(crate::inspection::valid_preset_name))), "Invalid preset listing"),
-        Operation::SavePreset { name, .. } | Operation::LoadPreset { name, .. } =>
-            ensure!(doc.presets.is_none() && doc.preset.as_deref().and_then(|s| s.strip_suffix(".zip")) == Some(name.as_str()), "Invalid preset receipt"),
-        _ => ensure!(doc.preset.is_none() && doc.presets.is_none(), "Unexpected preset receipt"),
+        Operation::ListPresets | Operation::ListCategoryPresets => {
+            let collection = action.preset_listing_directory().expect("preset listing");
+            ensure!(doc.preset.is_none() && doc.presets.as_ref().is_some_and(|names|
+                names.iter().all(|n| n.strip_suffix(".zip").is_some_and(crate::inspection::valid_preset_name))
+                    && names.windows(2).all(|p| p[0] < p[1])), "Invalid preset listing");
+            ensure!(doc.preset_directory.as_ref().is_some_and(|p| p.is_absolute() && p.file_name() == Some(OsStr::new(collection))
+                && p.components().skip(1).all(|c| matches!(c, Component::Normal(_)))), "Missing or invalid broker preset directory");
+        }
+        Operation::SavePreset { name, .. } | Operation::LoadPreset { name, .. }
+            | Operation::SaveCategoryPreset { name, .. } | Operation::LoadCategoryPreset { name, .. } =>
+            ensure!(doc.preset_directory.is_none() && doc.presets.is_none() && doc.preset.as_deref().and_then(|s| s.strip_suffix(".zip")) == Some(name.as_str()), "Invalid preset receipt"),
+        _ => ensure!(doc.preset.is_none() && doc.presets.is_none() && doc.preset_directory.is_none(), "Unexpected preset receipt"),
     }
     ensure!(!doc.live_unchanged || (matches!(action, Operation::ReadSince { .. }) && doc.live.is_none()),
         "Unexpected private revision confirmation");
@@ -317,7 +333,11 @@ fn validate_owner_document(doc: &OwnerDocument, action: &Operation) -> Result<()
     if let Some(live) = &doc.live {
         ensure!(live.valid() && doc.live_scope.as_ref().is_some_and(|s| s.session_id == live.session_id), "Invalid private snapshot");
     }
-    if let Operation::SaveLive { session_id, stamp, .. } = action {
+    if let Some(observation) = &doc.request_observation {
+        ensure!(action.paper_read() && doc.live.is_none() && !doc.live_unchanged
+            && doc.live_scope.as_ref().is_some_and(|s| observation.valid_for(&s.session_id)), "Invalid private request observation");
+    }
+    if let Operation::SaveLive { session_id, stamp, .. } | Operation::EditRequestInput { session_id, stamp, .. } = action {
         ensure!(doc.live.as_ref().is_some_and(|l| &l.session_id == session_id && &l.stamp != stamp), "Invalid private save receipt");
     }
     Ok(())
@@ -331,38 +351,51 @@ pub fn owner_request(socket: &Path, expected_backend_uid: u32, api_url: &str, re
 
 fn send_owner_request(api_url: &str, request: &OwnerRequest, connect: impl FnOnce() -> Result<UnixStream>) -> Result<OwnerDocument> {
     #[derive(Serialize)]
-    struct Envelope<'a> { v: &'static str, api_url: String, request: &'a OwnerRequest }
+    struct Envelope<'a> {
+        v: &'static str, api_url: String, projection: crate::inspection::OperatorProjection, request: &'a OwnerRequest,
+        #[serde(skip_serializing_if = "Option::is_none")] preset_directory: Option<bool>,
+    }
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Reply { v: String, document: Option<OwnerDocument>, error: Option<OwnerFailure> }
 
-    const VERSION: &str = "trackr.owner/1";
-    let msg = Envelope { v: VERSION, api_url: origin(api_url)?, request };
+    let version = request.action.operator_wire();
+    use crate::inspection::OperatorProjection;
+    let projection = if request.action.paper_read() { OperatorProjection::RequestObservation } else { OperatorProjection::RequestInputs };
+    let msg = Envelope { v: version, api_url: origin(api_url)?, projection, request,
+        preset_directory: matches!(request.action, Operation::ListPresets).then_some(true) };
     let mut bytes = serde_json::to_vec(&msg)?;
     bytes.push(b'\n');
-    ensure!(bytes.len() <= 64 * 1024, "Agent context request exceeds the operator frame limit");
+    let input_edit = matches!(request.action, Operation::EditRequestInput { .. });
+    let limit = if input_edit { crate::inspection::INPUT_EDIT_FRAME - 1 } else { 64 * 1024 };
+    ensure!(bytes.len() <= limit, "Agent context request exceeds the operator frame limit");
     let mut peer = connect()?;
-    let live = matches!(request.action, Operation::SaveLive { .. } | Operation::SavePreset { .. } | Operation::LoadPreset { .. });
+    let mutation = !request.action.paper_read() && request.action.preset_listing_directory().is_none();
     if request.action.is_preset() { peer.set_read_timeout(Some(std::time::Duration::from_secs(30)))?; }
     // Once a write has started the operator must not blindly retry, even
     // when our peer committed and the response was lost or malformed.
     let reply = (|| -> Result<Reply> {
         peer.write_all(&bytes)?;
         bytes.clear();
-        BufReader::new(peer).take((OPERATOR_REPLY_LIMIT + 1) as u64).read_until(b'\n', &mut bytes)?;
-        ensure!(bytes.len() <= OPERATOR_REPLY_LIMIT && bytes.last() == Some(&b'\n'), "Incomplete agent context response");
+        let reply_limit = OPERATOR_REPLY_LIMIT + (crate::inspection::INPUT_SAMPLE_FRAME - crate::inspection::owner::ROOT_SAMPLE_FRAME);
+        BufReader::new(peer).take((reply_limit + 1) as u64).read_until(b'\n', &mut bytes)?;
+        ensure!(bytes.len() <= reply_limit && bytes.last() == Some(&b'\n'), "Incomplete agent context response");
         let reply: Reply = serde_json::from_slice(&bytes).map_err(|_| anyhow!("Invalid agent context response"))?;
-        ensure!(reply.v == VERSION, "Incompatible agent context broker");
+        ensure!(reply.v == version, "Incompatible agent context broker");
         Ok(reply)
-    })().map_err(|error| if live { OwnerFailure::Unknown.into() } else { error })?;
+    })().map_err(|error| if mutation { OwnerFailure::Unknown.into() } else { error })?;
     match (reply.document, reply.error) {
         (Some(doc), None) => {
+            if let Some(expected) = request.expected_revision && !request.action.is_preset()
+                && expected.checked_add(1) != Some(doc.revision) { return Err(OwnerFailure::Unknown.into()); }
+            if input_edit && (request.expected_scope.is_none() || request.expected_scope != doc.live_scope ||
+                doc.live.as_ref().is_none_or(|l| l.request_inputs.is_none())) { return Err(OwnerFailure::Unknown.into()); }
             validate_owner_document(&doc, &request.action)
-                .map_err(|error| if live { OwnerFailure::Unknown.into() } else { error })?;
+                .map_err(|error| if mutation { OwnerFailure::Unknown.into() } else { error })?;
             Ok(doc)
         }
         (None, Some(error)) => Err(error.into()),
-        _ if live => Err(OwnerFailure::Unknown.into()),
+        _ if mutation => Err(OwnerFailure::Unknown.into()),
         _ => anyhow::bail!("Invalid agent context response"),
     }
 }
@@ -422,6 +455,26 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
+    fn preset_directory_receipts_are_strictly_typed_and_list_only() {
+        let mut doc = OwnerDocument { presets:Some(vec!["Alpha.zip".into()]), ..OwnerDocument::default() };
+        assert!(validate_owner_document(&doc,&Operation::ListPresets).is_err());
+        for invalid in ["CategoryPresets","/a/../b/CategoryPresets","/valid/ContextPresets"] {
+            doc.preset_directory = Some(invalid.into());
+            assert!(validate_owner_document(&doc,&Operation::ListCategoryPresets).is_err());
+        }
+        doc.preset_directory = Some("/valid/CategoryPresets".into());
+        assert!(validate_owner_document(&doc,&Operation::ListCategoryPresets).is_ok());
+        assert!(validate_owner_document(&doc,&Operation::ListPresets).is_err());
+        doc.presets = None;
+        doc.preset = Some("Alpha.zip".into());
+        let save = Operation::SaveCategoryPreset { name:"Alpha".into(), category_id:Uuid::new_v4(), session_id:"session".into(), stamp:"seen".into() };
+        assert!(validate_owner_document(&doc,&save).is_err());
+        doc.preset_directory = None;
+        assert!(validate_owner_document(&doc,&save).is_ok());
+        assert!(validate_owner_document(&doc,&Operation::Read).is_err());
+    }
+
+    #[test]
     fn local_peer_requires_private_canonical_socket_and_strict_peer_remains_distinct() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -468,10 +521,56 @@ mod tests {
         doc.live_scope.as_mut().unwrap().session_id = "other".into();
         assert!(validate_owner_document(&doc,&cursor).is_err());
         doc.live_scope.as_mut().unwrap().session_id = "root".into();
-        doc.live = Some(LiveContext {session_id:"root".into(),stamp:"new".into(),entries:vec![],edit_guards:vec![],snapshot:LoadedSnapshot::default()});
+        doc.live = Some(LiveContext::from_projection("root".into(),"new".into(),LoadedSnapshot::default(),vec![],vec![],vec![]));
         assert!(validate_owner_document(&doc,&cursor).is_err());
         doc.live_unchanged = false;
         assert!(validate_owner_document(&doc,&cursor).is_ok());
+        doc.live_scope = None;
+        assert!(validate_owner_document(&doc,&Operation::Read).is_err());
+    }
+
+    #[test]
+    fn observed_bytes_require_a_complete_local_receipt_and_cannot_confirm_a_write_or_cursor() {
+        use crate::inspection::owner::{LiveContext, LiveScope, LoadedSnapshot};
+        use serde_json::json;
+        let epoch = Uuid::new_v4();
+        let cursor = Operation::ReadSince {session_id:"root".into(),stamp:"old live stamp".into(),epoch};
+        let observation = json!({"session_id":"root","request_inputs":{"revision":"r1","rows":[
+            {"id":"one","category":"input","label":"text","kind":"text","effect":"original","text":"seen"}
+        ],"receipt":{"id":"serial","sha256":"ab".repeat(32),"bindings":[{"path":"/input/0/text","row":"one","start":0,"end":4}]}}});
+        let mut doc = OwnerDocument { live_scope:Some(LiveScope {session_id:"root".into(),epoch}), connected:Some(true),
+            request_observation:Some(serde_json::from_value(observation.clone()).unwrap()), ..Default::default() };
+        assert!(validate_owner_document(&doc,&Operation::Read).is_ok());
+        assert!(validate_owner_document(&doc,&cursor).is_ok());
+        assert!(validate_owner_document(&doc,&Operation::Add {text:"not a grant".into()}).is_err());
+        doc.live_unchanged = true;
+        assert!(validate_owner_document(&doc,&cursor).is_err());
+        doc.live_unchanged = false;
+        doc.live = Some(LiveContext::from_projection("root".into(),"stamp".into(),LoadedSnapshot::default(),vec![],vec![],vec![]));
+        assert!(validate_owner_document(&doc,&Operation::Read).is_err());
+        doc.live = None;
+        for path in ["/request_inputs/receipt", "/request_inputs/receipt/sha256", "/request_inputs/receipt/bindings/0"] {
+            let mut incomplete = observation.clone();
+            let (parent, field) = path.rsplit_once('/').unwrap();
+            let parent = incomplete.pointer_mut(parent).unwrap();
+            if let Some(fields) = parent.as_object_mut() { fields.remove(field); }
+            else { parent.as_array_mut().unwrap().clear(); }
+            doc.request_observation = Some(serde_json::from_value(incomplete).unwrap());
+            assert!(validate_owner_document(&doc,&cursor).is_err());
+        }
+        let mut wrong_span = observation.clone();
+        wrong_span["request_inputs"]["receipt"]["bindings"][0]["end"] = 400.into();
+        doc.request_observation = Some(serde_json::from_value(wrong_span).unwrap());
+        assert!(validate_owner_document(&doc,&cursor).is_err());
+        let mut unbound = observation.clone();
+        let mut other = unbound["request_inputs"]["rows"][0].clone();
+        other["id"] = "two".into();
+        unbound["request_inputs"]["rows"].as_array_mut().unwrap().push(other);
+        doc.request_observation = Some(serde_json::from_value(unbound).unwrap());
+        assert!(validate_owner_document(&doc,&cursor).is_err());
+        doc.request_observation = Some(serde_json::from_value(observation).unwrap());
+        doc.live_scope.as_mut().unwrap().session_id = "replacement".into();
+        assert!(validate_owner_document(&doc,&Operation::Read).is_err());
         doc.live_scope = None;
         assert!(validate_owner_document(&doc,&Operation::Read).is_err());
     }

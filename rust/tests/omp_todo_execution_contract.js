@@ -10,7 +10,7 @@ class NativeAskMetadata { label = "Ask"; description = "Ask"; parameters = schem
 const terminal = stopReason => ({ messages: [{ role: "assistant", provider: "provider", model: "root", stopReason,
 	content: [{ type: "text", text: "Actual item result" }] }] });
 
-function fixture(name) {
+function fixture(name, model = { provider: "provider", id: "root", input: ["text", "image"] }) {
 	delete globalThis[Symbol.for("herdr-trackr.questions.v2")];
 	delete globalThis[Symbol.for("herdr-trackr.todos.v2")];
     delete globalThis[Symbol.for("herdr-trackr.screenshots.v2")];
@@ -31,7 +31,7 @@ function fixture(name) {
 		sourceEntryId: null, present: false, durability: "committed", error: null, phases: [] };
 	let command;
 	let paused = false;
-	let selectedModel = { provider: "provider", id: "root", input: ["text", "image"] };
+	let selectedModel = model;
 	let modelBehavior = "apply";
 	const history = [{ id: "user-context", type: "message", message: { role: "user", content: "Retain this conversation context." } },
 		{ id: "assistant-context", type: "message", message: { role: "assistant", content: "Retained prior answer." } }];
@@ -135,6 +135,7 @@ function fixture(name) {
             const hooks = new Map();
             const childId = randomUUID();
             const context = { ...ctx, hasUI: false,
+                ...(ctx.agent && { agent: { id: childId, parentId: ctx.agent.id, depth: 1, kind: "sub" } }),
                 sessionManager: { ...ctx.sessionManager, getSessionId: () => childId } };
             bridge({ ...api, on: (name, callback) => hooks.set(name, [...(hooks.get(name) ?? []), callback]),
                 registerTool() {} }, { directory, apiUrl: "http://127.0.0.1:1" }, gate);
@@ -407,5 +408,53 @@ await activity.emit("agent_end", terminal("stop"));
 await activity.begin("task");
 await activityChild.emit("before_provider_request", { payload: {} });
 assert.equal(activity.pauseStatus.modelRequestsInFlight, 0, "an earlier run's child cannot supply new-run evidence");
+
+// Enrollment is a local capability, never model-visible or inferred from an idle named pane.
+const tls = fixture("managed-codex-handshake", { provider: "openai-codex", api: "openai-codex-responses", id: "root", input: ["text"] });
+tls.ctx.agent = { kind: "root", id: "parent" };
+const tlsKey = Symbol.for("trackr.codex.tls-retry/1");
+await tls.emit("session_start");
+const inactive = {};
+await tls.emit("before_provider_request", { payload: inactive });
+assert.equal(inactive[tlsKey], undefined);
+await tls.begin("task");
+tls.history.push({ type: "message", message: { role: "user", content: tls.prompts.at(-1) } });
+const sideRequest = {};
+await tls.emit("before_provider_request", { payload: sideRequest });
+assert.equal(sideRequest[tlsKey], undefined, "a side request in an active managed root is not the admitted primary request");
+const primary = Symbol.for("trackr.codex.primary/1");
+const wire = Object.defineProperty({ model: "root" }, primary, { value: true });
+await tls.emit("before_provider_request", { payload: wire });
+const permit = wire[tlsKey];
+assert.equal(permit.state(), "ready");
+assert.equal(JSON.stringify(wire), '{"model":"root"}');
+const tlsChild = tls.child(), childWire = Object.defineProperty({}, primary, { value: true });
+await tlsChild.emit("session_start");
+await tlsChild.emit("before_provider_request", { payload: childWire });
+assert.equal(childWire[tlsKey].state(), "ready");
+permit.waiting(true);
+assert.equal(tls.pauseStatus.modelRequestsInFlight, 1, "the parked request is not outstanding network work; its child still is");
+await tls.hold(true);
+assert.equal(permit.state(), "held");
+await tls.hold(false);
+const leasePath = join(tls.directory, "pause.json");
+const lease = JSON.parse(readFileSync(leasePath, "utf8"));
+writeFileSync(leasePath, JSON.stringify({ ...lease, expiresAt: Date.now() - 1 }));
+assert.equal(permit.state(), "held", "an expired lease never authorizes a retry");
+writeFileSync(leasePath, JSON.stringify({ ...lease, runId: randomUUID() }));
+assert.throws(() => permit.state(), /mismatched/);
+writeFileSync(leasePath, JSON.stringify(lease));
+assert.equal(permit.state(), "ready");
+await tlsChild.emit("session_shutdown");
+assert.equal(childWire[tlsKey].state(), "gone");
+permit.waiting(false);
+assert.equal(tls.pauseStatus.modelRequestsInFlight, 1);
+tls.history.push({ type: "message", message: { role: "user", content: "manual intervention" } });
+assert.equal(permit.state(), "gone");
+const manual = Object.defineProperty({}, primary, { value: true });
+await tls.emit("before_provider_request", { payload: manual });
+assert.equal(manual[tlsKey], undefined);
+assert.equal(tls.prompts.length, 1, "recovery must never dispatch the task prompt");
+await tls.emit("session_shutdown");
 await activityChild.emit("session_shutdown");
 await activity.emit("session_shutdown");

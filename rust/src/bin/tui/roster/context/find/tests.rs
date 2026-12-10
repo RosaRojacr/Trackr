@@ -115,6 +115,26 @@ fn authorized_projection_never_falls_back_or_searches_withheld_entries() {
 }
 
 #[test]
+fn scoped_source_label_and_bytes_never_enter_find_or_a_public_working_copy() {
+    let mut v = Inspector::new(Owner::Managed(Uuid::nil(), Uuid::nil()), "Owner".into());
+    v.page = Page::Live;
+    v.runtime.basis = Some("Live OMP context");
+    v.runtime.owner_epoch = Some(Uuid::nil());
+    v.replace_contents(None, vec![], vec![], vec![herdr_trackr::inspection::owner::LocalSource {
+        id: "1".repeat(64), kind: LocalSourceKind::CurrentFile, category: "skills".into(),
+        label: "private skill name".into(), raw: "private source body".into(),
+    }]);
+    let mut clipboard = Clipboard::Memory(String::new());
+    for needle in ["private skill name", "private source body"] {
+        query(&mut v, needle, &mut clipboard);
+        v.refresh_find(&[]);
+        assert_eq!(state(&v), (0, 0));
+    }
+    v.working.launch(working::Command::Write, Some("skills"), Some(0), Some(&v.entries), 1);
+    assert!(!v.working.active && !v.working.has_snapshot());
+}
+
+#[test]
 fn find_never_dispatches_search_text_into_the_unsaved_editor() {
     let tasks = [task(1,1,"replace this", "running"),task(2,1,"different task", "idle")];
     let mut v=Inspector::new(Owner::Managed(Uuid::nil(),Uuid::from_u128(1)),"owner".into());

@@ -41,7 +41,6 @@ impl ActivitySnapshot {
     pub(super) fn number_tasks(&mut self, hierarchy: &herdr_trackr::types::HerdrHierarchy, available: bool) {
         let owners = super::TaskOwners {
             project: Some(&self.project),
-            tasks: &self.tasks,
             managed_agents: &self.managed_agents,
             hierarchy,
             hierarchy_available: available,
@@ -90,6 +89,7 @@ struct RouteOption {
 #[derive(Clone)]
 enum Kind {
     Task,
+    WorkspaceGoals { revision: u64 },
     Dialogue {
         questions: Vec<AskQuestion>,
     },
@@ -125,6 +125,8 @@ enum Action {
     Open(Uuid),
     Choice(usize),
     Primary,
+    RewriteGoals,
+    AutofillGoals,
     Input,
     Reconcile,
     Question(usize),
@@ -154,6 +156,10 @@ struct Draft {
 
 pub(super) struct State {
     entries: Vec<Arc<Entry>>,
+    goals_entry: Option<Arc<Entry>>,
+    goals_awaiting_open: bool,
+    goals_revision: u64,
+    goals_choice: Option<(Uuid, u64, bool)>,
     seen: HashSet<Uuid>,
     surface: Option<Surface>,
     pending_open: Option<Uuid>,
@@ -205,6 +211,10 @@ impl Default for State {
     fn default() -> Self {
         Self {
             entries: Vec::new(),
+            goals_entry: None,
+            goals_awaiting_open: false,
+            goals_revision: 0,
+            goals_choice: None,
             seen: HashSet::new(),
             surface: None,
             pending_open: None,
@@ -404,6 +414,7 @@ fn collect(question: &Question, snapshots: &[ActivitySnapshot]) -> Entry {
         "Queue paused"
     } else {
         match &kind {
+            Kind::WorkspaceGoals { .. } => "Awaiting decision",
             Kind::Task => "Awaiting completion",
             Kind::Dialogue { .. } => "Awaiting answer",
             Kind::Route { .. } => "Awaiting decision",
@@ -456,6 +467,74 @@ impl State {
         self.refresh_serial = self.refresh_serial.wrapping_add(1);
         self.refresh_serial
     }
+    fn remove_goals_entry(&mut self) {
+        let Some(entry) = self.goals_entry.take() else { return; };
+        self.goals_awaiting_open = false;
+        self.entries.retain(|item| item.key != entry.key);
+        self.seen.remove(&entry.key);
+        self.drafts.remove(&entry.key);
+        self.goals_choice = None;
+        if self.pending_open == Some(entry.key) { self.pending_open = None; }
+        if self.surface == Some(Surface::Detail(entry.key)) || self.entries.is_empty() {
+            self.surface = None;
+            self.editing = false;
+            self.clear_geometry();
+        }
+        if self.draft_key == Some(entry.key) { self.draft_key = None; }
+        self.selected = self.selected.min(self.entries.len().saturating_sub(1));
+    }
+
+    pub(super) fn reset_goals_review(&mut self) {
+        self.remove_goals_entry();
+        self.goals_revision = 0;
+    }
+
+    pub(super) fn goals_saved(&mut self, id: Uuid, revision: u64) {
+        self.goals_revision = self.goals_revision.max(revision);
+        if self.goals_entry.as_ref().is_some_and(|entry| entry.project_id == Some(id)
+            && matches!(entry.kind, Kind::WorkspaceGoals { revision: old } if old < revision))
+        {
+            self.remove_goals_entry();
+        }
+    }
+
+    pub(super) fn review_goals(&mut self, project: &Project, review: herdr_trackr::types::WorkspaceGoalReview) -> bool {
+        if review.revision < self.goals_revision { return false; }
+        self.goals_revision = review.revision;
+        if !review.decision_required {
+            let changed = self.goals_entry.is_some();
+            self.remove_goals_entry();
+            return changed;
+        }
+        if self.goals_entry.as_ref().is_some_and(|entry| entry.project_id == Some(project.id)
+            && matches!(entry.kind, Kind::WorkspaceGoals { revision } if revision == review.revision))
+        {
+            return false;
+        }
+        self.remove_goals_entry();
+        let key = Uuid::new_v4();
+        let reason = review.reason.as_deref().unwrap_or("The workspace goals need clarification.");
+        let entry = Arc::new(Entry {
+            key,
+            project_id: Some(project.id),
+            recovery: false,
+            project: project.name.clone(),
+            title: "Review workspace goals".into(),
+            body: format!("{} is paused. {reason}\n\nRewrite the goals or auto-fill them from the task graph.", project.name),
+            status: "Queue paused",
+            kind: Kind::WorkspaceGoals { revision: review.revision },
+        });
+        self.goals_entry = Some(Arc::clone(&entry));
+        self.entries.push(entry);
+        self.seen.insert(key);
+        self.goals_awaiting_open = true;
+        true
+    }
+
+    pub(super) fn take_goals_choice(&mut self) -> Option<(Uuid, u64, bool)> {
+        self.goals_choice.take()
+    }
+
     pub fn refresh(&mut self, serial: u64, questions: &[Question], snapshots: &[ActivitySnapshot]) {
         if serial < self.minimum_refresh || serial < self.applied_refresh {
             return;
@@ -470,6 +549,10 @@ impl State {
             .map(|question| collect(question, snapshots))
             .map(Arc::new)
             .collect();
+        if let Some(entry) = &self.goals_entry {
+            unique.insert(entry.key);
+            self.entries.push(Arc::clone(entry));
+        }
         if self.surface == Some(Surface::Selector) {
             if let Some(Action::Select(id) | Action::Open(id)) = self.focus
                 && let Some(index) = self.entries.iter().position(|entry| entry.key == id)
@@ -514,7 +597,9 @@ impl State {
         if self.surface.is_none()
             && self.request.is_none()
             && self.postpone.is_none()
-            && let Some(key) = self.pending_open.take()
+            && let Some(key) = self.pending_open.take().or_else(|| {
+                self.goals_entry.as_ref().filter(|_| self.goals_awaiting_open).map(|entry| entry.key)
+            })
         {
             self.open_key(key);
         }
@@ -558,6 +643,9 @@ impl State {
             return;
         }
         self.pending_open = None;
+        if self.goals_entry.as_ref().is_some_and(|entry| entry.key == key) {
+            self.goals_awaiting_open = false;
+        }
         self.editing = false;
         if self.draft_key.as_ref() == Some(&key) {
             self.surface = Some(Surface::Detail(key));
@@ -702,7 +790,7 @@ impl State {
         self.request.is_none()
             && self.postpone.is_none()
             && self.current().is_some_and(|entry| {
-                !self.uncertain.contains(&entry.key) && !matches!(entry.kind, Kind::Route { .. })
+                !self.uncertain.contains(&entry.key) && matches!(entry.kind, Kind::Task | Kind::Dialogue { .. })
             })
     }
     fn input_limit(&self) -> usize {
@@ -816,6 +904,7 @@ impl State {
             return false;
         }
         match &entry.kind {
+            Kind::WorkspaceGoals { .. } => false,
             Kind::Task => true,
             Kind::Dialogue { questions, .. } => {
                 questions.len() == self.answers.len()
@@ -855,6 +944,7 @@ impl State {
             return;
         }
         let answer = match &entry.kind {
+            Kind::WorkspaceGoals { .. } => return,
             Kind::Task => QuestionAnswer::PromptUserToCompleteTask {
                 outcome: HumanOutcome::Finished,
                 response: (!self.response.text.trim().is_empty())
@@ -1051,6 +1141,11 @@ impl State {
     }
     fn action(&mut self, action: Action, work: &Sender<Work>) {
         match action {
+            Action::RewriteGoals | Action::AutofillGoals => {
+                if let Some(Entry { project_id: Some(id), kind: Kind::WorkspaceGoals { revision }, .. }) = self.current() {
+                    self.goals_choice = Some((*id, *revision, action == Action::AutofillGoals));
+                }
+            }
             Action::Later => self.postpone(work),
             Action::Close => self.dismiss(),
             Action::Select(key) | Action::Open(key) => self.open_key(key),
@@ -1166,6 +1261,9 @@ impl State {
     }
 
     fn initial_focus(&self) -> Option<Action> {
+        if self.current().is_some_and(|entry| matches!(entry.kind, Kind::WorkspaceGoals { .. })) {
+            return Some(Action::RewriteGoals);
+        }
         if self
             .current()
             .is_some_and(|entry| matches!(entry.kind, Kind::Task))
@@ -1800,6 +1898,7 @@ fn close_control(frame: &mut Frame, state: &mut State, rect: Rect) {
 // (Dialog title, existing card metadata). Neither label is a routing identity.
 fn kind_labels(entry: &Entry) -> (&'static str, &'static str) {
     match &entry.kind {
+        Kind::WorkspaceGoals { .. } => ("Workspace Goals Decision", "WORKSPACE GOALS DECISION"),
         Kind::Task => ("Prompt User To Complete Task", "PROMPT USER TO COMPLETE TASK"),
         Kind::Dialogue { .. } => ("Ask User", "ASK USER"),
         Kind::Route { options, .. }
@@ -2346,6 +2445,42 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
             .cloned(),
         _ => None,
     };
+    let area = frame.area();
+    if area.width < 3 || area.height < 3 {
+        state.focus = None;
+        state.editing = false;
+        return;
+    }
+    state.scene.overlay = true;
+    state.scene.native_overlay = true;
+    app.connections.scene.dim_backdrop(frame.buffer_mut(), area);
+    for scene in [
+        &mut app.connections.scene,
+        &mut app.dag_labels_scene,
+        &mut app.project_tabs_scene,
+        &mut app.header_scene,
+        &mut app.inspector.scene,
+        &mut app.task_drag_scene,
+        &mut app.popup_scene,
+        &mut app.usage_display.scene,
+    ] {
+        scene.dim();
+    }
+    if let Some(entry) = entry.as_ref().filter(|entry| matches!(entry.kind, Kind::WorkspaceGoals { .. })) {
+        let actions = [Action::RewriteGoals, Action::AutofillGoals];
+        let (focus, hovered) = (state.focus, state.hovered);
+        let enabled = !app.busy && entry.project_id == app.project_id;
+        let (panel, buttons) = view::decision_dialog(frame, &mut state.scene, "Workspace Goals Decision",
+            super::graphics::IconKind::Decisions, &entry.body, ["Rewrite", "Auto-fill"], |i, rect| {
+                (enabled && focus == Some(actions[i]), hovered == Some(rect), enabled)
+            });
+        state.panel = Some(panel);
+        geometry.hits.push(Hit::plain(panel, Target::ProjectPopup));
+        if enabled {
+            state.hits.extend(buttons.into_iter().zip(actions).filter(|(rect, _)| !rect.is_empty()));
+        }
+        return;
+    }
     let human = entry
         .as_ref()
         .is_some_and(|entry| matches!(entry.kind, Kind::Task | Kind::Dialogue { .. }));
@@ -2353,12 +2488,6 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
         .as_ref()
         .and_then(|entry| entry.project_id)
         .or(app.project_id);
-    let area = frame.area();
-    if area.width < 3 || area.height < 3 {
-        state.focus = None;
-        state.editing = false;
-        return;
-    }
     let is_dialogue = entry
         .as_ref()
         .is_some_and(|entry| matches!(entry.kind, Kind::Dialogue { .. }));
@@ -2418,21 +2547,6 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
     );
     state.panel = Some(panel);
     state.scene.clip = panel;
-    state.scene.overlay = true;
-    state.scene.native_overlay = true;
-    app.connections.scene.dim_backdrop(frame.buffer_mut(), area);
-    for scene in [
-        &mut app.connections.scene,
-        &mut app.dag_labels_scene,
-        &mut app.project_tabs_scene,
-        &mut app.header_scene,
-        &mut app.inspector.scene,
-        &mut app.task_drag_scene,
-        &mut app.popup_scene,
-        &mut app.usage_display.scene,
-    ] {
-        scene.dim();
-    }
     frame.render_widget(Clear, panel);
     let accent = entry.as_deref().map_or(RULE, kind_color);
     let inner = view::rounded().inner(panel);

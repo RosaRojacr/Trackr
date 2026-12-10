@@ -496,6 +496,9 @@ fn configure(
             title: "Trackr".into(),
             native_editor: None,
             source_coexistence: None,
+            native_launch: None,
+            completion_checks: None,
+            mcp_approvals: None,
         }
     };
     if options.bin_dir.is_some() {
@@ -579,7 +582,7 @@ fn existing_config(path: &Path, workdir: Option<&Path>) -> Result<(Option<Launch
     let object = value
         .as_object_mut()
         .context("Launch configuration must be an object")?;
-    if ["save_directory", "native_editor", "source_coexistence"].iter().any(|key| object.contains_key(*key)) {
+    if ["save_directory", "native_editor", "source_coexistence", "native_launch", "completion_checks"].iter().any(|key| object.contains_key(*key)) {
         return Err(invalid);
     }
     // Only the historical, pre-profile format inherits the effective project workdir.

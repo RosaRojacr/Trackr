@@ -2,7 +2,7 @@ use std::process;
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
-use herdr_trackr::types::{CreateAgent, CreateTab, NativeAgentTarget, UpdateNativeAgent};
+use herdr_trackr::types::{CreateAgent, CreateTab, FocusNativeAgent, NativeAgentTarget, UpdateNativeAgent};
 use serde_json::Value;
 use trackr_agent_tools::{ApiClient, parse_id, print_json};
 
@@ -19,6 +19,9 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// List the addressed workspace hierarchy. Without project scope, read the historical primary.
+    /// Native Context pickers require context_eligible:true on the exact selected occupation.
+    /// Bare Herdr agents stay listed with false; missing on older backends means false.
+    /// Named managed owners use separate roster rules. This hint grants no access.
     List(SourceScope),
     /// List the addressed workspace. Without project scope, list the historical primary's workspaces.
     Spaces(SourceScope),
@@ -31,6 +34,7 @@ enum Command {
         name: String,
     },
     /// Create an agent in a free pane of a verified project-bound workspace using project cwd.
+    /// Paired sources require the connected normal two-source Herdr viewer and an Editable workspace. This bare native launch does not enroll an editor owner.
     CreateAgent {
         #[command(flatten)]
         scope: SourceScope,
@@ -46,6 +50,9 @@ enum Command {
     FocusAgent {
         #[command(flatten)]
         target: NativeTarget,
+        /// Required occupancy_id from the original hierarchy selection; never refresh it at submission.
+        #[arg(long)]
+        expected_occupancy_id: uuid::Uuid,
     },
     /// Rename an exact live native pane in place; no model/color/playback or session change.
     /// Requires Herdr to verify the same live occupancy at mutation; otherwise rejects.
@@ -154,15 +161,16 @@ fn run(cli: Cli) -> Result<()> {
             "/api/hierarchy/agents",
             &agent_payload(pane_id, name, model)?,
         )?,
-        Command::FocusAgent { target } => {
+        Command::FocusAgent { target, expected_occupancy_id } => {
             let mut url = native_agent_url(&client, &target)?;
             url.path_segments_mut().expect("validated HTTP origin").push("focus");
             client.post(
                 request_path(&client, &url),
-                &serde_json::to_value(NativeAgentTarget {
+                &serde_json::to_value(FocusNativeAgent {
                     workspace_id: target.workspace_id,
                     tab_id: target.tab_id,
                     expected_name: target.expected_name,
+                    expected_occupancy_id,
                 })?,
             )?
         }
@@ -209,6 +217,18 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focus_requires_original_occupancy() {
+        let args = ["trackr-hierarchy", "focus-agent", "pane", "--project-id",
+            "00000000-0000-4000-8000-000000000001", "--workspace-id", "w", "--tab-id", "t",
+            "--expected-name", "Agent"];
+        assert!(Cli::try_parse_from(args).is_err());
+        let selected = "00000000-0000-4000-8000-000000000002";
+        let cli = Cli::try_parse_from(args.into_iter().chain(["--expected-occupancy-id", selected])).unwrap();
+        let Command::FocusAgent { expected_occupancy_id, .. } = cli.command else { panic!() };
+        assert_eq!(expected_occupancy_id.to_string(), selected);
+    }
 
     #[test]
     fn agent_creation_requires_and_preserves_the_exact_model_selector() {

@@ -1,6 +1,7 @@
-//! Display-only index of the selected public text. Raw clipboard data never passes through it.
+//! Display-only index of the selection. Raw clipboard bytes never pass through this projection.
 use super::*;
 use std::ops::Range;
+use std::collections::BTreeMap;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use super::super::markdown::{self, InlineKind};
@@ -25,6 +26,9 @@ pub(crate) struct Document {
     pub(super) revision: i64,
     pub(super) widest: usize,
     pub(super) text: String,
+    pub(super) first_tool: Option<usize>,
+    folds: Vec<(usize, ToolFold)>, // sorted logical heading lines; wrapped rows share one fold
+    fields: Vec<(Range<usize>, ToolField)>, // only the explicitly selected private reference
     logical: Vec<Logical>,
     inks: Vec<Ink>,
     checkpoints: Vec<(usize, usize)>, // (column, absolute byte)
@@ -32,6 +36,22 @@ pub(crate) struct Document {
     measure: Option<(Option<usize>, usize)>,
     continuation_indent: usize,
     visual: Vec<Visual>,
+}
+
+/// Some rows describe a policy or a refusal rather than providing editable bytes.
+/// The visible paper and formatted copy must agree about which they represent.
+pub(super) fn request_help(row: &herdr_trackr::inspection::owner::RequestRow, tab: usize) -> Option<&str> {
+    use herdr_trackr::inspection::owner::RequestEffect;
+    match row.effect {
+        _ if row.expired => row.reason.as_deref(),
+        RequestEffect::Protected => row.reason.as_deref(),
+        RequestEffect::Original if row.category == "presentation" && tab == 0 =>
+            Some("No presentation override. The native renderer supplies this description; this empty editing slot is not the original prose."),
+        RequestEffect::Excluded if row.category == "presentation" =>
+            (tab == 0).then_some("Native description omitted for this owner. The tool, parameter schema and separately appended examples are unchanged. Restore to use the current renderer."),
+        RequestEffect::Excluded => Some("Excluded from future requests. Restore to use the original source; history is unchanged."),
+        _ => None,
+    }
 }
 
 impl Document {
@@ -73,8 +93,67 @@ impl Document {
         for line in source_lines(src) { self.line(line, ink); }
     }
 
+    pub(super) fn fold_at(&self, line: usize) -> Option<ToolFold> {
+        self.folds.binary_search_by_key(&line, |&(n, _)| n).ok().map(|i| self.folds[i].1)
+    }
+
+    pub(super) fn field(&self, slot: usize) -> Option<&ToolField> { Some(&self.fields.get(slot)?.1) }
+    pub(super) fn field_at(&self, line: usize) -> Option<usize> {
+        let i = self.fields.partition_point(|(lines, _)| lines.end <= line);
+        self.fields.get(i).filter(|(lines, _)| lines.contains(&line)).map(|_| i)
+    }
+
+    fn fold_heading(&mut self, label: &str, fold: ToolFold, open: bool, expand_all: bool) {
+        if expand_all {
+            self.line(label, LILAC);
+        } else {
+            self.folds.push((self.logical.len(), fold));
+            self.line(&format!("{} {label}", if open { "▾" } else { "▸" }), LILAC);
+        }
+    }
+
+    fn tool(&mut self, entry: usize, label: &str, source: &str, tool: &ToolView, expand_all: bool, editable: bool) {
+        let first = *self.first_tool.get_or_insert(entry) == entry;
+        let open = expand_all || tool.open.unwrap_or(first);
+        let details = open.then(|| tool.details(source));
+        // The producer's label is the compact identifier before lazy expansion.
+        let name = details.or_else(|| tool.details.get().map(Box::as_ref))
+            .and_then(|d| d.doc.as_ref()?.name()).unwrap_or(label);
+        self.fold_heading(name, ToolFold { entry, section: None }, open, expand_all);
+        let Some(details) = details else { return };
+        let Some(doc) = &details.doc else { self.plain(source, FG); return };
+        if editable && !expand_all && let Some(field) = doc.name_field() {
+            let line = self.logical.len();
+            self.fields.push((line..line + 1, field.clone()));
+            self.line(&format!("  Name: {name}"), KEY);
+        }
+        let expanded = |i| expand_all || details.sections.contains(&i);
+        doc.render_fields(expanded, |row, section, field| {
+            if let Some(i) = section {
+                self.fold_heading(row, ToolFold { entry, section }, expanded(i), expand_all);
+            } else {
+                let line = self.logical.len();
+                if editable && !expand_all && let Some(field) = field {
+                    if let Some((range, _)) = self.fields.last_mut().filter(|(r, f)| r.end == line && f == field) {
+                        range.end += 1;
+                    } else { self.fields.push((line..line + 1, field.clone())); }
+                }
+                self.line(row, if editable && field.is_some() { KEY } else { FG });
+            }
+        });
+    }
+
+    pub(super) fn formatted_copy(owner: &Inspector) -> Self {
+        Self::project(owner, 0, true)
+    }
+
     pub(super) fn build(owner: &Inspector, tab: usize) -> Self {
+        Self::project(owner, tab, false)
+    }
+
+    fn project(owner: &Inspector, tab: usize, expand_all: bool) -> Self {
         let mut doc = Self::default();
+        let mut missing = BTreeMap::<&str, usize>::new();
         if tab == 2 {
             doc.continuation_indent = 14;
             let mut field = |name: &str, value: &str| {
@@ -88,15 +167,51 @@ impl Document {
             field("Agent", &owner.agent);
             if owner.page == Page::History { field("Task", &owner.task); }
             if let Some(id) = owner.task_id { field("Task ID", &id.to_string()); }
-            field("Source", owner.runtime.basis.unwrap_or("Public task snapshot (not live OMP context)"));
+            field("Source", owner.selection_source());
             if let Some(id) = &owner.runtime.session_id { field("Session", id); }
+            if owner.page == Page::Live && let Some(panel) = &owner.owner_panel && let Some(d) = panel.document() {
+                if let Some(s) = &d.live_scope { field("Epoch", &s.epoch.to_string()); }
+                field("Owner rev", &d.revision.to_string());
+                field("Policy rev", &d.policy_revision.to_string());
+                if let Some(n) = d.applied_revision { field("Witnessed", &n.to_string()); }
+                if let Some(t) = owner.rows.get(owner.row).and_then(|&n| owner.owner_tree.target(n)) {
+                    match t {
+                        owner::Target::Entry(id) | owner::Target::Category(id) | owner::Target::Note(id) => field("Owner ID", &id.to_string()),
+                        owner::Target::Origin(s,id) | owner::Target::Exclusion(s,id) => { field("Origin", id); field("Origin root", s); }
+                        owner::Target::Live(id) => field("OMP target", id),
+                        owner::Target::Request(_,id) => {
+                            if let Some(inputs) = panel.request_inputs() && let Some(row) = inputs.row(id) {
+                                field("Request row", id);
+                                field("Kind", owner::kind_label(row.kind));
+                                field("Revision", &inputs.revision);
+                                field("Effect", row.effect.label());
+                                if let Some(reason) = &row.reason { field("Reason",reason); }
+                                if let Some(media) = &row.media {
+                                    field("Media", &media.mime);
+                                    field("Bytes",&media.byte_len().unwrap_or_default().to_string());
+                                }
+                                if let Some(receipt) = &inputs.receipt {
+                                    field("Request",&receipt.id);
+                                    if let Some(hash) = &receipt.sha256 { field("Local SHA256", hash); }
+                                    for b in receipt.bindings.iter().filter(|b| b.row == *id) { field("Wire path",&b.location()); }
+                                } else { field("Request","Preview · not a sent-request receipt"); }
+                            }
+                            return doc;
+                        }
+                        owner::Target::Add => field("OMP target", "add"),
+                        _ => {}
+                    }
+                }
+            }
             if let Some(id) = owner.runtime.attempt { field("Attempt", &id.to_string()); }
             if let Some(ms) = owner.runtime.sampled_at_ms { field("Sample (ms)", &ms.to_string()); }
             if let Some(w) = &owner.usage.reported && let Some(n) = w.threshold {
                 field("Threshold", &n.to_string());
             }
-            let (count, bytes, estimate) = owner.items().fold((0usize, 0usize, Some(0usize)), |(n,b,t), e|
-                (n+1, b+e.text.len(), t.zip(e.estimate).and_then(|(a,b)| a.checked_add(b))));
+            let (count, bytes, estimate) = owner.items().fold((0usize, 0usize, Some(0usize)), |(n,b,t), e| {
+                if !e.available { *missing.entry(e.label.as_ref()).or_default() += 1; }
+                (n+1, b+e.text.len(), t.zip(e.estimate).and_then(|(a,b)| a.checked_add(b)))
+            });
             if count != 0 {
                 field("Items", &count.to_string());
                 field("Shown bytes", &bytes.to_string());
@@ -110,6 +225,7 @@ impl Document {
                     if !entry.available { field("Raw", "Not disclosed"); }
                 }
             }
+            doc.missing_summary(missing);
             return doc;
         }
         let Some(&node) = owner.rows.get(owner.row) else {
@@ -117,30 +233,78 @@ impl Document {
                 else { "No context entry selected." }, LINE_NUMBER);
             return doc;
         };
-        for (i,(index,e)) in owner.entries.iter().enumerate().filter(|(n,e)|node.contains(*n,e,&owner.grouping)).enumerate() {
-            if i != 0 { doc.line("", FG); }
-            if !e.available { doc.line("Raw text not disclosed.", LINE_NUMBER); continue; }
+        if let Some(target) = owner.owner_tree.target(node) {
+            if tab == 1 && let owner::Target::Request(_,id) = target
+                && let Some(row) = owner.owner_panel.as_ref().and_then(|p| p.request_row(id))
+                && row.category == "presentation" && !row.expired
+            {
+                // Raw is the owner's policy value, never the mixed native description
+                // (nor the formatted explanation of an unset/omitted policy).
+                if let Some(text) = row.text.as_deref() { doc.numbered = true; doc.plain(text, FG); }
+                return doc;
+            }
+            let help = match target {
+                owner::Target::Add => Some("No body at this destination. Edit to insert into the selected OMP notebook or conversation."),
+                owner::Target::Exclusion(_, _) => Some("This exact origin is excluded on eligible future requests. Restore it to allow future use; history was not removed."),
+                owner::Target::RequestRoot | owner::Target::RequestGroup if owner.observation_index() =>
+                    Some("Select an input to inspect its serialized value or protected status. This index is not the request body."),
+                owner::Target::RequestRoot if owner.owner_panel.as_ref().and_then(owner::Panel::request_inputs).is_none() =>
+                    Some("No private request inventory is available from this producer. Loaded entries are not a final request receipt."),
+                owner::Target::Request(_,id) => owner.owner_panel.as_ref().and_then(|p| p.request_row(id)).and_then(|r| request_help(r, tab)),
+                _ => None,
+            };
+            if let Some(help) = help { doc.line(help, LINE_NUMBER); return doc; }
+        }
+        for (index,e) in owner.entries.iter().enumerate().filter(|(n,e)|node.contains(*n,e,&owner.grouping)) {
+            if !e.available {
+                *missing.entry(e.label.as_ref()).or_default() += 1;
+                continue;
+            }
+            if !doc.logical.is_empty() { doc.line("", FG); }
             if e.truncated { doc.line("Partial text (truncated by owner).", LINE_NUMBER); }
             let source=owner.working.paper_text(index,&e.text);
             if tab == 1 {
                 doc.numbered = true;
                 doc.plain(source, FG);
+            } else if let Some(Presentation::Tool(tool)) = &e.formatted {
+                doc.tool(index, &e.label, source, tool, expand_all, false);
+            } else if node == Node::Entry(index) && let Some((id, tool)) = &owner.reference_view
+                && owner.owner_tree.target(node) == Some(&owner::Target::Entry(*id)) {
+                let writable = owner.owner_panel.as_ref().is_some_and(|p| p.editable_reference(*id, source));
+                doc.tool(index, &e.label, source, tool, expand_all, writable);
             } else {
                 doc.line(&e.label, LILAC);
                 match &e.formatted {
                     Some(Presentation::Checklist(value)) if source==e.text => doc.plain(value, FG),
-                    Some(_) => doc.message(source),
-                    None => doc.plain(source, FG),
+                    Some(Presentation::Message | Presentation::Checklist(_)) => doc.message(source),
+                    _ => doc.plain(source, FG),
                 }
             }
         }
+        // Keep Raw Text free of invented bytes when any actual text is available.
+        // Otherwise explain the absence once, with the labels the source did send.
+        if tab == 0 || doc.logical.is_empty() { doc.missing_summary(missing); }
         if doc.logical.is_empty() {
             doc.line(if owner.selected().is_some_and(|Row(g, _)| owner.grouping.id(g) == "reasoning") { "Private reasoning is not collected." }
+                else if let Node::Category(g) = node && owner.entries.iter().any(|e| e.group == g && e.local_source().is_some()) {
+                    "No assembled text in this category. Expand it to read the separate source leaves."
+                }
+                else if owner.owner_tree.is_private(Some(node)) { "No entries in this owner grouping." }
                 else if owner.grouping.local() { "No entries in this grouping." }
                 else if owner.runtime.basis.is_some() { "No disclosed entry in this sample." }
                 else { "Unavailable in this task snapshot." }, LINE_NUMBER);
         }
         doc
+    }
+
+    fn missing_summary(&mut self, labels: BTreeMap<&str, usize>) {
+        if labels.is_empty() { return; }
+        if !self.logical.is_empty() { self.line("", FG); }
+        self.line("Metadata only — the sample did not include text for:", LINE_NUMBER);
+        for (label, count) in labels {
+            if count == 1 { self.line(label, KEY); }
+            else { self.line(&format!("{label} ×{count}"), KEY); }
+        }
     }
 
     // The snapshot has no MIME classifier. Format explicit blocks in authored requests only;
@@ -364,6 +528,52 @@ mod tests {
         v.rows = vec![Node::Entry(0)];
         v.row = 0;
         v
+    }
+
+    #[test]
+    fn metadata_only_category_names_missing_entries_once_and_preserves_available_bytes() {
+        let group = runtime::group("system_context").unwrap();
+        let mut v = viewer(group, "Protected system block 2", "");
+        v.entries[0].available = false;
+        for label in ["Compaction summary", "Protected provider metadata", "Protected provider metadata"] {
+            v.entries.push(Entry { group, label: label.into(), text: String::new(), tool: None,
+                formatted: None, estimate: None, available: false, truncated: false, timestamp_ms: None });
+        }
+        v.rows[0] = Node::Category(group);
+        for tab in [0, 1, 2] {
+            let shown = Document::build(&v, tab).text;
+            assert_eq!(shown.matches("Metadata only").count(), 1);
+            for label in ["Compaction summary", "Protected system block 2", "Protected provider metadata ×2"] {
+                assert_eq!(shown.matches(label).count(), 1, "{shown}");
+            }
+        }
+        let mut clipboard = Clipboard::Memory("untouched".into());
+        v.key(KeyEvent::from(KeyCode::Char('c')), &mut clipboard);
+        assert_eq!(clipboard.paste().unwrap(), "untouched");
+        let raw = "my notes  \r\n\tλ\r\n";
+        v.entries.push(Entry { group, label: "Context notes".into(), text: raw.into(), tool: None,
+            formatted: None, estimate: None, available: true, truncated: false, timestamp_ms: None });
+        v.set_tab(0);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 20)).unwrap();
+        term.draw(|f| { let area = f.area(); v.draw_viewer(f, &mut Scene::default(), area, [0; 4]); }).unwrap();
+        let buf = term.backend().buffer();
+        let screen: String = (0..20).flat_map(|y| (0..100).map(move |x| buf[(x,y)].symbol())).collect();
+        for label in ["my notes", "Metadata only", "Compaction summary", "Protected system block 2", "Protected provider metadata ×2"] {
+            assert_eq!(screen.matches(label).count(), 1, "{label}");
+        }
+        assert_eq!(Document::build(&v, 1).text, "my notes  \n    λ\n");
+        v.key(KeyEvent::from(KeyCode::Char('c')), &mut clipboard);
+        assert_eq!(clipboard.paste().unwrap().as_bytes(), raw.as_bytes());
+        assert_eq!(v.notice, "Partial copy: 1 readable, 4 metadata-only.");
+        v.rows.push(Node::Entry(4));
+        v.select_tree_row(1);
+        v.key(KeyEvent::from(KeyCode::Char('c')), &mut clipboard);
+        assert_eq!(clipboard.paste().unwrap().as_bytes(), raw.as_bytes());
+        assert_eq!(v.notice, "Copied");
+        v.entries[4].truncated = true;
+        clipboard.copy("untouched").unwrap();
+        v.key(KeyEvent::from(KeyCode::Char('c')), &mut clipboard);
+        assert_eq!(clipboard.paste().unwrap(), "untouched");
     }
 
     #[test]

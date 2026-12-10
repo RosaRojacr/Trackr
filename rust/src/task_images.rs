@@ -44,63 +44,45 @@ pub fn import_task_image_paths(paths: &[String]) -> Result<Vec<TaskImage>, Valid
     let mut images = Vec::with_capacity(paths.len());
     let mut total = 0usize;
     for input in paths {
-        let path = local_path(input)?;
-        let fail = |error: std::io::Error| {
-            ValidationError::new(format!("Cannot read image {path:?}: {error}"))
-        };
-        // Reject FIFOs/devices before open. O_NONBLOCK also closes the race where
-        // an otherwise regular path is replaced by a FIFO between these calls.
-        let metadata = std::fs::metadata(&path).map_err(&fail)?;
-        if !metadata.is_file() {
-            return Err(ValidationError::new(format!(
-                "Image {path:?} is not a regular local file"
-            )));
-        }
-        let mut options = OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NONBLOCK);
-        }
-        let file = options.open(&path).map_err(&fail)?;
-        let metadata = file.metadata().map_err(&fail)?;
-        if !metadata.is_file() {
-            return Err(ValidationError::new(format!(
-                "Image {path:?} is not a regular local file"
-            )));
-        }
-        if metadata.len() > MAX_TASK_IMAGE_BYTES as u64 {
-            return Err(ValidationError::new(
-                "Cannot add image. 10 MiB max per image.",
-            ));
-        }
-        let allowance = MAX_TASK_IMAGE_BYTES.min(MAX_TASK_IMAGE_TOTAL_BYTES - total);
-        let mut bytes = Vec::with_capacity((metadata.len() as usize).min(allowance + 1));
-        file.take(allowance as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(&fail)?;
-        if bytes.len() > MAX_TASK_IMAGE_BYTES {
-            return Err(ValidationError::new(
-                "Cannot add image. 10 MiB max per image.",
-            ));
-        }
+        let (bytes, mime_type) = read_local_image(input, MAX_TASK_IMAGE_BYTES, MAX_TASK_IMAGE_TOTAL_BYTES - total)?;
         total += bytes.len();
-        if total > MAX_TASK_IMAGE_TOTAL_BYTES {
-            return Err(ValidationError::new(
-                "Cannot add image. 32 MiB max memory for image attachments.",
-            ));
-        }
-        let mime_type = image_mime(&bytes).ok_or_else(|| ValidationError::new(format!(
-            "Image {path:?} is empty or has unsupported image magic; expected PNG, JPEG, GIF or WebP"
-        )))?;
-        images.push(TaskImage {
-            kind: "image".to_owned(),
-            data: STANDARD.encode(&bytes),
-            mime_type: mime_type.to_owned(),
-        });
+        images.push(TaskImage { kind:"image".to_owned(), data:STANDARD.encode(bytes), mime_type:mime_type.to_owned() });
     }
     Ok(images)
+}
+
+/// Read one explicit local file; magic, not the file name, selects the MIME type. Never fetch a URL.
+pub fn read_local_image(input: &str, per_file: usize, remaining: usize) -> Result<(Vec<u8>, &'static str), ValidationError> {
+    let path = local_path(input)?;
+    let fail = |error: std::io::Error| ValidationError::new(format!("Cannot read image {path:?}: {error}"));
+    let per_file = per_file.min(MAX_TASK_IMAGE_BYTES);
+    let file_limit = || ValidationError::new(if per_file == MAX_TASK_IMAGE_BYTES {
+        "Cannot add image. 10 MiB max per image.".into()
+    } else { format!("Image exceeds the {per_file}-byte local import limit.") });
+    let metadata = std::fs::metadata(&path).map_err(&fail)?;
+    let regular = || ValidationError::new(format!("Image {path:?} is not a regular local file"));
+    if !metadata.is_file() { return Err(regular()); }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK closes the race where a regular path is replaced by a FIFO before open.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(&path).map_err(&fail)?;
+    let metadata = file.metadata().map_err(&fail)?;
+    if !metadata.is_file() { return Err(regular()); }
+    if metadata.len() > per_file as u64 { return Err(file_limit()); }
+    let allowance = per_file.min(remaining);
+    let mut bytes = Vec::with_capacity((metadata.len() as usize).min(allowance + 1));
+    file.take(allowance as u64 + 1).read_to_end(&mut bytes).map_err(&fail)?;
+    if bytes.len() > per_file { return Err(file_limit()); }
+    if bytes.len() > remaining { return Err(ValidationError::new("Cannot add image. 32 MiB max memory for image attachments.")); }
+    let mime = image_mime(&bytes).ok_or_else(|| ValidationError::new(format!(
+        "Image {path:?} is empty or has unsupported image magic; expected PNG, JPEG, GIF or WebP"
+    )))?;
+    Ok((bytes, mime))
 }
 
 pub(crate) fn image_mime(bytes: &[u8]) -> Option<&'static str> {

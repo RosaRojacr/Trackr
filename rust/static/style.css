@@ -95,7 +95,7 @@ p { line-height: 1.5; overflow-wrap: anywhere; }.muted, small { color: var(--mut
 #usage-error { flex-basis: 100%; }.usage-window:focus-visible { outline: 2px solid var(--menu-selected-border); outline-offset: 3px; }
 #decisions.has-pending { color: #f9e2af; background: #312a20; }
 #intervention-dialog { --menu-surface-padding: 0px; --kind: var(--accent); color: var(--toolbar-ink); background: var(--toolbar-bg); border: 1px solid var(--kind); border-radius: 7px; padding: 0; box-shadow: 0 28px 100px #0009; font: inherit; width: min(1008px, calc(100vw - 2rem)); max-width: calc(100vw - 2rem); max-height: calc(100dvh - 2rem); overflow: hidden; }
-#intervention-dialog::backdrop { background: #090a0de6; backdrop-filter: grayscale(1) brightness(.45); }
+#intervention-dialog::backdrop, #workspace-goals-dialog[data-review="true"]::backdrop { background: #090a0de6; backdrop-filter: grayscale(1) brightness(.45); }
 #intervention-dialog[open] { display: flex; flex-direction: column; }
 #intervention-dialog[data-kind="dialogue"] { --kind: var(--accent); }
 #intervention-dialog[data-kind="prompt_user_to_complete_task"] { --kind: #a6e3a1; }
@@ -155,8 +155,8 @@ p { line-height: 1.5; overflow-wrap: anywhere; }.muted, small { color: var(--mut
 #intervention-response-label { color: var(--muted); padding: 0 0 .5rem; }.intervention-compose-row { display: flex; align-items: flex-end; gap: .75rem; }.intervention-compose-row textarea { min-height: 5rem; max-height: 16dvh; }
 .intervention-footer { display: flex; flex-direction: column; gap: .8rem; padding: 1rem 0; margin: 0 2rem; border-top: 1px solid var(--kind); flex: 0 0 auto; }
 .intervention-actions { display: flex; justify-content: flex-end; gap: 12px; width: 100%; align-items: center; }
-#intervention-dialog .intervention-footer button { display: inline-flex; align-items: center; justify-content: center; text-align: center; min-width: 0; min-height: 44px; width: 160px; border: 1px solid var(--button-border); border-radius: 4px; background: transparent; box-shadow: none; }
-#intervention-dialog .intervention-footer button:hover:not(:disabled) { background: var(--control-hover-bg); }
+#intervention-dialog .intervention-footer button, #workspace-goals-dialog[data-choosing="true"] .dialog-actions button { display: inline-flex; align-items: center; justify-content: center; text-align: center; min-width: 0; min-height: 44px; width: 160px; border: 1px solid var(--button-border); border-radius: 4px; background: transparent; box-shadow: none; }
+#intervention-dialog .intervention-footer button:hover:not(:disabled), #workspace-goals-dialog[data-choosing="true"] .dialog-actions button:hover:not(:disabled) { background: var(--control-hover-bg); }
 #intervention-dialog #intervention-later { color: #fff; }
 #intervention-dialog #intervention-submit { color: #a6e3a1; width: 130px; }
 #intervention-dialog .intervention-primary .control-label { --hover-ink-low: #a6e3a1; --hover-ink-high: color-mix(in srgb, var(--hover-ink-low) 65%, #fff); }
@@ -566,21 +566,39 @@ p { line-height: 1.5; overflow-wrap: anywhere; }.muted, small { color: var(--mut
 }
 .editor-dialog .editor-keyboard-help { flex: 0 0 auto; margin: 0 var(--menu-inset) 8px; font-size: 12px; }
 #roster-dialog.agent-editor > #roster-keyboard-help { display: none; }
-/* Name-only edits share editor controls, without the full roster canvas. */
-#roster-dialog.rename-only, #workspace-rename-dialog, #owner-delete-dialog { --menu-surface-padding: 0px; width: min(420px, calc(100vw - 32px)); height: auto; max-height: calc(100dvh - 32px); padding: 0; overflow: auto; border: 1px solid var(--menu-border); background: #17151e; box-shadow: none; font: inherit; }
-#roster-dialog.rename-only::backdrop, #workspace-rename-dialog::backdrop, #owner-delete-dialog::backdrop, #context-public-dialog::backdrop { background: transparent; backdrop-filter: none; }
+/* Workspace goals use the same popup shell as rename, with room for multiline text. */
+#roster-dialog.rename-only, #workspace-rename-dialog, #workspace-goals-dialog, #owner-delete-dialog { --menu-surface-padding: 0px; width: min(420px, calc(100vw - 32px)); height: auto; max-height: calc(100dvh - 32px); padding: 0; overflow: auto; border: 1px solid var(--menu-border); background: #17151e; box-shadow: none; font: inherit; }
+#roster-dialog.rename-only::backdrop, #workspace-rename-dialog::backdrop, #workspace-goals-dialog::backdrop, #owner-delete-dialog::backdrop, #context-public-dialog::backdrop { background: transparent; backdrop-filter: none; }
 #roster-dialog.rename-only .menu-header, :is(#workspace-rename-dialog, #owner-delete-dialog) .menu-header { min-height: 0; padding-block: 10px; }
 #roster-dialog.rename-only #roster-editor-keys, #roster-dialog.rename-only #roster-playback-status, #roster-dialog.rename-only .editor-body > .button-row { display: none; }
 #roster-dialog.rename-only .editor-body, :is(#workspace-rename-dialog, #owner-delete-dialog) .editor-body { flex: 0 0 auto; padding: 8px var(--menu-inset) 12px; scrollbar-gutter: auto; overflow-wrap: anywhere; }
 #roster-dialog.rename-only #roster-name-label, #workspace-rename-form label { display: flex; align-items: center; gap: 8px; margin: 9px 0; font: inherit; }
 #roster-dialog.rename-only #roster-name, #workspace-rename-name { flex: 1; min-width: 0; min-height: var(--menu-control-height); padding: 5px 8px; border: 1px solid var(--menu-border); background: var(--menu-field); }
 #roster-dialog.rename-only #roster-name:focus, #workspace-rename-name:focus { border-color: var(--menu-selected-border); }
-:is(#workspace-rename-dialog, #owner-delete-dialog) .dialog-actions { position: static; margin: 0 var(--menu-inset); padding: 8px 0; border-top: 1px solid var(--menu-divider); background: transparent; justify-content: flex-end; gap: var(--menu-gap); }
-:is(#workspace-rename-dialog, #owner-delete-dialog) .dialog-actions button { min-height: var(--menu-control-height); min-width: 78px; padding: 5px 10px; border: 1px solid var(--button-border); background: transparent; }
-:is(#workspace-rename-message, #owner-delete-message):empty { display: none; }
+:is(#workspace-rename-dialog, #workspace-goals-dialog, #owner-delete-dialog) .dialog-actions { position: static; margin: 0 var(--menu-inset); padding: var(--menu-divider-gap) 0; border-top: 1px solid var(--menu-divider); background: transparent; justify-content: flex-end; gap: var(--menu-gap); }
+:is(#workspace-rename-dialog, #workspace-goals-dialog, #owner-delete-dialog) .dialog-actions button { min-height: var(--menu-control-height); min-width: 78px; padding: 5px 10px; border: 1px solid var(--button-border); background: transparent; }
+:is(#workspace-rename-message, #workspace-goals-message, #owner-delete-message):empty { display: none; }
+#workspace-goals-dialog { width: 87.5vw; height: 87.5dvh; }
+#workspace-goals-dialog[data-choosing="true"] { width: min(1008px, calc(100vw - 2rem)); height: auto; }
+#workspace-goals-form { display: flex; flex-direction: column; height: 100%; }
+#workspace-goals-form .editor-body { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: auto; padding: var(--menu-divider-gap) var(--menu-inset) 0; }
+#workspace-goals-dialog[data-choosing="true"] form { height: auto; }
+#workspace-goals-dialog[data-choosing="true"] .editor-body { flex: 0 1 auto; }
+#workspace-goals-label, #orchestrate-goals-field > label { display: block; margin: 0 0 var(--menu-heading-control-gap); }
+#workspace-goals-form .dialog-actions { flex: none; border-top: 0; }
+#workspace-goals-form .editor-body > [role="status"]:not(:empty) { margin: var(--menu-divider-gap) 0 0; }
+#workspace-goals-reason { margin: 0 0 var(--menu-divider-gap); }
+#workspace-goals-text { flex: 1 0 3lh; min-height: 3lh; overflow-y: auto; padding: 5px 8px; background: var(--menu-field); border-color: var(--menu-border); }
+#workspace-goals-text:focus { border-color: var(--menu-selected-border); }
+.completion-check:not([hidden]) { display: grid; gap: var(--menu-heading-control-gap); margin: var(--menu-divider-gap) 0; overflow-wrap: anywhere; }
+.completion-check .check-details { white-space: pre-wrap; max-height: 12lh; overflow: auto; }
+.completion-check label { display: grid; }
+.completion-check input { width: 100%; min-width: 0; min-height: var(--menu-control-height); background: var(--menu-field); border: 1px solid var(--menu-border); }
+.completion-check :is(input, button):focus-visible { outline: 1px solid var(--menu-selected-border); }
+.completion-check [role="status"]:empty { display: none; }
 #owner-context-menu { position: fixed; inset: auto; margin: 0; padding: 5px; width: 150px; min-width: 0; height: auto; border: 1px solid var(--menu-border); border-radius: 5px; background: var(--menu-panel); }
 #owner-context-menu[open] { display: grid; gap: 3px; }
-#owner-context-menu:has(#owner-context-new:not([hidden])) { width: max-content; min-width: 150px; max-width: 100vw; }
+#owner-context-menu:has(:is(#owner-context-new, #owner-context-goals):not([hidden])) { width: max-content; min-width: 150px; max-width: 100vw; }
 #owner-context-menu::backdrop { background: transparent; }
 #owner-context-menu button { width: 100%; min-height: 30px; text-align: left; border: 0; background: transparent; }
 #owner-context-menu button:focus-visible { outline: 1px solid var(--menu-selected-border); background: var(--menu-focus-bg); }
@@ -607,7 +625,7 @@ dialog.pointer-popup { position: fixed; inset: auto; margin: 0; max-width: 100vw
 :is(#task-dialog, #connection-dialog) .field-grid { grid-template-columns: minmax(0, 1fr); }
 #task-dialog[data-orchestrate="true"] #orchestrate-fields { border: 0; padding: 0; margin: 9px 0; }
 #task-dialog[data-orchestrate="true"] #orchestrate-fields > legend { display: none; }
-#task-dialog[data-orchestrate="true"] #task-description { min-height: 72px; }
+#orchestrate-goals-text { min-height: 72px; }
 #task-dialog :is(#task-trigger-fields, #task-images, #task-prerequisites, #standard-plan-fields) { border: 0; padding: 0; margin: 9px 0; }
 #task-dialog .trigger-lanes { display: block; width: 240px; max-width: 100%; height: auto; margin: 4px 0; color: var(--kind); background: transparent; }
 #connection-dialog .option-row { border: 0; border-top: 1px solid var(--menu-divider); padding: var(--menu-divider-gap) 0; margin: var(--menu-divider-gap) 0; }

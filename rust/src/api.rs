@@ -37,7 +37,7 @@ use crate::{
     types::{
         AssignContextSpace, CleanupCompletedResponse, ContextSpace, ContextSpaceList, CreateAgent, CreateContextSpace,
         CreateManagedAgent, CreateProject, CreateTab, CreateTask, CreateTaskList, HerdrHierarchy,
-        ManagedAgent, ManagedAgentList, NativeAgentTarget, Project, ProjectChanges,
+        FocusNativeAgent, ManagedAgent, ManagedAgentList, NativeAgentTarget, Project, ProjectChanges,
         ProjectChangesQuery, ProjectList, ProjectParallelism, QueueControl, QueueState,
         ReorderTasks, SelectProject, SetStatus, SpaceList, Task, TaskContextSpaceList, TaskList,
         TaskStatusResult, UpdateContextSpace, UpdateManagedAgent, UpdateNativeAgent, UpdateProject,
@@ -54,8 +54,8 @@ pub struct AppState {
     pub herdr: Herdr,
     pub queue: ProjectQueues,
     pub usage: UsageMonitor,
-    inspection_executor: Arc<VerifiedOmpExecutor>,
-    workspace_operations: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) inspection_executor: Arc<VerifiedOmpExecutor>,
+    pub(crate) workspace_operations: Arc<tokio::sync::Mutex<()>>,
     workspace_errors: Arc<std::sync::Mutex<std::collections::BTreeMap<&'static str, String>>>,
     workspace_changes: tokio::sync::watch::Sender<ProjectChanges>,
     screenshots: Arc<crate::screenshots::Screenshots>,
@@ -68,7 +68,7 @@ impl AppState {
         save_directory: PathBuf,
         api_url: String,
         extension_state: Option<PathBuf>,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
         let herdr = Herdr::new(workdir.clone());
         Self::new_with_herdr(
             database,
@@ -87,10 +87,14 @@ impl AppState {
         api_url: String,
         herdr: Herdr,
         extension_state: Option<PathBuf>,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
+        let checks = crate::completion_checks::Registry::enroll_startup(&database)?;
+        crate::questions::recover(&database)?;
+        crate::todos::recover(&database)?;
+        let editor = crate::inspection::start_operator_listener(&database, &workdir, &api_url);
+        let broker = crate::native_launch::Broker::bind(editor)?;
         let usage = UsageMonitor::start(database.clone(), workdir.clone());
         let guard = usage.gate();
-        crate::inspection::start_operator_listener(&database, &workdir, &api_url);
         let executor = Arc::new(VerifiedOmpExecutor::new(
             database.clone(),
             workdir.clone(),
@@ -111,17 +115,18 @@ impl AppState {
             save_directory,
             herdr,
             inspection_executor: executor.clone(),
-            queue: ProjectQueues::new(database, executor, guard),
+            queue: ProjectQueues::new_with_checks(database, executor, guard, checks),
             usage,
             workspace_operations: Arc::new(tokio::sync::Mutex::new(())),
             workspace_errors: Default::default(),
             workspace_changes,
             screenshots: Arc::new(crate::screenshots::Screenshots::new(&workdir)),
         };
+        if let Some(broker) = broker { broker.serve(state.clone()); }
         match state.herdr.sources() {
             Ok(sources) => {
                 for source in sources {
-                    let role = if source.is_private_editor() { "private_editor" } else if source.is_coexistence() { "legacy" } else { "single" };
+                    let role = if source.is_private_editor() { "Editable" } else if source.is_coexistence() { "legacy" } else { "single" };
                     state.publish_workspaces(Some((role, Some("Connecting to Herdr.".into()))));
                     tokio::spawn(watch_workspaces(state.clone(), source, role));
                 }
@@ -133,7 +138,7 @@ impl AppState {
             state.herdr.clone(),
             extension_state,
         ));
-        state
+        Ok(state)
     }
 }
 
@@ -196,13 +201,18 @@ impl AppState {
         let (endpoint, _) = crate::project_binding::discover_source(&self.database, source).await
             .inspect_err(|error| self.source_unavailable(source, &error.to_string()))?;
         let mut failure = None;
-        for (id, status) in crate::project_binding::synchronization_candidates(&self.database, &endpoint, !source.is_private_editor())? {
+        let accepts_unbound = source.accepts_new_workspaces();
+        for (id, status) in crate::project_binding::synchronization_candidates(&self.database, &endpoint, accepts_unbound)? {
             let result: Result<(), ApiError> = async {
                 if status == Status::Ready {
                     self.queue.wake_workspace_reconciliation(id);
                 } else if status == Status::Missing || crate::project_binding::is_empty_seed(&self.database, id)? {
+                    // A missing workspace is not authority to dismantle its enrolled queue.
+                    if store::completion_checks::is_enrolled(&self.database, id)? {
+                        return Ok(());
+                    }
                     self.queue.remove_project(id).await?;
-                    store::retire_workspace(&self.database, id, &endpoint, !source.is_private_editor())?;
+                    store::retire_workspace(&self.database, id, &endpoint, accepts_unbound)?;
                 } else {
                     let project = crate::project_binding::provision(&self.database, source, id).await?;
                     if project.workspace_binding.status == Status::Ready {
@@ -240,7 +250,9 @@ async fn watch_workspaces(state: AppState, selected: Herdr, role: &'static str) 
                 .await.map_err(&unavailable)?
                 .workspace_events()
                 .await.map_err(&unavailable)?;
-            let source = selected.pinned(events.endpoint.clone(), events.incarnation.clone());
+            let endpoint = events.endpoint.clone();
+            let incarnation = events.incarnation.clone();
+            let source = selected.pinned(endpoint.clone(), incarnation.clone());
             let (invalidations, mut observed) = tokio::sync::watch::channel(None::<String>);
             let reader = tokio::spawn(async move {
                 loop {
@@ -256,6 +268,12 @@ async fn watch_workspaces(state: AppState, selected: Herdr, role: &'static str) 
                 }
             });
             let synchronized = async {
+                // One inventory per authenticated subscription. Poll this future
+                // only after a successful snapshot; dropping it cancels any
+                // pending reads/retries when this specific source disconnects.
+                let recovery = state.inspection_executor.restore_owner_contexts(&source, &endpoint, &incarnation, None);
+                tokio::pin!(recovery);
+                let mut recovering = true;
                 loop {
                     // Mark the observed boundary BEFORE snapshotting. Events
                     // received during the read force another canonical refresh.
@@ -269,10 +287,18 @@ async fn watch_workspaces(state: AppState, selected: Herdr, role: &'static str) 
                         })?;
                         state.publish_workspaces(Some((role, None)));
                     }
-                    observed
-                        .changed()
-                        .await
-                        .map_err(|_| unavailable(HerdrError::Unavailable))?;
+                    loop {
+                        tokio::select! {
+                            changed = observed.changed() => {
+                                changed.map_err(|_| unavailable(HerdrError::Unavailable))?;
+                                break;
+                            }
+                            result = &mut recovery, if recovering => {
+                                if let Err(error) = result { eprintln!("Owner Context recovery is unavailable for this source: {error}"); }
+                                recovering = false;
+                            }
+                        }
+                    }
                 }
             }
             .await;
@@ -405,7 +431,7 @@ async fn prompt_agent_with_screenshots(
     let binding = project.workspace_binding;
     let source = pin_binding(&state.herdr, &binding)?;
     let mut hierarchy = source.hierarchy().await?;
-    store::annotate_managed_hierarchy(&state.database, &mut hierarchy)?;
+    store::annotate_hierarchy(&state.database, Some(input.project_id), &mut hierarchy)?;
     let target = match input.owner {
         ScreenshotOwner::Managed { id } => {
             store::get_managed_agent_in(&state.database, input.project_id, id)?;
@@ -880,11 +906,9 @@ async fn get_project_native_source(
     }
     let coexistence = state.herdr.is_coexistence();
     let (source, editor) = if coexistence {
-        // A committed import without an endpoint can only provision on the
-        // installation primary. Never infer editor support from imported history.
-        let endpoint = project.workspace_binding.endpoint.as_deref().or(state.herdr.configured_endpoint())
-            .ok_or_else(|| StoreError::ProjectConflict("No installation-authorized primary source.".into()))?;
-        let selected = state.herdr.for_endpoint(endpoint)?;
+        // Source status describes an enrollment, never a guess from a save or
+        // permission to use a future workspace before provisioning succeeds.
+        let selected = crate::project_binding::source_for_binding(&state.herdr, &project.workspace_binding)?;
         if selected.is_private_editor() {
             (Source::PrivateEditor, Editor::RequiresLiveAttestation)
         } else {
@@ -917,12 +941,14 @@ async fn create_project(
     ApiJson(input): ApiJson<CreateProject>,
 ) -> Result<(StatusCode, Json<Project>), ApiError> {
     let _operation = state.workspace_operations.lock().await;
-    let source = match query.native_source {
-        Some(crate::types::NativeSourceChoice::PrivateEditor) => state.herdr.private_editor()
-            .map_err(|error| StoreError::ProjectConflict(error.to_string()))?,
-        Some(crate::types::NativeSourceChoice::Legacy) | None => state.herdr.clone(),
-    };
-    let project = crate::project_binding::create(&state.database, &source, input).await?;
+    if let Some(assertion) = query.native_source
+        && (assertion == crate::types::NativeSourceChoice::PrivateEditor) != state.herdr.is_coexistence()
+    {
+        return Err(StoreError::ProjectConflict(
+            "The requested source does not match this installation's source for new workspaces; nothing was created or replayed.".into(),
+        ).into());
+    }
+    let project = crate::project_binding::create(&state.database, &state.herdr, input).await?;
     state.queue.for_project(project.id)?;
     state.publish_workspaces(None);
     Ok((StatusCode::CREATED, Json(project)))
@@ -954,6 +980,48 @@ async fn update_project(
     let project = crate::project_binding::rename(&state.database, &state.herdr, id, input).await?;
     state.publish_workspaces(None);
     Ok(Json(project))
+}
+
+async fn get_project_goals(
+    ApiProjectId(id): ApiProjectId,
+    State(state): State<AppState>,
+    Query(_): Query<Empty>,
+) -> Result<Json<crate::types::ProjectGoals>, ApiError> {
+    Ok(Json(store::project_goals(&state.database, id)?))
+}
+
+async fn get_project_goals_review(
+    ApiProjectId(id): ApiProjectId,
+    State(state): State<AppState>,
+    Query(_): Query<Empty>,
+) -> Result<Json<crate::types::WorkspaceGoalReview>, ApiError> {
+    Ok(Json(store::workspace_goals::review(&state.database, id)?))
+}
+
+async fn get_completion_check(
+    ApiProjectId(id): ApiProjectId,
+    State(state): State<AppState>,
+    Query(_): Query<Empty>,
+) -> Result<Json<crate::types::CompletionCheckState>, ApiError> {
+    Ok(Json(store::completion_checks::state(&state.database, id)?))
+}
+
+async fn submit_completion_candidate(
+    ApiProjectId(id): ApiProjectId,
+    State(state): State<AppState>,
+    Query(_): Query<Empty>,
+    ApiJson(input): ApiJson<crate::types::SubmitCompletionCandidate>,
+) -> Result<Json<crate::types::CompletionCheckState>, ApiError> {
+    Ok(Json(state.queue.for_project(id)?.submit_completion_candidate(input).await?))
+}
+
+async fn set_project_goals(
+    ApiProjectId(id): ApiProjectId,
+    State(state): State<AppState>,
+    Query(_): Query<Empty>,
+    ApiJson(input): ApiJson<crate::types::UpdateProjectGoals>,
+) -> Result<Json<crate::types::ProjectGoals>, ApiError> {
+    Ok(Json(state.queue.for_project(id)?.set_goals(input).await?))
 }
 
 async fn control_project_parallelism(
@@ -1004,6 +1072,7 @@ async fn delete_project(
     Query(_): Query<Empty>,
 ) -> Result<Json<ProjectList>, ApiError> {
     let _operation = state.workspace_operations.lock().await;
+    store::completion_checks::require_removable(&state.database, id)?;
     let project = crate::project_binding::project(&state.database, id)?;
     let endpoint = project.workspace_binding.endpoint.as_deref().ok_or_else(||
         StoreError::ProjectConflict("Cannot close a workspace without its enrolled source.".into()))?;
@@ -1064,14 +1133,17 @@ async fn load_project(
         project_saves::prepare_import(&directory, &input.filename)
     })
     .await??;
-    crate::project_binding::discover(&state.database, &state.herdr).await?;
+    let source = state.herdr.for_new_workspace()
+        .map_err(|error| StoreError::ProjectConflict(error.to_string()))?;
+    source.require_visible_creation().await.map_err(|error| StoreError::ProjectConflict(error.to_string()))?;
+    crate::project_binding::discover(&state.database, &source).await?;
     let database = state.database.clone();
     let mut loaded = tokio::task::spawn_blocking(move || {
         project_saves::import_prepared(&database, prepared)
     })
     .await??;
     let id = loaded.project.id;
-    match crate::project_binding::provision(&state.database, &state.herdr, id).await {
+    match crate::project_binding::provision(&state.database, &source, id).await {
         Ok(project) => loaded.project = project,
         Err(error) => {
             loaded.warnings.push(format!(
@@ -1143,9 +1215,9 @@ async fn control_queue(
 }
 
 async fn list_spaces(State(state): State<AppState>, Query(query): Query<ProjectQuery>) -> Result<Json<SpaceList>, ApiError> {
-    let (source, binding) = hierarchy_scope(&state, query.project_id).await?;
+    let (source, scope) = hierarchy_scope(&state, query.project_id).await?;
     let mut spaces = source.spaces().await?;
-    if let Some(b) = binding { spaces.retain(|w| Some(w.id.as_str()) == b.workspace_id.as_deref()); }
+    if let Some(p) = scope { spaces.retain(|w| Some(w.id.as_str()) == p.workspace_binding.workspace_id.as_deref()); }
     Ok(Json(SpaceList { spaces }))
 }
 
@@ -1156,10 +1228,10 @@ fn pin_binding(root: &Herdr, binding: &crate::types::WorkspaceBinding) -> Result
     Ok(source.pinned(endpoint.clone(), incarnation.clone()))
 }
 
-async fn hierarchy_scope(state: &AppState, project: Option<Uuid>) -> Result<(Herdr, Option<crate::types::WorkspaceBinding>), ApiError> {
+async fn hierarchy_scope(state: &AppState, project: Option<Uuid>) -> Result<(Herdr, Option<Project>), ApiError> {
     if let Some(id) = project {
         let p = crate::project_binding::authorize(&state.database, &state.herdr, id).await?;
-        Ok((pin_binding(&state.herdr, &p.workspace_binding)?, Some(p.workspace_binding)))
+        Ok((pin_binding(&state.herdr, &p.workspace_binding)?, Some(p)))
     } else {
         Ok((state.herdr.clone(), None))
     }
@@ -1176,37 +1248,38 @@ fn restrict_hierarchy(h: &mut HerdrHierarchy, workspace: &str) {
 }
 
 async fn hierarchy(State(state): State<AppState>, Query(query): Query<ProjectQuery>) -> Result<Json<HerdrHierarchy>, ApiError> {
-    let (source, binding) = hierarchy_scope(&state, query.project_id).await?;
+    let (source, scope) = hierarchy_scope(&state, query.project_id).await?;
     let mut h = source.hierarchy().await?;
-    if let Some(b) = binding { restrict_hierarchy(&mut h, b.workspace_id.as_deref().expect("ready workspace")); }
-    owned_hierarchy(&state, h)
+    if let Some(p) = scope { restrict_hierarchy(&mut h, p.workspace_binding.workspace_id.as_deref().expect("ready workspace")); }
+    owned_hierarchy(&state, query.project_id, h)
 }
 
 fn owned_hierarchy(
     state: &AppState,
+    project: Option<Uuid>,
     mut hierarchy: HerdrHierarchy,
 ) -> Result<Json<HerdrHierarchy>, ApiError> {
-    store::annotate_managed_hierarchy(&state.database, &mut hierarchy)?;
+    store::annotate_hierarchy(&state.database, project, &mut hierarchy)?;
     Ok(Json(hierarchy))
 }
 
-fn mutation_hierarchy(state: &AppState, binding: &crate::types::WorkspaceBinding, mut h: HerdrHierarchy) -> Result<Json<HerdrHierarchy>, ApiError> {
+fn mutation_hierarchy(state: &AppState, project: Uuid, binding: &crate::types::WorkspaceBinding, mut h: HerdrHierarchy) -> Result<Json<HerdrHierarchy>, ApiError> {
     if state.herdr.is_coexistence() { restrict_hierarchy(&mut h, binding.workspace_id.as_deref().expect("ready workspace")); }
-    owned_hierarchy(state, h)
+    owned_hierarchy(state, Some(project), h)
 }
 
 async fn hierarchy_owner(
     state: &AppState,
     project: Option<Uuid>,
     workspace: &str,
-) -> Result<(Herdr, crate::types::WorkspaceBinding), ApiError> {
+) -> Result<(Herdr, Project), ApiError> {
     if project.is_some() {
-        let (source, binding) = hierarchy_scope(state, project).await?;
-        let b = binding.expect("scoped project");
-        if b.workspace_id.as_deref() != Some(workspace) {
+        let (source, scope) = hierarchy_scope(state, project).await?;
+        let owner = scope.expect("scoped project");
+        if owner.workspace_binding.workspace_id.as_deref() != Some(workspace) {
             return Err(StoreError::ProjectConflict("Target is outside the selected workspace.".into()).into());
         }
-        return Ok((source, b));
+        return Ok((source, owner));
     }
     if state.herdr.is_coexistence() {
         return Err(ValidationError::new("project_id is required for native creation in coexistence mode").into());
@@ -1231,7 +1304,7 @@ async fn hierarchy_owner(
     let pinned = state
         .herdr
         .pinned(connection.endpoint, connection.incarnation);
-    Ok((pinned, project.workspace_binding))
+    Ok((pinned, project))
 }
 
 async fn create_tab(
@@ -1240,9 +1313,10 @@ async fn create_tab(
     ApiJson(input): ApiJson<CreateTab>,
 ) -> Result<Json<HerdrHierarchy>, ApiError> {
     let workspace = herdr::validate_name(input.workspace_id)?;
-    let (herdr, binding) = hierarchy_owner(&state, query.project_id, &workspace).await?;
+    let (herdr, project) = hierarchy_owner(&state, query.project_id, &workspace).await?;
+    let binding = &project.workspace_binding;
     mutation_hierarchy(
-        &state, &binding,
+        &state, project.id, binding,
         herdr
             .create_tab(
                 workspace,
@@ -1271,14 +1345,16 @@ async fn create_agent(
         .ok_or(HerdrError::InvalidResponse)?
         .workspace_id
         .clone();
-    let (herdr, binding) = if let Some(b) = scope {
-        if b.workspace_id.as_deref() != Some(&workspace) {
+    let (herdr, project) = if let Some(project) = scope {
+        if project.workspace_binding.workspace_id.as_deref() != Some(&workspace) {
             return Err(StoreError::ProjectConflict("Target pane is outside the addressed project.".into()).into());
         }
-        (source, b)
+        (source, project)
     } else {
         hierarchy_owner(&state, None, &workspace).await?
     };
+    let binding = &project.workspace_binding;
+    crate::project_binding::require_agent_creation_source(&herdr, binding).await?;
     let cwd = std::path::Path::new(binding.cwd.as_deref().expect("ready cwd"));
     let catalog = crate::model_catalog::discover_for(&herdr, Some(cwd), None)
         .await
@@ -1294,7 +1370,7 @@ async fn create_agent(
         .into());
     }
     mutation_hierarchy(
-        &state, &binding,
+        &state, project.id, binding,
         herdr
             .create_agent(
                 pane,
@@ -1423,7 +1499,7 @@ async fn mutate_native_agent(
                 &target.tab_id,
                 None,
             )?;
-            return mutation_hierarchy(state, &binding, hierarchy);
+            return mutation_hierarchy(state, project_id, &binding, hierarchy);
         }
         Err(error) => return Err(error.into()),
     };
@@ -1469,7 +1545,7 @@ async fn mutate_native_agent(
             &target.tab_id,
             witness.session_file(),
         )?;
-        return mutation_hierarchy(state, &binding, hierarchy);
+        return mutation_hierarchy(state, project_id, &binding, hierarchy);
     }
     if store::native_agent_is_owned(
         &state.database,
@@ -1506,16 +1582,21 @@ async fn mutate_native_agent(
             witness.session_file(),
         )?;
     }
-    mutation_hierarchy(state, &binding, hierarchy)
+    mutation_hierarchy(state, project_id, &binding, hierarchy)
 }
 
 async fn focus_native_agent(
     ApiNativeAgentId(id): ApiNativeAgentId,
     State(state): State<AppState>,
     Query(query): Query<ProjectQuery>,
-    ApiJson(target): ApiJson<NativeAgentTarget>,
+    ApiJson(input): ApiJson<FocusNativeAgent>,
 ) -> Result<Json<HerdrHierarchy>, ApiError> {
     let project = query.project_id.ok_or_else(|| ValidationError::new("project_id is required for focus"))?;
+    let target = NativeAgentTarget {
+        workspace_id: input.workspace_id,
+        tab_id: input.tab_id,
+        expected_name: input.expected_name,
+    };
     let _operation = state.workspace_operations.lock().await;
     let (source, binding) = native_agent_owner(&state, project, &target).await?;
     let witness = source.native_agent_witness(&id, &target, binding.durable_id.expect("ready durable id")).await?;
@@ -1530,13 +1611,13 @@ async fn focus_native_agent(
         Ok(())
     };
     require_source()?;
-    let hierarchy = source.focus_native_agent(&target, &witness).await?;
+    let hierarchy = source.focus_native_agent(&target, &witness, input.expected_occupancy_id).await?;
     if require_source().is_err() {
         return Err(herdr::HerdrError::OperationUncertain(
             "Project or agent ownership changed during focus; refresh before selecting again.".into(),
         ).into());
     }
-    mutation_hierarchy(&state, &binding, hierarchy)
+    mutation_hierarchy(&state, project, &binding, hierarchy)
 }
 
 async fn update_native_agent(
@@ -1890,7 +1971,7 @@ async fn list_tasks(
     Query(query): Query<ProjectQuery>,
 ) -> Result<Json<TaskList>, ApiError> {
     let project_id = project(&state.database, query)?;
-    let mut snapshot = store::snapshot_in(&state.database, project_id)?;
+    let mut snapshot = store::snapshot_in_at(&state.database, project_id, Some(crate::execution_support::now_ms()))?;
     let queue = state.queue.for_project(project_id)?;
     queue.overlay_task_snapshots(&mut snapshot.tasks);
     Ok(Json(snapshot))
@@ -2019,9 +2100,9 @@ async fn cleanup_completed_tasks(
 }
 
 async fn list_models(State(state): State<AppState>, Query(query): Query<ProjectQuery>) -> Result<Json<serde_json::Value>, ApiError> {
-    let (source, binding) = hierarchy_scope(&state, query.project_id).await?;
+    let (source, scope) = hierarchy_scope(&state, query.project_id).await?;
     Ok(Json(
-        crate::model_catalog::discover_for(&source, binding.as_ref().and_then(|b| b.cwd.as_deref()).map(std::path::Path::new), None)
+        crate::model_catalog::discover_for(&source, scope.as_ref().and_then(|p| p.workspace_binding.cwd.as_deref()).map(std::path::Path::new), None)
             .await
             .map_err(QueueError::Unavailable)?,
     ))
@@ -2718,7 +2799,7 @@ mod tests {
         private.set_native_agents(vec![b.clone()]).await;
         let mut state = test_state(&legacy);
         state.herdr = legacy.herdr.with_test_sources(&legacy_endpoint, &private_endpoint);
-        let (base, state, server) = serve_fixture_state(&legacy, state).await;
+        let (base, state, server) = serve_fixture_state(state).await;
         state.synchronize_workspaces(&state.herdr.private_editor().unwrap()).await
             .unwrap_or_else(|e| panic!("{}", e.detail));
         let projects = store::projects(&state.database).unwrap().0;
@@ -2732,7 +2813,20 @@ mod tests {
             assert_eq!(h.workspaces[0].endpoint, *endpoint);
             assert_eq!(h.agents.len(), 1);
             assert_eq!(h.agents[0].occupancy_id, native["occupancy_id"].as_str().unwrap().parse().ok());
+            assert!(!h.agents[0].context_eligible, "source choice and verified occupancy are not enrollment");
         }
+        let old = project(&legacy_endpoint);
+        for (path, input) in [
+            ("managed-agents", json!({"name":"New","model":"fixture/model","color":"#89b4fa"})),
+            ("hierarchy/agents", json!({"name":"New","model":"fixture/model","pane_id":"w1:p1"})),
+        ] {
+            let refused = client.post(format!("{base}/api/{path}?project_id={old}"))
+                .json(&input).send().await.unwrap();
+            assert_eq!(refused.status(), StatusCode::CONFLICT);
+            assert!(refused.text().await.unwrap().contains("Editable workspace"));
+        }
+        assert_eq!(private.native_mutations().await, 0);
+        assert_eq!(legacy.native_mutations().await, 0);
         let mutate = |id, occupancy: &serde_json::Value| client.put(format!("{base}/api/hierarchy/agents/w1%3Ap1?project_id={id}"))
             .json(&json!({"workspace_id":"w1","tab_id":"t1","expected_name":"Same","name":"Changed","expected_occupancy_id":occupancy})).send();
         assert!(!mutate(project(&legacy_endpoint), &b["occupancy_id"]).await.unwrap().status().is_success());
@@ -2747,7 +2841,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn project_routes_keep_source_selection_absence_and_partial_outages_separate() {
+    async fn a_pre_upgrade_primary_operation_is_never_retried_on_editable() {
+        use crate::types::{CreateProjectQuery, NativeSourceChoice, WorkspaceBindingStatus};
+        use crate::project_binding::tests::Server;
+        let legacy = Server::start(true); // The native create happened but its reply was lost.
+        let editor = Server::start(false);
+        let mut state = test_state(&legacy);
+        let input = CreateProject { name: None, operation_id: Uuid::new_v4() };
+        let (_, Json(old)) = create_project(State(state.clone()), Query(CreateProjectQuery::default()), ApiJson(input.clone())).await.unwrap();
+        assert_eq!(old.workspace_binding.status, WorkspaceBindingStatus::Uncertain);
+        let legacy_assertion = CreateProjectQuery { native_source: Some(NativeSourceChoice::Legacy) };
+        let (_, Json(single_replay)) = create_project(State(state.clone()), Query(legacy_assertion), ApiJson(input.clone())).await.unwrap();
+        assert_eq!(single_replay, old);
+
+        let projects = store::projects(&state.database).unwrap();
+        let legacy_before = legacy.snapshot().await;
+        let editor_before = editor.snapshot().await;
+        state.herdr = legacy.paired_with(&editor);
+        for assertion in [None, Some(NativeSourceChoice::PrivateEditor), Some(NativeSourceChoice::Legacy)] {
+            let result = create_project(State(state.clone()), Query(CreateProjectQuery { native_source: assertion }), ApiJson(input.clone())).await;
+            assert_eq!(result.unwrap_err().status, StatusCode::CONFLICT);
+        }
+        assert_eq!(editor.snapshot().await, editor_before);
+        assert_eq!(legacy.snapshot().await, legacy_before);
+        assert_eq!(store::projects(&state.database).unwrap(), projects);
+        state.queue.shutdown().await.unwrap();
+        state.usage.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn project_routes_use_only_the_installation_creation_source() {
         use crate::project_binding::{self, tests::Server};
         use crate::types::{ProjectNativeSource, ProjectSourceKind, ProjectEditorCapability};
         let legacy = Server::start(false);
@@ -2763,8 +2886,7 @@ mod tests {
         state.herdr = legacy.paired_with(&private);
         let editor = state.herdr.private_editor().unwrap();
         state.synchronize_workspaces(&editor).await.unwrap();
-        assert!(project_binding::is_empty_seed(&state.database, crate::types::DEFAULT_PROJECT_ID).unwrap());
-        let (base, state, server) = serve_fixture_state(&legacy, state).await;
+        let (base, state, server) = serve_fixture_state(state).await;
         let path = format!("{base}/api/projects");
         let post = |query: &str, input: &CreateProject| client.post(format!("{path}{query}")).json(input).send();
         let initial = current_projects(&state.database).unwrap();
@@ -2783,9 +2905,21 @@ mod tests {
             assert_eq!(post(query, &create).await.unwrap().status(), StatusCode::BAD_REQUEST);
         }
         assert_eq!(client.get(format!("{base}/api/project-native-source")).send().await.unwrap().status(), StatusCode::BAD_REQUEST);
-        let created: Project = post("?native_source=private_editor", &create).await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        let before = store::projects(&state.database).unwrap();
+        assert_eq!(post("?native_source=legacy", &create).await.unwrap().status(), StatusCode::CONFLICT);
+        assert_eq!(store::projects(&state.database).unwrap(), before);
+        // No terminal viewer has advertised this exact pair. Reject before any
+        // native or durable intent; reopening the viewer permits the same UUID.
+        let invisible = post("", &create).await.unwrap();
+        assert_eq!(invisible.status(), StatusCode::CONFLICT);
+        assert!(invisible.text().await.unwrap().contains("normal Herdr workspace viewer"));
+        assert_eq!(store::projects(&state.database).unwrap(), before);
+        let _viewer = editor.serve_test_viewer();
+        let created: Project = post("", &create).await.unwrap().error_for_status().unwrap().json().await.unwrap();
         assert_eq!(created.workspace_binding.endpoint.as_deref(), editor.configured_endpoint());
-        assert_eq!(post("", &create).await.unwrap().status(), StatusCode::CONFLICT);
+        let replay: Project = post("?native_source=private_editor", &create).await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(replay, created);
+        assert_eq!(private.snapshot().await["workspaces"].as_array().unwrap().len(), 2);
         assert_eq!(legacy.snapshot().await["workspaces"].as_array().unwrap().len(), 1);
         let saved: SavedProject = client.post(format!("{base}/api/project-saves?project_id={}", created.id))
             .json(&json!({})).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
@@ -2793,6 +2927,21 @@ mod tests {
             .json(&json!({"filename":saved.filename})).send();
         assert_eq!(load("?native_source=private_editor").await.unwrap().status(), StatusCode::BAD_REQUEST);
         assert_eq!(client.delete(format!("{path}/{}?native_source=legacy", created.id)).send().await.unwrap().status(), StatusCode::BAD_REQUEST);
+
+        // If the source fails after Load commits but before its native intent,
+        // a legacy inventory refresh must not provision the unbound import.
+        private.refuse_second_list().await;
+        let loaded: LoadedProject = load("").await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_ne!(loaded.project.id, created.id);
+        assert!(loaded.project.workspace_binding.endpoint.is_none());
+        state.synchronize_workspaces(&state.herdr).await.unwrap();
+        assert_eq!(project_binding::project(&state.database, loaded.project.id).unwrap(), loaded.project);
+        assert_eq!(client.get(format!("{base}/api/project-native-source?project_id={}", loaded.project.id))
+            .send().await.unwrap().status(), StatusCode::CONFLICT);
+        state.synchronize_workspaces(&editor).await.unwrap();
+        let recovered = project_binding::project(&state.database, loaded.project.id).unwrap();
+        assert_eq!(recovered.workspace_binding.endpoint.as_deref(), editor.configured_endpoint());
+        assert_eq!(recovered.workspace_binding.status, crate::types::WorkspaceBindingStatus::Ready);
 
         // A missing row awaiting teardown is NOT cleanup authority for a
         // healthy neighbor. Nor is an error at the original source.
@@ -2813,14 +2962,16 @@ mod tests {
         let projects: ProjectList = client.get(&path).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
         assert!(projects.projects.iter().any(|p| p.id == created.id));
         let fresh = CreateProject { name: None, operation_id: Uuid::new_v4() };
-        assert!(!post("?native_source=private_editor", &fresh).await.unwrap().status().is_success());
+        let membership = store::projects(&state.database).unwrap();
+        for query in ["", "?native_source=private_editor"] {
+            assert_eq!(post(query, &fresh).await.unwrap().status(), StatusCode::CONFLICT);
+        }
+        assert_eq!(load("").await.unwrap().status(), StatusCode::CONFLICT);
+        assert_eq!(store::projects(&state.database).unwrap(), membership);
         assert_eq!(legacy.snapshot().await["workspaces"].as_array().unwrap().len(), 1);
-        state.publish_workspaces(Some(("private_editor", Some("Disconnected".into()))));
-        let loaded: LoadedProject = load("").await.unwrap().error_for_status().unwrap().json().await.unwrap();
-        assert_ne!(loaded.project.id, created.id);
-        assert_eq!(loaded.project.workspace_binding.endpoint.as_deref(), state.herdr.configured_endpoint());
-        post("", &fresh).await.unwrap().error_for_status().unwrap();
-        assert!(state.workspace_changes.borrow().error.as_deref().unwrap().contains("private_editor"));
+        state.publish_workspaces(Some(("Editable", Some("Disconnected".into()))));
+        state.publish_workspaces(None);
+        assert!(state.workspace_changes.borrow().error.as_deref().unwrap().contains("Editable"));
         assert_eq!(project_binding::project(&state.database, old.id).unwrap(), before);
         server.abort();
         state.queue.shutdown().await.unwrap();
@@ -2830,14 +2981,14 @@ mod tests {
     async fn serve_native_fixture(
         source: &crate::project_binding::tests::Server,
     ) -> (String, AppState, tokio::task::JoinHandle<()>) {
-        serve_fixture_state(source, test_state(source)).await
+        serve_fixture_state(test_state(source)).await
     }
 
     async fn serve_fixture_state(
-        source: &crate::project_binding::tests::Server, state: AppState,
+        state: AppState,
     ) -> (String, AppState, tokio::task::JoinHandle<()>) {
         state
-            .synchronize_workspaces(&source.herdr)
+            .synchronize_workspaces(&state.herdr)
             .await
             .unwrap_or_else(|error| panic!("{}", error.detail));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2856,7 +3007,10 @@ mod tests {
         let project = current_projects(&state.database).unwrap().selected_project_id.unwrap();
         let binding = crate::project_binding::project(&state.database, project).unwrap().workspace_binding;
         let client = reqwest::Client::new();
-        let target = json!({"workspace_id":"w1","tab_id":"t1","expected_name":"Focus"});
+        let selected: HerdrHierarchy = client.get(format!("{base}/api/hierarchy?project_id={project}"))
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        let occupancy = selected.agents[0].occupancy_id.unwrap();
+        let target = json!({"workspace_id":"w1","tab_id":"t1","expected_name":"Focus","expected_occupancy_id":occupancy});
         let url = format!("{base}/api/hierarchy/agents/w1%3Ap1/focus");
         let request = || client.post(&url).query(&[("project_id", project)]).json(&target);
         assert!(!client.post(&url).json(&target).send().await.unwrap().status().is_success());
@@ -2865,21 +3019,55 @@ mod tests {
             stale[field] = json!("stale");
             assert!(!request().json(&stale).send().await.unwrap().status().is_success());
         }
+        let mut legacy = target.clone();
+        legacy.as_object_mut().unwrap().remove("expected_occupancy_id");
+        assert_eq!(request().json(&legacy).send().await.unwrap().status(), StatusCode::UNPROCESSABLE_ENTITY);
+        for invalid in [serde_json::Value::Null, json!("not-a-uuid")] {
+            legacy["expected_occupancy_id"] = invalid;
+            assert_eq!(request().json(&legacy).send().await.unwrap().status(), StatusCode::UNPROCESSABLE_ENTITY);
+        }
         assert_eq!(source.native_mutations().await, 0);
         source.lose_next_native_reply().await;
         let focused = request().send().await.unwrap().error_for_status().unwrap().json::<HerdrHierarchy>().await.unwrap();
         assert_eq!(focused.focused_agent_id.as_deref(), Some("w1:p1"));
         assert_eq!(source.native_mutations().await, 1);
+        // Even when focus already looks correct, an explicit receiver rejection
+        // cannot be turned into success or retried via the legacy method.
+        source.legacy_focus_only(true).await;
+        assert_eq!(request().send().await.unwrap().status(), StatusCode::CONFLICT);
+        assert_eq!(source.native_mutations().await, 1);
+        source.legacy_focus_only(false).await;
         let owner = store::create_managed_agent_in(&state.database, project, CreateManagedAgent {
             name:"Focus".into(), model:"provider/model".into(), color:"#123456".into(),
         }).unwrap();
-        let evidence = json!({"phase":"running","name":"Focus","workspace":"w1","tab":"t1","pane":"w1:p1",
-            "session_file":journal,"identity":{"endpoint":binding.endpoint,"incarnation":binding.server_incarnation}});
+        let runtime = Uuid::new_v4();
+        let mut evidence = json!({"phase":"running","name":"Focus","workspace":"w1","tab":"t1","pane":"w1:p1",
+            "session_file":journal,"identity":{"endpoint":binding.endpoint,"incarnation":binding.server_incarnation,
+                "occupancy_id":occupancy}});
         let db = rusqlite::Connection::open(&state.database).unwrap();
         db.execute("INSERT INTO project_managed_runtimes(project_id,slot_key,runtime_id,evidence,processes) VALUES(?1,'shared',?2,?3,'[]')",
-            rusqlite::params![project.to_string(),Uuid::new_v4().to_string(),evidence.to_string()]).unwrap();
-        assert!(request().send().await.unwrap().status().is_success());
-        db.execute("UPDATE project_managed_runtimes SET slot_key=?1", [format!("agent:{}",owner.id)]).unwrap();
+            rusqlite::params![project.to_string(),runtime.to_string(),evidence.to_string()]).unwrap();
+        let shared: HerdrHierarchy = request().send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert!(!shared.agents[0].context_eligible, "a ledger row is not an owner registration");
+        let slot = format!("agent:{}", owner.id);
+        db.execute("UPDATE project_managed_runtimes SET slot_key=?1", [&slot]).unwrap();
+        assert_eq!(request().send().await.unwrap().status(), StatusCode::CONFLICT, "ledger alone is not a named registration");
+        // Only disposable child processes serve as runtime evidence in this fixture.
+        let mut root = tokio::process::Command::new("sleep").arg("60").kill_on_drop(true).spawn().unwrap();
+        let root_id = crate::process::ProcessIdentity::read(root.id().unwrap()).unwrap();
+        let mut shell = tokio::process::Command::new("sleep").arg("60").kill_on_drop(true).spawn().unwrap();
+        evidence["root"] = json!(root_id);
+        evidence["shell"] = json!(crate::process::ProcessIdentity::read(shell.id().unwrap()).unwrap());
+        evidence["session"] = json!("focus-session");
+        evidence["identity"]["id"] = json!(runtime);
+        evidence["identity"]["project"] = json!(project);
+        evidence["identity"]["slot"] = json!(slot);
+        evidence["identity"]["workspace_durable_id"] = json!(binding.durable_id);
+        evidence["identity"]["boot"] = json!(std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap().trim());
+        db.execute("INSERT INTO project_managed_sessions(project_id,slot_key,evidence) VALUES(?1,?2,?3)",
+            rusqlite::params![project.to_string(), slot, evidence.to_string()]).unwrap();
+        db.execute("UPDATE project_managed_runtimes SET evidence=?1,processes=?2",
+            rusqlite::params![evidence.to_string(), json!([root_id]).to_string()]).unwrap();
         let named = request().send().await.unwrap().error_for_status().unwrap().json::<HerdrHierarchy>().await.unwrap();
         assert_eq!(named.agents[0].managed_agent_id, Some(owner.id));
         db.execute("UPDATE project_managed_runtimes SET evidence=json_set(evidence,'$.phase','stopping')", []).unwrap();
@@ -2890,6 +3078,35 @@ mod tests {
         assert_eq!(cleared.focused_agent_id, None);
         assert!(!request().send().await.unwrap().status().is_success());
         assert_eq!(source.native_mutations().await, 3);
+        root.kill().await.unwrap();
+        shell.kill().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn native_focus_cannot_retarget_a_same_name_replacement() {
+        let source = crate::project_binding::tests::Server::start(false);
+        let original = native_fixture_agent("w1:p1", "t1", "Same", &source.directory().join("same.jsonl"));
+        source.set_native_agents(vec![original.clone()]).await;
+        let (base, state, server) = serve_native_fixture(&source).await;
+        let project = current_projects(&state.database).unwrap().selected_project_id.unwrap();
+        let url = format!("{base}/api/hierarchy/agents/w1%3Ap1/focus?project_id={project}");
+        let client = reqwest::Client::new();
+        let selection = json!({"workspace_id":"w1","tab_id":"t1","expected_name":"Same",
+            "expected_occupancy_id":original["occupancy_id"]});
+        // Replace after Trackr's final preflight but before Herdr commits the focus.
+        source.replace_on_compare().await;
+        assert_eq!(client.post(&url).json(&selection).send().await.unwrap().status(), StatusCode::CONFLICT);
+        let snapshot = source.native_snapshot().await;
+        let replacement = &snapshot["snapshot"]["agents"][0];
+        assert_ne!(replacement["occupancy_id"], original["occupancy_id"]);
+        for key in ["pane_id", "tab_id", "workspace_id", "name", "terminal_id", "agent_session"] {
+            assert_eq!(replacement[key], original[key]);
+        }
+        assert!(snapshot["snapshot"]["focused_pane_id"].is_null());
+        // The replacement now predates submission; a fresh server witness must not reauthorize it.
+        assert_eq!(client.post(&url).json(&selection).send().await.unwrap().status(), StatusCode::CONFLICT);
+        assert_eq!(source.native_mutations().await, 0);
         server.abort();
     }
 
@@ -2936,6 +3153,7 @@ mod tests {
         assert_eq!(result.name, "作業場.GPT 2");
         assert!(result.native_mutable);
         assert_eq!(result.managed_agent_id, None);
+        assert!(!result.context_eligible);
         let snapshot = source.native_snapshot().await;
         let agents = snapshot["snapshot"]["agents"].as_array().unwrap();
         assert_eq!(
@@ -3475,7 +3693,9 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(hierarchy.agents[0].managed_agent_id, Some(owner.id));
+        // A slot and matching label protect the pane from mutation, but without a
+        // registered live process and journal they cannot attribute its occupant.
+        assert_eq!(hierarchy.agents[0].managed_agent_id, None);
         assert!(!hierarchy.agents[0].native_mutable);
         assert_eq!(
             client
@@ -3904,6 +4124,38 @@ mod tests {
         server.abort();
         state.queue.shutdown().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn enrolled_project_rejects_delete_before_close_and_survives_missing_workspace() {
+        let source = crate::project_binding::tests::Server::start(false);
+        let state = test_state(&source);
+        state.synchronize_workspaces(&source.herdr).await.unwrap();
+        let id = store::projects(&state.database).unwrap().0.remove(0).id;
+        let goals = store::set_project_goals(&state.database, id, crate::types::UpdateProjectGoals {
+            goals: "Check the candidate against the published requirements.".into(), expected_revision: 0,
+        }).unwrap();
+        store::completion_checks::enroll(&state.database, &[store::completion_checks::Enrollment {
+            project_id: id, goals_revision: goals.revision, checker_id: "review".into(),
+            criteria: "Artifact meets the requirements.".into(), authority_sha256: "af".repeat(32),
+        }]).unwrap();
+        state.queue.for_project(id).unwrap();
+        let rejection = delete_project(ApiProjectId(id), State(state.clone()), Query(Empty {})).await.unwrap_err();
+        assert_eq!(rejection.status, StatusCode::CONFLICT);
+        assert_eq!(source.close_attempts().await, 0);
+        state.queue.for_project(id).unwrap();
+
+        let workspace = crate::project_binding::project(&state.database, id).unwrap().workspace_binding.workspace_id;
+        source.herdr.binding_connection().await.unwrap()
+            .request("workspace.close", json!({"workspace_id": workspace})).await.unwrap();
+        state.synchronize_workspaces(&source.herdr).await.unwrap();
+        assert_eq!(crate::project_binding::project(&state.database, id).unwrap().workspace_binding.status,
+            crate::types::WorkspaceBindingStatus::Missing);
+        state.queue.for_project(id).unwrap();
+        assert_eq!(store::completion_checks::state(&state.database, id).unwrap().status,
+            crate::types::CompletionCheckStatus::AwaitingCandidate);
+        state.queue.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn failed_delete_before_close_recovers_only_by_explicit_reconciliation() {
         let source = crate::project_binding::tests::Server::start(false);
@@ -4553,7 +4805,7 @@ mod tests {
             })
         })) };
         state.queue = ProjectQueues::new(state.database.clone(), Arc::new(executor), state.usage.gate());
-        let (base, state, server) = serve_fixture_state(&source, state).await;
+        let (base, state, server) = serve_fixture_state(state).await;
         let db = &state.database;
         let project = current_projects(db).unwrap().selected_project_id.unwrap();
         let first = cleanup_task(db, project, "Shared slot", &[]);

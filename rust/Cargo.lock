@@ -695,6 +695,7 @@ dependencies = [
  "libc",
  "ratatui",
  "reqwest",
+ "ring",
  "rusqlite",
  "schemars",
  "serde",

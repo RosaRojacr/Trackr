@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
+    ffi::OsStr,
     fs::{self, File, OpenOptions},
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -27,7 +28,7 @@ use tokio::{
 };
 
 use crate::{
-    native_sources::{ENV as SOURCES_ENV, SourceDescriptor, SourceProfile},
+    native_sources::{ENV as SOURCES_ENV, InstalledClient, NormalSource, SourceDescriptor, SourceProfile},
     process::{CommandChild, ProcessIdentity},
     types::{ProjectList, QueueState},
 };
@@ -37,6 +38,10 @@ const READY_TIMEOUT: Duration = Duration::from_secs(25);
 const POLL: Duration = Duration::from_millis(200);
 const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
 const EDITOR_EXEC: [&str; 5] = ["/usr/bin/setpriv", "--inh-caps=-all", "--ambient-caps=-all", "--no-new-privs", "--"];
+const CHECKS_PATH_ENV: &str = "TRACKR_COMPLETION_CHECKS";
+const CHECKS_DIGEST_ENV: &str = "TRACKR_COMPLETION_CHECKS_SHA256";
+const MCP_APPROVALS_ENV: &str = "TRACKR_MCP_APPROVALS";
+const MCP_BINDING_ENV: [&str; 4] = ["TRACKR_MCP_SOCKET", "TRACKR_MCP_ROOT_PID", "TRACKR_MCP_ROOT_START_TICKS", "TRACKR_MCP_CAP"];
 
 // KDE resolves application identity from this escaped ancestor slice, while
 // keeping each configuration's backend/dashboard service independently owned.
@@ -57,6 +62,12 @@ pub struct LaunchConfig {
     pub native_editor: Option<NativeEditor>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub source_coexistence: Option<SourceCoexistence>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub native_launch: Option<NativeLaunch>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub completion_checks: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub mcp_approvals: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -70,6 +81,24 @@ pub struct NativeEditor {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct NativeLaunch {
+    pub broker_socket: PathBuf,
+    pub model: String,
+    pub herdr_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub client: Option<NativeClient>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub omp_sha256: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeClient {
+    Installation,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LegacySource {
     pub herdr: PathBuf,
     pub herdr_socket: PathBuf,
@@ -78,14 +107,38 @@ pub struct LegacySource {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct PrivateLaunch {
+    pub broker_socket: PathBuf,
+    pub model: String,
+}
+
+/// Immutable historical evidence, never an executable, endpoint, or session selector.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyHistory {
+    pub backup: PathBuf,
+    pub sha256: String,
+    pub legacy_incarnation: String,
+    pub database_dev: u64,
+    pub database_ino: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SourceCoexistence {
     pub legacy: LegacySource,
     pub private_session: String,
     pub private_herdr_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub private_omp_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub private_launch: Option<PrivateLaunch>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub legacy_history: Option<LegacyHistory>,
     pub native_editor: NativeEditor,
 }
 
-fn present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+pub(crate) fn present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
 where D: serde::Deserializer<'de>, T: Deserialize<'de> {
     T::deserialize(d).map(Some)
 }
@@ -98,7 +151,11 @@ impl LaunchConfig {
         let config: Self = serde_json::from_reader(io::BufReader::new(file))?;
         ensure!(config.native_editor.is_none() || config.source_coexistence.is_none(),
             "Specify only one of native_editor and source_coexistence");
-        if config.editor().is_some() {
+        if let Some(launch) = &config.native_launch {
+            ensure!(config.native_editor.is_some(), "native_launch requires a single native_editor");
+            launch.selection(config.herdr_session.as_deref())?;
+        }
+        if config.editor().is_some() || config.completion_checks.is_some() || config.mcp_approvals.is_some() {
             // Validate the inode that supplied the bytes, not a later path lookup.
             trusted_profile_config(&meta)?;
         }
@@ -107,6 +164,18 @@ impl LaunchConfig {
 
     fn editor(&self) -> Option<&NativeEditor> {
         self.native_editor.as_ref().or_else(|| self.source_coexistence.as_ref().map(|s| &s.native_editor))
+    }
+
+    // The selected release's named socket lives at
+    // XDG_CONFIG_HOME/herdr/sessions/NAME/herdr.sock. validate() checks the suffix.
+    fn installation_home(&self) -> Option<&Path> {
+        self.native_launch.as_ref()?.client?;
+        self.native_editor.as_ref()?.herdr_socket.ancestors().nth(4)
+    }
+
+    fn broker(&self) -> Option<(&Path, &str)> {
+        self.native_launch.as_ref().map(|l| (l.broker_socket.as_path(), l.model.as_str())).or_else(||
+            self.source_coexistence.as_ref()?.private_launch.as_ref().map(|l| (l.broker_socket.as_path(), l.model.as_str())))
     }
 }
 
@@ -126,9 +195,43 @@ pub fn check_launcher_profile(
     ensure!(!name.is_empty(), "Empty launch configuration name");
     let path = state.with_file_name(OsStr::from_bytes(name));
     let cfg = LaunchConfig::load(&path).context("Read installation profile under database ownership")?;
+    ensure!(env::var_os(CHECKS_PATH_ENV).as_deref() == cfg.completion_checks.as_deref().map(Path::as_os_str),
+        "Completion-check manifest differs from the installed launch configuration");
+    ensure!(env::var_os(MCP_APPROVALS_ENV).as_deref() == cfg.mcp_approvals.as_deref().map(Path::as_os_str),
+        "MCP approvals differ from the installed launch configuration");
+    if cfg.completion_checks.is_some() {
+        ensure!(cfg.database.canonicalize()? == database && cfg.workdir == workdir
+            && cfg.save_directory == saves && cfg.listen == listen && env::var_os(CHECKS_DIGEST_ENV).is_some(),
+            "Completion-check launch requires its exact installation and manifest digest");
+    }
     let current = Authority::installation();
     let (pair, registry) = match (cfg.source_coexistence.as_ref(), current) {
-        (None, Authority::Single) => return Ok(()),
+        (None, Authority::Normal(source)) => {
+            let launch = cfg.native_launch.as_ref().context("Missing normal native launch configuration")?;
+            let ed = cfg.native_editor.as_ref().context("Missing normal native editor")?;
+            let selected = launch.selection(cfg.herdr_session.as_deref())?;
+            ensure!(source.installation.as_ref().map(|i| (i.session.as_str(), i.omp_sha256.as_str())) == selected
+                && source.installation.as_ref().is_none_or(|i| i.omp == ed.omp),
+                "Single-receiver launch witness differs from the installed client profile");
+            if selected.is_some() {
+                launch.validate(&cfg)?;
+                crate::native_sources::verify_ready_endpoint(&source.normal.endpoint, &source.normal.incarnation)?;
+            }
+            ensure!(cfg.database.canonicalize()? == database && cfg.workdir == workdir && cfg.save_directory == saves
+                && cfg.listen == listen && Path::new(&source.normal.endpoint) == ed.herdr_socket
+                && source.normal.herdr == ed.herdr && source.normal.sha256 == launch.herdr_sha256
+                && env::var_os("HERDR_ENV").as_deref() == Some(OsStr::new("1"))
+                && env::var_os("HERDR_SOCKET_PATH").as_deref() == Some(ed.herdr_socket.as_os_str())
+                && env::var_os("HERDR_BIN").as_deref() == Some(ed.herdr.as_os_str())
+                && env::var_os("TRACKR_OMP_BIN").as_deref() == Some(ed.omp.as_os_str())
+                && env::var_os(crate::native_launch::SOCKET).as_deref() == Some(launch.broker_socket.as_os_str())
+                && env::var_os(crate::native_launch::MODEL).as_deref() == Some(OsStr::new(&launch.model))
+                && env::var_os(crate::context_client::TRUSTED_LOCAL_SOCKET).as_deref() == Some(ed.owner_socket.as_os_str())
+                && env::var("TASK_TRACKER_API_URL").ok() == Some(format!("http://{listen}")),
+                "Normal native receiver or editor selection disagrees with installation; no database writes admitted");
+            return Ok(());
+        }
+        (None, Authority::Single) if cfg.native_launch.is_none() => return Ok(()),
         (Some(c), Authority::Pair(registry)) => (c, registry),
         _ => bail!("Launcher source selection differs from the installed profile; no database writes admitted"),
     };
@@ -141,14 +244,30 @@ pub fn check_launcher_profile(
         && legacy.sha256 == pair.legacy.sha256 && Path::new(&private.endpoint) == ed.herdr_socket
         && private.herdr == ed.herdr && private.sha256 == pair.private_herdr_sha256
         && env::var_os(PRIVATE_OMP).as_deref() == Some(ed.omp.as_os_str())
+        && env::var_os(crate::native_launch::SOCKET).as_deref() == cfg.broker().map(|(s, _)| s.as_os_str())
+        && env::var_os(crate::native_launch::MODEL).as_deref() == cfg.broker().map(|(_, m)| OsStr::new(m))
         && env::var_os(crate::context_client::TRUSTED_LOCAL_SOCKET).as_deref() == Some(ed.owner_socket.as_os_str()),
         "Launcher source selection differs from the installed profile; no database writes admitted");
+    if pair.private_omp_sha256.is_some() || pair.private_launch.is_some() {
+        // This backend owns the database lock. A queued launcher, stale snapshot
+        // or direct backend invocation cannot enroll an unprofiled DB or introduce
+        // a new private birth with retained owners after preflight.
+        pair.validate(cfg.herdr_session.as_deref())?;
+        for d in [legacy, private] {
+            crate::native_sources::verify_ready_endpoint(&d.endpoint, &d.incarnation)?;
+        }
+        pair.check_transition(database, legacy, Some(&private.incarnation), true)?;
+    }
     Ok(())
 }
 
 fn session_name(session: &str) -> bool {
     !session.is_empty() && !session.starts_with('-')
         && session.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+pub(crate) fn installation_session(name: &str) -> bool {
+    session_name(name) && name.len() <= 64 && name != "default"
 }
 
 // An absent private socket may have not-yet-created parents (a fresh named session).
@@ -170,15 +289,32 @@ fn canonical_native_path(path: &Path) -> Result<()> {
 }
 
 fn require_digest(path: &Path, digest: &str) -> Result<()> {
-    ensure!(digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-        "Herdr SHA-256 pin must be 64 lowercase hexadecimal characters");
+    ensure!(crate::native_sources::valid_pin(digest),
+        "Executable SHA-256 pin must be 64 lowercase hexadecimal characters");
     let mut hasher = Sha256::new();
-    io::copy(&mut File::open(path)?, &mut hasher)?;
-    ensure!(format!("{:x}", hasher.finalize()) == digest, "Configured Herdr SHA-256 mismatch: {}", path.display());
+    let mut file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
+    ensure!(file.metadata()?.is_file(), "Executable pin requires a regular file");
+    io::copy(&mut file, &mut hasher)?;
+    ensure!(format!("{:x}", hasher.finalize()) == digest, "Configured executable SHA-256 mismatch: {}", path.display());
+    Ok(())
+}
+
+fn validate_pane_launcher(ed: &NativeEditor) -> Result<()> {
+    let exe = fs::metadata(&ed.herdr)?;
+    let pane = fs::metadata(ed.herdr.with_file_name("trackr-pane-bin/omp")).context("Missing private native pane launcher")?;
+    let real = fs::metadata(&ed.omp)?;
+    ensure!((exe.dev(), exe.ino()) == (pane.dev(), pane.ino()) && (real.dev(), real.ino()) != (exe.dev(), exe.ino()),
+        "Native pane launcher must identify the configured Herdr ELF, not the real OMP");
     Ok(())
 }
 
 impl SourceCoexistence {
+    fn check_transition(&self, database: &Path, legacy: &SourceDescriptor, private_birth: Option<&str>, enrolled: bool) -> Result<()> {
+        let history = self.legacy_history.as_ref().map(|h| h.open(database, legacy)).transpose()?;
+        crate::native_sources::check_pair_transition(database, legacy, path_text(&self.native_editor.herdr_socket)?,
+            private_birth, enrolled, history.as_ref())
+    }
+
     fn validate(&self, legacy_session: Option<&str>) -> Result<()> {
         let ed = &self.native_editor;
         ensure!(session_name(&self.private_session) && self.private_session != "default"
@@ -192,9 +328,129 @@ impl SourceCoexistence {
             canonical_native_path(p)?;
             path_text(p)?;
         }
+        if let Some(history) = &self.legacy_history {
+            ensure!(self.private_launch.is_some() && self.private_omp_sha256.is_some(),
+                "Legacy history requires an explicitly staged paired runtime");
+            history.validate()?;
+        }
+        match (&self.private_omp_sha256, &self.private_launch) {
+            (Some(pin), Some(launch)) => {
+                ensure!(pin != &self.private_herdr_sha256, "The real OMP must not be a copy of the Herdr pane launcher");
+                require_digest(&ed.omp, pin)?;
+                validate_pane_launcher(ed)?;
+                crate::types::validate_model(&launch.model)?;
+                ensure!(!launch.model.chars().any(char::is_control), "Native model must not contain control characters");
+                canonical_native_path(&launch.broker_socket)?;
+                let broker = &launch.broker_socket;
+                let renderer_stem = broker.file_name().and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_suffix("-client.sock"));
+                ensure!(broker != &ed.owner_socket && [&self.legacy.herdr_socket, &ed.herdr_socket].into_iter().all(|api|
+                    broker != api && !(broker.parent() == api.parent()
+                        && renderer_stem.is_some_and(|stem| api.file_stem().is_some_and(|name| name == stem)))),
+                    "Paired native launch broker must be distinct from native API, renderer and owner sockets");
+                crate::context_client::trusted_local_target(&launch.broker_socket)?;
+            }
+            (None, None) => {}
+            _ => bail!("Paired private runtime requires both private_omp_sha256 and private_launch"),
+        }
         executable(&self.legacy.herdr)?;
         require_digest(&self.legacy.herdr, &self.legacy.sha256)?;
         require_digest(&ed.herdr, &self.private_herdr_sha256)
+    }
+}
+
+impl LegacyHistory {
+    fn validate(&self) -> Result<()> {
+        canonical_native_path(&self.backup)?;
+        ensure!(crate::native_sources::valid_pin(&self.sha256) && self.database_ino != 0
+            && self.backup.file_name() == Some(OsStr::new(&format!("{}.sqlite3", self.sha256)))
+            && self.backup.parent().and_then(Path::file_name) == Some(OsStr::new("runtime-history")),
+            "Invalid staged legacy enrollment backup selection");
+        Ok(())
+    }
+
+    fn open(&self, database: &Path, legacy: &SourceDescriptor) -> Result<rusqlite::Connection> {
+        use std::io::Seek;
+        self.validate()?;
+        let db = fs::metadata(database)?;
+        ensure!(legacy.incarnation == self.legacy_incarnation && (db.dev(), db.ino()) == (self.database_dev, self.database_ino),
+            "Legacy history belongs to a different receiver or database");
+        let parent = self.backup.parent().context("Missing enrollment history directory")?;
+        let dir = fs::metadata(parent)?;
+        let uid = unsafe { libc::geteuid() };
+        ensure!(dir.is_dir() && dir.uid() == uid && dir.mode() & 0o077 == 0, "Enrollment history directory is not private");
+        let mut src = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&self.backup)?;
+        let info = src.metadata()?;
+        ensure!(info.is_file() && info.nlink() == 1 && info.uid() == uid && info.mode() & 0o7777 == 0o400
+            && (info.dev(), info.ino()) != (db.dev(), db.ino()), "Unsafe enrollment history file");
+        // SQLite must read exactly the image we hash, even if the staging path is replaced.
+        // Prefer a reflink; on other filesystems copy into the same private directory.
+        let mut image = tempfile::NamedTempFile::new_in(parent)?;
+        if unsafe { libc::ioctl(image.as_raw_fd(), libc::FICLONE, src.as_raw_fd()) } != 0 {
+            io::copy(&mut src, image.as_file_mut())?;
+        }
+        image.as_file_mut().rewind()?;
+        let mut hash = Sha256::new();
+        io::copy(image.as_file_mut(), &mut hash)?;
+        ensure!(format!("{:x}", hash.finalize()) == self.sha256, "Staged enrollment backup digest differs");
+        let conn = rusqlite::Connection::open_with_flags(
+            format!("file:/proc/self/fd/{}?immutable=1", image.as_raw_fd()),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI)?;
+        conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
+        // The private snapshot name is removed on return. The immutable read handle stays valid.
+        Ok(conn)
+    }
+
+    /// A rollback restores the original config inode. It may borrow only the
+    /// historical evidence from that exact config's sealed runtime selection.
+    fn from_rollback_selection(path: &Path, config: &LaunchConfig, selection: &Path) -> Result<Self> {
+        use serde_json::{Value, json};
+        use std::io::Read;
+        canonical_native_path(selection)?;
+        let mut root = path.as_os_str().to_owned();
+        root.push(".promotion");
+        let root = Path::new(&root);
+        let dir = selection.parent().context("Missing runtime selection directory")?;
+        let id = dir.file_name().and_then(OsStr::to_str).context("Invalid runtime selection ID")?;
+        ensure!(selection.file_name() == Some(OsStr::new("launch.json")) && crate::native_sources::valid_pin(id)
+            && dir.parent() == Some(root.join("runtimes").as_path()), "Not an original installation runtime selection");
+        let sealed = |file: &Path| -> Result<Vec<u8>> {
+            let f = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(file)?;
+            let m = f.metadata()?;
+            ensure!(m.is_file() && m.nlink() == 1 && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o7777 == 0o400
+                && m.len() <= 1024 * 1024, "Invalid sealed runtime selection file");
+            let mut bytes = Vec::with_capacity(m.len() as usize);
+            f.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
+            ensure!(bytes.len() as u64 == m.len(), "Runtime selection changed");
+            Ok(bytes)
+        };
+        let bytes = sealed(&dir.join("record.json"))?;
+        ensure!(format!("{:x}", Sha256::digest(&bytes)) == id, "Runtime selection digest differs");
+        let record: Value = serde_json::from_slice(&bytes)?;
+        let original = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+        let m = original.metadata()?;
+        let mut digest = Sha256::new();
+        io::copy(&mut &original, &mut digest)?;
+        ensure!(record["version"] == 2 && record["config"] == path_text(path)? && record["original"] == json!({
+            "dev":m.dev(),"ino":m.ino(),"mode":m.mode() & 0o7777,"sha256":format!("{:x}",digest.finalize())
+        }), "Rollback selection does not witness the restored original launch file");
+        let mut staged: LaunchConfig = serde_json::from_slice(&sealed(selection)?)?;
+        let old = config.source_coexistence.as_ref().context("Rollback requires a paired original config")?;
+        let pair = staged.source_coexistence.as_mut().context("Missing staged source pair")?;
+        let history = pair.legacy_history.take().context("No legacy enrollment history in selection")?;
+        history.validate()?;
+        ensure!(old.legacy_history.is_none() && record["legacy_history"] == serde_json::to_value(&history)?
+            && record["database"] == json!([history.database_dev,history.database_ino])
+            && history.backup.parent() == Some(root.join("runtime-history").as_path()),
+            "Rollback enrollment evidence differs from original staging");
+        pair.native_editor.herdr.clone_from(&old.native_editor.herdr);
+        pair.native_editor.omp.clone_from(&old.native_editor.omp);
+        pair.private_herdr_sha256.clone_from(&old.private_herdr_sha256);
+        pair.private_omp_sha256.clone_from(&old.private_omp_sha256);
+        pair.private_launch.clone_from(&old.private_launch);
+        ensure!(serde_json::to_value(&staged)? == serde_json::to_value(config)?,
+            "Staged and restored installation scopes differ");
+        Ok(history)
     }
 }
 
@@ -218,6 +474,67 @@ impl NativeEditor {
         }
         crate::context_client::trusted_local_target(&self.owner_socket)?;
         Ok(())
+    }
+}
+
+/// Do not manufacture a private PATH which works only inside the launcher: a
+/// user typing `herdr` in this installation must get the same no-selector client.
+fn normal_client_on_path(search: &std::ffi::OsStr, expected: &Path) -> Result<()> {
+    for dir in env::split_paths(search) {
+        ensure!(dir.is_absolute(), "Relative PATH entry before the normal Herdr client");
+        let candidate = dir.join("herdr");
+        if executable(&candidate).is_ok() {
+            ensure!(candidate.canonicalize()? == expected,
+                "Ordinary herdr on PATH is not native_editor.herdr; nothing selected or replaced");
+            return Ok(());
+        }
+    }
+    bail!("Normal installation requires native_editor.herdr on the login PATH")
+}
+
+impl NativeLaunch {
+    fn selection<'a>(&'a self, session: Option<&'a str>) -> Result<Option<(&'a str, &'a str)>> {
+        match (self.client, session, self.omp_sha256.as_deref()) {
+            (None, None, None) => Ok(None),
+            (Some(NativeClient::Installation), Some(name), Some(pin))
+                if installation_session(name) && pin != self.herdr_sha256
+                    && crate::native_sources::valid_pin(pin) => Ok(Some((name, pin))),
+            _ => bail!("Use an unnamed receiver without client or omp_sha256, or client:\"installation\" with a non-default named herdr_session and independent lowercase omp_sha256"),
+        }
+    }
+
+    fn validate(&self, config: &LaunchConfig) -> Result<()> {
+        let ed = config.native_editor.as_ref().context("native_launch requires a single native_editor")?;
+        ensure!(config.source_coexistence.is_none(), "native_launch cannot select a source pair");
+        let installation = self.selection(config.herdr_session.as_deref())?;
+        crate::types::validate_model(&self.model)?;
+        ensure!(!self.model.chars().any(char::is_control), "Native model must not contain control characters");
+        ensure!(self.broker_socket != ed.herdr_socket && self.broker_socket != ed.owner_socket,
+            "Native receiver, launch broker and editor sockets must be distinct");
+        for path in [&ed.herdr, &ed.omp, &ed.herdr_socket, &self.broker_socket] {
+            canonical_native_path(path)?;
+            path_text(path)?;
+        }
+        crate::context_client::trusted_local_target(&self.broker_socket)?;
+        if let Some((name, pin)) = installation {
+            ensure!(ed.omp.file_name().is_some_and(|n| n == "omp"), "Installation client requires the real omp executable");
+            let home = config.installation_home().context("Installation receiver has no native configuration root")?;
+            ensure!(ed.herdr_socket == home.join("herdr/sessions").join(name).join("herdr.sock"),
+                "Installation receiver must be the release client's configured named session socket");
+            let renderer = ed.herdr_socket.with_file_name("herdr-client.sock");
+            ensure!(renderer != self.broker_socket && renderer != ed.owner_socket,
+                "Installation renderer, broker and owner sockets must be distinct");
+            for socket in [&ed.herdr_socket, &renderer, &ed.owner_socket, &self.broker_socket] {
+                std::os::unix::net::SocketAddr::from_pathname(socket)
+                    .with_context(|| format!("Invalid Unix socket path: {}", socket.display()))?;
+            }
+            canonical_native_path(&ed.owner_socket)?;
+            require_digest(&ed.omp, pin)?;
+        } else {
+            normal_client_on_path(&env::var_os("PATH").context("No login PATH for normal native launch")?, &ed.herdr)?;
+        }
+        require_digest(&ed.herdr, &self.herdr_sha256)?;
+        validate_pane_launcher(ed)
     }
 }
 
@@ -265,21 +582,272 @@ fn verify_private_omp(pid: u32, expected: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn verified_descriptor(receiver: Receiver<'_>, digest: &str, omp: Option<&Path>) -> Result<SourceDescriptor> {
+fn verify_paired_receiver(pid: u32, c: &SourceCoexistence) -> Result<()> {
+    let ed = &c.native_editor;
+    verify_private_omp(pid, &ed.omp)?;
+    if let Some(launch) = &c.private_launch {
+        let bytes = fs::read(format!("/proc/{pid}/environ"))?;
+        for (key, path) in [(crate::native_launch::SOCKET, &launch.broker_socket), (PRIVATE_OMP, &ed.omp),
+                            ("TRACKR_OMP_BIN", &ed.omp)] {
+            ensure!(process_env(&bytes, key)? == Some(path.as_os_str().as_bytes()),
+                "Private receiver has a different {key}; refusing reuse");
+        }
+    }
+    Ok(())
+}
+
+async fn verified_descriptor(receiver: Receiver<'_>, digest: &str, check: impl FnOnce(u32) -> Result<()>) -> Result<SourceDescriptor> {
     let socket = receiver.socket.context("Missing configured socket")?;
     canonical_native_path(socket)?;
     let meta = fs::symlink_metadata(socket)?;
     ensure!(meta.file_type().is_socket() && meta.uid() == unsafe { libc::geteuid() }, "Native socket is not login-owned");
     let peer = peer_executable(socket, receiver.exe, None).await?;
     require_digest(&PathBuf::from(format!("/proc/{}/exe", peer.pid)), digest)?;
-    if let Some(omp) = omp {
-        verify_private_omp(peer.pid, omp)?;
-    }
+    check(peer.pid)?;
     ensure!(peer.alive(), "Native peer changed during attestation");
     Ok(SourceDescriptor {
         endpoint: path_text(socket)?.to_owned(), herdr: receiver.exe.to_owned(), sha256: digest.to_owned(),
         incarnation: peer.incarnation().context("No native peer birth identity")?,
     })
+}
+
+async fn single_witness(config: &LaunchConfig) -> Result<NormalSource> {
+    ensure!(config.native_launch.is_some(), "No native_launch configured");
+    let ed = config.native_editor.as_ref().context("No single native_editor configured")?;
+    let mut cmd = Command::new(&ed.herdr);
+    cmd.current_dir(&config.workdir);
+    if let Some(session) = &config.herdr_session { cmd.args(["--session", session]); }
+    cmd.args(["status", "server", "--json"]);
+    for (name, _) in env::vars_os() {
+        if name.to_str().is_some_and(identity_variable) { cmd.env_remove(name); }
+    }
+    let receiver = Receiver { exe: &ed.herdr, session: config.herdr_session.as_deref(), socket: Some(&ed.herdr_socket) };
+    ensure!(read_herdr_status(receiver, cmd).await?.running,
+        "Selected Herdr is not serving the configured receiver; nothing adopted or replaced");
+    single_descriptor(config, receiver).await
+}
+
+async fn single_descriptor(config: &LaunchConfig, receiver: Receiver<'_>) -> Result<NormalSource> {
+    let ed = config.native_editor.as_ref().context("No single native_editor configured")?;
+    let launch = config.native_launch.as_ref().context("No native_launch configured")?;
+    let installed = launch.selection(receiver.session)?;
+    let normal = verified_descriptor(receiver, &launch.herdr_sha256, |pid| {
+        let bytes = fs::read(format!("/proc/{pid}/environ"))?;
+        if let Some(home) = config.installation_home() {
+            ensure!(process_env(&bytes, "XDG_CONFIG_HOME")? == Some(home.as_os_str().as_bytes())
+                && process_env(&bytes, "HERDR_CONFIG_PATH")?.is_none(), "Receiver configuration root differs from installation");
+        }
+        if installed.is_some() {
+            ensure!(process_env(&bytes, "TRACKR_OMP_BIN")? == Some(ed.omp.as_os_str().as_bytes()),
+                "Installation receiver has a different real OMP selection");
+        }
+        for (key, path) in [(crate::native_launch::SOCKET, &launch.broker_socket), (PRIVATE_OMP, &ed.omp)] {
+            ensure!(process_env(&bytes, key)? == Some(path.as_os_str().as_bytes()),
+                "Running normal Herdr has a different {key}; refusing reuse without changing it");
+        }
+        Ok(())
+    }).await?;
+    let mut source = NormalSource::new(normal);
+    source.installation = installed.map(|(name, pin)| InstalledClient::new(name, &ed.omp, pin));
+    Ok(source)
+}
+
+async fn verify_backend_socket(socket: &Path, backend: &Path, pid: u32) -> Result<()> {
+    let (_dir, target) = crate::context_client::trusted_local_target(socket)?;
+    let info = fs::symlink_metadata(&target)?;
+    ensure!(info.file_type().is_socket() && info.uid() == unsafe { libc::geteuid() } && info.mode() & 0o777 == 0o600,
+        "Configured backend socket is not a private login-owned listener: {}", socket.display());
+    peer_executable(&target, backend, Some(pid)).await.context("Verify configured backend listener")?;
+    Ok(())
+}
+
+fn verify_completion_profile(config: &LaunchConfig, pid: u32) -> Result<()> {
+    let bytes = fs::read(format!("/proc/{pid}/environ"))?;
+    ensure!(process_env(&bytes, MCP_APPROVALS_ENV)? == config.mcp_approvals.as_deref().map(|p| p.as_os_str().as_bytes()),
+        "Owned backend did not load the configured workspace MCP approvals; refusing reuse");
+    let path = config.completion_checks.as_deref();
+    let digest = path.map(crate::completion_checks::manifest_sha256).transpose()?;
+    verify_completion_binding(&bytes, path, digest.as_deref())
+}
+
+fn verify_completion_binding(env: &[u8], path: Option<&Path>, digest: Option<&str>) -> Result<()> {
+    ensure!(process_env(env, CHECKS_PATH_ENV)? == path.map(|p| p.as_os_str().as_bytes())
+        && process_env(env, CHECKS_DIGEST_ENV)? == digest.map(str::as_bytes),
+        "Owned backend did not load the configured completion-check manifest; refusing reuse");
+    Ok(())
+}
+
+fn verify_backend_env(config_path: &Path, config: &LaunchConfig, sources: Option<&str>, omp: &Path, pid: u32) -> Result<()> {
+    let editor = config.editor().context("Missing configured native editor")?;
+    let (herdr, socket) = config.source_coexistence.as_ref().map_or((&editor.herdr, &editor.herdr_socket),
+        |pair| (&pair.legacy.herdr, &pair.legacy.herdr_socket));
+    let command = fs::read(format!("/proc/{pid}/cmdline"))?;
+    let listen = config.listen.to_string();
+    let extension = crate::install::extension_state_path(config_path);
+    for (flag, expected) in [
+        ("--database", path_text(&config.database)?), ("--listen", &listen),
+        ("--workdir", path_text(&config.workdir)?), ("--save-directory", path_text(&config.save_directory)?),
+        ("--extension-state", path_text(&extension)?),
+    ] {
+        let mut args = command.split(|&b| b == 0);
+        ensure!(args.any(|a| a == flag.as_bytes()) && args.next() == Some(expected.as_bytes())
+            && !args.any(|a| a == flag.as_bytes()), "Owned backend arguments disagree with launch config: {flag}");
+    }
+    let bytes = fs::read(format!("/proc/{pid}/environ"))?;
+    if let Some(home) = config.installation_home() {
+        ensure!(process_env(&bytes, "XDG_CONFIG_HOME")? == Some(home.as_os_str().as_bytes())
+            && process_env(&bytes, "HERDR_CONFIG_PATH")?.is_none(), "Backend configuration root differs from installation");
+    }
+    let origin = format!("http://{}", config.listen);
+    for (key, expected) in [
+        ("HERDR_ENV", Some("1")), ("HERDR_SOCKET_PATH", Some(path_text(socket)?)),
+        ("HERDR_BIN", Some(path_text(herdr)?)), ("TRACKR_OMP_BIN", Some(path_text(omp)?)),
+        (crate::context_client::TRUSTED_LOCAL_SOCKET, Some(path_text(&editor.owner_socket)?)),
+        ("TASK_TRACKER_API_URL", Some(origin.as_str())), ("TASK_TRACKER_PROJECT_ID", None),
+        (SOURCES_ENV, sources),
+        (PRIVATE_OMP, config.source_coexistence.as_ref().map(|c| path_text(&c.native_editor.omp)).transpose()?),
+        (crate::native_launch::SOCKET, config.broker().map(|(s, _)| path_text(s)).transpose()?),
+        (crate::native_launch::MODEL, config.broker().map(|(_, m)| m)),
+    ] {
+        ensure!(process_env(&bytes, key)? == expected.map(str::as_bytes),
+            "Owned backend environment disagrees with the launch configuration: {key}; refusing reuse");
+    }
+    Ok(())
+}
+
+/// Read-only normal installation preflight; never start a service, enroll a DB or adopt a pane.
+pub async fn check_source(path: &Path, pid: Option<u32>) -> Result<String> {
+    let config = LaunchConfig::load(path)?;
+    let launch = config.native_launch.as_ref().context("check-source requires native_launch")?;
+    validate_config(path, &config, LaunchMode::BackendOnly).await?;
+    let witness = serde_json::to_string(&running_single(path, &config).await?)?;
+    if let Some(pid) = pid {
+        let ed = config.native_editor.as_ref().context("Missing single native_editor")?;
+        verify_backend_socket(&ed.owner_socket, &config.backend, pid).await?;
+        verify_backend_socket(&launch.broker_socket, &config.backend, pid).await?;
+        verify_http_listener(pid, config.listen)?;
+        verify_backend_env(path, &config, Some(&witness), &ed.omp, pid)?;
+    }
+    Ok(witness)
+}
+
+async fn running_single(path: &Path, config: &LaunchConfig) -> Result<NormalSource> {
+    if config.native_launch.as_ref().is_some_and(|l| l.client.is_some()) {
+        let runtime = Runtime::prepare(config, LaunchMode::BackendOnly).await?;
+        runtime.installation_receiver(&Units::for_config(path, config)?, false).await
+    } else {
+        single_witness(config).await
+    }
+}
+
+/// Open only the full native app client, never Herdr's auto-start/update path.
+pub async fn open_herdr(path: &Path) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let _lock = LaunchLock::acquire(path).await?;
+    let config = LaunchConfig::load(path)?;
+    ensure!(config.native_launch.as_ref().is_some_and(|l| l.client == Some(NativeClient::Installation)),
+        "open-herdr requires an explicitly selected installation client");
+    validate_config(path, &config, LaunchMode::BackendOnly).await?;
+    let source = running_single(path, &config).await?;
+    let installed = source.installation.context("Missing installed receiver witness")?;
+    let binary = crate::context_client::open_native_file(&source.normal.herdr, libc::O_RDONLY)?;
+    let exe = PathBuf::from(format!("/proc/self/fd/{}", binary.as_raw_fd()));
+    require_digest(&exe, &source.normal.sha256)?;
+    let socket = Path::new(&source.normal.endpoint).with_file_name("herdr-client.sock");
+    let (inode, target, peer) = pinned_renderer(&socket, &exe, &source.normal.incarnation).await?;
+
+    let mut command = std::process::Command::new(exe);
+    for (key, _) in env::vars_os() {
+        if key.to_str().is_some_and(|name| name != "HERDR_ENV" && (identity_variable(name) || name.starts_with("TRACKR_"))) {
+            command.env_remove(key);
+        }
+    }
+    // Use the installation's config and state locations for the native UI and
+    // its logs, even when open-herdr was invoked from an ordinary login shell.
+    let bytes = fs::read(format!("/proc/{}/environ", peer.pid))?;
+    ensure!(peer.alive(), "Installation receiver changed while opening the renderer");
+    for name in ["HOME", "HERDR_CONFIG_PATH", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"] {
+        if let Some(value) = process_env(&bytes, name)? {
+            command.env(name, std::ffi::OsStr::from_bytes(value));
+        } else {
+            command.env_remove(name);
+        }
+    }
+    // A CLI --session selector takes precedence over HERDR_CLIENT_SOCKET_PATH.
+    // Supply the same name as an environment selector so the native `client`
+    // reopens the authenticated socket *inode*, not a replaceable pathname.
+    command.current_dir(&config.workdir).arg0(&source.normal.herdr).arg("client")
+        .env("HERDR_SESSION", installed.session).env("HERDR_CLIENT_SOCKET_PATH", target);
+    if unsafe { libc::fcntl(inode.as_raw_fd(), libc::F_SETFD, 0) } == -1 {
+        return Err(io::Error::last_os_error()).context("Cannot pass the authenticated renderer to Herdr");
+    }
+    Err(command.exec()).context("Cannot open the installation's native Herdr client")
+}
+
+async fn pinned_renderer(path: &Path, executable: &Path, birth: &str) -> Result<(File, PathBuf, ProcessIdentity)> {
+    canonical_native_path(path)?;
+    let inode = crate::context_client::open_native_file(path, libc::O_PATH)?;
+    let meta = inode.metadata()?;
+    ensure!(meta.file_type().is_socket() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
+        "Installation renderer must be a private login-owned native listener");
+    let target = PathBuf::from(format!("/proc/self/fd/{}", inode.as_raw_fd()));
+    let peer = peer_executable(&target, executable, None).await?;
+    ensure!(peer.incarnation().as_deref() == Some(birth),
+        "Renderer is not served by the qualified installation receiver");
+    Ok((inode, target, peer))
+}
+
+/// Read-only qualification, not an activation permit. The launcher and backend
+/// recheck the relevant state when they actually acquire ownership.
+pub async fn check_paired_runtime(
+    path: &Path, herdr_sha256: &str, omp_sha256: &str, legacy_birth: &str, private_birth: Option<&str>,
+    candidate_backend: Option<&Path>,
+) -> Result<String> {
+    let mut config = LaunchConfig::load(path)?;
+    if let Some(backend) = candidate_backend {
+        canonical_native_path(backend)?;
+        let meta = fs::metadata(backend)?;
+        ensure!(meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o022 == 0,
+            "Prospective backend must be login-owned and not writable by others");
+        config.backend = backend.into();
+    }
+    let pair = config.source_coexistence.as_ref().context("Runtime qualification requires source_coexistence")?;
+    ensure!(herdr_sha256 == pair.private_herdr_sha256 && Some(omp_sha256) == pair.private_omp_sha256.as_deref(),
+        "Explicit private runtime pins differ from installed selection");
+    validate_config(path, &config, LaunchMode::BackendOnly).await?;
+    let ed = &pair.native_editor;
+    let primary = Receiver { exe: &pair.legacy.herdr, session: config.herdr_session.as_deref(), socket: Some(&pair.legacy.herdr_socket) };
+    let private = Receiver { exe: &ed.herdr, session: Some(&pair.private_session), socket: Some(&ed.herdr_socket) };
+    let probe = |receiver: Receiver<'_>, args: &[&str]| {
+        let mut cmd = Command::new(receiver.exe);
+        cmd.current_dir(&config.workdir);
+        for (key, _) in env::vars_os() {
+            if key.to_str().is_some_and(identity_variable) { cmd.env_remove(key); }
+        }
+        if let Some(session) = receiver.session { cmd.args(["--session", session]); }
+        cmd.args(args);
+        cmd
+    };
+    let status = ["status", "server", "--json"];
+    ensure!(read_herdr_status(primary, probe(primary, &status)).await?.running, "Original legacy receiver is absent");
+    let legacy = verified_descriptor(primary, &pair.legacy.sha256, |_| Ok(())).await?;
+    ensure!(legacy.incarnation == legacy_birth, "Original legacy receiver birth differs");
+    check_guarded_schema(probe(private, &["api", "schema", "--json"])).await?;
+    let running = read_herdr_status(private, probe(private, &status)).await?.running;
+    ensure!(running == private_birth.is_some(), "Private receiver state differs from requested cold/hot qualification");
+    let private_editor = if let Some(birth) = private_birth {
+        let descriptor = verified_descriptor(private, herdr_sha256, |pid| verify_paired_receiver(pid, pair)).await?;
+        ensure!(descriptor.incarnation == birth && descriptor.incarnation != legacy.incarnation,
+            "Private receiver birth differs from distinct requested witness");
+        Some(descriptor)
+    } else {
+        vacant_session(&ed.herdr_socket)?;
+        None
+    };
+    pair.check_transition(&config.database, &legacy, private_birth, true)?;
+    #[derive(Serialize)]
+    struct Qualification { version: u8, legacy: SourceDescriptor, private_editor: Option<SourceDescriptor> }
+    Ok(serde_json::to_string(&Qualification { version: 1, legacy, private_editor })?)
 }
 
 /// Called only by the explicit offline recovery command while it owns both DB locks.
@@ -294,12 +862,12 @@ pub async fn reattest_cold_legacy(path: &Path, config: &LaunchConfig) -> Result<
     validate_config(path, config, LaunchMode::BackendOnly).await?;
     let receiver = Receiver { exe: &pair.legacy.herdr, session: config.herdr_session.as_deref(),
         socket: Some(&pair.legacy.herdr_socket) };
-    let peer = verified_descriptor(receiver, &pair.legacy.sha256, None).await?;
+    let peer = verified_descriptor(receiver, &pair.legacy.sha256, |_| Ok(())).await?;
     let pinned = crate::herdr::Herdr::new(config.workdir.clone()).pinned(peer.endpoint.clone(), peer.incarnation.clone());
     let mut connection = pinned.binding_connection().await?;
     let snapshot = connection.request("workspace.list", serde_json::json!({})).await?;
     // A changed path/ELF must not inherit the login/process witness of that socket.
-    ensure!(verified_descriptor(receiver, &pair.legacy.sha256, None).await?.incarnation == peer.incarnation,
+    ensure!(verified_descriptor(receiver, &pair.legacy.sha256, |_| Ok(())).await?.incarnation == peer.incarnation,
         "Stock receiver changed during workspace observation");
     Ok(crate::project_binding::reattest_cold(&config.database, &peer.endpoint, &peer.incarnation, &snapshot)?)
 }
@@ -342,6 +910,13 @@ fn guarded_editor_schema(schema: &serde_json::Value) -> bool {
             "/schemas/success_response/$defs/AgentInfo/properties/occupancy_id"].iter().all(|key| schema.pointer(key).is_some())
 }
 
+async fn check_guarded_schema(command: Command) -> Result<()> {
+    let schema = checked_cli(command).await?;
+    ensure!(guarded_editor_schema(&serde_json::from_slice(&schema)?),
+        "Configured private Herdr lacks the guarded occupancy and idle-close protocol");
+    Ok(())
+}
+
 fn vacant_session(socket: &Path) -> Result<()> {
     canonical_native_path(socket)?;
     let dir = socket.parent().context("Missing private session directory")?;
@@ -377,7 +952,7 @@ pub enum SourceStart<'a> {
     Normal,
     LegacyRollback { legacy: &'a str },
     Existing { legacy: &'a str, private: &'a str },
-    EnrollVacant { legacy: &'a str, witness: &'a Path },
+    EnrollVacant { legacy: &'a str, witness: &'a Path, rollback_history_from_selection: Option<&'a Path> },
 }
 
 /// Derive service identity from the canonical (or not-yet-created, normalized) config path.
@@ -404,16 +979,7 @@ pub async fn launch(config_path: &Path, mode: LaunchMode, sources: SourceStart<'
         _ => ensure!(config.source_coexistence.is_some(), "Source incarnation witnesses require source_coexistence"),
     }
     validate_config(&config_path, &config, mode).await?;
-    let (identity, prefix) = service_identity(&config_path);
-    let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&config)?));
-    let units = Units {
-        backend: format!("{prefix}-backend.service"),
-        dashboard: format!("{prefix}-dashboard.service"),
-        herdr: format!("{prefix}-herdr.service"),
-        private_herdr: format!("{prefix}-private-herdr.service"),
-        // Persisted ownership protocol, not UI branding; the updater verifies these exact bytes.
-        description: format!("Herdr Trackr launcher {identity} {fingerprint}"),
-    };
+    let units = Units::for_config(&config_path, &config)?;
     timeout(Duration::from_secs(120), launch_inner(&config_path, &config, &units, mode, sources))
         .await
         .with_context(|| format!(
@@ -467,6 +1033,35 @@ pub async fn validate_config(config_path: &Path, config: &LaunchConfig, mode: La
     if let Some(editor) = config.editor() {
         executable(Path::new(EDITOR_EXEC[0])).context("Editor launch requires util-linux setpriv")?;
         editor.validate(config_path)?;
+    }
+    if let Some(path) = &config.mcp_approvals {
+        canonical_native_path(path)?;
+        path_text(path)?;
+    }
+    if let Some(path) = &config.completion_checks {
+        canonical_native_path(path)?;
+        path_text(path)?;
+        crate::completion_checks::manifest_sha256(path)?;
+        let mut cmd = Command::new(&config.backend);
+        cmd.arg("--completion-check-contract").env_clear();
+        ensure!(checked_cli(cmd).await.context("Backend cannot enforce completion checks")?
+            == b"trackr.completion_check/1\n", "Unexpected completion-check protocol");
+    }
+    if let Some(launch) = &config.native_launch {
+        launch.validate(config)?;
+        let mut cmd = Command::new(&config.backend);
+        let (flag, protocol) = if launch.client.is_some() {
+            ("--installation-client-contract", b"trackr.installation_client/1\n".as_slice())
+        } else { ("--normal-native-contract", b"trackr.normal_native/1\n".as_slice()) };
+        cmd.arg(flag).env_clear();
+        ensure!(checked_cli(cmd).await.context("Backend does not support the configured single receiver")?
+            == protocol, "Unexpected single-receiver launch protocol");
+    }
+    if config.source_coexistence.as_ref().is_some_and(|c| c.private_omp_sha256.is_some()) {
+        let mut cmd = Command::new(&config.backend);
+        cmd.arg("--paired-runtime-contract").env_clear();
+        ensure!(checked_cli(cmd).await.context("Backend does not support a staged private pair")?
+            == b"trackr.paired_runtime/1\n", "Unexpected paired runtime protocol");
     }
     ensure!(
         !config.title.trim().is_empty() && !config.title.chars().any(char::is_control),
@@ -547,6 +1142,61 @@ pub fn prepare_save_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Both the DB inode and its stable sidecar are held for the duration of backend
+/// ownership. A staged cold birth borrows this same exclusion (without creating
+/// anything), until it has witnessed the receiver it started.
+pub struct DatabaseLock {
+    database: File,
+    _sidecar: File,
+}
+
+impl DatabaseLock {
+    pub fn acquire(database: &Path) -> Result<Self> {
+        Self::open(database, true)
+    }
+
+    pub fn database_file(&self) -> &File { &self.database }
+
+    fn open(path: &Path, create: bool) -> Result<Self> {
+        let lock = |path: &Path| -> Result<File> {
+            let file = OpenOptions::new().create(create).read(true).write(true).mode(0o600)
+                .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)
+                .with_context(|| format!("Open database ownership file without following symlinks: {}", path.display()))?;
+            let meta = file.metadata()?;
+            ensure!(meta.is_file() && meta.uid() == unsafe { libc::geteuid() }
+                && meta.mode() & 0o077 == 0 && meta.nlink() == 1,
+                "Database and .lock must be user-owned, singly linked regular files with no group/other permissions (use mode 0600): {}",
+                path.display());
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::WouldBlock { bail!("Another Trackr backend owns this database"); }
+                return Err(error).context("Lock backend database ownership");
+            }
+            Ok(file)
+        };
+        let database = lock(path)?;
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(".lock");
+        Ok(Self { database, _sidecar: lock(Path::new(&sidecar))? })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn staged_birth_neither_creates_a_database_nor_bypasses_its_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("existing.sqlite");
+    assert!(DatabaseLock::open(&path, false).is_err());
+    assert!(!path.exists());
+    let owner = DatabaseLock::acquire(&path).unwrap();
+    assert!(DatabaseLock::open(&path, false).is_err());
+    drop(owner);
+    let birth = DatabaseLock::open(&path, false).unwrap();
+    assert!(DatabaseLock::acquire(&path).is_err());
+    drop(birth);
+    DatabaseLock::acquire(&path).unwrap();
+}
+
 struct LaunchLock(File);
 
 impl LaunchLock {
@@ -604,6 +1254,20 @@ struct Units {
     description: String,
 }
 
+impl Units {
+    fn for_config(path: &Path, config: &LaunchConfig) -> Result<Self> {
+        let (identity, prefix) = service_identity(path);
+        let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(config)?));
+        Ok(Self {
+            backend: format!("{prefix}-backend.service"),
+            dashboard: format!("{prefix}-dashboard.service"),
+            herdr: format!("{prefix}-herdr.service"),
+            private_herdr: format!("{prefix}-private-herdr.service"),
+            description: format!("Herdr Trackr launcher {identity} {fingerprint}"),
+        })
+    }
+}
+
 struct Runtime {
     config: LaunchConfig,
     path: String,
@@ -631,7 +1295,7 @@ const PRIVATE_OMP: &str = "TRACKR_PRIVATE_OMP_BIN";
 fn identity_variable(name: &str) -> bool {
     (name.starts_with("HERDR_") && name != "HERDR_CONFIG_PATH")
         || name.starts_with("PI_TOOL_BRIDGE_")
-        || matches!(name, SOURCES_ENV | PRIVATE_OMP)
+        || matches!(name, SOURCES_ENV | PRIVATE_OMP | crate::native_launch::SOCKET | crate::native_launch::MODEL)
         || matches!(
             name,
             "PI_SESSION_FILE" | "PI_ARTIFACTS_DIR" | "PI_EVAL_LOCAL_ROOTS"
@@ -740,7 +1404,7 @@ impl Runtime {
         // The CLI resolves its session from the caller's config, not a stale
         // override left in the user manager by another terminal session.
         for name in ["HERDR_CONFIG_PATH", "XDG_CONFIG_HOME"] {
-            if env::var_os(name).is_none() {
+            if config.installation_home().is_some() || env::var_os(name).is_none() {
                 unset.insert(name.to_owned());
             }
         }
@@ -751,14 +1415,17 @@ impl Runtime {
             "TRACKR_CONTEXT_OPERATOR_SOCKET", "TRACKR_CONTEXT_OPERATOR_UID", "TRACKR_CONTEXT_BACKEND_UID",
             "TRACKR_CONTEXT_MCP_DRAFT_GRANT_FILE", "TRACKR_CONTEXT_MCP_GRANT_FILE", "TRACKR_CONTEXT_TUI_GRANT_FILE",
         ];
-        unset.extend([SOURCES_ENV.to_owned(), PRIVATE_OMP.to_owned()]);
+        unset.extend([SOURCES_ENV, PRIVATE_OMP, crate::native_launch::SOCKET, crate::native_launch::MODEL].map(str::to_owned));
+        unset.extend([CHECKS_PATH_ENV, CHECKS_DIGEST_ENV, MCP_APPROVALS_ENV].map(str::to_owned));
+        unset.extend(MCP_BINDING_ENV.map(str::to_owned));
         if config.editor().is_some() {
             unset.extend(PROFILE_ENV.iter().map(|name| (*name).to_owned()));
         }
         let mut forwarded = Vec::new();
         for (name, _) in env::vars_os() {
             let Some(name) = name.to_str() else { continue };
-            if identity_variable(name) || (config.editor().is_some() && PROFILE_ENV.contains(&name)) {
+            if matches!(name, CHECKS_PATH_ENV | CHECKS_DIGEST_ENV | MCP_APPROVALS_ENV) || MCP_BINDING_ENV.contains(&name) || identity_variable(name) || (config.editor().is_some() && PROFILE_ENV.contains(&name))
+                || (config.installation_home().is_some() && matches!(name, "HERDR_CONFIG_PATH" | "XDG_CONFIG_HOME")) {
                 unset.insert(name.to_owned());
             } else if !matches!(
                 name,
@@ -831,6 +1498,7 @@ impl Runtime {
         for name in &self.unset {
             command.env_remove(name);
         }
+        if let Some(home) = self.config.installation_home() { command.env("XDG_CONFIG_HOME", home); }
         if let Some(session) = receiver.session {
             command.args(["--session", session]);
         }
@@ -979,6 +1647,16 @@ impl Runtime {
         let backend = unit.ends_with("-backend.service");
         let private = self.config.source_coexistence.as_ref().filter(|_| unit.ends_with("-private-herdr.service"));
         let mut service_env = BTreeMap::new();
+        if backend && let Some(path) = &self.config.completion_checks {
+            service_env.insert(CHECKS_PATH_ENV, path_text(path)?.to_owned());
+            service_env.insert(CHECKS_DIGEST_ENV, crate::completion_checks::manifest_sha256(path)?);
+        }
+        if backend && let Some(path) = &self.config.mcp_approvals {
+            service_env.insert(MCP_APPROVALS_ENV, path_text(path)?.to_owned());
+        }
+        if let Some(home) = self.config.installation_home() {
+            service_env.insert("XDG_CONFIG_HOME", path_text(home)?.to_owned());
+        }
         if let Some(c) = private {
             let private_path = env::join_paths(
                 [c.native_editor.omp.parent().unwrap(), c.native_editor.herdr.parent().unwrap()].into_iter()
@@ -986,6 +1664,10 @@ impl Runtime {
             )?.into_string().map_err(|_| anyhow::anyhow!("Invalid private server PATH"))?;
             service_env.insert("PATH", private_path);
             service_env.insert("TRACKR_OMP_BIN", path_text(&c.native_editor.omp)?.to_owned());
+            if let Some(launch) = &c.private_launch {
+                service_env.insert(crate::native_launch::SOCKET, path_text(&launch.broker_socket)?.to_owned());
+                service_env.insert(PRIVATE_OMP, path_text(&c.native_editor.omp)?.to_owned());
+            }
         } else {
             service_env.insert("PATH", self.path.clone());
             service_env.insert("TRACKR_OMP_BIN", path_text(&self.omp)?.to_owned());
@@ -999,9 +1681,24 @@ impl Runtime {
                 service_env.insert(crate::context_client::TRUSTED_LOCAL_SOCKET, path_text(&editor.owner_socket)?.to_owned());
             }
         }
+        if let Some(launch) = &self.config.native_launch {
+            if backend || unit.ends_with("-herdr.service") {
+                service_env.insert(crate::native_launch::SOCKET, path_text(&launch.broker_socket)?.to_owned());
+            }
+            if backend {
+                service_env.insert(crate::native_launch::MODEL, launch.model.clone());
+                service_env.insert(SOURCES_ENV, self.backend_sources.clone().context("Missing normal receiver witness")?);
+            } else if unit.ends_with("-herdr.service") {
+                service_env.insert(PRIVATE_OMP, path_text(&self.omp)?.to_owned());
+            }
+        }
         if backend && let Some(c) = &self.config.source_coexistence {
             service_env.insert(SOURCES_ENV, self.backend_sources.clone().context("Missing verified source registry")?);
             service_env.insert(PRIVATE_OMP, path_text(&c.native_editor.omp)?.to_owned());
+            if let Some(launch) = &c.private_launch {
+                service_env.insert(crate::native_launch::SOCKET, path_text(&launch.broker_socket)?.to_owned());
+                service_env.insert(crate::native_launch::MODEL, launch.model.clone());
+            }
         }
         let mut unset = self.unset.iter().filter(|name| !service_env.contains_key(name.as_str())).cloned().collect::<Vec<_>>();
         if dashboard {
@@ -1069,40 +1766,7 @@ impl Runtime {
     }
 
     async fn herdr_status(&self, receiver: Receiver<'_>) -> Result<HerdrStatus> {
-        let output = cli(self.herdr_command(receiver, &["status", "server", "--json"], None)).await?;
-        let status: HerdrStatus = serde_json::from_slice(&output.stdout)
-            .context("Herdr status server --json did not return the expected server status; check the installed Herdr version")?;
-        ensure!(
-            output.success || (!status.running && status.status.as_deref() == Some("not_running")),
-            "Herdr rejected its server status check: {}",
-            diagnostic(&output.stderr)
-        );
-        ensure!(
-            status.socket.is_absolute(),
-            "Herdr reported a non-absolute server socket"
-        );
-        ensure!(
-            status.session.as_deref() == receiver.session,
-            "Herdr returned a different session than configured; check HERDR_CONFIG_PATH and the installed Herdr version"
-        );
-        if let Some(socket) = receiver.socket {
-            ensure!(status.socket.as_os_str() == socket.as_os_str(), "Herdr resolved a different socket than the configured herdr_socket");
-            if status.running {
-                peer_executable(socket, receiver.exe, None).await.context("Verify configured Herdr server")?;
-            }
-        }
-        if status.running {
-            ensure!(
-                status.compatible == Some(true),
-                "The selected Herdr server is incompatible with the installed CLI. Upgrade/restart that Herdr session yourself; Trackr will not replace it"
-            );
-        } else {
-            ensure!(
-                status.status.as_deref() == Some("not_running"),
-                "Herdr is unhealthy, not absent; inspect herdr status server --json before retrying"
-            );
-        }
-        Ok(status)
+        read_herdr_status(receiver, self.herdr_command(receiver, &["status", "server", "--json"], None)).await
     }
 
     async fn snapshot(&self, receiver: Receiver<'_>, socket: &Path) -> Result<()> {
@@ -1115,10 +1779,10 @@ impl Runtime {
     }
 
     async fn coexistence_profile(&self, units: &Units, c: &SourceCoexistence, allow_start: bool,
-                                 required: SourceStart<'_>) -> Result<String> {
+                                 required: SourceStart<'_>, config_path: &Path) -> Result<String> {
         // An absent primary is a refusal, never permission to create a replacement.
         let primary = self.primary();
-        let legacy = verified_descriptor(primary, &c.legacy.sha256, None).await.context("Verify existing legacy Herdr")?;
+        let legacy = verified_descriptor(primary, &c.legacy.sha256, |_| Ok(())).await.context("Verify existing legacy Herdr")?;
         match required {
             SourceStart::Existing { legacy: expected, .. } | SourceStart::EnrollVacant { legacy: expected, .. } => {
                 ensure!(legacy.incarnation == expected, "The original legacy receiver is no longer serving; refusing launch");
@@ -1132,21 +1796,34 @@ impl Runtime {
         let private = Receiver { exe: &ed.herdr, session: Some(&c.private_session), socket: Some(&ed.herdr_socket) };
         // The schema is embedded in the CLI; the serving process must separately
         // prove this exact executable. Neither test attests an individual agent.
-        let schema = checked_cli(self.herdr_command(private, &["api", "schema", "--json"], None)).await?;
-        ensure!(guarded_editor_schema(&serde_json::from_slice(&schema)?),
-            "Configured private Herdr lacks the guarded occupancy and idle-close protocol");
+        check_guarded_schema(self.herdr_command(private, &["api", "schema", "--json"], None)).await?;
         let status = self.herdr_status(private).await?;
         let record = if let SourceStart::EnrollVacant { witness, .. } = required {
             ensure!(allow_start && !status.running,
-                "First enrollment requires a vacant private receiver slot and no running backend; nothing was adopted");
+                "Witnessed cold launch requires a vacant private receiver slot and no running backend; nothing was adopted");
             let target = crate::context_client::trusted_local_target(witness)?;
             vacant(&target.1)?;
             Some(target)
+        } else { None };
+        let rollback_selection = match required {
+            SourceStart::EnrollVacant { rollback_history_from_selection, .. } => rollback_history_from_selection,
+            _ => None,
+        };
+        let _birth_lock = if !status.running && (c.private_launch.is_some() || rollback_selection.is_some()) {
+            Some(DatabaseLock::open(&self.config.database, false)?)
         } else { None };
         if !status.running {
             ensure!(allow_start && !matches!(required, SourceStart::Existing { .. }),
                 "Configured private Herdr is missing; refusing replacement");
             vacant_session(&ed.herdr_socket)?;
+            if let Some(selection) = rollback_selection {
+                let proof = LegacyHistory::from_rollback_selection(config_path, &self.config, selection)?;
+                let image = proof.open(&self.config.database, &legacy)?;
+                crate::native_sources::check_pair_transition(&self.config.database, &legacy, path_text(&ed.herdr_socket)?,
+                    None, true, Some(&image))?;
+            } else {
+                c.check_transition(&self.config.database, &legacy, None, c.private_omp_sha256.is_some())?;
+            }
             ensure!(self.reusable_state(&units.private_herdr, &units.description).await?.is_none(),
                 "Private Herdr has an existing unit without a ready socket; nothing was replaced");
             self.start(&units.private_herdr, &units.description, &ed.herdr,
@@ -1159,20 +1836,21 @@ impl Runtime {
                 sleep(POLL).await;
             }
         }
-        let private_editor = verified_descriptor(private, &c.private_herdr_sha256, Some(&ed.omp)).await?;
+        let private_editor = verified_descriptor(private, &c.private_herdr_sha256, |pid| verify_paired_receiver(pid, c)).await?;
         self.snapshot(private, &ed.herdr_socket).await?;
         let profile = SourceProfile { version: 1, legacy, private_editor };
         profile.validate().map_err(anyhow::Error::msg)?;
         match required {
             SourceStart::Existing { private, .. } => ensure!(profile.private_editor.incarnation == private,
                 "The original private receiver is no longer serving; refusing maintenance relaunch"),
-            SourceStart::EnrollVacant { .. } => {
-                let birth = self.state(&units.private_herdr, &units.description).await?
-                    .and_then(|s| s.identity()).and_then(|p| p.incarnation());
-                ensure!(birth.as_deref() == Some(profile.private_editor.incarnation.as_str()),
-                    "First enrollment did not reach the private receiver started by this launcher");
+            SourceStart::EnrollVacant { .. } | SourceStart::Normal => {
+                if !status.running {
+                    let birth = self.state(&units.private_herdr, &units.description).await?
+                        .and_then(|s| s.identity()).and_then(|p| p.incarnation());
+                    ensure!(birth.as_deref() == Some(profile.private_editor.incarnation.as_str()),
+                        "Cold launch did not reach the private receiver started by this launcher");
+                }
             }
-            SourceStart::Normal => {}
             SourceStart::LegacyRollback { .. } => bail!("Legacy rollback cannot activate coexistence"),
         }
         let serialized = serde_json::to_string(&profile)?;
@@ -1187,39 +1865,56 @@ impl Runtime {
     }
 
     async fn verify_owner(&self, pid: u32, editor: &NativeEditor) -> Result<()> {
-        let (_dir, target) = crate::context_client::trusted_local_target(&editor.owner_socket)?;
-        let info = fs::symlink_metadata(&target)?;
-        ensure!(info.file_type().is_socket() && info.uid() == unsafe { libc::geteuid() } && info.mode() & 0o777 == 0o600,
-            "Configured owner listener is not a private login-owned socket");
-        peer_executable(&target, &self.config.backend, Some(pid)).await.context("Verify configured owner listener")?;
+        verify_backend_socket(&editor.owner_socket, &self.config.backend, pid).await?;
+        if let Some((socket, _)) = self.config.broker() {
+            verify_backend_socket(socket, &self.config.backend, pid).await?;
+        }
         Ok(())
     }
 
-    fn verify_backend_env(&self, pid: u32, socket: &Path, editor: &NativeEditor) -> Result<()> {
-        let command = fs::read(format!("/proc/{pid}/cmdline"))?;
-        let listen = self.config.listen.to_string();
-        for (flag, expected) in [
-            ("--database", path_text(&self.config.database)?), ("--listen", &listen),
-            ("--workdir", path_text(&self.config.workdir)?), ("--save-directory", path_text(&self.config.save_directory)?),
-        ] {
-            let mut args = command.split(|&b| b == 0);
-            ensure!(args.any(|a| a == flag.as_bytes()) && args.next() == Some(expected.as_bytes())
-                && !args.any(|a| a == flag.as_bytes()), "Owned backend arguments disagree with launch config: {flag}");
+
+    async fn installation_receiver(&self, units: &Units, allow_start: bool) -> Result<NormalSource> {
+        let receiver = self.primary();
+        let name = receiver.session.context("Missing private installation session")?;
+        let socket = receiver.socket.context("Missing private installation socket")?;
+        let status = self.herdr_status(receiver).await?;
+        check_guarded_schema(self.herdr_command(receiver, &["api", "schema", "--json"], None)).await?;
+        let _birth_lock;
+        if !status.running {
+            ensure!(allow_start, "Missing named receiver; refusing to start or replace a service");
+            vacant_session(socket)?;
+            ensure!(self.state(&units.herdr, &units.description).await?.is_none(),
+                "Installation Herdr unit exists without a ready receiver; nothing replaced");
+            let database = &self.config.database;
+            if database.try_exists()? {
+                _birth_lock = DatabaseLock::open(database, false)?;
+            } else {
+                let mut sidecar = database.as_os_str().to_owned();
+                sidecar.push(".lock");
+                vacant(Path::new(&sidecar))?;
+                fs::create_dir_all(database.parent().context("Missing database directory")?)?;
+                _birth_lock = DatabaseLock::acquire(database)?;
+            }
+            if _birth_lock.database_file().metadata()?.len() != 0 {
+                crate::native_sources::check_installation_birth(database, name, path_text(socket)?)?;
+            }
+            self.start(&units.herdr, &units.description, receiver.exe,
+                &["--session".into(), name.into(), "server".into()], None, false).await?;
+            let deadline = Instant::now() + READY_TIMEOUT;
+            while !self.herdr_status(receiver).await?.running {
+                ensure!(Instant::now() < deadline
+                    && self.state(&units.herdr, &units.description).await?.is_some_and(|s| !s.stopped()),
+                    "Installation Herdr did not become ready");
+                sleep(POLL).await;
+            }
         }
-        let bytes = fs::read(format!("/proc/{pid}/environ"))?;
-        let origin = format!("http://{}", self.config.listen);
-        for (key, expected) in [
-            ("HERDR_ENV", Some("1")), ("HERDR_SOCKET_PATH", Some(path_text(socket)?)),
-            ("HERDR_BIN", Some(path_text(&self.herdr)?)), ("TRACKR_OMP_BIN", Some(path_text(&self.omp)?)),
-            (crate::context_client::TRUSTED_LOCAL_SOCKET, Some(path_text(&editor.owner_socket)?)),
-            ("TASK_TRACKER_API_URL", Some(origin.as_str())), ("TASK_TRACKER_PROJECT_ID", None),
-            (SOURCES_ENV, self.backend_sources.as_deref()),
-            (PRIVATE_OMP, self.config.source_coexistence.as_ref().map(|c| path_text(&c.native_editor.omp)).transpose()?),
-        ] {
-            ensure!(process_env(&bytes, key)? == expected.map(str::as_bytes),
-                "Owned backend environment disagrees with the launch configuration: {key}; refusing reuse");
-        }
-        Ok(())
+        let witness = single_descriptor(&self.config, receiver).await?;
+        let owned = self.state(&units.herdr, &units.description).await?
+            .and_then(|s| s.identity()).and_then(|p| p.incarnation());
+        ensure!(owned.as_deref() == Some(witness.normal.incarnation.as_str()),
+            "Named receiver does not belong to this installation's service; refusing adoption");
+        self.snapshot(receiver, socket).await?;
+        Ok(witness)
     }
 
     async fn ensure_herdr(&self, units: &Units) -> Result<PathBuf> {
@@ -1394,6 +2089,26 @@ impl UnitState {
     }
 }
 
+async fn read_herdr_status(receiver: Receiver<'_>, command: Command) -> Result<HerdrStatus> {
+    let output = cli(command).await?;
+    let status: HerdrStatus = serde_json::from_slice(&output.stdout)
+        .context("Herdr status server --json did not return the expected server status; check the installed Herdr version")?;
+    ensure!(output.success || (!status.running && status.status.as_deref() == Some("not_running")),
+        "Herdr rejected its server status check: {}", diagnostic(&output.stderr));
+    ensure!(status.socket.is_absolute() && status.session.as_deref() == receiver.session,
+        "Herdr returned a different session or a non-absolute socket; check HERDR_CONFIG_PATH");
+    if let Some(socket) = receiver.socket {
+        ensure!(status.socket.as_os_str() == socket.as_os_str(), "Herdr resolved a different socket than the configured herdr_socket");
+        if status.running { peer_executable(socket, receiver.exe, None).await.context("Verify configured Herdr server")?; }
+    }
+    if status.running {
+        ensure!(status.compatible == Some(true), "The selected Herdr server is incompatible with the installed CLI; Trackr will not replace it");
+    } else {
+        ensure!(status.status.as_deref() == Some("not_running"), "Herdr is unhealthy, not absent; inspect herdr status server --json");
+    }
+    Ok(status)
+}
+
 #[derive(Deserialize)]
 struct HerdrStatus {
     running: bool,
@@ -1505,7 +2220,7 @@ async fn launch_inner(
         .build()?;
     // Diagnose foreign or unhealthy listeners before creating any desktop/backend service.
     let rollback = matches!(required, SourceStart::LegacyRollback { .. });
-    let unprofiled = if config.editor().is_none() && !rollback {
+    let unprofiled = if config.editor().is_none() && config.completion_checks.is_none() && config.mcp_approvals.is_none() && !rollback {
         Some(endpoint(&client, config.listen, None).await? == Endpoint::Trackr)
     } else {
         None
@@ -1514,7 +2229,10 @@ async fn launch_inner(
     let backend = runtime
         .reusable_state(&units.backend, &units.description)
         .await?;
-    let authenticated_http = config.editor().is_some() || rollback;
+    if let Some(state) = &backend {
+        verify_completion_profile(config, state.pid)?;
+    }
+    let authenticated_http = config.editor().is_some() || config.completion_checks.is_some() || config.mcp_approvals.is_some() || rollback;
     let expected_pid = |state: Option<&UnitState>| authenticated_http.then(|| state.map_or(0, |s| s.pid));
     // First prove the port is unoccupied or owned; do not query project/queue
     // data on a foreign listener or one whose source registry is stale.
@@ -1541,9 +2259,10 @@ async fn launch_inner(
     }
     if let Some(editor) = config.editor().filter(|_| backend.is_none()) {
         vacant(&editor.owner_socket)?;
+        if let Some((socket, _)) = config.broker() { vacant(socket)?; }
     }
     let socket = if let Some(c) = &config.source_coexistence {
-        runtime.backend_sources = Some(runtime.coexistence_profile(units, c, backend.is_none(), required).await?);
+        runtime.backend_sources = Some(runtime.coexistence_profile(units, c, backend.is_none(), required, config_path).await?);
         c.legacy.herdr_socket.clone()
     } else if let SourceStart::LegacyRollback { legacy } = required {
         let receiver = runtime.primary();
@@ -1554,11 +2273,20 @@ async fn launch_inner(
         ensure!(peer.incarnation().as_deref() == Some(legacy), "Original rollback receiver is no longer serving");
         runtime.snapshot(receiver, &status.socket).await?;
         status.socket
+    } else if config.native_launch.as_ref().is_some_and(|l| l.client.is_some()) {
+        let witness = runtime.installation_receiver(units, backend.is_none()).await?;
+        let socket = PathBuf::from(&witness.normal.endpoint);
+        runtime.backend_sources = Some(serde_json::to_string(&witness)?);
+        socket
     } else {
-        runtime.ensure_herdr(units).await?
+        let socket = runtime.ensure_herdr(units).await?;
+        if config.native_launch.is_some() {
+            runtime.backend_sources = Some(serde_json::to_string(&single_witness(config).await?)?);
+        }
+        socket
     };
     if let (Some(editor), Some(state)) = (config.editor(), &backend) {
-        runtime.verify_backend_env(state.pid, &socket, editor)?;
+        verify_backend_env(config_path, config, runtime.backend_sources.as_deref(), &runtime.omp, state.pid)?;
         if state.identity().is_some() {
             runtime.verify_owner(state.pid, editor).await?;
         }
@@ -1573,6 +2301,7 @@ async fn launch_inner(
         if now == Endpoint::Absent && backend.is_none() {
             if let Some(editor) = config.editor() {
                 vacant(&editor.owner_socket)?;
+                if let Some((socket, _)) = config.broker() { vacant(socket)?; }
             }
             let args = vec![
                 "--database".to_owned(),
@@ -1625,12 +2354,18 @@ async fn launch_inner(
             sleep(POLL).await;
         }
     }
+    if config.completion_checks.is_some() || config.mcp_approvals.is_some() {
+        let state = runtime.state(&units.backend, &units.description).await?
+            .context("No owned backend for the configured installation capabilities")?;
+        verify_http_listener(state.pid, config.listen)?;
+        verify_completion_profile(config, state.pid)?;
+    }
     if let Some(editor) = config.editor() {
         let state = runtime.state(&units.backend, &units.description).await?
             .context("No owned backend for the configured editor")?;
         runtime.verify_owner(state.pid, editor).await?;
         verify_http_listener(state.pid, config.listen)?;
-        runtime.verify_backend_env(state.pid, &socket, editor)?;
+        verify_backend_env(config_path, config, runtime.backend_sources.as_deref(), &runtime.omp, state.pid)?;
     }
     if let SourceStart::LegacyRollback { legacy } = required {
         let peer = peer_executable(&socket, runtime.primary().exe, None).await?;
@@ -1914,6 +2649,85 @@ mod tests {
 mod native_editor_tests {
     use super::*;
 
+    #[test]
+    fn backend_reuse_cannot_silently_switch_or_drop_goal_checker() {
+        let manifest = Path::new("/private/goals");
+        let old = "a".repeat(64);
+        let new = "b".repeat(64);
+        let proc_env = format!("{CHECKS_PATH_ENV}=/private/goals\0{CHECKS_DIGEST_ENV}={old}\0");
+        assert!(verify_completion_binding(proc_env.as_bytes(), Some(manifest), Some(&old)).is_ok());
+        assert!(verify_completion_binding(proc_env.as_bytes(), Some(manifest), Some(&new)).is_err());
+        assert!(verify_completion_binding(proc_env.as_bytes(), None, None).is_err());
+        assert!(verify_completion_binding(b"", Some(manifest), Some(&old)).is_err());
+        assert!(verify_completion_binding(b"", None, None).is_ok());
+    }
+
+    #[test]
+    fn installed_selector_is_explicit_and_pins_both_executables() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let ed = NativeEditor { herdr: root.join("herdr"), omp: root.join("omp"),
+            owner_socket: root.join("owner.sock"), herdr_socket: root.join("cfg/herdr/sessions/private/herdr.sock") };
+        fs::write(&ed.herdr, b"guarded Herdr").unwrap();
+        fs::write(&ed.omp, b"real OMP").unwrap();
+        fs::create_dir(root.join("trackr-pane-bin")).unwrap();
+        fs::hard_link(&ed.herdr, root.join("trackr-pane-bin/omp")).unwrap();
+        let ordinary = serde_json::json!({"broker_socket":root.join("broker.sock"), "model":"fixture/model",
+            "herdr_sha256":format!("{:x}", Sha256::digest(b"guarded Herdr"))});
+        let original: NativeLaunch = serde_json::from_value(ordinary.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&original).unwrap(), ordinary);
+        assert!(original.selection(None).unwrap().is_none());
+        assert!(original.selection(Some("private")).is_err());
+        let mut installed = original.clone();
+        installed.client = Some(NativeClient::Installation);
+        assert!(installed.selection(Some("private")).is_err());
+        installed.omp_sha256 = Some(format!("{:x}", Sha256::digest(b"real OMP")));
+        for invalid in [None, Some(""), Some("default"), Some("../private"), Some("-private")] {
+            assert!(installed.selection(invalid).is_err());
+        }
+        assert!(installed.selection(Some("private")).unwrap().is_some());
+        let mut value = serde_json::to_value(&installed).unwrap();
+        for invalid in [serde_json::Value::Null, "ordinary".into(), "private".into()] {
+            value["client"] = invalid;
+            assert!(serde_json::from_value::<NativeLaunch>(value.clone()).is_err());
+        }
+        let mut omitted = installed.clone();
+        omitted.client = None;
+        assert!(omitted.selection(None).is_err());
+        let config = LaunchConfig {
+            backend: root.join("backend"), dashboard: root.join("tui"), database: root.join("db"),
+            workdir: root.clone(), save_directory: root.join("saves"), listen:"127.0.0.1:12345".parse().unwrap(),
+            herdr_session: Some("private".into()), title: "test".into(), native_editor: Some(ed.clone()),
+            source_coexistence: None, native_launch: Some(installed.clone()),
+            completion_checks: None,
+            mcp_approvals: None,
+        };
+        // No PATH mutation: this private file is not installed as the login's `herdr`.
+        assert_eq!(installed.validate(&config).is_ok(), unsafe { libc::geteuid() } != 0);
+        installed.omp_sha256 = Some(installed.herdr_sha256.clone());
+        assert!(installed.selection(Some("private")).is_err());
+        installed.omp_sha256 = Some("0".repeat(64));
+        assert!(installed.validate(&config).is_err());
+    }
+
+    #[tokio::test]
+    async fn installed_render_client_cannot_follow_a_rebound_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("herdr-client.sock");
+        let original = tokio::net::UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let exe = env::current_exe().unwrap();
+        let birth = ProcessIdentity::read(std::process::id()).unwrap().incarnation().unwrap();
+        assert!(pinned_renderer(&path, &exe, "different").await.is_err());
+        let (_inode, target, _peer) = pinned_renderer(&path, &exe, &birth).await.unwrap();
+        fs::remove_file(&path).unwrap();
+        let _replacement = tokio::net::UnixListener::bind(&path).unwrap();
+        drop(original);
+        assert!(tokio::net::UnixStream::connect(&target).await.is_err());
+        assert!(tokio::net::UnixStream::connect(&path).await.is_ok());
+    }
+
     #[tokio::test]
     async fn editor_backend_service_enforces_owner_credentials_before_readiness() {
         let temp = tempfile::tempdir().unwrap();
@@ -1930,6 +2744,7 @@ mod native_editor_tests {
         let manager = root.join("systemd-run");
         fs::write(&manager, r#"#!/bin/sh
 set -eu
+printf '%s\n' "$@" > "${0%/*}/service-args"
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --setenv=TRACKR_CONTEXT_TRUSTED_LOCAL_SOCKET=*) socket=${1#*=TRACKR_CONTEXT_TRUSTED_LOCAL_SOCKET=} ;;
@@ -1940,15 +2755,18 @@ while [ "$#" -gt 0 ]; do
 done
 fixture=${0%/*}
 printf '%s' "$1" > "$fixture/service-entry"
-exec /usr/bin/env -i TRACKR_TEST_EDITOR_DIR="$fixture" TRACKR_CONTEXT_TRUSTED_LOCAL_SOCKET="$socket" TASK_TRACKER_API_URL="$origin" "$@"
+exec /usr/bin/env -i TRACKR_TEST_EDITOR_DIR="$fixture" TRACKR_CONTEXT_TRUSTED_LOCAL_SOCKET="${socket-}" TASK_TRACKER_API_URL="${origin-}" "$@"
 "#).unwrap();
         fs::set_permissions(&manager, fs::Permissions::from_mode(0o700)).unwrap();
-        let runtime = Runtime {
+        let mut runtime = Runtime {
             config: LaunchConfig {
                 backend: probe.clone(), dashboard: root.join("dashboard"), database: root.join("tasks.sqlite"),
                 workdir: root.clone(), save_directory: root.join("saves"), listen: "127.0.0.1:12345".parse().unwrap(),
                 herdr_session: None, title: "Disposable editor".into(), native_editor: Some(editor.clone()),
                 source_coexistence: None,
+                native_launch: None,
+                completion_checks: None,
+                mcp_approvals: None,
             },
             path: "/usr/bin".into(), home: root.clone(), herdr: editor.herdr, omp: editor.omp, foot: None,
             systemctl: root.join("unused-systemctl"), systemd_run: manager, journalctl: "/bin/true".into(),
@@ -1962,6 +2780,60 @@ exec /usr/bin/env -i TRACKR_TEST_EDITOR_DIR="$fixture" TRACKR_CONTEXT_TRUSTED_LO
         // A fully hardened CI parent may already have the desired credentials.
         // Even there, a bare exec that relies on the manager's defaults is not a boundary.
         assert_ne!(fs::read(root.join("service-entry")).unwrap(), probe.as_os_str().as_bytes());
+
+        // Inspect the exact transient-unit inputs, independently of the invoking
+        // shell's environment. Only the backend gets the witness/model; only the
+        // receiver gets the real executable for agent.start.
+        let broker = root.join("launch.sock");
+        runtime.config.native_launch = Some(NativeLaunch {
+            broker_socket: broker.clone(), model: "fixture/model".into(), herdr_sha256: "0".repeat(64),
+            client: None, omp_sha256: None,
+        });
+        runtime.backend_sources = Some("witness".into());
+        for (name, backend, receiver) in [("backend", true, false), ("herdr", false, true), ("dashboard", false, false)] {
+            runtime.start(&format!("fixture-{name}.service"), "Disposable service", Path::new("/usr/bin/true"), &[],
+                (!receiver).then_some(editor.herdr_socket.as_path()), false).await.unwrap();
+            let args = fs::read_to_string(root.join("service-args")).unwrap();
+            let contains = |key, value: &str| args.lines().any(|l| l == format!("--setenv={key}={value}"));
+            assert_eq!(contains(crate::native_launch::SOCKET, broker.to_str().unwrap()), backend || receiver);
+            assert_eq!(contains(crate::native_launch::MODEL, "fixture/model"), backend);
+            assert_eq!(contains(SOURCES_ENV, "witness"), backend);
+            assert_eq!(contains(PRIVATE_OMP, runtime.omp.to_str().unwrap()), receiver);
+            assert_eq!(contains("HERDR_SOCKET_PATH", editor.herdr_socket.to_str().unwrap()), !receiver);
+        }
+
+        // Only the private receiver's bare pane path goes to the broker. The
+        // backend keeps the original OMP for the legacy role and a separate
+        // exact private OMP; dashboard and legacy receiver get no broker.
+        let ed = NativeEditor { herdr: root.join("staged/herdr"), omp: root.join("staged/omp"),
+            herdr_socket: root.join("private.sock"), owner_socket: root.join("owner.sock") };
+        runtime.config.native_editor = None;
+        runtime.config.native_launch = None;
+        runtime.config.source_coexistence = Some(SourceCoexistence {
+            legacy: LegacySource { herdr: runtime.herdr.clone(), herdr_socket: editor.herdr_socket.clone(), sha256: "a".repeat(64) },
+            private_session: "private".into(), private_herdr_sha256: "b".repeat(64),
+            private_omp_sha256: Some("c".repeat(64)),
+            private_launch: Some(PrivateLaunch { broker_socket: broker.clone(), model: "private/model".into() }),
+            legacy_history: None,
+            native_editor: ed.clone(),
+        });
+        for name in ["private-herdr", "backend", "herdr", "dashboard"] {
+            let private = name == "private-herdr";
+            let backend = name == "backend";
+            runtime.start(&format!("fixture-{name}.service"), "Paired service", Path::new("/usr/bin/true"), &[],
+                backend.then_some(editor.herdr_socket.as_path()), false).await.unwrap();
+            let args = fs::read_to_string(root.join("service-args")).unwrap();
+            let key = |key: &str| args.lines().find_map(|l| l.strip_prefix("--setenv=")?.split_once('=')
+                .filter(|(k, _)| *k == key).map(|(_, value)| value));
+            assert_eq!(key(crate::native_launch::SOCKET), (private || backend).then(|| broker.to_str().unwrap()));
+            assert_eq!(key(crate::native_launch::MODEL), backend.then_some("private/model"));
+            assert_eq!(key(SOURCES_ENV), backend.then_some("witness"));
+            assert_eq!(key(PRIVATE_OMP), (private || backend).then(|| ed.omp.to_str().unwrap()));
+            assert_eq!(key("TRACKR_OMP_BIN"), (if private { &ed.omp } else { &runtime.omp }).to_str());
+            if private {
+                assert_eq!(env::split_paths(key("PATH").unwrap()).next().as_deref(), ed.omp.parent());
+            }
+        }
     }
 
     #[tokio::test]
@@ -2022,8 +2894,28 @@ exec /usr/bin/env -i TRACKR_TEST_EDITOR_DIR="$fixture" TRACKR_CONTEXT_TRUSTED_LO
         let config: LaunchConfig = serde_json::from_str(legacy).unwrap();
         assert_eq!(serde_json::to_string(&config).unwrap(), legacy);
         let mut json = serde_json::to_value(config).unwrap();
-        json["native_editor"] = serde_json::Value::Null;
-        assert!(serde_json::from_value::<LaunchConfig>(json).is_err());
+        for field in ["native_editor", "native_launch"] {
+            json[field] = serde_json::Value::Null;
+            assert!(serde_json::from_value::<LaunchConfig>(json.clone()).is_err());
+            json.as_object_mut().unwrap().remove(field);
+        }
+    }
+
+    #[test]
+    fn normal_launch_never_masks_an_earlier_stock_client_with_private_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap();
+        let stock = path.join("stock");
+        let selected = path.join("selected");
+        for d in [&stock, &selected] {
+            fs::create_dir(d).unwrap();
+            fs::write(d.join("herdr"), b"").unwrap();
+            fs::set_permissions(d.join("herdr"), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let herdr = selected.join("herdr");
+        assert!(normal_client_on_path(&env::join_paths([&stock, &selected]).unwrap(), &herdr).is_err());
+        assert!(normal_client_on_path(std::ffi::OsStr::new("."), &herdr).is_err());
+        normal_client_on_path(&env::join_paths([&selected, &stock]).unwrap(), &herdr).unwrap();
     }
 
     #[test]
@@ -2047,12 +2939,43 @@ exec /usr/bin/env -i TRACKR_TEST_EDITOR_DIR="$fixture" TRACKR_CONTEXT_TRUSTED_LO
 
     #[test]
     fn backend_registry_and_private_omp_are_never_forwarded() {
-        assert!(identity_variable(SOURCES_ENV) && identity_variable(PRIVATE_OMP));
+        assert!([SOURCES_ENV, PRIVATE_OMP, crate::native_launch::SOCKET, crate::native_launch::MODEL].into_iter().all(identity_variable));
         assert!(process_env(b"OTHER=1\0TRACKR_NATIVE_SOURCES_V1=x\0TRACKR_NATIVE_SOURCES_V1=y\0", SOURCES_ENV).is_err());
         assert_eq!(process_env(b"TRACKR_NATIVE_SOURCES_V1_OTHER=x\0", SOURCES_ENV).unwrap(), None);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         verify_http_listener(std::process::id(), listener.local_addr().unwrap()).unwrap();
         assert!(verify_http_listener(0, listener.local_addr().unwrap()).is_err());
+    }
+
+    #[test]
+    fn legacy_history_reads_only_the_pinned_image_for_the_original_database_and_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("main.db");
+        File::create(&primary).unwrap();
+        let meta = fs::metadata(&primary).unwrap();
+        let directory = dir.path().join("runtime-history");
+        fs::DirBuilder::new().mode(0o700).create(&directory).unwrap();
+        let seed = directory.join("seed");
+        rusqlite::Connection::open(&seed).unwrap().execute_batch("CREATE TABLE witness(v); INSERT INTO witness VALUES(7)").unwrap();
+        let sha256 = format!("{:x}", Sha256::digest(fs::read(&seed).unwrap()));
+        let backup = directory.join(format!("{sha256}.sqlite3"));
+        fs::rename(seed, &backup).unwrap();
+        fs::set_permissions(&backup, fs::Permissions::from_mode(0o400)).unwrap();
+        let peer = SourceDescriptor { herdr: dir.path().join("herdr"), sha256: "a".repeat(64),
+            endpoint: "legacy".into(), incarnation: format!("{}:1:1", uuid::Uuid::new_v4()) };
+        let proof = LegacyHistory { backup: backup.clone(), sha256, legacy_incarnation: peer.incarnation.clone(),
+            database_dev: meta.dev(), database_ino: meta.ino() };
+        let pinned = proof.open(&primary, &peer).unwrap();
+        let other = SourceDescriptor { incarnation: format!("{}:1:1", uuid::Uuid::new_v4()), ..peer.clone() };
+        assert!(proof.open(&primary, &other).is_err());
+        let other_db = dir.path().join("other.db");
+        File::create(&other_db).unwrap();
+        assert!(proof.open(&other_db, &peer).is_err());
+        fs::remove_file(&backup).unwrap();
+        fs::write(&backup, b"replacement").unwrap();
+        fs::set_permissions(&backup, fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(proof.open(&primary, &peer).is_err());
+        assert_eq!(pinned.query_row("SELECT v FROM witness", [], |r| r.get::<_, i64>(0)).unwrap(), 7);
     }
 
     #[test]
@@ -2065,10 +2988,32 @@ exec /usr/bin/env -i TRACKR_TEST_EDITOR_DIR="$fixture" TRACKR_CONTEXT_TRUSTED_LO
         let mut c = SourceCoexistence {
             legacy: LegacySource { herdr: herdr.clone(), herdr_socket: dir.path().join("old.sock"), sha256: digest.clone() },
             private_session: "guarded".into(), private_herdr_sha256: digest,
+            private_omp_sha256: None, private_launch: None,
+            legacy_history: None,
             native_editor: NativeEditor { herdr, omp: dir.path().join("omp"),
                 herdr_socket: dir.path().join("private.sock"), owner_socket: dir.path().join("owner.sock") },
         };
         c.validate(None).unwrap();
+        let old = serde_json::to_value(&c).unwrap();
+        assert!(old.get("private_omp_sha256").is_none() && old.get("private_launch").is_none());
+        let omp = &c.native_editor.omp;
+        fs::write(omp, b"selected OMP").unwrap();
+        fs::set_permissions(omp, fs::Permissions::from_mode(0o500)).unwrap();
+        let pin = format!("{:x}", Sha256::digest(b"selected OMP"));
+        let mut staged = c.clone();
+        staged.private_omp_sha256 = Some(pin);
+        assert!(staged.validate(None).is_err());
+        staged.private_launch = Some(PrivateLaunch { broker_socket: dir.path().join("broker.sock"), model: "fixture/model".into() });
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(staged.validate(None).is_err()); // absent required pane launcher
+        fs::create_dir(dir.path().join("trackr-pane-bin")).unwrap();
+        fs::hard_link(&c.native_editor.herdr, dir.path().join("trackr-pane-bin/omp")).unwrap();
+        // Root has no trusted-local owner authority even with the right files.
+        assert_eq!(staged.validate(None).is_ok(), unsafe { libc::geteuid() } != 0);
+        staged.private_omp_sha256 = Some("0".repeat(64));
+        assert!(staged.validate(None).is_err());
+        assert_eq!(fs::read(&c.legacy.herdr).unwrap(), b"test");
+        assert_eq!(fs::read(omp).unwrap(), b"selected OMP");
         assert!(c.validate(Some("guarded")).is_err());
         c.private_session = "default".into();
         assert!(c.validate(None).is_err());

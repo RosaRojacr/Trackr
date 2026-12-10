@@ -16,7 +16,9 @@ Before upgrading, back up the database. Schema v2 keeps retired Workflow records
 
 ## Build from source
 
-The source build is tested on **Linux x86_64**. You'll need a Rust toolchain that supports edition 2024, a C compiler and linker, and the `libsystemd` development files. From the repository root, build the application and command-line clients using the vendored dependencies:
+The source build is tested on **Linux x86_64**. Install a Rust toolchain that supports edition 2024, a C compiler and linker, and the development files for `libsystemd` and libpng 1.6. The terminal UI links to libpng even when it is not displaying an image; it needs `libpng16.so.16` at runtime. On Fedora the build packages are `systemd-devel` and `libpng-devel`; on Debian and Ubuntu they are `libsystemd-dev` and `libpng-dev`.
+
+From the repository root, build the application and command-line clients using the vendored Rust dependencies:
 
 ```sh
 cargo build --no-default-features --locked --offline --release --manifest-path rust/Cargo.toml --bins
@@ -36,6 +38,26 @@ herdr-trackr-launch
 ```
 
 The desktop launcher uses the systemd user manager, Wayland and Foot. `herdr-trackr-launch --backend-only` uses an already-running configured Herdr session. See `herdr-trackr-launch install --help` for custom install and launch paths. Install does not copy the separately built command-line clients.
+
+### Complete editor bundle (Experimental)
+
+The full editor needs matching Trackr, Herdr **and** OMP builds. There is no public signed bundle for this candidate yet. If your distributor supplies one, obtain the installer and its release **public** key through a trusted channel independent of the archive. On Linux x86-64:
+
+The editor trusts processes running as your local login. Use a login you control. The bundle does not include provider credentials.
+
+```sh
+python3 tools/portable_release.py verify release.tar --trusted-key release.pub
+python3 tools/portable_release.py install release.tar --trusted-key release.pub \
+  --root "$HOME/.local/share/tr" --port 18126 --model 'provider/model'
+```
+
+Replace `provider/model` with the model you have configured and choose an unused local port. Run `$HOME/.local/share/tr/trackr` for the dashboard or `$HOME/.local/share/tr/trackr-herdr` for its native workspace. New agents use **Agents → `c`** to read and edit Context; **Ctrl+S** saves. Your ordinary `herdr`, its open conversations, and your global `omp` installation are not replaced or adopted.
+
+The bundle puts `trackr-mcp` on the managed agent's `PATH`, not the login `PATH`. ALMA is optional and installed separately. In an operator-approved workspace, a managed agent can run `trackr-mcp connect alma` to connect and verify a real translation. Building the CLI from this public source alone does not add that capability to stock OMP: the live session needs the matching private companion. No ALMA checkout, credentials or workspace approvals are included.
+
+To opt in, supply `--mcp-approvals /absolute/operator/registry.json` at first install or on a vacant upgrade to a version newer than all previously enrolled versions. Use the operator-owned read-only registry described in `DESIGN.md`, outside the install root and project workdir. The installer records only its path; it does not create, copy or grant a provider. Newer versions retain that selection. Reinstalling the same version cannot add or redirect it, and rolling back before enrollment does not grant an older profile access. Do not hand-edit the owned `launch.json`.
+
+To update this portable root, run `install` again with the newer signed archive, the same `--root` and independent `--trusted-key`. It refuses an occupied installation rather than stopping it. An older release requires `--rollback` before launch or database/save writes; the installer never restores a saved database. `python3 tools/portable_release.py uninstall --root "$HOME/.local/share/tr"` removes unchanged owned software, not the database, saves or agent history.
 
 ## Try your first task
 

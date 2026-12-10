@@ -1,3 +1,6 @@
+#[path = "trackr-context/preset.rs"]
+mod preset;
+
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -19,19 +22,46 @@ struct Arguments {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Save or load private presets for one explicitly pinned agent. No HTTP, fallback, or retry.
+    #[command(subcommand)]
+    Preset(preset::Command),
     /// Inspect or edit current OMP context through the selected owner's Unix socket.
     /// TRACKR_CONTEXT_TRUSTED_LOCAL_SOCKET explicitly trusts all processes of the backend's
     /// non-root login for owner operations only. Unset: use the separate operator socket.
-    /// Read the exact owner first. live.snapshot describes the loaded context; live.entries lists editable targets only.
+    /// Read the exact owner first. live.snapshot.entries describes loaded context; live.entries lists editable targets.
+    /// live.leaf_bindings names exact pairs {entry_index,target_id} in this one sample; no match by name or text.
+    /// Missing support leaves the native projection read-only. A standalone OMP destination can have no loaded leaf.
+    /// Optional live.snapshot.local_sources distinguishes current_file (separately authorized file text)
+    /// from bundled_template (literal OMP package text). Neither is a loaded span, history, or write target.
+    /// Omission means no reference disclosed. No caller-supplied path or public task read.
+    /// `authored` is separate SQLite-owned text, not a live/file/draft selector.
+    /// Native builtin/custom definitions are read-only. The TUI formats them; this command returns the disclosed raw string.
+    /// Editing a tool field on an operator-selected authored reference uses the same guarded edit_entry, not a registry write.
+    /// For durable edits from a live selection, copy its live_scope to expected_scope to pin session and epoch.
+    /// For guarded CRUD use op "author", expected_revision from this owner's read, and a "change" object with "action":
+    /// create_category, create_entry, rename, move, edit_entry, delete or import. parent_id:null selects root.
+    /// "reference" stays private to the operator; "next_request" contributes its exact body as a policy note.
+    /// Read .authored to export; import appends with fresh IDs. Nonempty category deletion is refused.
+    /// `revision` guards stored owner edits; `policy_revision` tracks effective notes/exclusions. OMP edits use the live stamp.
     /// For a conditional read, send op "read_since" with the returned session_id, stamp and live_scope.epoch.
     /// live_unchanged is meaningful only for that exact session, authority epoch and stamp.
     /// live.edit_guards identifies each eligible destination. Within the same session and epoch,
     /// compare its fence and category_stamp to distinguish unrelated changes from a conflict.
     /// For `save_live`, send that session_id and stamp: text to add, id + text to replace, or id to remove.
     /// Omit expected_revision. Never resend an unconfirmed save without reading current context.
+    /// `live.request_inputs` is optional private producer data for this exact owner. A protected row is not an edit grant.
+    /// On read/read_since, `request_observation` can instead show the active turn's last locally serialized request inputs.
+    /// This read-only receipt for `live_scope` is neither an idle live snapshot nor proof the provider received the request.
+    /// It has no stamp; never use its rows or revision to edit. Read again after the turn becomes idle.
+    /// For `edit_request_input`, copy live_scope to expected_scope and supply session_id and stamp from this read (no expected_revision).
+    /// `request_edit` takes revision, row id, action (replace/exclude/restore). Replace requires either text or exact media {mime,data}
+    /// (canonical base64, PNG/JPEG/GIF/WebP, at most 1 MiB decoded). The operation changes future input, not source history.
+    /// Check the new owner sample and changed revision; an unconfirmed edit must not be replayed.
     /// `list_presets` lists ContextPresets/*.zip; `save_preset` and `load_preset` take
-    /// name (without .zip), session_id and stamp. Load replaces history as well as context;
+    /// name (without .zip), session_id, stamp and expected_revision from one current read. Load replaces history as well as context;
     /// no confirmation, model turn or tool replay. No public HTTP or MCP access.
+    /// Category archives have separate list_category_presets / save_category_preset / load_category_preset
+    /// operations; `trackr-context preset --help` provides typed commands for both scopes.
     /// Future-request policy (notes/exclusions) is separate. Source is a JSON file or "-" for stdin.
     Owner { json_source: String },
     /// Authorize one target through the private OS operator socket. Never prints the credential.
@@ -111,6 +141,18 @@ enum Command {
     },
 }
 
+fn read_owner(source: &str) -> Result<herdr_trackr::inspection::owner::OwnerRequest> {
+    use std::io::Read;
+    const LIMIT: usize = 2 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    let read = |input: &mut dyn Read, bytes: &mut Vec<u8>| input.take((LIMIT + 1) as u64).read_to_end(bytes);
+    if source == "-" { read(&mut std::io::stdin().lock(), &mut bytes)?; }
+    else { read(&mut std::fs::File::open(source)?, &mut bytes)?; }
+    anyhow::ensure!(bytes.len() <= LIMIT, "Private owner request JSON exceeds 2 MiB");
+    // A JSON Value would silently collapse duplicate keys, including owner and revision.
+    serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("Invalid agent context request JSON"))
+}
+
 fn main() -> Result<()> {
     herdr_trackr::set_process_name()?;
     let response = execute(Arguments::parse().command)?;
@@ -121,9 +163,9 @@ fn execute(command: Command) -> Result<Value> {
     // The credential transport builds its own origin-pinned, no-redirect client.
     let client = ApiClient::from_env;
     match command {
+        Command::Preset(command) => preset::execute(command),
         Command::Owner { json_source } => {
-            let request = serde_json::from_value(read_json(&json_source)?)
-                .map_err(|_| anyhow::anyhow!("Invalid agent context request JSON"))?;
+            let request = read_owner(&json_source)?;
             let document = herdr_trackr::context_client::configured_owner_request(&configured_api_url()?, &request)?;
             Ok(serde_json::to_value(document)?)
         }

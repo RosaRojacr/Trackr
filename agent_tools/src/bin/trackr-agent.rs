@@ -27,6 +27,7 @@ enum Command {
         id: String,
     },
     /// Create an identity and its idle workspace runtime using an exact available model; no prompt or Play.
+    /// With paired sources, open the normal two-source Herdr viewer and select an Editable workspace; new owners are not created in legacy workspaces.
     /// A full project roster returns 409 before model discovery; nothing is provisioned.
     Create {
         /// Authored name only; UI labels add the model automatically, e.g. Architecture (Astra).
@@ -62,6 +63,9 @@ enum Command {
         id: String,
     },
     /// Hold this agent at managed model/tool boundaries without cancellation.
+    /// At serial limit 1 an ordinary paused FIFO head waits. If this owner has a pending
+    /// goal retry or repair, independent eligible work may use the free slot without
+    /// changing that retry's owner or bypassing prerequisites or ordered route barriers.
     Pause {
         #[arg(value_parser = parse_id)]
         id: String,

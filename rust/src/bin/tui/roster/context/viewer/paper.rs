@@ -22,6 +22,21 @@ pub(in super::super) struct Paper {
     read_selection: Option<(usize,usize,usize)>,
 }
 impl Paper {
+    // The caller matched the private source identity within the same owner scope. The raw
+    // selection is a range in its original bytes: retain it only for byte-identical text.
+    pub(in super::super) fn rebind_source_leaf(&mut self, old: usize, new: usize, before: &str, after: &str) -> bool {
+        let Some((node, 1, ..)) = &mut self.key else { return false };
+        let [section] = self.sections.as_mut_slice() else { return false };
+        if *node != Node::Entry(old) || section.index != old || before != after { return false; }
+        *node = Node::Entry(new);
+        section.index = new;
+        if let Some((i, _, _)) = &mut self.read_selection { *i = new; }
+        self.drag = None;
+        self.click = None;
+        self.measure = None;
+        true
+    }
+
     pub(super) fn clear_content(&mut self) {
         self.key = None; self.measure = None; self.sections.clear(); self.drag = None;
         self.click = None; self.read_selection = None;
@@ -258,6 +273,11 @@ impl Inspector {
         if dragging && self.paper.drag!=Some(index) {return true;}
         let now=Instant::now();
         let line=!dragging && self.tab==1 && self.paper.click.is_some_and(|(t,i,x,y)|i==index && x==m.column && y==m.row && now.duration_since(t)<Duration::from_millis(500));
+        if self.page == Page::Live && self.return_view.is_none() && !dragging && m.modifiers.is_empty()
+            && self.owner_point(index, pos) {
+            self.focus = 2;
+            return true;
+        }
         if self.runtime.basis.is_some() || self.return_view.is_some() {
             self.focus=2;
             let anchor = self.paper.read_selection.filter(|p| p.0 == index && (dragging || m.modifiers.contains(KeyModifiers::SHIFT)))

@@ -201,51 +201,143 @@ function declaration(name) {
   return source.slice(start, end);
 }
 
-// Empty boards can explicitly request the private source. A retry reuses
-// its original URL and UUID even after reloading or changing the selector.
-{
-  const select = { value: "private_editor", selectedOptions: [{ disabled: false }] };
-  const draft = {}, retained = [];
-  const create = runInNewContext(`${declaration("createProject")}\ncreateProject`, {
-    projectDrafts: { create: draft }, $: () => select, crypto: webcrypto,
-    performProjectOperation: (target, op, creating) => {
-      assert.equal(target, draft); assert.equal(creating, true); retained.push(op);
+const unchecked = { project_id: "fixture", goals_revision: 0, checker_id: null, criteria: null, candidate_sha256: null, status: "unconfigured", findings: null };
+for (const prefix of ["workspace", "orchestrate"]) {
+  const root = $(`${prefix}-completion`);
+  assert.match(markup, new RegExp(`id="${prefix}-completion" class="completion-check"[^>]*hidden`));
+  const path = "/api/projects/fixture/completion-check", writes = [];
+  let current = true, reading = unchecked, writing;
+  const load = runInNewContext(`${declaration("el")}\n${declaration("loadCompletionCheck")}\nloadCompletionCheck`, {
+    document, confirm: () => true,
+    request: async (url, _init, scope) => { assert.deepEqual([url, scope], [path, ""]); return reading; },
+    send: (url, method, body, scope) => {
+      writes.push({ url, method, body: JSON.parse(JSON.stringify(body)), scope });
+      writing = Promise.withResolvers(); return writing.promise;
     },
   });
-  await create();
-  assert.equal(retained[0].path, "/api/projects?native_source=private_editor");
-  assert.match(retained[0].body.operation_id, /^[a-f0-9-]{36}$/);
-  draft.pending = JSON.parse(JSON.stringify(retained[0]));
-  select.value = "";
-  await create();
-  assert.equal(retained[1], draft.pending);
-  draft.pending.path = "/api/projects"; // Receipt from before the source selector existed.
-  select.value = "private_editor";
-  await create();
-  assert.equal(retained[2].path, "/api/projects");
+  const open = () => load(root, "fixture", () => current, noop, noop);
+  await open(); assert.equal(root.hidden, true);
+  reading = { ...unchecked, goals_revision: 8, checker_id: "opaque-1", criteria: "<literal rule>", status: "inconclusive", findings: "Unavailable; try later." };
+  await open(); assert.equal(root.hidden, false);
+  const [_, details, label, actions, feedback] = root.children;
+  const [input] = label.children, [submit, reload] = actions.children;
+  assert.equal(root.querySelectorAll("input").length, 1, "only the digest is editable");
+  assert.match(details.textContent, /Checker: opaque-1[\s\S]*Criteria: <literal rule>[\s\S]*Submitted SHA-256: None[\s\S]*Verdict: inconclusive[\s\S]*Unavailable; try later/);
+  const type = text => { input.value = text; input.dispatchEvent({ type: "input" }); };
+  type("A".repeat(64)); assert.equal(submit.disabled, true);
+  const digest = "b".repeat(64);
+  type(digest); const first = submit.click(); submit.click();
+  assert.deepEqual(writes, [{ url: `${path}/candidate`, method: "PUT", body: { expected_goals_revision: 8, expected_candidate_sha256: null, candidate_sha256: digest }, scope: "" }]);
+  writing.reject(new Error("Candidate changed.")); await first;
+  assert.equal(input.value, digest); assert.equal(submit.disabled, true); assert.match(feedback.textContent, /Candidate changed/);
+  const previous = "a".repeat(64);
+  reading = { ...reading, candidate_sha256: previous, status: "failed", findings: "Rejected by checker" };
+  await reload.click(); assert.match(details.textContent, /Verdict: failed\nFindings: Rejected by checker/); assert.equal(input.value, previous);
+  type(digest); const second = submit.click();
+  assert.equal(writes.at(-1).body.expected_candidate_sha256, previous);
+  writing.resolve({ ...reading, candidate_sha256: digest, status: "pending", findings: null }); await second;
+  assert.match(details.textContent, new RegExp(`Submitted SHA-256: ${digest}\\nVerdict: pending`));
+  type(previous); const late = submit.click(); current = false;
+  writing.resolve({ ...reading, status: "passed" }); await late;
+  assert.doesNotMatch(details.textContent, /Verdict: passed/, "late response cannot repaint a closed/replaced editor");
+}
+
+// Exercise the actual create buttons, storage roundtrip and request sender.
+// Selection (including no selection) never determines a fresh create's source.
+{
+  assert.doesNotMatch(markup, /project-create-source/);
+  const bindings = source.slice(source.indexOf('  $("project-tab").addEventListener("click"'),
+    source.indexOf('  $("project-rename-name").addEventListener("input"'));
+  const code = ["workspaceCreationPolicy", "restoreProjectDrafts", "workspaceCreationError", "performProjectOperation", "createProject", "projectAttempt"]
+    .map(declaration).join("\n") + "\n" + bindings + "\nrestoreProjectDrafts";
+  const buttons = new Map(), calls = [];
+  const button = id => {
+    if (!buttons.has(id)) buttons.set(id, new Element("button"));
+    return buttons.get(id);
+  };
+  let stored, rejected = false;
+  const model = {
+    S: {}, projectDrafts: {}, projectStorageError: "", projectCreationRunning: false,
+    $: button, crypto: webcrypto, beginProjectMembershipChange: () => noop,
+    persistProjectDrafts: () => { stored = JSON.stringify(model.projectDrafts); },
+    activateProject: noop, provisionalProject: noop, upsert: noop,
+    controls: noop, renderProjects: noop, message: noop, setProjectOpen: noop,
+    send: async (path, method, body, scope) => {
+      calls.push({ path, method, body: JSON.parse(JSON.stringify(body)), scope });
+      throw Object.assign(new Error(rejected ? "Source rejected" : "Connection lost"), { rejected });
+    },
+  };
+  const restore = runInNewContext(code, model);
+  const click = async id => {
+    const count = calls.length;
+    await button(id).listeners.get("click")({ preventDefault: noop });
+    assert.equal(calls.length, count + 1, `${id} immediately sends exactly one request`);
+    return calls.at(-1);
+  };
+  for (const [id, selected] of [["project-create", null], ["project-add", "legacy"]]) {
+    model.S.selectedProjectId = selected;
+    model.projectDrafts = { create: {}, projects: {} };
+    const first = await click(id);
+    assert.equal(first.method, "POST");
+    assert.equal(first.path, "/api/projects");
+    assert.equal(first.scope, "");
+    assert.deepEqual(Object.keys(first.body), ["operation_id"]);
+    assert.match(first.body.operation_id, /^[a-f0-9-]{36}$/);
+    model.projectDrafts = restore(stored);
+    model.S.selectedProjectId = "different-workspace";
+    assert.deepEqual(await click("project-create-replay"), first);
+    const invalid = JSON.parse(stored);
+    invalid.create.pending.creationPolicy = "unknown";
+    assert.throws(() => restore(JSON.stringify(invalid)), /Unrecognized creation policy/);
+  }
+  // Earlier clients' explicit requests remain byte-for-byte equivalent.
+  // Their omitted source meant primary, so replay must assert legacy instead
+  // of letting the server select Editable. A rejection cannot clear that UUID.
+  rejected = true;
+  const body = { name: "Retained", operation_id: webcrypto.randomUUID() };
+  for (const [before, after] of [["", "?native_source=legacy"], ["?native_source=legacy", "?native_source=legacy"],
+    ["?native_source=private_editor", "?native_source=private_editor"]]) {
+    const pending = { path: `/api/projects${before}`, method: "POST", body };
+    model.projectDrafts = restore(JSON.stringify({ create: { pending }, projects: {} }));
+    const expected = { path: `/api/projects${after}`, method: "POST", body, scope: "" };
+    assert.deepEqual(await click("project-create-replay"), expected);
+    model.projectDrafts = restore(stored);
+    assert.match(model.projectDrafts.create.message, /original creation is still unresolved/);
+    assert.deepEqual(await click("project-add"), expected);
+  }
 }
 
 // A delayed successful private capability reply must not grant a new
 // selection that copy, even if the older read returns after a legacy read.
 {
-  const selection = { selectedProjectId: "private", projectEpoch: 1 }, pending = [];
+  const selection = { selectedProjectId: "editable", projectEpoch: 1 }, pending = [], status = new Element("p");
   const model = {
     S: selection, nativeSourceInfo: null, nativeSourceError: "", nativeSourceRead: 0,
-    isProvisionalProject: () => false, renderProjectControls: noop,
+    isProvisionalProject: () => false, selectedProject: () => ({ id: selection.selectedProjectId }),
+    projectDraft: () => null, projectDrafts: { create: {} }, projectStorageError: "",
+    projectTargetWorkspace: "", projectCreationRunning: false, hierarchyOptions: noop,
+    document: { querySelectorAll: selector => selector === "[data-native-source-status]" ? [status] : [] },
+    $: () => new Element("div"), setTooltip: noop, message: noop,
     request: (path, _, id) => new Promise(resolve => pending.push({ path, id, resolve })),
   };
-  const read = runInNewContext(`${declaration("refreshNativeSource")}\nrefreshNativeSource`, model);
-  const privateRead = read();
+  const read = runInNewContext(`${declaration("renderProjectControls")}\n${declaration("refreshNativeSource")}\nrefreshNativeSource`, model);
+  const editableRead = read();
   selection.selectedProjectId = "legacy"; ++selection.projectEpoch;
   const legacyRead = read();
   assert.deepEqual(pending.map(({ path, id }) => [path, id]), [
-    ["/api/project-native-source", "private"], ["/api/project-native-source", "legacy"],
+    ["/api/project-native-source", "editable"], ["/api/project-native-source", "legacy"],
   ]);
   pending[1].resolve({ source: "legacy", editor: "not_instrumented", private_creation_enabled: true });
   await legacyRead;
   pending[0].resolve({ source: "private_editor", editor: "requires_live_attestation", private_creation_enabled: true });
-  await privateRead;
+  await editableRead;
   assert.equal(model.nativeSourceInfo.source, "legacy");
+  assert.match(status.textContent, /^Legacy source\..*not instrumented/);
+  selection.selectedProjectId = "editable"; ++selection.projectEpoch;
+  const current = read();
+  pending[2].resolve({ source: "private_editor", editor: "requires_live_attestation", private_creation_enabled: true });
+  await current;
+  assert.match(status.textContent, /^Editable source\..*verified live connection to the exact owner/);
 }
 
 // Exercise the actual summary renderer, including the switch from a read-only
@@ -335,11 +427,42 @@ function declaration(name) {
     const text = heading.querySelector(".menu-title-text").textContent;
     for (const word of text.matchAll(/[A-Za-z]+/g)) assert.match(word[0], /^[A-Z][a-z]*$/, id);
   }
+  const goalsIcon = headings.get("workspace-goals-heading").querySelector(".menu-title-icon");
+  const pencil = headings.get("workspace-rename-heading").querySelector(".menu-title-icon");
+  assert.equal(goalsIcon.tagName, "SVG");
+  assert.ok(goalsIcon.classList.contains("outline-icon"));
+  assert.equal(goalsIcon.getAttribute("viewBox"), pencil.getAttribute("viewBox"));
+  assert.ok(goalsIcon.querySelector("path").getAttribute("d"));
+  assert.notEqual(goalsIcon.querySelector("path").getAttribute("d"), pencil.querySelector("path").getAttribute("d"));
   const project = Object.assign(new Element("span"), { textContent: "miXed API-fixture" });
   const intervention = headings.get("intervention-heading");
   renderTitle(intervention, "person", project, " · PROMPT USER to COMPLETE TASK");
   assert.equal(intervention.textContent, "miXed API-fixture · Prompt User To Complete Task");
   assert.equal(intervention.querySelector(".menu-title-text").children[0], project);
+}
+
+// The full-height editor keeps native caret/scroll behavior instead of
+// registering a second height owner or adding resize controls to the tab order.
+{
+  const dialog = Object.assign(new Element("dialog"), { open: true });
+  const field = Object.assign(new Element("textarea"), { isConnected: true });
+  const attrs = markup.match(/<textarea\b([^>]*\bid="workspace-goals-text"[^>]*)>/)[1];
+  for (const [, name, value] of attrs.matchAll(/\s+([\w-]+)(?:="([^"]*)")?/g)) field.setAttribute(name, value ?? "");
+  const goalsMarkup = markup.match(/<dialog id="workspace-goals-dialog"[\s\S]*?<\/dialog>/)[0];
+  assert.match(goalsMarkup, /Workspace Goals \(Leave blank to auto-fill\): <span id="workspace-goals-count">0\/10000<\/span>/);
+  assert.doesNotMatch(goalsMarkup, /workspace-goals-help|Leave this field empty|New line/);
+  assert.doesNotMatch(attrs, /maxlength/, "HTML maxlength counts UTF-16 units, not Unicode scalars");
+  assert.match(goalsMarkup, /<\/textarea>\s*<p id="workspace-goals-message"[^>]*><\/p>\s*<\/div>\s*<div class="dialog-actions">/, "only real errors can occupy the gap before the footer");
+  dialog.append(field);
+  const editors = new WeakMap();
+  const names = ["el", "prepareMultiline", "prepareMultilineTree", "multilineAvailable"];
+  const resize = runInNewContext(`${names.map(declaration).join("\n")}\n({prepareMultilineTree, multilineAvailable});`,
+    { document, Element, S, multilineEditors: editors });
+  resize.prepareMultilineTree(dialog);
+  assert.deepEqual(dialog.children, [field]);
+  assert.equal(editors.has(field), false);
+  assert.equal(resize.multilineAvailable(field), false, "resize shortcuts do not claim the full-height field");
+  assert.equal(resize.multilineAvailable(Object.assign(new Element("textarea"), { isConnected: true })), true);
 }
 
 // The Context footer and C/V must copy the same presentation of the operator's
@@ -466,6 +589,7 @@ function declaration(name) {
     },
     projectBinding:()=>binding,focusScope:()=>scope,projectLiveAgents:()=>live,selected:()=>({task:selectedTask}),inspection:null};
   const names=["el","contextGroups","contextOwner","nativeContextTaskMatches","managedContextOwnerId","contextOwnerTasks","projectManagedAgents",
+    "selectedRosterAgent","nativeContextEligible","workspaceContextUnavailable",
     "publicContextEntries","contextRows","validateContextOwner","syncContextInspector","closeContextSnapshot","locateContextLine","contextOwnerOptions","nativeRosterTarget"];
   const slice=(a,b)=>source.slice(source.indexOf(a),source.indexOf(b));
   const findApi=runInNewContext(`${names.map(declaration).join("\n")}
@@ -553,12 +677,20 @@ function declaration(name) {
   live=[{...live[0],occupancy_id:"two"}]; findApi.syncContextInspector();
   assert.equal(count.textContent,"1/1"); assert.equal(vm.inspection.find.docs[0].task,pinned.id);
   key("Enter",count,{shiftKey:true}); assert.equal(count.textContent,"1/1","group-focused navigation keeps Find open");
+  const managedOwners=state.managedAgents;
+  state.managedAgents=[]; findApi.syncContextInspector();
+  assert.equal(dialog.open,false,"a pinned task cannot keep the Context dialog open after the workspace becomes independent-only");
+  state.managedAgents=managedOwners; snapshot(pinned,true);
   selectedTask=sibling; findApi.syncContextInspector(); assert.equal(dialog.open,false,"a stale pinned selection cannot retarget even a same-owner sibling");
-  live=[{...live[0],occupancy_id:"one"}]; vm.selectNativeRoster("pane"); snapshot(pinned,false);
+  live=[{...live[0],occupancy_id:"one",context_eligible:true}]; vm.selectNativeRoster("pane"); snapshot(pinned,false);
   key("f",lookup("context-paper"),{ctrlKey:true}); type("aaa");
   assert.equal(count.textContent,"1/2","live owner Find searches only verified same-occupancy project siblings");
   const categoryDialog=lookup("context-public-dialog");
   categoryDialog.open=true; categoryDialog.close=()=>{categoryDialog.open=false;};
+  live=[{...live[0],context_eligible:false}]; findApi.syncContextInspector();
+  assert.equal(dialog.open,false,"loss of Context enrollment closes the owner inspector even without an occupancy change");
+  assert.equal(categoryDialog.open,false); assert.equal(passage.textContent,"");
+  live=[{...live[0],context_eligible:true}]; snapshot(pinned,false);
   live=[{...live[0],occupancy_id:"two"}]; findApi.syncContextInspector();
   assert.equal(dialog.open,false); assert.equal(categoryDialog.open,false); assert.equal(passage.textContent,"");
   state.rosterDraft={id:"a"}; state.rosterNativeId="";
@@ -576,7 +708,10 @@ function declaration(name) {
   assert.equal(ownerSelect.value,"managed:a"); assert.equal(opened,0); assert.equal(input.value,"immutable");
   allowDiscard=true;
   const oldNativeKey=findApi.contextOwnerOptions().find(a=>a.native).key;
-  live=[{...live[0],occupancy_id:"three"}]; changeOwner(oldNativeKey);
+  live=[{...live[0],context_eligible:false}]; changeOwner(oldNativeKey);
+  assert.equal(ownerSelect.value,"managed:a"); assert.equal(opened,0,"a formerly enrolled option cannot open the same now-independent occupant");
+  assert.equal(input.value,"immutable","rejecting an ineligible switch preserves the current working view");
+  live=[{...live[0],context_eligible:true,occupancy_id:"three"}]; changeOwner(oldNativeKey);
   assert.equal(ownerSelect.value,"managed:a"); assert.equal(opened,0,"stale native option cannot accept a replacement occupancy");
   changeOwner("managed:other");
   assert.equal(state.rosterDraft.id,"other"); assert.equal(opened,1);
@@ -601,11 +736,32 @@ function declaration(name) {
   S.tasks = [first, next]; S.selected = "task:first"; context.bindGoalHistory(first);
   const history = { attempts: [{ attempt_id: "try-1", execution_succeeded: true, execution_error: null,
     report: { outcome: "partial", reason: "2/3 finished", evidence: "literal <img> evidence", replay_safe: true },
-    disposition: "retry_scheduled" }] };
+    disposition: "retry_scheduled" }, { attempt_id: "try-2", execution_succeeded: true, execution_error: null,
+    report: { outcome: "partial", reason: "Still missing a file", evidence: "2/3 finished", replay_safe: true },
+    disposition: "repair_scheduled" }, { attempt_id: "try-3", execution_succeeded: true, execution_error: null,
+    report: { outcome: "partial", reason: "Input changed", evidence: "Required source no longer complete", replay_safe: true },
+    disposition: "prerequisite_wait", wait_prerequisite_ids: ["prereq-1", "prereq-2"] },
+    { attempt_id: "try-4", execution_succeeded: true, execution_error: null,
+    report: { outcome: "failed", reason: "No safe change remains", evidence: "File unavailable", replay_safe: false },
+    disposition: "waiting" }, { attempt_id: "try-5", parent_attempt_id: "try-4", execution_succeeded: false,
+    execution_error: "provider unavailable", report: null, checkpoint: "unknown_dispatch", diagnostic_readback: false,
+    disposition: "diagnostic_scheduled" }] };
   let pending = $("read-goals").click();
   finish(history); await pending;
   assert.match($("goal-attempts").textContent, /Execution: succeeded · Goal: partial · retry_scheduled/);
   assert.match($("goal-attempts").textContent, /literal <img> evidence/);
+  const [, repair, waiting, held, missing] = $("goal-attempts").children;
+  for (const evidence of ["Attempt: try-2", "Reason: Still missing a file", "repair_scheduled",
+    "changed-approach repair scheduled for the same owner", "not proof of dispatch", "repair attempt ID and result"]) {
+    assert.ok(repair.textContent.includes(evidence), evidence);
+  }
+  for (const evidence of ["prerequisite_wait", "prereq-1, prereq-2",
+    "Play or elapsed time does not clear this wait"]) assert.ok(waiting.textContent.includes(evidence), evidence);
+  assert.match(held.textContent, /Play does not release the hold/);
+  for (const evidence of ["Goal: no structured report · diagnostic_scheduled", "Effect checkpoint: unknown_dispatch",
+    "Diagnostic readback: false", "Continues attempt: try-4", "No replay permission.", "Read-only reconciliation scheduled"])
+    assert.ok(missing.textContent.includes(evidence), evidence);
+  assert.equal($("goal-attempts").querySelectorAll("button").length, 0, "history grants no replay control");
   const legacy = { attempt_id: "try-0", first_ms: 1, last_ms: 2, deadline_ms: 900001,
     first_failure: "Unverified cleanup", observation: "cleanup", detail: "Exact receipt verified",
     progress: "verified", play_generation: 1, retry_spent: false, resolved_ms: 3, disposition: "achieved" };
@@ -640,6 +796,7 @@ declarations.push("setMenuHint", "menuMoveHint", "MENU_ROOT_SELECTOR", "isMenuFi
 declarations.push("taskAgentLane", "agentLaneColor", "arrangeAgentLanes", "projectManagedAgents", "agentPlaybackLabel", "taskAssignmentPayload", "taskAssignmentControls", "requireModel");
 declarations.push("graphOwnersFor", "bindEdgeHover", "glowEdge");
 declarations.push("projectBinding", "bindingReady", "projectLiveAgents", "projectDisplayOwner", "projectBoardAgents", "projectNativeAgents");
+declarations.push("nativeContextEligible", "workspaceContextUnavailable", "syncTaskContextControls", "selectInspectorTab", "markFooterTab");
 declarations.push("taskOwnerColor", "renderInspectorAccent");
 declarations.push("taskSubagentProjection", "taskBoardProjection", "renderSelectedSubagents", "subagentGraphSection");
 declarations.push("agentBotIcon", "positionAgentLabels", "extendGraphWorkspace", "centerAgentLane", "cycleAgentFilter", "setBoardZoom", "bindSegments");
@@ -808,6 +965,22 @@ for (const view of ["dag", "kanban"]) {
   assert.ok(loopCard.textContent.includes("Iterations 8/10"), "polling replaces a same-title progress counter");
   assert.ok(loopCard.textContent.includes("Time 01:01 / 10m"));
   loop.loop_progress = { iteration: 7, elapsed_ms: 42000 };
+}
+{
+  const selectedBefore = S.selected;
+  loop.images = [];
+  S.selected = "task:loop"; api.renderInspector();
+  assert.match($("selected-metadata").textContent, /Loop total00:42This iterationNot recorded/);
+  loop.loop_progress = { iteration: 8, elapsed_ms: 61000, iteration_elapsed_ms: 0 }; api.renderInspector();
+  assert.match($("selected-metadata").textContent, /Loop total01:01This iteration00:00/);
+  const standard = { ...loop, task_kind: "standard", elapsed_ms: 3661000, execution_state: "succeeded", status: "done" };
+  S.tasks = [standard]; api.renderInspector();
+  assert.match($("selected-metadata").textContent, /Task elapsed1:01:01/);
+  api.renderBoard();
+  const board = S.geometry;
+  standard.elapsed_ms += 1000; api.renderBoard();
+  assert.equal(S.geometry, board, "an inspector-only clock sample must not remount the board");
+  S.selected = selectedBefore;
 }
 loop.loop_progress = null; loop.status = "todo"; loop.execution_state = "idle"; loop.subtasks = [];
 S.tasks = [loop]; S.view = "dag"; api.renderBoard();
@@ -1525,6 +1698,8 @@ $("roster-dialog").append($("roster-actions"));
 document.querySelectorAll = selector => selector.split(", ").flatMap(part => part.startsWith("#roster-form ") ? rosterForm.querySelectorAll(part.slice("#roster-form ".length)) : []);
 Element.prototype.add = function (option) { this.append(option); };
 const playbackRequests = [];
+const enrolled = { ...unchecked, goals_revision: 17, checker_id: "external-a", criteria: "Require a reviewed artifact", status: "awaiting_candidate" };
+let workspaceCheck = unchecked;
 let playbackResolve, playbackReject, playbackRefreshes = 0, playbackBindingReady = true;
 const playbackContext = {
   inspection: null, // The roster fixture starts with the Context inspector closed.
@@ -1539,6 +1714,7 @@ const playbackContext = {
   controls: () => playbackApi.rosterControls(),
   refresh: async () => { playbackRefreshes++; playbackApi.rosterOptions(); playbackApi.rosterControls(); return true; },
   fetch: (url, init) => {
+    if (url === "/api/projects/fixture/completion-check") return Promise.resolve({ ok: true, status: 200, text: async () => JSON.stringify(workspaceCheck) });
     playbackRequests.push({ url, method: init.method, body: init.body === undefined ? undefined : JSON.parse(init.body) });
     return new Promise((resolve, reject) => {
       playbackResolve = agent => resolve({ ok: true, status: agent === null ? 204 : 200, text: async () => JSON.stringify(agent) });
@@ -1552,9 +1728,78 @@ playbackDeclarations.push("deleteRoster", "mutateNativeRoster", "editRoster", "s
 playbackDeclarations.push("agentFocus", "focusScope", "controlAgentPlayback");
 playbackDeclarations.push("exactRenameName", "requireContextTarget", "saveRoster", "openLaneMenu", "projectBoardAgents", "agentLaneColor");
 playbackDeclarations.push("menuActionIcon", "setMenuTitle");
-const rosterBindings = source.split("\n").filter(line => ['$("roster-playback")', '$("roster-edit-selected")', '$("roster-delete-selected")', '$("roster-delete")'].some(button => line.includes(`${button}.addEventListener("click"`))).join("\n");
+playbackDeclarations.push("selectedRosterAgent", "nativeContextEligible", "workspaceContextUnavailable", "syncTaskContextControls", "refreshHierarchyControls", "selectInspectorTab", "markFooterTab",
+  "contextOwner", "contextOwnerOptions", "nativeContextTaskMatches", "managedContextOwnerId", "contextOwnerTasks", "openContext");
+const rosterBindings = source.split("\n").filter(line => ['$("roster-playback")', '$("roster-edit-selected")', '$("roster-delete-selected")', '$("roster-delete")', '$("roster-details-toggle")'].some(button => line.includes(`${button}.addEventListener("click"`))).join("\n");
+const pinnedContextBinding = source.slice(source.indexOf('  $("task-inspect-context").onclick='), source.indexOf("  // The browser can inspect only"));
 const rosterShortcuts = source.match(/  \$\("roster-dialog"\)\.addEventListener\("keydown"[\s\S]*?\n  \}\);/)[0];
-const playbackApi = runInNewContext(`${playbackDeclarations.map(declaration).join("\n")}\n${rosterBindings}\n${rosterShortcuts}\n({ rosterOptions, rosterControls, taskManagedAgentOptions, acceptTaskList, editRoster, selectNativeRoster, openAgentEditor, deleteRoster, exactRenameName, requireContextTarget, saveRoster, openLaneMenu, focusScope });`, playbackContext);
+const playbackApi = runInNewContext(`${playbackDeclarations.map(declaration).join("\n")}\n${rosterBindings}\n${rosterShortcuts}\n${pinnedContextBinding}\n({ rosterOptions, rosterControls, taskManagedAgentOptions, acceptTaskList, editRoster, selectNativeRoster, openAgentEditor, deleteRoster, exactRenameName, requireContextTarget, saveRoster, openLaneMenu, focusScope, contextOwnerOptions, selectInspectorTab, refreshHierarchyControls });`, playbackContext);
+// The Agents footer is owner-specific; the board dock is workspace-wide.
+{
+  const before = { ...S }, dialog = $("roster-dialog"), wasOpen = dialog.open, wasHidden = rosterForm.hidden;
+  const footer = $("roster-details-toggle"), dock = $("inspector-tab-context"), details = $("inspector-tab-details"), inspect = $("task-inspect-context");
+  for (const [tab, name] of [[dock, "context"], [details, "details"]]) {
+    tab.dataset.inspectorTab = name; tab.setAttribute("aria-controls", `inspector-${name}`);
+  }
+  const query = document.querySelectorAll;
+  document.querySelectorAll = selector => selector === "[data-inspector-tab]" ? [details, dock] : query(selector);
+  const pressC = () => dialog.dispatchEvent({type:"keydown", key:"C", target:dialog});
+  const choices = () => Array.from(playbackApi.contextOwnerOptions(), a => a.id);
+  const opened = [], requestsBefore = playbackRequests.length;
+  playbackContext.showTaskSnapshot = (owner, task, pinned) => opened.push([owner.id, task?.id, pinned]);
+  const binding = S.projects.find(p => p.id === "fixture").workspace_binding;
+  const bare = { id:"bare", pane_id:"bare", workspace_id:binding.workspace_id, tab_id:"tab", occupancy_id:"one", name:"Twin", native_mutable:true };
+  const owned = { ...bare, id:"owned", pane_id:"owned", occupancy_id:"two", native_mutable:false, context_eligible:true };
+  const task = { ...managed("observation"), native_source:{endpoint:binding.endpoint, workspace_durable_id:binding.durable_id, tab_id:"tab", agent_id:"bare", occupancy_id:"one", agent_name:"Twin", activity:"idle"} };
+  Object.assign(S, { selectedProjectId:"fixture", projectLoaded:true, hierarchyAvailable:true, busy:false, uncertain:false, pick:null, drag:null,
+    managedAgents:[], tasks:[task], selected:`task:${task.id}`, rosterDraft:null, rosterNativeId:"", models:[], queue:{},
+    hierarchy:{workspaces:[{id:binding.workspace_id, endpoint:binding.endpoint, server_incarnation:binding.server_incarnation}], agents:[bare]} });
+  rosterForm.reset = noop; rosterForm.hidden = true; dialog.open = true;
+  playbackApi.selectNativeRoster(bare.id); $("roster-name").value = "Unsaved rename";
+  const draft = S.rosterDraft;
+  playbackApi.refreshHierarchyControls();
+  assert.deepEqual(choices(), [], "verified occupancy, an observed task and rename permission do not register an independent agent, even on an older backend");
+  assert.ok(footer.disabled && dock.disabled && inspect.disabled);
+  assert.ok(!$("roster-edit-selected").disabled && !$("roster-delete-selected").disabled);
+  assert.ok(!$("roster-list").querySelector(".roster-entry").disabled);
+  playbackApi.selectInspectorTab("details"); playbackApi.selectInspectorTab("context");
+  assert.equal(details.getAttribute("aria-selected"), "true");
+  footer.click(); pressC(); inspect.onclick();
+  assert.deepEqual(opened, []);
+
+  S.hierarchy.agents.push(owned); playbackApi.refreshHierarchyControls();
+  assert.deepEqual(choices(), [owned.id]);
+  assert.ok(footer.disabled && !dock.disabled && !inspect.disabled, "a peer's eligibility opens the board dock, not the bare row's Context action");
+  assert.equal(S.rosterDraft, draft); assert.equal($("roster-name").value, "Unsaved rename");
+  playbackApi.selectInspectorTab("context", true); inspect.onclick();
+  assert.deepEqual(opened.pop(), [bare.id, task.id, true], "mixed workspaces can inspect a bare agent's pinned task without registering its owner");
+  playbackApi.selectNativeRoster(owned.id);
+  assert.ok(!footer.disabled && $("roster-edit-selected").disabled, "Context membership does not grant pane rename");
+  footer.click(); pressC();
+  assert.deepEqual(opened.splice(0), [[owned.id, undefined, false], [owned.id, undefined, false]]);
+  owned.context_eligible = false;
+  // Call the handlers before controls repaint: the old enabled state is not authority.
+  footer.click(); pressC(); inspect.onclick(); assert.deepEqual(opened, []);
+  playbackApi.refreshHierarchyControls();
+  assert.ok(footer.disabled && dock.disabled && inspect.disabled);
+  assert.equal(details.getAttribute("aria-selected"), "true", "losing the final eligible owner returns an active dock to Details");
+  assert.equal(document.activeElement, details);
+
+  owned.context_eligible = true; owned.occupancy_id = "replacement"; playbackApi.refreshHierarchyControls();
+  assert.equal(footer.disabled, true, "an eligible replacement cannot reuse the selected native target");
+  owned.occupancy_id = ""; playbackApi.refreshHierarchyControls();
+  assert.deepEqual(choices(), [], "the enrollment flag does not replace the occupancy guard");
+  S.managedAgents = [{...roster[0], name:bare.name}]; playbackApi.editRoster(roster[0].id); playbackApi.refreshHierarchyControls();
+  assert.deepEqual(choices(), [roster[0].id]); assert.ok(!footer.disabled && !dock.disabled && !inspect.disabled);
+  pressC(); assert.deepEqual(opened.pop(), [roster[0].id, undefined, false]);
+  S.managedAgents = []; S.hierarchy.agents = []; playbackApi.refreshHierarchyControls();
+  assert.ok(footer.disabled && !dock.disabled && !inspect.disabled, "history-only workspaces retain task inspection without adding historical owners");
+  inspect.onclick(); assert.deepEqual(opened.pop(), [bare.id, task.id, true]);
+  assert.equal(playbackRequests.length, requestsBefore);
+  document.querySelectorAll = query; dialog.open = wasOpen; rosterForm.hidden = wasHidden;
+  for (const key of Object.keys(S)) if (!Object.hasOwn(before, key)) delete S[key];
+  Object.assign(S, before);
+}
 // Display-only family captions refresh everywhere without becoming authoring data.
 {
   const before = { ...S };
@@ -1564,7 +1809,7 @@ const playbackApi = runInNewContext(`${playbackDeclarations.map(declaration).joi
   S.managedAgents = [owner]; S.hierarchy = { workspaces: [{ id: "fixture-workspace", endpoint: "http://fixture", server_incarnation: "fixture-incarnation" }], agents: [native] };
   S.tasks = [
     { ...managed("label-owned"), agent_id: owner.id, assigned_agent: { ...owner } },
-    { ...observed("label-observed", "Observed", false), project_id: "fixture", model: "openai-codex/gpt-6-sol", native_source: { agent_id: native.id, tab_id: native.tab_id, agent_name: native.name, endpoint: "http://fixture", workspace_durable_id: "fixture-durable" } },
+    { ...observed("label-observed", "Observed", false), project_id: "fixture", model: "openai-codex/gpt-6-sol", native_source: { agent_id: native.id, tab_id: native.tab_id, occupancy_id: native.occupancy_id, agent_name: native.name, endpoint: "http://fixture", workspace_durable_id: "fixture-durable" } },
   ];
   S.view = "dag"; S.selected = "task:label-owned"; S.selectedEdge = ""; S.agentFilter = `managed:${owner.id}`;
   S.busy = false; S.uncertain = false; S.pick = null; S.drag = null; S.rosterNativeId = ""; S.rosterDraft = null; S.taskDraft = null;
@@ -1895,7 +2140,7 @@ assert.equal(playbackRefreshes, refreshesBeforeSwitch);
   dialog.showModal = () => { dialog.open = true; };
   dialog.close = () => { dialog.open = false; };
   $("owner-context-menu").close = noop; $("roster-name").select = noop;
-  const popupIds = ["owner-context-menu", "workspace-rename-dialog", "owner-delete-dialog"];
+  const popupIds = ["owner-context-menu", "workspace-rename-dialog", "workspace-goals-dialog", "owner-delete-dialog"];
   for (const id of popupIds) {
     const popup = $(id); popup.tagName = "DIALOG"; popup.style.height = id === "owner-context-menu" ? "80px" : "180px";
     popup.offsetWidth = id === "owner-context-menu" ? 150 : 420;
@@ -1908,7 +2153,12 @@ assert.equal(playbackRefreshes, refreshesBeforeSwitch);
     openAgentEditor: playbackApi.openAgentEditor, rosterControls: playbackApi.rosterControls,
     editRoster: playbackApi.editRoster, selectNativeRoster: playbackApi.selectNativeRoster, deleteRoster: playbackApi.deleteRoster };
   const popupDeclarations = ["el", "svgEl", "menuActionIcon", "setMenuTitle", "popupOrigin", "positionPointerPopup", "clearPointerPopup", "showPointerPopup", "resizePointerPopups", "showContextMenu", "openWorkspaceMenu", "renameContextOwner", "projectDeletePrompt", "deleteProject", "selectedProject", "scopedPath", "request", "send", "deleteContextOwner", "confirmContextDelete", "closeDialog"];
-  const renameDialogApi = runInNewContext(`${popupDeclarations.map(declaration).join("\n")}\n({ showContextMenu, openWorkspaceMenu, renameContextOwner, deleteContextOwner, confirmContextDelete, closeDialog, resizePointerPopups });`, renameContext);
+  popupDeclarations.push("message", "workspaceGoalsCurrent", "GOALS_LIMIT", "goalsFieldText", "goalsFieldState", "loadGoalsField", "comparableGoals", "workspaceGoalsControls", "validWorkspaceGoals", "openWorkspaceGoalsEditor", "openWorkspaceGoals", "saveWorkspaceGoals", "currentGoalsReview", "openGoalsReview", "maybeShowGoalsReview", "refreshGoalsReview");
+  popupDeclarations.push("loadCompletionCheck");
+  Object.assign(renameContext, { workspaceGoalsEditor: null, canAutoOpenDecision: () => !$("workspace-goals-dialog").open, interventions: { opening: false }, renderInterventions: noop });
+  const goalsBindings = source.slice(source.indexOf('  $("owner-context-goals").addEventListener'), source.indexOf("  const deleteContextOwner ="));
+  const saveKeys = source.slice(source.indexOf('  for (const id of ["task", "connection", "workspace-goals"])'), source.indexOf("  for (const close of document.querySelectorAll"));
+  const renameDialogApi = runInNewContext(`${popupDeclarations.map(declaration).join("\n")}\n${goalsBindings}\n${saveKeys}\n({ showContextMenu, openWorkspaceMenu, renameContextOwner, deleteContextOwner, confirmContextDelete, closeDialog, resizePointerPopups, refreshGoalsReview, openGoalsReview });`, renameContext);
   const pointerEvent = (x, y, detail = 1) => ({ type: "click", clientX: x, clientY: y, detail, preventDefault: noop, stopPropagation: noop, currentTarget: lane.heading });
   const menuEvent = (x, y) => ({ ...pointerEvent(x, y), type: "contextmenu" });
   {
@@ -2080,6 +2330,7 @@ assert.equal(playbackRefreshes, refreshesBeforeSwitch);
   renameDialogApi.showContextMenu(menuEvent(0, 0), menuTarget);
   assert.equal($("owner-context-new").hidden,true);
   assert.equal($("owner-context-new").disabled,true,"category-only action stays out of lane menu keyboard navigation");
+  assert.equal($("owner-context-goals").hidden, true, "workspace goals never appear in an agent menu");
   assert.deepEqual([$("owner-context-menu").style.left, $("owner-context-menu").style.top], ["0px", "0px"], "zero is a cursor coordinate, not a missing origin");
   renameDialogApi.renameContextOwner(pointerEvent(1200, 380));
   assert.deepEqual([dialog.style.left, dialog.style.top], ["893px", "228px"], "follow-on mouse rename clamps only against viewport edges");
@@ -2236,9 +2487,102 @@ assert.equal(playbackRefreshes, refreshesBeforeSwitch);
   renameContext.selectProject = id => { assert.equal(id, workspace.id); };
   renameContext.confirm = () => { throw new Error("Context deletion must not invoke an unpositionable OS confirmation"); };
   renameDialogApi.openWorkspaceMenu(menuEvent(0, 100), workspace.id);
+  assert.equal($("owner-context-goals").hidden, false);
+  const menuActions = [...markup.match(/<dialog id="owner-context-menu"[\s\S]*?<\/dialog>/)[0].matchAll(/<button id="([^"]+)"[^>]*>([^<]+)<\/button>/g)];
+  assert.deepEqual(menuActions.filter(([, id]) => !$(id).hidden).map(([, , title]) => title), ["Rename", "Delete", "Set Workspace Goals"]);
   renameDialogApi.renameContextOwner(pointerEvent(80, 90));
   assert.deepEqual([$("workspace-rename-dialog").style.left, $("workspace-rename-dialog").style.top], ["80px", "90px"]);
   renameDialogApi.closeDialog("workspace-rename-dialog");
+  {
+    const dialog = $("workspace-goals-dialog"), field = $("workspace-goals-text"), form = $("workspace-goals-form"), save = $("workspace-goals-save");
+    const goals = "  Preserve this:\n\n<plain text> 🎯  ", url = "/api/projects/fixture/goals";
+    const open = () => {
+      renameDialogApi.openWorkspaceMenu(menuEvent(100, 120), workspace.id);
+      return $("owner-context-goals").click();
+    };
+    let pendingSave;
+    form.requestSubmit = button => { assert.equal(button, save); pendingSave = form.listeners.get("submit")(); };
+    const shortcut = () => form.dispatchEvent({ type: "keydown", key: "s", ctrlKey: true });
+    const start = playbackRequests.length, old = open(), resolveOld = playbackResolve;
+    assert.equal(dialog.open, true); assert.equal(field.readOnly, true); assert.equal(save.disabled, true);
+    assert.deepEqual(playbackRequests.at(-1), { url, method: undefined, body: undefined });
+    renameDialogApi.closeDialog("workspace-goals-dialog");
+    const current = open(); playbackResolve({ goals, revision: 3 }); await current;
+    resolveOld({ goals: "stale read", revision: 1 }); await old;
+    assert.equal(field.value, goals); assert.equal(field.readOnly, false);
+    field.value = "🎯".repeat(10000); field.dispatchEvent({ type: "input" });
+    assert.equal($("workspace-goals-count").textContent, "10000/10000"); assert.equal(save.disabled, false);
+    field.value += "A"; field.dispatchEvent({ type: "input" }); shortcut();
+    assert.equal(save.disabled, true); assert.equal(playbackRequests.length, start + 2);
+    field.value = ""; field.dispatchEvent({ type: "input" }); shortcut(); shortcut();
+    assert.deepEqual(playbackRequests.slice(start + 2), [{ url, method: "PUT", body: { goals: "", expected_revision: 3 } }]);
+    renameDialogApi.closeDialog("workspace-goals-dialog"); assert.equal(dialog.open, true, "Cancel cannot hide a pending write");
+    playbackReject(Object.assign(new Error("Goals changed"), { rejected: true })); await pendingSave;
+    assert.equal(dialog.open, true); assert.equal(field.value, ""); assert.equal(save.disabled, true);
+    assert.match($("workspace-goals-message").textContent, /Goals changed/);
+    shortcut(); assert.equal(playbackRequests.length, start + 3, "a conflict cannot rebase and silently overwrite");
+    renameDialogApi.closeDialog("workspace-goals-dialog");
+    const reopened = open(); playbackResolve({ goals: "new goals", revision: 4 }); await reopened;
+    field.value = goals; field.dispatchEvent({ type: "input" }); shortcut();
+    assert.deepEqual(playbackRequests.at(-1), { url, method: "PUT", body: { goals, expected_revision: 4 } });
+    playbackResolve({ goals, revision: 5 }); await pendingSave;
+    assert.equal(dialog.open, false);
+    const finalRead = open(); playbackResolve({ goals, revision: 5 }); await finalRead;
+    field.value = ""; field.dispatchEvent({ type: "input" }); shortcut();
+    const clearResponse = playbackResolve, clearing = pendingSave;
+    dialog.close(); // A project switch closes its editors independently of Cancel.
+    const replacement = open(); playbackResolve({ goals: "replacement draft", revision: 7 }); await replacement;
+    clearResponse({ goals: "", revision: 6 }); await clearing;
+    assert.equal(dialog.open, true); assert.equal(field.value, "replacement draft", "late PUT cannot close or rewrite a new editor");
+    renameDialogApi.closeDialog("workspace-goals-dialog");
+
+    // Responses to the review poll and the goals GET must both belong to this exact selection.
+    const poll = () => renameDialogApi.refreshGoalsReview();
+    const stale = poll(), staleReply = playbackResolve;
+    S.projectEpoch++;
+    staleReply({ revision: 10, decision_required: true, reason: "Other selection" }); await stale;
+    assert.equal(dialog.open, false);
+    const review = { revision: 12, decision_required: true, reason: "Unrelated to the workspace." };
+    const decision = async (record) => {
+      const reading = poll();
+      assert.equal(playbackRequests.at(-1).url, `${url}/review`); playbackResolve(review);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(playbackRequests.at(-1).url, url);
+      playbackResolve(record); await reading;
+    };
+    await decision({ goals: "unrelated", revision: 12 });
+    assert.equal(dialog.open, true); assert.equal(dialog.dataset.review, "true");
+    assert.equal($("workspace-goals-heading").dataset.menuTitleIcon, "decisions");
+    assert.match($("workspace-goals-reason").textContent, /is paused\. Unrelated to the workspace\./);
+    assert.equal($("workspace-goals-message").textContent, "");
+    assert.equal(save.hidden, true); assert.equal(field.readOnly, true);
+    $("workspace-goals-rewrite").click(); assert.equal(field.readOnly, false);
+    field.value = "  UN related "; field.dispatchEvent({ type: "input" });
+    assert.equal(save.disabled, true, "whitespace or case alone cannot resolve the decision");
+    field.value = goals; field.dispatchEvent({ type: "input" }); shortcut();
+    assert.deepEqual(playbackRequests.at(-1), { url, method: "PUT", body: { goals, expected_revision: 12 } });
+    playbackReject(Object.assign(new Error("Decision changed"), { rejected: true })); await pendingSave;
+    assert.equal(field.value, goals); assert.equal(save.disabled, true); assert.equal(dialog.open, true);
+    renameDialogApi.closeDialog("workspace-goals-dialog");
+    review.revision++;
+    await decision({ goals: "another writer", revision: 14 });
+    assert.equal($("workspace-goals-autofill").disabled, true, "mismatched review and text cannot authorize a write");
+    assert.match($("workspace-goals-message").textContent, /changed/);
+    renameDialogApi.closeDialog("workspace-goals-dialog");
+    review.revision++;
+    await decision({ goals: "another writer", revision: 14 });
+    const auto = $("workspace-goals-autofill").click();
+    assert.deepEqual(playbackRequests.at(-1), { url, method: "PUT", body: { goals: "", expected_revision: 14 } });
+    playbackResolve({ goals: "", revision: 15 }); await auto;
+    assert.equal(dialog.open, false); assert.equal(playbackRequests.at(-1).url, `${url}/review`);
+    playbackResolve({ revision: 15, decision_required: false, reason: null }); await new Promise(resolve => setImmediate(resolve));
+    assert.equal(dialog.open, false, "resolving the decision never plays the workspace or submits the planner");
+    workspaceCheck = enrolled;
+    const bound = open(); playbackResolve({ goals: "Bound goal", revision: 17 }); await bound;
+    assert.equal(field.readOnly, true); assert.equal(save.disabled, true);
+    assert.match($("workspace-completion").textContent, /Require a reviewed artifact/);
+    renameDialogApi.closeDialog("workspace-goals-dialog"); workspaceCheck = unchecked;
+  }
   renameDialogApi.openWorkspaceMenu(menuEvent(100, 120), workspace.id);
   await renameDialogApi.deleteContextOwner(pointerEvent(0, 0));
   assert.deepEqual([confirmation.style.left, confirmation.style.top], ["0px", "0px"]);
@@ -2293,6 +2637,73 @@ $("task-form").reset = noop; $("task-dialog").showModal = noop; $("task-dialog")
 S.selectedProjectId = "fixture"; S.projectEpoch = 50; S.projectLoaded = true; S.agentFilter = ""; S.busy = false; S.uncertain = false; S.pick = null; S.drag = null;
 S.managedAgents = roster; S.models = [{ selector: "same-model" }]; S.defaultModel = "same-model";
 $("task-managed-agent").value = ""; $("roster-dialog").open = false;
+{
+  const reads = [], writes = [], dialog = $("task-dialog"), field = $("orchestrate-goals-text");
+  const showModal = dialog.showModal, close = dialog.close;
+  let displayedText = field.value;
+  Object.defineProperty(field, "value", { configurable: true, get: () => displayedText, set: value => { displayedText = value.replace(/\r\n?/g, "\n"); } });
+  dialog.showModal = () => { dialog.open = true; }; dialog.close = () => { dialog.open = false; };
+  let failWrite = false;
+  let orchestrateCheck = unchecked;
+  const env = {
+    ...prerequisiteContext, confirm: () => false, requireModel: value => value, dialogTarget: () => ({ tab_id: "tab", agent_id: "agent", agent_name: "Agent" }),
+    request: (path, _init, queryProject) => {
+      if (path === "/api/projects/fixture/completion-check") return Promise.resolve(orchestrateCheck);
+      assert.equal(path, "/api/projects/fixture/goals"); assert.equal(queryProject, "");
+      const deferred = Promise.withResolvers(); reads.push(deferred); return deferred.promise;
+    },
+    mutate: async (path, method, body) => {
+      writes.push({ path, method, body: JSON.parse(JSON.stringify(body)) });
+      if (failWrite) throw Object.assign(new Error("Goals changed"), { code: "project_conflict" });
+    },
+    refreshGoalsReview: noop,
+    controls: () => { $("task-save").disabled = false; goalsUI.orchestrationGoalsControls(); },
+  };
+  const names = ["openTask", "loadOrchestrationGoals", "loadGoalsField", "validWorkspaceGoals", "GOALS_LIMIT", "goalsFieldText", "goalsFieldState", "orchestrationGoalsAvailable", "orchestrationGoalsControls", "saveTask", "setMenuTitle", "el", "svgEl", "menuActionIcon", "number", "message"];
+  names.push("loadCompletionCheck");
+  const binding = source.split("\n").find(line => line.startsWith('  $("orchestrate-goals-text").addEventListener("input"'));
+  const goalsUI = runInNewContext(`${names.map(declaration).join("\n")}\n${binding}\n({ openTask, saveTask, orchestrationGoalsControls, loadOrchestrationGoals })`, env);
+  $("usage-policy").value = "balanced";
+  for (const kind of ["agentic_loop", "prompt_user_to_complete_task", "ask_user"]) $("preference-" + kind).value = "2";
+  const old = goalsUI.openTask(null, true);
+  assert.equal(field.readOnly, true); assert.equal($("task-save").disabled, true);
+  await assert.rejects(goalsUI.saveTask(), /unavailable/); assert.equal(writes.length, 0);
+  dialog.close();
+  const current = goalsUI.openTask(null, true), saved = "  Exact 🛰\r\n  ";
+  reads[1].resolve({ goals: saved, revision: 19 }); await current;
+  reads[0].resolve({ goals: "late", revision: 2 }); await old;
+  assert.equal(field.value, saved.replace("\r\n", "\n")); assert.equal(field.readOnly, false);
+  await goalsUI.saveTask();
+  assert.deepEqual(writes[0], { path: "/api/task-lists", method: "POST", body: { goals: saved, expected_goals_revision: 19, model: "same-model", usage_policy: "balanced", task_type_preferences: { agentic_loop: 2, prompt_user_to_complete_task: 2, ask_user: 2 }, ask_user_target: { tab_id: "tab", agent_id: "agent", agent_name: "Agent" } } });
+  field.value = "🎯".repeat(10000); field.dispatchEvent({ type: "input" });
+  assert.equal($("orchestrate-goals-count").textContent, "10000/10000"); assert.equal($("task-save").disabled, false);
+  field.value += "z"; field.dispatchEvent({ type: "input" });
+  assert.equal($("task-save").disabled, true); await assert.rejects(goalsUI.saveTask(), /invalid/);
+  field.value = "\ud800"; field.dispatchEvent({ type: "input" }); assert.equal($("task-save").disabled, true);
+  field.value = ""; field.dispatchEvent({ type: "input" }); failWrite = true;
+  await assert.rejects(goalsUI.saveTask(), /Goals changed/);
+  assert.equal(writes[1].body.goals, ""); assert.equal(writes[1].body.expected_goals_revision, 19);
+  assert.equal(field.value, ""); assert.equal($("task-save").disabled, true);
+  await assert.rejects(goalsUI.saveTask(), /unavailable/);
+  const rereading = goalsUI.loadOrchestrationGoals(S.taskDraft);
+  reads.at(-1).resolve({ goals: "newer elsewhere", revision: 20 }); await rereading;
+  assert.equal(field.value, "", "declining to discard a stale draft preserves the typed clear");
+  assert.equal(field.readOnly, true); assert.equal($("task-save").disabled, true);
+  assert.match($("task-message").textContent, /draft was retained/);
+  dialog.close();
+  const failure = goalsUI.openTask(null, true); reads.at(-1).reject(new Error("Offline")); await failure;
+  assert.match($("task-message").textContent, /Offline/);
+  await assert.rejects(goalsUI.saveTask(), /unavailable/); assert.equal(writes.length, 2);
+  dialog.close();
+  const missing = goalsUI.openTask(null, true); reads.at(-1).resolve({ goals: "" }); await missing;
+  assert.equal(field.readOnly, true); assert.match($("task-message").textContent, /Invalid goals response/);
+  dialog.close(); orchestrateCheck = enrolled;
+  const bound = goalsUI.openTask(null, true); reads.at(-1).resolve({ goals: "Bound goal", revision: 17 }); await bound;
+  assert.equal(field.readOnly, true); assert.equal($("task-save").disabled, false, "orchestration with the enrolled goal remains available");
+  assert.match($("orchestrate-completion").textContent, /Checker: external-a/);
+  dialog.close(); dialog.showModal = showModal; dialog.close = close; S.taskDraft = null;
+  delete field.value; field.value = "";
+}
 const prerequisiteId = "00000000-0000-4000-8000-000000000001", dependentId = "00000000-0000-4000-8000-000000000002", missingId = "00000000-0000-4000-8000-000000000003";
 const prerequisiteTask = { ...hiddenTask(prerequisiteId), title: "Compile <literal> prerequisite", execution_state: "idle" };
 const dependentTask = { ...ownerTask(dependentId), title: "Verify dependent", execution_state: "idle", prerequisite_ids: [prerequisiteId], blocked_by: [prerequisiteId] };
@@ -3262,7 +3673,7 @@ assert.equal(focusGroup.classList.contains("selector-selected"), false, "hover a
   };
   const dialog = new MenuControl("dialog"), group = node("task-kinds"), select = node("task-kind");
   dialog.append(group);
-  for (const field of [select, node("task-model")]) new MenuControl("label").append(field);
+  for (const field of [select, node("task-model"), node("task-title"), node("task-description")]) new MenuControl("label").append(field);
   select.options = [...html.match(/<select id="task-kind">([\s\S]*?)<\/select>/)[1]
     .matchAll(/<option value="([^"]+)">([^<]+)<\/option>/g)].map(([, value, textContent]) => ({ value, textContent }));
   assert.deepEqual(select.options.map(option => option.value), ["standard", "agentic_loop", "prompt_user_to_complete_task", "ask_user"]);
@@ -3432,16 +3843,15 @@ for (const direction of ["top_to_bottom", "left_to_right"]) {
   assert.equal(S.geometry.agentLanes.length, 0);
 }
 
-// Older backends may omit managed_agent_id. A retained completed managed task
-// corroborates display ownership only while its exact runtime is still live.
+// History is provenance, not the managed-owner witness for the current pane.
 const identityApi = runInNewContext(`${["projectManagedAgents", "projectBinding", "selectedProject", "bindingReady", "projectLiveAgents", "projectDisplayOwner", "projectNativeAgents", "taskAgentLane"].map(declaration).join("\n")}\n({ projectNativeAgents, taskAgentLane });`, { ...context });
 const ownerFixture = () => {
   S.selectedProjectId = "fixture"; S.projectEpoch++; S.projectLoaded = true; S.hierarchyAvailable = true;
   S.projects = [{ id: "fixture", workspace_binding: { status: "ready", workspace_id: "fixture-workspace", endpoint: "http://fixture", server_incarnation: "fixture-incarnation", durable_id: "fixture-durable" } }];
   const owner = { ...roster[0], project_id: "fixture", name: "Trackr Dev Orchestrator", color: "#f0a070" };
-  const live = { id: "owner-pane", pane_id: "owner-pane", workspace_id: "fixture-workspace", tab_id: "owner-tab", name: "Trackr Dev.Trackr Dev Orchestrator 1", managed_agent_id: null };
+  const live = { id: "owner-pane", pane_id: "owner-pane", workspace_id: "fixture-workspace", tab_id: "owner-tab", name: "Trackr Dev.Trackr Dev Orchestrator 1", managed_agent_id: owner.id, occupancy_id: "fixture-occupation" };
   const completed = { ...managed("completed-managed"), project_id: "fixture", agent_id: owner.id, assigned_agent: owner, status: "done", agent_binding: { agent_id: live.id, tab_id: live.tab_id, name: live.name, model: owner.model } };
-  const prompt = (id, steering) => ({ ...observed(id, "Subsequent native work", steering), project_id: "fixture", native_source: { ...observed(id, "", steering).native_source, agent_id: live.id, tab_id: live.tab_id, agent_name: live.name, endpoint: "http://fixture", workspace_durable_id: "fixture-durable" } });
+  const prompt = (id, steering) => ({ ...observed(id, "Subsequent native work", steering), project_id: "fixture", native_source: { ...observed(id, "", steering).native_source, agent_id: live.id, tab_id: live.tab_id, occupancy_id: live.occupancy_id, agent_name: live.name, endpoint: "http://fixture", workspace_durable_id: "fixture-durable" } });
   const ordinary = prompt("subsequent-ordinary", false), steering = prompt("subsequent-steering", true);
   S.managedAgents = [owner]; S.hierarchy = { workspaces: [{ id: "fixture-workspace", endpoint: "http://fixture", server_incarnation: "fixture-incarnation" }], agents: [live] };
   S.tasks = [completed, ordinary, steering]; S.connections = []; S.queue = {}; S.view = "dag"; S.selected = ""; S.agentFilter = ""; S.selectedEdge = ""; S.pick = null; S.drag = null; S.busy = false; S.uncertain = false;
@@ -3467,22 +3877,17 @@ for (const [boundary, change] of [
   ["endpoint", fixture => { fixture.ordinary.native_source.endpoint = "http://foreign"; }],
   ["durable workspace", fixture => { fixture.ordinary.native_source.workspace_durable_id = "foreign-durable"; }],
   ["observation tab", fixture => { fixture.ordinary.native_source.tab_id = "reused-tab"; }],
-  ["binding pane", fixture => { fixture.completed.agent_binding.agent_id = "other-pane"; }],
-  ["binding tab", fixture => { fixture.completed.agent_binding.tab_id = "other-tab"; }],
+  ["unattested replacement", fixture => { fixture.live.managed_agent_id = null; }],
+  ["reused occupation", fixture => { fixture.live.occupancy_id = "replacement-occupation"; }],
   ["live pane", fixture => { fixture.live.pane_id = "different-pane"; }],
   ["live workspace", fixture => { fixture.live.workspace_id = "foreign-workspace"; }],
   ["live endpoint", () => { S.hierarchy.workspaces[0].endpoint = "http://foreign"; }],
   ["live incarnation", () => { S.hierarchy.workspaces[0].server_incarnation = "replacement"; }],
-  ["binding project", fixture => { fixture.completed.project_id = "foreign-project"; }],
   ["roster project", fixture => { fixture.owner.project_id = "foreign-project"; }],
   ["historical-only runtime", () => { S.hierarchy.agents = []; }],
-  ["ambiguous owners", fixture => {
-    const other = { ...roster[1], project_id: "fixture" };
-    S.managedAgents.push(other); S.tasks.push({ ...fixture.completed, id: "conflicting-owner-task", agent_id: other.id, assigned_agent: other });
-  }],
 ]) {
   const fixture = ownerFixture(); change(fixture);
-  const nativeStillMatches = ["binding pane", "binding tab", "binding project", "roster project", "ambiguous owners"].includes(boundary);
+  const nativeStillMatches = boundary === "unattested replacement";
   assert.equal(api.taskAgentKey(fixture.ordinary), nativeStillMatches ? "native:owner-pane" : "unassigned", `${boundary} cannot infer a managed owner`);
 }
 {
@@ -3504,6 +3909,8 @@ for (const [boundary, change] of [
   S.agentFilter = `managed:${owner.id}`; S.selected = `task:${completed.id}`;
   S.managedAgents = []; // Reconciled retirement; the exact pane now belongs to an external OMP.
   live.name = owner.name;
+  live.managed_agent_id = null;
+  live.occupancy_id = "new-external-occupation";
   const history = JSON.stringify(S.tasks);
   api.renderBoard(); playbackApi.rosterOptions(); playbackApi.taskManagedAgentOptions(owner.id);
   assert.deepEqual(Array.from(api.agentFilterChoices(), choice => choice.key), [`native:${live.id}`]);
@@ -3511,7 +3918,7 @@ for (const [boundary, change] of [
   assert.equal($("task-managed-agent").children.some(option => !option.disabled), false);
   assert.equal(S.agentFilter, "unassigned"); assert.equal(S.selected, `task:${completed.id}`);
   assert.equal(S.geometry.positions.get(S.selected).laneKey, "unassigned");
-  assert.equal(S.geometry.positions.get(`task:${ordinary.id}`).laneKey, `native:${live.id}`);
+  assert.equal(S.geometry.positions.get(`task:${ordinary.id}`).laneKey, "unassigned", "a recycled pane cannot acquire the original prompt");
   assert.equal(JSON.stringify(S.tasks), history);
 }
 {
@@ -3537,9 +3944,11 @@ for (const [boundary, change] of [
   ["foreign endpoint", task => { task.native_source.endpoint = "foreign"; }],
   ["foreign durable workspace", task => { task.native_source.workspace_durable_id = "foreign"; }],
   ["reused tab", task => { task.native_source.tab_id = "old-tab"; }],
+  ["reused occupant", task => { task.native_source.occupancy_id = "old-occupation"; }],
   ["deleted source", task => { task.native_source.agent_deleted = true; }],
 ]) {
   const fixture = ownerFixture();
+  fixture.live.managed_agent_id = null;
   S.managedAgents = []; S.tasks = [fixture.ordinary, { ...fixture.steering, native_source: { ...fixture.steering.native_source }, model: "provider/latest" }];
   const latest = S.tasks[1]; change(latest);
   const rows = identityApi.projectNativeAgents();
@@ -3752,6 +4161,7 @@ checklistContext.todoState = () => null;
     request: async (path, _, id) => { calls.push([id, path]); assert.ok(replies.has(path), `unexpected poll: ${path}`); return replies.get(path); },
     acceptTaskList: snapshot => { board.tasks = snapshot.tasks; }, readTodoLists: noop, todoState: noop, refreshRosterHierarchy: noop,
     acceptPresence: noop, followHierarchyFocus: noop, render: noop, renderProjects: noop, controls: noop, renderInterventions: noop,
+    refreshGoalsReview: noop, maybeShowGoalsReview: noop,
     restoreProjectScroll: noop, message: text => assert.fail(text),
   });
   assert.equal(await refresh(), true);
@@ -3924,7 +4334,7 @@ checklistContext.todoState = () => null;
   };
   const checkWrite = (index, p) => {
     assert.equal(writes[index]?.url, `/api/hierarchy/agents/${encodeURIComponent(p.id)}/focus?project_id=${home.id}`);
-    assert.deepEqual(writes[index].target, { workspace_id: p.workspace_id, tab_id: p.tab_id, expected_name: p.name });
+    assert.deepEqual(writes[index].target, { workspace_id: p.workspace_id, tab_id: p.tab_id, expected_name: p.name, expected_occupancy_id: p.occupancy_id });
   };
   await poll(a); selectedOwner(`native:${a.id}`, `native:${a.id}`);
   await $("agents").click(); assert.equal(document.activeElement.dataset.agentId, a.id);
@@ -3971,6 +4381,13 @@ checklistContext.todoState = () => null;
   writes[5].respond({ ...hierarchy(c), workspaces: [{ id: c.workspace_id, endpoint: "socket", server_incarnation: "server-1" }] });
   await tick(); assert.equal(S.agentFilter, "", "a reply from an old incarnation cannot select or install its hierarchy");
   assert.equal(S.hierarchy.focused_agent_id, a.id); assert.equal(writes.length, 6);
+  // A choice queued while another focus is in flight cannot promote a replacement
+  // with identical project, workspace, pane, tab and display name.
+  await poll(a); chooseHeader(`native:${a.id}`); checkWrite(6, a);
+  chooseHeader(`native:${c.id}`);
+  S.hierarchy = { ...S.hierarchy, agents: S.hierarchy.agents.map(p => p.id === c.id ? { ...p, occupancy_id: "replacement-occupancy" } : p) };
+  writes[6].respond(hierarchy(a)); await tick();
+  assert.equal(writes.length, 7, "no retarget of a queued selection after same-pane replacement");
   for (const source of [null, "private_editor", "legacy"]) {
     focusContext.nativeSourceInfo = source && { source, private_creation_enabled: true,
       editor: source === "legacy" ? "not_instrumented" : "requires_live_attestation" };
@@ -4321,9 +4738,9 @@ for (const [code, stale] of [[200, screenshotsClean], [503, { detail: "Old read 
   const a4 = { ...owned("number-a4", fixture.owner), trigger_mode: "connection_only" };
   fixture.ordinary.status = "doing";
   const unassigned = [managed("number-unassigned1"), managed("number-unassigned2")];
-  const live = { ...fixture.live, id: "number-native", pane_id: "number-native", tab_id: "number-tab" };
+  const live = { ...fixture.live, managed_agent_id: null, occupancy_id: "native-occupation", id: "number-native", pane_id: "number-native", tab_id: "number-tab" };
   S.hierarchy.agents.push(live);
-  const native = { ...fixture.ordinary, id: "number-native-task", native_source: { ...fixture.ordinary.native_source, agent_id: live.id, tab_id: live.tab_id } };
+  const native = { ...fixture.ordinary, id: "number-native-task", native_source: { ...fixture.ordinary.native_source, agent_id: live.id, tab_id: live.tab_id, occupancy_id: live.occupancy_id } };
   S.tasks = [fixture.completed, b1, fixture.ordinary, b2, fixture.steering, b3, a4, ...unassigned, native];
   S.orderingVersion = 777; S.laneOrder = []; S.geometry = null;
   S.graphDirection = "top_to_bottom"; S.zoom = 1; S.boardKey = "";

@@ -1,4 +1,4 @@
-use herdr_trackr::types::{AvailableAgent, HerdrHierarchy, NativeAgentTarget, Project, WorkspaceBindingStatus};
+use herdr_trackr::types::{AvailableAgent, FocusNativeAgent, HerdrHierarchy, Project, WorkspaceBindingStatus};
 use uuid::Uuid;
 
 use super::{App, KanbanAgent, Work, roster::NativeRequest};
@@ -21,6 +21,7 @@ struct Pane {
     workspace: String,
     tab: String,
     pane: String,
+    occupancy: Option<Uuid>,
 }
 
 impl Pane {
@@ -37,6 +38,7 @@ impl Pane {
     fn matches(&self, project: &Project, live: &AvailableAgent) -> bool {
         self.current_project(project)
             && self.workspace == live.workspace_id && self.tab == live.tab_id && self.pane == live.pane_id
+            && self.occupancy == live.occupancy_id
     }
 
     fn new(project: &Project, live: &AvailableAgent) -> Self {
@@ -44,7 +46,7 @@ impl Pane {
         Self { project: project.id, endpoint: binding.endpoint.clone().expect("matched workspace"),
             incarnation: binding.server_incarnation.clone().expect("matched workspace"),
             durable: binding.durable_id, workspace: live.workspace_id.clone(),
-            tab: live.tab_id.clone(), pane: live.pane_id.clone() }
+            tab: live.tab_id.clone(), pane: live.pane_id.clone(), occupancy: live.occupancy_id }
     }
 }
 
@@ -116,19 +118,18 @@ impl App {
         let Some(owner) = self.kanban_agent.as_ref() else { return };
         let project = self.projects.iter().find(|p| Some(p.id) == self.project_id && !self.provisional_project(p.id));
         self.roster.sync_project(project);
-        self.roster.sync_native(project, &self.hierarchy, &self.tasks, &self.managed_agents);
+        self.roster.sync_native(project, &self.hierarchy, &self.tasks);
         self.roster.reflect_owner(owner);
     }
 
     pub(super) fn live_focus_target(&self, project: &Project, owner: &KanbanAgent) -> Option<&AvailableAgent> {
         let workspace = workspace(project, &self.hierarchy)?;
         let managed = |live: &AvailableAgent| super::roster::live_display_agent(
-            project, &self.hierarchy, &self.tasks, &self.managed_agents, live,
+            project, &self.hierarchy, &self.managed_agents, live,
         );
         let mut matches = self.hierarchy.agents.iter().filter(|live| {
             live.id == live.pane_id && live.workspace_id == workspace && match owner {
-                KanbanAgent::Native(id) => &live.id == id && live.managed_agent_id.is_none()
-                    && managed(live).is_none(),
+                KanbanAgent::Native(id) => &live.id == id && live.managed_agent_id.is_none(),
                 KanbanAgent::Managed(id) => managed(live).is_some_and(|agent| &agent.id == id),
                 KanbanAgent::Unassigned => false,
             }
@@ -149,19 +150,23 @@ impl App {
             && let Some(project) = self.projects.iter().find(|p| Some(p.id) == self.project_id && !self.provisional_project(p.id))
             && let Some(live) = self.live_focus_target(project, &owner)
         {
-            let request = NativeRequest::Focus(
-                self.focus_sync.epoch,
-                live.id.clone(),
-                NativeAgentTarget {
+            if let Some(expected_occupancy_id) = live.occupancy_id {
+                let request = NativeRequest::Focus(self.focus_sync.epoch, live.id.clone(), FocusNativeAgent {
                     workspace_id: live.workspace_id.clone(),
                     tab_id: live.tab_id.clone(),
                     expected_name: live.name.clone(),
-                },
-            );
-            let pane = Pane::new(project, live);
-            let project_id = pane.project;
-            self.focus_sync.pending = Some(pane);
-            self.send(Work::NativeAgent(project_id, request));
+                    expected_occupancy_id,
+                });
+                let pane = Pane::new(project, live);
+                let project_id = pane.project;
+                self.focus_sync.pending = Some(pane);
+                self.send(Work::NativeAgent(project_id, request));
+            } else {
+                self.message = "Selected in Trackr only: Herdr supplied no verified occupancy; no focus was sent.".into();
+                if self.roster.active {
+                    self.roster.feedback(&self.message);
+                }
+            }
         }
         self.set_kanban_agent(Some(owner));
         self.reflect_header_in_roster();
@@ -187,6 +192,18 @@ impl App {
         }) {
             return;
         }
+        let result = result.and_then(|hierarchy| {
+            if self.focus_location(&hierarchy)
+                .is_some_and(|(index, live)| sent.matches(&self.projects[index], live))
+            {
+                Ok(hierarchy)
+            } else {
+                Err(super::network::Failure {
+                    message: "Herdr did not confirm the originally selected occupancy. No retry was made.".into(),
+                    uncertain: true,
+                })
+            }
+        });
         match result {
             Ok(hierarchy) => self.accept_hierarchy(hierarchy, true),
             Err(error) => {

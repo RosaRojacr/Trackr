@@ -523,6 +523,7 @@ fn prepare_db_in(
         let BoardRef::Task { task_id } = reference;
         let task = store::get_connection_in(db, project_id, *task_id)
             .map_err(|error| invalid(error.to_string()))?;
+        store::supervision::require_current_task(db,*task_id).map_err(|error|conflict(error.to_string()))?;
         if task.native_source.is_some() && !allow_native {
             return Err(native_replay_required());
         }
@@ -1234,7 +1235,7 @@ pub(crate) fn afk_delete_task_connections_db_in(
         let BoardRef::Task { task_id: source } = connection.configuration.source;
         let mut blocked = {
             let mut statement = db.prepare(
-                "SELECT id FROM tasks WHERE project_id=?1 AND native_source_json IS NULL AND status<>'done' AND ordering_position >=
+                "SELECT id FROM queue_current_tasks WHERE project_id=?1 AND native_source_json IS NULL AND status<>'done' AND ordering_position >=
                  (SELECT ordering_position FROM tasks WHERE id=?2 AND project_id=?1)
                  ORDER BY ordering_position",
             )?;
@@ -2003,7 +2004,7 @@ fn resolve_evaluation(
         )?;
         if same_owner && target_position > source_position {
             let skipped = {
-                let mut s=tx.prepare("SELECT id FROM tasks WHERE ordering_position>?1 AND ordering_position<?2 AND project_id=?3 AND native_source_json IS NULL AND status='todo' ORDER BY ordering_position")?;
+                let mut s=tx.prepare("SELECT id FROM queue_current_tasks WHERE ordering_position>?1 AND ordering_position<?2 AND project_id=?3 AND native_source_json IS NULL AND status='todo' ORDER BY ordering_position")?;
                 s.query_map(
                     params![source_position, target_position, project_id.to_string()],
                     |r| r.get::<_, String>(0),
@@ -2027,7 +2028,7 @@ fn resolve_evaluation(
         }
         let reset_ids = {
             let mut s = tx.prepare(
-                "SELECT id FROM tasks WHERE ((?5 AND ordering_position BETWEEN ?1 AND ?2) OR id=?3) AND project_id=?4 AND native_source_json IS NULL ORDER BY ordering_position",
+                "SELECT id FROM queue_current_tasks WHERE ((?5 AND ordering_position BETWEEN ?1 AND ?2) OR id=?3) AND project_id=?4 AND native_source_json IS NULL ORDER BY ordering_position",
             )?;
             s.query_map(
                 params![
@@ -2047,8 +2048,8 @@ fn resolve_evaluation(
                 .map_err(|e| invalid(e.to_string()))?;
             tx.execute("INSERT INTO connection_task_history(decision_id,task_id,snapshot) VALUES (?1,?2,?3)",params![id.to_string(),reset,serde_json::to_string(&task)?])?;
         }
-        tx.execute("DELETE FROM connection_queue_skips WHERE task_id IN (SELECT id FROM tasks WHERE ((?5 AND ordering_position BETWEEN ?1 AND ?2) OR id=?3) AND project_id=?4 AND native_source_json IS NULL)",params![target_position,source_position,target.to_string(),project_id.to_string(),same_owner])?;
-        tx.execute("UPDATE tasks SET status='todo',execution_state='idle',execution_error=NULL,execution_output=NULL,subtasks_json='[]',subagents_json='[]',loop_progress_json=NULL WHERE ((?5 AND ordering_position BETWEEN ?1 AND ?2) OR id=?3) AND project_id=?4 AND native_source_json IS NULL",params![target_position,source_position,target.to_string(),project_id.to_string(),same_owner])?;
+        tx.execute("DELETE FROM connection_queue_skips WHERE task_id IN (SELECT id FROM queue_current_tasks WHERE ((?5 AND ordering_position BETWEEN ?1 AND ?2) OR id=?3) AND project_id=?4 AND native_source_json IS NULL)",params![target_position,source_position,target.to_string(),project_id.to_string(),same_owner])?;
+        tx.execute("UPDATE tasks SET status='todo',execution_state='idle',execution_error=NULL,execution_output=NULL,subtasks_json='[]',subagents_json='[]',loop_progress_json=NULL WHERE ((?5 AND ordering_position BETWEEN ?1 AND ?2) OR id=?3) AND project_id=?4 AND native_source_json IS NULL AND id NOT IN (SELECT task_id FROM workspace_supervision_retired)",params![target_position,source_position,target.to_string(),project_id.to_string(),same_owner])?;
         // Durable, scoped admission is committed with the resolved receipt below.
         // Saves/imports/duplicates never copy this table, and idempotent resolve
         // returns above before it can issue a second grant.
@@ -2245,6 +2246,7 @@ pub fn model_task_in(project_id: Uuid, config: &Configuration, id: Uuid, prompt:
         subtasks: Vec::new(),
         subagents: Vec::new(),
         loop_progress: None,
+        elapsed_ms: None,
         status: Status::Doing,
         execution_state: ExecutionState::Running,
         execution_activity: None,
@@ -3578,6 +3580,12 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
+            // This card cannot cross the selected source's ordered barrier.
+            // Its position must not hide the authorized prerequisites behind it.
+            let protected = store::create(
+                &path,
+                serde_json::from_value(json!({"title":"Protected suffix", "agent_id":a.id})).unwrap(),
+            ).unwrap();
             let prerequisite = store::create(
                 &path,
                 serde_json::from_value(json!({
@@ -3635,6 +3643,7 @@ mod tests {
                 "Transitive prerequisite can cross its dependent's barrier",
             );
             complete(&path, prerequisite.id, "Direct prerequisite now ready");
+            assert_eq!(store::get(&path, protected.id).unwrap().execution_state, ExecutionState::Idle);
             complete(
                 &path,
                 target.id,
@@ -5110,6 +5119,7 @@ mod tests {
         let loop_progress = crate::types::LoopProgress {
             iteration: 7,
             elapsed_ms: 42_000,
+            iteration_elapsed_ms: Some(3_000),
         };
         store::save_loop_progress(
             &path,

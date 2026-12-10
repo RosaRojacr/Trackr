@@ -1,5 +1,6 @@
 pub mod api;
 mod api_routes;
+pub mod completion_checks;
 pub mod context_client;
 pub mod execution_support;
 pub mod executor;
@@ -12,6 +13,7 @@ pub mod launcher;
 pub mod maintenance;
 pub mod mcp;
 pub mod model_catalog;
+mod native_launch;
 mod native_sources;
 mod native_tasks;
 #[cfg(feature = "openapi")]
@@ -28,6 +30,7 @@ pub mod routing;
 pub mod routing_code;
 pub mod screenshots;
 pub mod store;
+mod supervision;
 pub mod task_images;
 mod todo_migration;
 pub mod todos;

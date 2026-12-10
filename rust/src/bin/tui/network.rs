@@ -10,7 +10,8 @@ use std::{
 
 use herdr_trackr::questions::{Question, QuestionAnswer, QuestionList, QuestionStatus};
 use herdr_trackr::types::{
-    CreateProject, HerdrHierarchy, NativeSourceChoice, Project, ProjectChanges, ProjectList,
+    CreateProject, HerdrHierarchy, Project, ProjectChanges, ProjectGoals, ProjectList, UpdateProjectGoals,
+    CompletionCheckState, SubmitCompletionCandidate,
     ProjectNativeSource, QueueState, ReorderTasks,
     Status, Task, TaskConfig, TaskKind, TaskList, UserMode, UserPresence,
 };
@@ -39,8 +40,13 @@ pub enum Work {
     ProjectScope(Option<uuid::Uuid>, u64),
     LoadBoard,
     ProjectCatalog(u64),
-    CreateProject(CreateProject, Option<NativeSourceChoice>),
+    CreateProject(CreateProject),
     RenameProject(uuid::Uuid, uuid::Uuid, Value),
+    ReadProjectGoals(uuid::Uuid, uuid::Uuid),
+    ReadOrchestrateGoals(uuid::Uuid, uuid::Uuid),
+    SaveProjectGoals(uuid::Uuid, uuid::Uuid, UpdateProjectGoals),
+    ReadCompletionCheck(uuid::Uuid, uuid::Uuid),
+    SubmitCompletionCandidate(uuid::Uuid, uuid::Uuid, SubmitCompletionCandidate),
     ProjectParallelism(uuid::Uuid, u16),
     ProjectAgentLimit(uuid::Uuid, u16),
     DeleteProject(uuid::Uuid),
@@ -82,6 +88,10 @@ pub enum Update {
     ProjectMembership(Result<ProjectChanges, String>),
     ProjectCreated(uuid::Uuid, Result<Project, Failure>),
     ProjectRenamed(uuid::Uuid, uuid::Uuid, Result<Project, Failure>),
+    ProjectGoals(uuid::Uuid, uuid::Uuid, Result<ProjectGoals, Failure>),
+    OrchestrateGoals(uuid::Uuid, uuid::Uuid, Result<ProjectGoals, Failure>),
+    CompletionCheck(uuid::Uuid, uuid::Uuid, Result<CompletionCheckState, Failure>),
+    GoalsReview(uuid::Uuid, Result<herdr_trackr::types::WorkspaceGoalReview, Failure>),
     ProjectParallelism(uuid::Uuid, Result<Project, Failure>),
     ProjectAgentLimit(uuid::Uuid, Result<Project, Failure>),
     ProjectDeleted(uuid::Uuid, Result<ProjectList, String>),
@@ -235,7 +245,13 @@ pub fn worker(base: String) -> anyhow::Result<(Sender<Work>, Sender<Update>, Rec
         project_id: None,
     };
     thread::spawn(move || {
-        for (serial, projects) in activity_rx {
+        for (serial, projects, scope) in activity_rx {
+            if let Some((id, epoch)) = scope {
+                let review = activity_api.get(&format!("/api/projects/{id}/goals/review"));
+                if activity_updates.send(Update::ProjectRead(id, epoch, Box::new(Update::GoalsReview(id, review)))).is_err() {
+                    break;
+                }
+            }
             let activity = activity_api.project_activity(projects);
             if activity_updates
                 .send(Update::ProjectActivity(serial, activity))
@@ -369,11 +385,11 @@ pub fn worker(base: String) -> anyhow::Result<(Sender<Work>, Sender<Update>, Rec
                     }
                 }
                 Work::ProjectActivity(serial, projects) => {
-                    if activity_tx.send((serial, projects)).is_err() {
+                    if activity_tx.send((serial, projects, scope)).is_err() {
                         break;
                     }
                 }
-                work @ Work::CreateProject(..) => {
+                work @ Work::CreateProject(_) => {
                     let mut gate = ingress_gate.lock().expect("workspace membership gate");
                     gate.0 = gate.0.wrapping_add(1);
                     gate.1 += 1;
@@ -401,8 +417,13 @@ pub fn worker(base: String) -> anyhow::Result<(Sender<Work>, Sender<Update>, Rec
                 &work,
                 Work::RefreshProjects
                     | Work::SelectProject(_)
-                    | Work::CreateProject(..)
+                    | Work::CreateProject(_)
                     | Work::RenameProject(_, _, _)
+                    | Work::ReadProjectGoals(..)
+                    | Work::ReadOrchestrateGoals(..)
+                    | Work::SaveProjectGoals(..)
+                    | Work::ReadCompletionCheck(..)
+                    | Work::SubmitCompletionCandidate(..)
                     | Work::ProjectParallelism(_, _)
                     | Work::ProjectAgentLimit(_, _)
                     | Work::DeleteProject(_)
@@ -495,13 +516,36 @@ pub fn worker(base: String) -> anyhow::Result<(Sender<Work>, Sender<Update>, Rec
                         api.get("/api/project-changes").map_err(|error| error.message);
                     Update::ProjectMembership(result)
                 }
-                Work::CreateProject(request, source) => {
-                    Update::ProjectCreated(request.operation_id, api.create_project(request, source))
+                Work::CreateProject(request) => {
+                    Update::ProjectCreated(request.operation_id, api.create_project(request))
                 }
                 Work::RenameProject(id, operation_id, body) => Update::ProjectRenamed(
                     id,
                     operation_id,
                     api.request(Method::PATCH, &format!("/api/projects/{id}"), Some(body), true),
+                ),
+                Work::ReadProjectGoals(id, session) | Work::ReadOrchestrateGoals(id, session) => {
+                    let goals = api.get(&format!("/api/projects/{id}/goals"));
+                    let update = if matches!(work, Work::ReadProjectGoals(..)) {
+                        Update::ProjectGoals(id, session, goals)
+                    } else {
+                        Update::OrchestrateGoals(id, session, goals)
+                    };
+                    // Resolve the enrollment lock before delivering editable goals.
+                    let check = api.get(&format!("/api/projects/{id}/completion-check"));
+                    if sender.send(Update::CompletionCheck(id, session, check)).is_err() { break; }
+                    update
+                }
+                Work::ReadCompletionCheck(id, session) => Update::CompletionCheck(
+                    id, session, api.get(&format!("/api/projects/{id}/completion-check")),
+                ),
+                Work::SubmitCompletionCandidate(id, session, body) => Update::CompletionCheck(
+                    id, session, api.request(Method::PUT, &format!("/api/projects/{id}/completion-check/candidate"),
+                        Some(json!(body)), false),
+                ),
+                Work::SaveProjectGoals(id, session, body) => Update::ProjectGoals(
+                    id, session, api.request(Method::PUT, &format!("/api/projects/{id}/goals"),
+                        Some(json!(body)), false),
                 ),
                 Work::DeleteProject(id) => {
                     let result: Result<ProjectList, String> = api
@@ -719,16 +763,12 @@ impl Api {
         self.request_at(Method::GET, path, format!("{}{path}", self.base), None, false)
     }
 
-    fn create_project(&self, request: CreateProject, source: Option<NativeSourceChoice>) -> Result<Project, Failure> {
-        let path = match source {
-            None => std::borrow::Cow::Borrowed("/api/projects"),
-            Some(choice) => std::borrow::Cow::Owned(format!("/api/projects?native_source={}", choice.as_str())),
-        };
+    fn create_project(&self, request: CreateProject) -> Result<Project, Failure> {
         let body = match request.name {
             Some(name) => json!({"name": name, "operation_id": request.operation_id}),
             None => json!({"operation_id": request.operation_id}),
         };
-        self.request(Method::POST, &path, Some(body), true)
+        self.request(Method::POST, "/api/projects", Some(body), true)
     }
 
     fn screenshot(
@@ -1015,8 +1055,8 @@ impl Api {
                 .unwrap_or_else(|| format!("The backend rejected the request ({status})."));
             return Err(Failure {
                 message,
-                // The Orchestrate endpoint inserts only on a successful response path; a received
-                // error response therefore confirms that no generated tasks were committed.
+                // A received planner rejection confirms no generated tasks, but admission
+                // may already have saved goals. The form requires a fresh goals read.
                 uncertain: path != "/api/task-lists" && writing && !status.is_client_error(),
             });
         }
@@ -1229,10 +1269,16 @@ impl Api {
     }
 
     fn generate_list_inner(&self, form: &mut Form) -> Result<TaskList, Failure> {
+        let Some(draft) = form.goals.as_deref() else {
+            return Err(Failure { message: "No Orchestrate draft is open.".into(), uncertain: false });
+        };
+        if self.project_id != Some(draft.project_id) {
+            return Err(Failure { message: "Workspace changed. Your goals draft was not submitted.".into(), uncertain: false });
+        }
         self.prepare_context(form)?;
-        let ask_user_target = if form.task_type_preferences.ask_user > 1 {
+        let ask_user_target = if form.requires_target() {
             let agent_id = form.agent_id().ok_or_else(|| Failure {
-                message: "A Ask User target is required.".into(),
+                message: "An Ask User target is required.".into(),
                 uncertain: false,
             })?;
             let agent = form
@@ -1252,19 +1298,29 @@ impl Api {
         } else {
             None
         };
+        let goals = form.goals.as_mut().expect("Orchestrate draft checked above");
+        let super::form::GoalsBase::Ready(revision) = goals.base else {
+            return Err(Failure { message: "Read current workspace goals before orchestrating.".into(), uncertain: false });
+        };
+        // The response returns tasks, not a new goals revision. Even a planning
+        // failure can follow a successful goals write. Never silently rebase.
+        goals.base = super::form::GoalsBase::Reopen;
         self.request(
             Method::POST,
             "/api/task-lists",
             Some(json!({
-                "title": form.title.text,
-                "description": form.description.expanded_text(),
+                "goals": goals.input.text,
+                "expected_goals_revision": revision,
                 "model": form.model,
                 "usage_policy": form.usage_policy,
                 "task_type_preferences": form.task_type_preferences,
                 "ask_user_target": ask_user_target,
             })),
             false,
-        )
+        ).map_err(|mut error| {
+            error.message.push_str(" Draft kept. Copy it before reopening Orchestrate to read the current goals.");
+            error
+        })
     }
 }
 
@@ -1371,6 +1427,11 @@ mod tests {
                 let mut stream = accept();
                 match request(&mut stream).0.as_str() {
                     "GET /api/project-changes HTTP/1.1" => watch = Some(stream),
+                    "GET /api/projects/00000000-0000-0000-0000-000000000001/goals/review HTTP/1.1" => {
+                        respond(&mut stream, json!({
+                            "revision": 11, "decision_required": true, "reason": "Goals are not actionable."
+                        }).to_string());
+                    }
                     "GET /api/questions HTTP/1.1" => activity = Some(stream),
                     path => panic!("unexpected background read: {path}"),
                 }
@@ -1396,10 +1457,14 @@ mod tests {
             watch.unwrap()
         });
         let (work, _, updates) = worker(base).unwrap();
+        let project = uuid::Uuid::from_u128(1);
+        work.send(Work::ProjectScope(Some(project), 1)).unwrap();
         work.send(Work::ProjectActivity(1, Vec::new())).unwrap();
         held_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        work.send(Work::ProjectScope(Some(uuid::Uuid::from_u128(1)), 1))
-            .unwrap();
+        assert!(matches!(updates.recv_timeout(Duration::from_secs(2)),
+            Ok(Update::ProjectRead(id, 1, update)) if id == project
+                && matches!(&*update, Update::GoalsReview(id, Ok(review)) if *id == project
+                    && review.revision == 11 && review.decision_required)));
         work.send(Work::Playback(false)).unwrap();
         let playback = updates.recv_timeout(Duration::from_secs(2));
         release_tx.send(()).unwrap();
@@ -1837,18 +1902,18 @@ mod tests {
     }
 
     #[test]
-    fn create_keeps_source_in_query_and_operation_in_body() {
+    fn create_posts_only_the_operation_and_optional_name_without_a_source() {
         let operation_id = uuid::Uuid::from_u128(45);
-        for (source, path) in [
-            (None, "POST /api/projects"),
-            (Some(NativeSourceChoice::Legacy), "POST /api/projects?native_source=legacy"),
-            (Some(NativeSourceChoice::PrivateEditor), "POST /api/projects?native_source=private_editor"),
-        ] {
-            let (mut api, server) = server(vec![response(path, "409 Conflict", json!({"detail":"Rejected"}))]);
+        for name in [None, Some("Design")] {
+            let (mut api, server) = server(vec![response("POST /api/projects", "409 Conflict", json!({"detail":"Rejected"}))]);
             api.project_id = None;
-            let failure = api.create_project(CreateProject { name: None, operation_id }, source).unwrap_err();
+            let failure = api.create_project(CreateProject { name: name.map(str::to_owned), operation_id }).unwrap_err();
             assert!(!failure.uncertain);
-            assert_eq!(server.join().unwrap(), [json!({"operation_id": operation_id})]);
+            let expected = match name {
+                Some(name) => json!({"name": name, "operation_id": operation_id}),
+                None => json!({"operation_id": operation_id}),
+            };
+            assert_eq!(server.join().unwrap(), [expected]);
         }
     }
 
@@ -1858,12 +1923,12 @@ mod tests {
         for path in ["/api/project-native-source", "/api/hierarchy", "/api/hierarchy/tabs", "/api/hierarchy/agents", "/api/spaces", "/api/models"] {
             assert_eq!(api.scoped_url(path), format!("http://fixture{path}?project_id={}", api.project_id.unwrap()));
         }
-        assert_eq!(api.scoped_url("/api/projects?native_source=private_editor"), "http://fixture/api/projects?native_source=private_editor");
+        assert_eq!(api.scoped_url("/api/projects"), "http://fixture/api/projects");
     }
 
     #[test]
     fn native_mutations_encode_exact_opaque_identity_and_project_scope() {
-        use herdr_trackr::types::{NativeAgentTarget, UpdateNativeAgent};
+        use herdr_trackr::types::{FocusNativeAgent, NativeAgentTarget, UpdateNativeAgent};
         let (api, server) = server(vec![
             response(
                 "PUT /api/hierarchy/agents/pane%20%2F%3F%23%25",
@@ -1915,10 +1980,11 @@ mod tests {
         assert_eq!(deleted.workspaces[0].id, "w-new");
         api.native_agent(
             project,
-            super::super::roster::NativeRequest::Focus(7, "pane /?#%".into(), NativeAgentTarget {
+            super::super::roster::NativeRequest::Focus(7, "pane /?#%".into(), FocusNativeAgent {
                 workspace_id: "workspace &".into(),
                 tab_id: "tab/?".into(),
                 expected_name: "Name &?".into(),
+                expected_occupancy_id: uuid::Uuid::from_u128(42),
             }),
         ).unwrap();
         let bodies = server.join().unwrap();
@@ -1933,6 +1999,7 @@ mod tests {
         assert!(bodies[1].is_null());
         assert_eq!(bodies[2], json!({
             "workspace_id": "workspace &", "tab_id": "tab/?", "expected_name": "Name &?",
+            "expected_occupancy_id": "00000000-0000-0000-0000-00000000002a",
         }));
     }
 
@@ -2016,6 +2083,40 @@ mod tests {
         form.inherit_project(Some(&project()));
         super::super::tests::assign_form_owner(&mut form);
         form
+    }
+
+    #[test]
+    fn orchestrate_submits_exact_loaded_revision_and_never_rebases_after_conflict() {
+        use super::super::form::GoalsBase;
+
+        for text in ["", " \tShip 🎯\r\n "] {
+            let project = project();
+            let mut form = Form::new_orchestrate(
+                project.id, uuid::Uuid::new_v4(), Some("provider/model"),
+                serde_json::from_value(hierarchy()).unwrap(), &[], Default::default(), Default::default(),
+            );
+            form.inherit_project(Some(&project));
+            let goals = form.goals.as_mut().unwrap();
+            goals.base = GoalsBase::Ready(12);
+            goals.input = Input::new(text);
+            let (api, handle) = server(vec![
+                response("GET /api/hierarchy", "200 OK", hierarchy()),
+                response("POST /api/task-lists", "409 Conflict", json!({"detail":"Workspace goals changed."})),
+            ]);
+            let err = api.generate_list(&mut form).unwrap_err();
+            assert!(err.message.contains("Workspace goals changed."));
+            let bodies = handle.join().unwrap();
+            let body = &bodies[1];
+            assert_eq!(body["expected_goals_revision"], 12);
+            assert_eq!(body["goals"], text);
+            assert_eq!(body["model"], "provider/model");
+            assert_eq!(body["ask_user_target"]["agent_id"], "a-new");
+            assert!(body.get("title").is_none() && body.get("description").is_none());
+            let goals = form.goals.as_ref().unwrap();
+            assert_eq!(goals.base, GoalsBase::Reopen);
+            assert_eq!(goals.input.text, text);
+            assert!(!form.enabled(Field::Save));
+        }
     }
 
     fn task_request(edit: bool) -> &'static str {

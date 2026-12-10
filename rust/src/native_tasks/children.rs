@@ -155,8 +155,9 @@ pub(super) fn project<'a>(journal: &'a Journal, live: &Live) -> HashMap<&'a str,
     for (i,e) in entries.iter().enumerate() {
         let parent = e.parent.as_deref().and_then(|p| by_id.get(p).copied());
         parents.push(parent);
-        roots.push(match &e.kind { EntryKind::Prompt(p) if !p.steering => Some(i), EntryKind::Reset => None, _ => parent.and_then(|p:usize| roots[p]) });
-        resets.push(if matches!(&e.kind, EntryKind::Reset) { Some(i) } else { parent.and_then(|p| resets[p]) });
+        let boundary = matches!(&e.kind, EntryKind::Reset | EntryKind::PrivatePrompt);
+        roots.push(match &e.kind { EntryKind::Prompt(p) if !p.steering => Some(i), _ if boundary => None, _ => parent.and_then(|p:usize| roots[p]) });
+        resets.push(if boundary { Some(i) } else { parent.and_then(|p| resets[p]) });
         leaves.push(i);
         for id in e.children.iter().flat_map(|data| &data.calls) {
             calls.entry(id.as_str()).and_modify(|old| *old = None).or_insert(Some(i));

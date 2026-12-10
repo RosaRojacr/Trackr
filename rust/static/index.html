@@ -9,7 +9,7 @@
   <button id="project-tab" class="project-tab" type="button" aria-controls="project-switcher" aria-expanded="false" aria-keyshortcuts="F2">Projects</button>
   <aside id="project-switcher" class="project-switcher" aria-labelledby="project-switcher-heading" aria-hidden="true" inert>
     <div class="section-heading"><h2 id="project-switcher-heading">Projects</h2><button id="project-close" type="button" aria-label="Close project switcher">Close</button></div>
-    <p class="muted">Browsing never focuses Herdr. Each project has one Herdr workspace. New project creates both immediately with the native Workspace N name; rename changes both names. Project membership does not grant execution authorization.</p>
+    <p class="muted">New Workspace creates a Trackr project and a Herdr workspace with the default Workspace N name; renaming changes both names. New workspaces use the Editable source when configured, or the sole source in a single-source installation. Paired creation requires the connected normal two-source Herdr viewer. Editing requires a verified live connection to the conversation owner. Existing conversations stay in their original workspace. Browsing never focuses Herdr, and project membership does not grant execution authorization.</p>
     <div id="project-list" role="list" aria-label="Persisted projects"></div>
     <section id="project-settings" aria-label="Selected project settings" hidden>
       <h3 id="project-settings-heading">Project</h3>
@@ -22,15 +22,7 @@
     </section>
     <p id="project-message" role="status" aria-live="polite"></p>
     <p id="project-create-message" role="status" aria-live="polite"></p>
-    <label id="project-create-source-field">Source for new workspace
-      <select id="project-create-source" aria-describedby="project-create-source-help">
-        <option value="">Configured primary (default)</option>
-        <option value="legacy">Legacy · no live context editor</option>
-        <option value="private_editor">Private editor · live attestation required</option>
-      </select>
-    </label>
-    <p id="project-create-source-help" class="muted">A source choice applies only to the new workspace. An unavailable source is not replaced by another.</p>
-    <button id="project-create" type="button">New project</button>
+    <button id="project-create" type="button">New Workspace</button>
     <button id="project-create-replay" type="button" hidden>Retry same creation operation</button>
     <button id="project-status-refresh" type="button">Refresh project status</button>
   </aside>
@@ -66,7 +58,7 @@
     </nav>
     <span id="snapshot" class="muted" aria-live="polite"></span>
   </header>
-  <div class="project-tab-row"><nav id="project-tabs" class="project-tabs" aria-label="Projects; scroll horizontally to browse"></nav><button id="project-add" type="button" aria-label="New project and workspace">+</button></div>
+  <div class="project-tab-row"><nav id="project-tabs" class="project-tabs" aria-label="Projects; scroll horizontally to browse"></nav><button id="project-add" type="button" aria-label="New Workspace">+</button></div>
   <p id="project-authority" class="inherited-binding" data-project-authority role="status" aria-live="polite"></p>
   <p id="project-source-message" role="status" aria-live="polite" hidden></p>
   <main>
@@ -116,7 +108,7 @@
           <section id="selected-todo" aria-label="Selected task checklist" hidden><h4>Todo checklist</h4><p id="selected-todo-status" role="status"></p><button id="selected-todo-open" type="button">Inspect exact native checklist</button><details id="selected-todo-preview"><summary>Full authored plan · preview, not native acknowledgement</summary></details></section>
           <section id="selected-subagents" aria-label="Selected task subagents" hidden><h4>OMP subagents</h4><div id="selected-subagent-list"></div></section>
           <section id="selected-goals" aria-label="Task goal attempts" hidden>
-            <h4>Goal attempts and worker recovery</h4><p class="muted">Goal reports say what the run achieved. Open recovery incidents identify what the recovery owner still needs to verify; they are not questions for the user.</p>
+            <h4>Goal attempts and worker recovery</h4><p class="muted">Goal reports say what each attempt achieved. Open incidents record the recovery owner's next check; they are not user questions. Play permits eligible work. It does not change the owner, answer a decision or authorize replay of uncertain effects.</p>
             <button id="read-goals" type="button">Read goal attempts</button><p id="goal-status" role="status"></p><div id="goal-attempts"></div>
           </section>
 
@@ -201,6 +193,7 @@
     <button id="owner-context-new" type="button" hidden disabled>New Subcategory</button>
     <button id="owner-context-rename" type="button">Rename</button>
     <button id="owner-context-delete" class="danger" type="button">Delete</button>
+    <button id="owner-context-goals" type="button" aria-haspopup="dialog" aria-controls="workspace-goals-dialog" aria-keyshortcuts="G" hidden disabled>Set Workspace Goals</button>
   </dialog>
   <dialog id="workspace-rename-dialog" class="editor-dialog compact-rename" aria-labelledby="workspace-rename-heading">
     <form id="workspace-rename-form">
@@ -208,6 +201,20 @@
       <div class="editor-body"><label>Name: <input id="workspace-rename-name" required maxlength="200" data-menu-label-limit="100" autocomplete="off"></label>
       <p id="workspace-rename-message" role="status" aria-live="polite"></p></div>
       <div class="dialog-actions"><button type="submit">Save</button><button type="button" data-close="workspace-rename-dialog">Cancel</button></div>
+    </form>
+  </dialog>
+  <dialog id="workspace-goals-dialog" class="editor-dialog" aria-labelledby="workspace-goals-heading">
+    <form id="workspace-goals-form">
+      <div class="section-heading"><h2 id="workspace-goals-heading">Set Workspace Goals</h2><button id="workspace-goals-close" type="button" data-close="workspace-goals-dialog" aria-label="Close workspace goals decision" hidden>Close</button></div>
+      <div class="editor-body">
+        <p id="workspace-goals-reason" class="preserve-lines" hidden></p>
+        <section id="workspace-completion" class="completion-check" aria-label="Completion check" hidden></section>
+        <label id="workspace-goals-label" for="workspace-goals-text">Workspace Goals (Leave blank to auto-fill): <span id="workspace-goals-count">0/10000</span></label>
+        <p id="workspace-goals-validation" class="failure" role="status" hidden></p>
+        <textarea id="workspace-goals-text" data-multiline-fill aria-labelledby="workspace-goals-label" aria-errormessage="workspace-goals-validation" readonly></textarea>
+        <p id="workspace-goals-message" role="status" aria-live="polite"></p>
+      </div>
+      <div class="dialog-actions"><button id="workspace-goals-rewrite" type="button" hidden>Rewrite</button><button id="workspace-goals-autofill" type="button" hidden>Auto-fill</button><button id="workspace-goals-save" type="submit" aria-keyshortcuts="Control+S Meta+S" title="Save (Ctrl/Cmd+S)" disabled>Save</button><button id="workspace-goals-cancel" type="button" data-close="workspace-goals-dialog">Cancel</button></div>
     </form>
   </dialog>
   <dialog id="owner-delete-dialog" class="editor-dialog compact-rename" aria-labelledby="owner-delete-heading" aria-describedby="owner-delete-copy">
@@ -220,6 +227,7 @@
   <dialog id="intervention-dialog" aria-labelledby="intervention-heading" aria-describedby="intervention-navigation-help intervention-help">
     <div class="intervention-header"><h2 id="intervention-heading" tabindex="-1">Shared Questions &amp; Decisions</h2><button class="intervention-close" type="button" data-close="intervention-dialog" aria-label="Close shared questions and decisions"><svg class="outline-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
     
+    <button id="intervention-workspace-goals" type="button" hidden>Review workspace goals</button>
     <form id="intervention-form">
       <div class="intervention-content-heading">
         <p id="intervention-eyebrow" class="intervention-eyebrow" hidden></p><h3 id="intervention-title"></h3><h3 id="intervention-question" class="preserve-lines" hidden></h3>
@@ -281,10 +289,12 @@
       </details>
       <details class="roster-policy">
         <summary>Agent permissions, ownership and project policy</summary>
-        <p id="roster-help" class="muted">New Task selects the current named owner, or the first roster owner when none is selected. The initial owner is listed first, followed by lane order. Create an agent here if the roster is empty. Existing model-owned tasks keep their ownership until explicitly reassigned; Shared model agent is not a selectable UI mode. The HTTP/MCP/CLI nullable agent_id contract remains available. Named agents are durable identities; creation immediately provisions an idle Herdr agent in this workspace without starting tasks or playback. Distinct owners can work independently, even with the same model.</p>
+        <p id="roster-help" class="muted">New Task selects the current named owner, or the first roster owner when none is selected. The initial owner is listed first, followed by lane order. When both sources are configured, select an Editable workspace to add an agent. Existing agents stay in their original workspace. Existing model-owned tasks keep their ownership until explicitly reassigned; Shared model agent is not a selectable UI mode. The HTTP/MCP/CLI nullable agent_id contract remains available. Named agents are durable identities; creation provisions an idle Herdr agent without starting tasks or playback. Distinct owners can work independently, even with the same model.</p>
         <p class="muted">Live native agents created in Herdr stay native: Edit renames the exact pane in place without restarting its session or making it a managed execution owner. Delete closes only that pane, including active work, while preserving saved session history. Native model, color and playback are not editable here. Historical-only records cannot be edited or deleted from this menu.</p>
+        <p id="roster-context-help" class="muted">Context lists named Trackr agents and live agents whose Trackr ownership is verified. Agents started independently in Herdr remain in the roster, but cannot be selected for Context. If they are the workspace’s only agents, the board’s Context tab is also unavailable. Task Details remain available.</p>
         <p id="roster-delete-help" class="muted">Delete immediately removes the selected agent and stops its active work. Task results and saved sessions remain. No confirmation follows.</p>
         <p id="roster-playback-help" class="muted">Agent Play grants permission, not project Play. Agent Pause blocks new work and holds active managed work at the next model/tool boundary without cancellation. Project Pause and quota gates still dominate. A permitted agent with a verified boundary-held or waiting attempt is Permitted · Armed, including while the project is paused. Actual in-flight model/tool work remains Permitted · Running after Project Pause; if that agent's permission is paused while work drains, it is Paused · Running. No owned attempt is Permitted · Idle or Paused. Unknown means an active attempt has no verified live evidence, including older backends; permission never proves activity. Details retain held task titles and execution state while history stays immutable.</p>
+        <p class="muted">At serial limit 1, an ordinary paused FIFO head waits. A paused named owner’s pending goal retry or repair can yield the free slot to independent eligible work. Prerequisites and ordered route barriers still apply; no owner is substituted.</p>
         <button id="parallelism-refresh" type="button">Refresh persisted state</button>
         <h3>Project Concurrency: 1–16</h3>
         <p class="muted">Controls this project's ordinary task admission, not a global limit. Project Agent Limit is separate roster capacity.</p>
@@ -308,7 +318,7 @@
     </form>
     <div id="roster-actions" class="dialog-actions agent-actions">
       <button id="roster-new" class="standard-toolbar-button" type="button" aria-keyshortcuts="N" aria-label="New">New <kbd class="menu-keycap">N</kbd></button>
-      <button id="roster-details-toggle" class="standard-toolbar-button" type="button" aria-haspopup="dialog" aria-controls="context-dialog" aria-keyshortcuts="C">Context <kbd class="menu-keycap">C</kbd></button>
+      <button id="roster-details-toggle" class="standard-toolbar-button" type="button" aria-haspopup="dialog" aria-controls="context-dialog" aria-describedby="roster-context-help" aria-keyshortcuts="C" disabled>Context <kbd class="menu-keycap">C</kbd></button>
       <button id="roster-edit-selected" class="standard-toolbar-button" type="button" aria-keyshortcuts="E" aria-label="Edit">Edit <kbd class="menu-keycap">E</kbd></button>
       <button id="roster-delete-selected" class="standard-toolbar-button" type="button" aria-describedby="roster-delete-help" aria-keyshortcuts="D Delete" aria-label="Delete">Delete <kbd class="menu-keycap">D</kbd></button>
       <button id="roster-close-footer" class="standard-toolbar-button" type="button" data-close="roster-dialog">Close</button>
@@ -349,8 +359,8 @@
       </div>
     </div>
     <div id="context-actions" class="dialog-actions agent-actions">
-      <button class="standard-toolbar-button" type="button" disabled title="Requires the private operator Context menu in the Trackr TUI"><svg class="outline-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h12l4 4v12a2 2 0 0 1-2 2Z"/><path d="M7 3v6h10V3M7 21v-8h10v8"/></svg>Save Context Preset</button>
-      <button class="standard-toolbar-button" type="button" disabled title="Requires the private operator Context menu in the Trackr TUI"><svg class="outline-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10V5a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v2M3 10h18l-3 11H3Z"/></svg>Load Context Preset</button>
+      <button class="standard-toolbar-button" type="button" disabled title="In the native Context menu, select an agent session or an authored category to save it."><svg class="outline-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h12l4 4v12a2 2 0 0 1-2 2Z"/><path d="M7 3v6h10V3M7 21v-8h10v8"/></svg>Save Context Preset</button>
+      <button class="standard-toolbar-button" type="button" disabled title="In the native Context menu, load a category into the authored tree or replace a full session."><svg class="outline-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10V5a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v2M3 10h18l-3 11H3Z"/></svg>Load Context Preset</button>
       <button id="context-copy" class="standard-toolbar-button" type="button" aria-keyshortcuts="C">Copy Raw <kbd class="menu-keycap">C</kbd></button>
       <button id="context-copy-formatted" class="standard-toolbar-button" type="button" aria-keyshortcuts="V">Copy Formatted <kbd class="menu-keycap">V</kbd></button>
       <button id="context-close" class="standard-toolbar-button" type="button" aria-keyshortcuts="Escape">Close <kbd class="menu-keycap">Esc</kbd></button>
@@ -379,7 +389,9 @@
       <div class="dialog-actions"><button type="submit" id="context-public-submit" class="standard-toolbar-button">Save</button><button type="button" data-close="context-public-dialog" class="standard-toolbar-button">Cancel</button></div>
     </form>
   </dialog>
-  <dialog id="task-dialog" class="editor-dialog" aria-labelledby="task-heading"><form id="task-form"><div class="section-heading"><h2 id="task-heading">New Task</h2><button type="button" data-close="task-dialog">Cancel</button></div><p id="task-message" role="status"></p><p class="inherited-binding muted" data-project-authority></p><label>Title <input id="task-title" required maxlength="200"></label><label>Description <textarea id="task-description" maxlength="5000"></textarea></label><div id="task-kind-fields"><label>Task kind <select id="task-kind"><option value="standard">Default</option><option value="agentic_loop">Agentic Loop</option><option value="prompt_user_to_complete_task">Prompt User to Complete Task</option><option value="ask_user">Ask User</option></select></label><div class="field-grid"><label>Credential-available model <select id="task-model"></select></label></div><div id="dialog-target-fields" hidden><div class="field-grid"><label>Tab <select id="task-tab"></select></label><label>Agent <select id="task-agent"></select></label></div></div><fieldset id="loop-fields" hidden><legend>Agentic loop</legend><label>Pattern <select id="loop-pattern"><option value="autonomous">Autonomous</option><option value="evaluator_optimizer">Evaluate & Improve</option><option value="retry_recovery">Retry & Recover</option><option value="monitor">Monitor & Respond</option><option value="plan_execute_replan">Plan, Execute & Replan</option><option value="verify_repair">Verify & Repair</option><option value="human_checkpoint">Human Checkpoint</option><option value="escalation_fallback">Escalation & Fallback</option></select></label><label>End condition <textarea id="loop-end"></textarea></label><div class="field-grid"><label>Time limit (minutes, 5–1440) <input id="loop-time" type="number" min="5" max="1440" value="60"></label><label>Maximum iterations (1–100) <input id="loop-iterations" type="number" min="1" max="100" value="10"></label></div><label id="loop-poll-row" hidden>Poll interval (seconds, 5–3600) <input id="loop-poll" type="number" min="5" max="3600" value="30"></label><div id="loop-verify-fields" hidden><label>Verification command <input id="loop-command"></label><label>Verification timeout (seconds, 5–300) <input id="loop-timeout" type="number" min="5" max="300" value="60"></label></div><div id="loop-fallback-fields" hidden><label>Fallback agent <select id="loop-agent"><option>scout</option><option>sonic</option><option selected>task</option><option>reviewer</option><option value="security_reviewer">security reviewer</option></select></label><label>Fallback model <select id="loop-model"></select></label><label>Escalate after iterations <input id="loop-escalate" type="number" min="1" value="5"></label></div></fieldset>
+  <dialog id="task-dialog" class="editor-dialog" aria-labelledby="task-heading"><form id="task-form"><div class="section-heading"><h2 id="task-heading">New Task</h2><button type="button" data-close="task-dialog">Cancel</button></div><p id="task-message" role="status"></p><p class="inherited-binding muted" data-project-authority></p>
+    <section id="orchestrate-goals-field" hidden><label for="orchestrate-goals-text">Workspace Goals (Leave blank to auto-fill): <span id="orchestrate-goals-count">0/10000</span></label><textarea id="orchestrate-goals-text" aria-errormessage="orchestrate-goals-validation" readonly></textarea><p id="orchestrate-goals-validation" class="failure" role="status" hidden></p><section id="orchestrate-completion" class="completion-check" aria-label="Completion check" hidden></section></section>
+    <label>Title <input id="task-title" required maxlength="200"></label><label>Description <textarea id="task-description" maxlength="5000"></textarea></label><div id="task-kind-fields"><label>Task kind <select id="task-kind"><option value="standard">Default</option><option value="agentic_loop">Agentic Loop</option><option value="prompt_user_to_complete_task">Prompt User to Complete Task</option><option value="ask_user">Ask User</option></select></label><div class="field-grid"><label>Credential-available model <select id="task-model"></select></label></div><div id="dialog-target-fields" hidden><div class="field-grid"><label>Tab <select id="task-tab"></select></label><label>Agent <select id="task-agent"></select></label></div></div><fieldset id="loop-fields" hidden><legend>Agentic loop</legend><label>Pattern <select id="loop-pattern"><option value="autonomous">Autonomous</option><option value="evaluator_optimizer">Evaluate & Improve</option><option value="retry_recovery">Retry & Recover</option><option value="plan_execute_replan">Plan, Execute & Replan</option><option value="monitor">Monitor & Respond</option><option value="verify_repair">Verify & Repair</option><option value="escalation_fallback">Escalation & Fallback</option><option value="human_checkpoint">Human Checkpoint</option></select></label><label>End condition <textarea id="loop-end"></textarea></label><div class="field-grid"><label>Time limit (minutes, 5–1440) <input id="loop-time" type="number" min="5" max="1440" value="60"></label><label>Maximum iterations (1–100) <input id="loop-iterations" type="number" min="1" max="100" value="10"></label></div><label id="loop-poll-row" hidden>Poll interval (seconds, 5–3600) <input id="loop-poll" type="number" min="5" max="3600" value="30"></label><div id="loop-verify-fields" hidden><label>Verification command <input id="loop-command"></label><label>Verification timeout (seconds, 5–300) <input id="loop-timeout" type="number" min="5" max="300" value="60"></label></div><div id="loop-fallback-fields" hidden><label>Fallback agent <select id="loop-agent"><option>scout</option><option selected>task</option><option>reviewer</option><option value="security_reviewer">security reviewer</option></select></label><label>Fallback model <select id="loop-model"></select></label><label>Escalate after iterations <input id="loop-escalate" type="number" min="1" value="5"></label></div></fieldset>
     <fieldset id="standard-plan-fields" hidden><legend>Standard task plan</legend>
       <label>Execution plan <select id="standard-plan-mode" aria-controls="todo-definition-plan subagent-definition-plan"><option value="none">Ordinary task</option><option value="todo_list">Todo checklist</option><option value="subagents">OMP subagents</option></select></label>
       <p class="muted">Only the selected plan is saved. Choose Ordinary task to remove a plan. Switching retains the other draft until you save.</p>

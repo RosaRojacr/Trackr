@@ -106,7 +106,7 @@ fn runtime_contract_fixture_server() {
             saves,
             format!("http://{address}"),
             None,
-        );
+        ).unwrap();
         // The startup watcher observes only the static native workspace. It never
         // dispatches work; replace the public queue before any HTTP request is served.
         state.queue = herdr_trackr::queue::ProjectQueues::new(
@@ -374,6 +374,7 @@ impl Backend {
                 .env("HERDR_ENV", "1")
                 .env("TRACKR_TEST_HERDR_STATUS", &native.status)
                 .env("TRACKR_OMP_BIN", "/bin/false")
+                .env_remove("TRACKR_COMPLETION_CHECKS")
                 .env_remove("TASK_TRACKER_PROJECT_ID")
                 .env_remove("TASK_TRACKER_API_URL")
                 .stdin(Stdio::null())
@@ -968,6 +969,206 @@ fn mcp_client(url: &str, project: Option<Uuid>) -> (Process, BufReader<std::proc
         .stderr(Stdio::inherit()).spawn().unwrap());
     let output = BufReader::new(process.0.stdout.take().unwrap());
     (process, output)
+}
+
+#[test]
+fn completion_check_http_and_mcp_are_explicit_read_or_candidate_only() {
+    let backend = Backend::new();
+    let id = backend.project_id();
+    let other = Uuid::new_v4();
+    let check = format!("{}/api/projects/{id}/completion-check", backend.url);
+    let submit = format!("{check}/candidate");
+    let client = Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+    let state = json!({"project_id":id,"goals_revision":0,"checker_id":null,"criteria":null,
+        "candidate_sha256":null,"status":"unconfigured","findings":null});
+    assert_eq!(client.get(&check).send().unwrap().error_for_status().unwrap().json::<Value>().unwrap(), state);
+    assert_eq!(client.get(format!("{}/api/projects/{other}/completion-check", backend.url)).send().unwrap().status(), 404);
+    let digest = "ab".repeat(32);
+    let candidate = json!({"expected_goals_revision":0,"expected_candidate_sha256":null,"candidate_sha256":digest});
+    assert_eq!(client.get(format!("{check}?project_id={other}")).send().unwrap().status(), 400);
+    assert_eq!(client.put(format!("{submit}?project_id={other}")).json(&candidate).send().unwrap().status(), 400);
+    assert_eq!(client.put(&check).json(&json!({"status":"passed"})).send().unwrap().status(), 405);
+    assert_eq!(client.put(&submit).json(&candidate).send().unwrap().status(), 409);
+    for body in [
+        json!([0,null,digest]),
+        json!({"expected_goals_revision":0,"candidate_sha256":digest}),
+        json!({"expected_goals_revision":"0","expected_candidate_sha256":null,"candidate_sha256":digest}),
+        json!({"expected_goals_revision":0,"expected_candidate_sha256":"","candidate_sha256":digest}),
+        json!({"expected_goals_revision":0,"expected_candidate_sha256":null,"candidate_sha256":digest.to_uppercase()}),
+        json!({"expected_goals_revision":0,"expected_candidate_sha256":null,"candidate_sha256":digest,"status":"passed"}),
+        json!({"expected_goals_revision":0,"expected_candidate_sha256":null,"candidate_sha256":digest,"checker_id":"worker"}),
+    ] {
+        assert_eq!(client.put(&submit).json(&body).send().unwrap().status(), 422, "{body}");
+    }
+
+    // An inherited project pin may not redirect either tool.
+    let (mut mcp, mut output) = mcp_client(&backend.url, Some(other));
+    let call = |name: &str, arguments: Value| json!({"name":name,"arguments":arguments});
+    let read = rpc(&mut mcp, &mut output, 1, "tools/call", call("get_completion_check",json!({"project_id":id})));
+    assert_eq!(read["structuredContent"], state);
+    let write = rpc(&mut mcp, &mut output, 2, "tools/call", call("submit_completion_candidate",
+        json!({"project_id":id,"candidate":candidate})));
+    assert_eq!(write["isError"], true);
+    assert!(write["content"][0]["text"].as_str().unwrap().contains("409"), "{write}");
+    for arguments in [json!({}), json!({"project_id":id,"verdict":"passed"})] {
+        let result = rpc(&mut mcp, &mut output, 3, "tools/call", call("get_completion_check",arguments));
+        assert_eq!(result["isError"], true);
+    }
+    let tools = rpc(&mut mcp, &mut output, 4, "tools/list", json!({}));
+    let tool = |name: &str| tools["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == name).unwrap();
+    let get = tool("get_completion_check");
+    let put = tool("submit_completion_candidate");
+    assert_eq!(get["inputSchema"]["required"], json!(["project_id"]));
+    assert_eq!(put["outputSchema"], get["outputSchema"]);
+    let body = &put["inputSchema"]["properties"]["candidate"];
+    assert_eq!(body["additionalProperties"], false);
+    assert_eq!(body["required"].as_array().unwrap().len(), 3);
+    for field in ["expected_goals_revision", "expected_candidate_sha256", "candidate_sha256"] {
+        assert!(body["required"].as_array().unwrap().contains(&json!(field)));
+    }
+}
+
+#[test]
+fn workspace_goals_are_revision_guarded_metadata_across_http_mcp_and_restart() {
+    let mut backend = Backend::new();
+    let id = backend.project_id();
+    let other = Uuid::new_v4();
+    let path = format!("{}/api/projects/{id}/goals", backend.url);
+    let missing = format!("{}/api/projects/{other}/goals", backend.url);
+    let client = Client::builder().timeout(Duration::from_secs(5)).pool_max_idle_per_host(0).build().unwrap();
+    let read = || client.get(&path).send().unwrap().error_for_status().unwrap().json::<Value>().unwrap();
+    let review = || client.get(format!("{path}/review")).send().unwrap()
+        .error_for_status().unwrap().json::<Value>().unwrap();
+    let no_decision = |revision| json!({"revision":revision,"decision_required":false,"reason":null});
+    assert_eq!(review(), no_decision(0));
+    assert_eq!(read(), json!({"goals":"","revision":0}));
+    for body in [
+        json!({}), json!(["positional",0]), json!({"goals":""}), json!({"expected_revision":0}),
+        json!({"goals":null,"expected_revision":0}), json!({"goals":"x","expected_revision":"0"}),
+        json!({"goals":"x","expected_revision":-1}), json!({"goals":"x","expected_revision":0.0}),
+        json!({"goals":"x","expected_revision":0,"playing":true}),
+        json!({"goals":"🎯".repeat(10_001),"expected_revision":0}),
+    ] {
+        assert_eq!(client.put(&path).json(&body).send().unwrap().status(), 422);
+    }
+    let clear = json!({"goals":"","expected_revision":0});
+    assert_eq!(client.put(format!("{path}?project_id={other}")).json(&clear).send().unwrap().status(), 400);
+    assert_eq!(client.get(&missing).send().unwrap().status(), 404);
+    assert_eq!(client.put(&missing).json(&clear).send().unwrap().status(), 404);
+    assert_eq!(client.get(format!("{missing}/review")).send().unwrap().status(), 404);
+    assert_eq!(client.get(format!("{path}/review?project_id={other}")).send().unwrap().status(), 400);
+    assert_eq!(client.put(format!("{path}/review")).json(&clear).send().unwrap().status(), 405);
+    let text = format!("  \n{}\r\n", "🎯".repeat(9_995));
+    assert_eq!(text.chars().count(), 10_000);
+    let saved = json!({"goals":text,"revision":1});
+    let (mut mcp, mut output) = mcp_client(&backend.url, Some(other));
+    let catalog = rpc(&mut mcp, &mut output, 3, "tools/list", json!({}));
+    let tool = |name: &str| catalog["tools"].as_array().unwrap().iter()
+        .find(|tool| tool["name"] == name).unwrap();
+    let setter = tool("set_project_goals");
+    assert_eq!(setter["inputSchema"]["properties"]["update"]["properties"]["goals"]["maxLength"], 10_000);
+    let list = &tool("create_task_list")["inputSchema"];
+    assert_eq!(list["additionalProperties"], false);
+    assert_eq!(list["properties"]["goals"]["maxLength"], 10_000);
+    for key in ["goals", "expected_goals_revision", "model"] {
+        assert!(list["required"].as_array().unwrap().contains(&json!(key)), "{key}");
+    }
+    for key in ["title", "description", "space_id", "space_name"] {
+        assert!(list["properties"].get(key).is_none(), "{key}");
+    }
+    let review_tool = tool("get_project_goals_review");
+    assert_eq!(review_tool["inputSchema"]["required"], json!(["project_id"]));
+    for key in ["revision", "decision_required", "reason"] {
+        assert!(review_tool["outputSchema"]["required"].as_array().unwrap().contains(&json!(key)), "{key}");
+    }
+    let oversized = rpc(&mut mcp, &mut output, 5, "tools/call", json!({
+        "name":"set_project_goals","arguments":{"project_id":id,"update":{"goals":format!("{text}!"),"expected_revision":0}}
+    }));
+    assert_eq!(oversized["isError"], true, "{oversized}");
+    assert_eq!(read(), json!({"goals":"","revision":0}));
+    let unguarded = rpc(&mut mcp, &mut output, 4, "tools/call", json!({
+        "name":"set_project_goals","arguments":{"project_id":id,"update":{"goals":"must not overwrite"}}
+    }));
+    assert_eq!(unguarded["isError"], true, "{unguarded}");
+    let written = rpc(&mut mcp, &mut output, 1, "tools/call", json!({
+        "name":"set_project_goals","arguments":{"project_id":id,"update":{"goals":text,"expected_revision":0}}
+    }));
+    assert_eq!(written["isError"], false, "{written}");
+    assert_eq!(written["structuredContent"], saved);
+    assert_eq!(client.put(&path).json(&clear).send().unwrap().status(), 409);
+    let stale = rpc(&mut mcp, &mut output, 6, "tools/call", json!({
+        "name":"set_project_goals","arguments":{"project_id":id,"update":clear}
+    }));
+    assert_eq!(stale["isError"], true, "{stale}");
+    assert!(stale["content"][0]["text"].as_str().unwrap().contains("409"), "{stale}");
+
+    // The planner uses the configured project (unlike the explicitly addressed goals tools).
+    // A 10,000-scalar request must reach the backend CAS; neither a stale nor an
+    // invalid request may generate tasks, overwrite the goals, or dispatch a model.
+    let request = json!({"goals":text,"expected_goals_revision":0,"model":"provider/model",
+        "task_type_preferences":{"agentic_loop":0,"prompt_user_to_complete_task":0,"ask_user":1}});
+    let wrong_project = rpc(&mut mcp, &mut output, 7, "tools/call", json!({
+        "name":"create_task_list","arguments":request
+    }));
+    assert_eq!(wrong_project["isError"], true, "{wrong_project}");
+    assert!(wrong_project["content"][0]["text"].as_str().unwrap().contains("404"), "{wrong_project}");
+    let (mut planner_mcp, mut planner_output) = mcp_client(&backend.url, Some(id));
+    let stale_plan = rpc(&mut planner_mcp, &mut planner_output, 1, "tools/call", json!({
+        "name":"create_task_list","arguments":request
+    }));
+    assert_eq!(stale_plan["isError"], true, "{stale_plan}");
+    assert!(stale_plan["content"][0]["text"].as_str().unwrap().contains("409"), "{stale_plan}");
+    let mut oversized_plan = request;
+    oversized_plan["goals"] = json!(format!("{text}!"));
+    let invalid = rpc(&mut planner_mcp, &mut planner_output, 2, "tools/call", json!({
+        "name":"create_task_list","arguments":oversized_plan
+    }));
+    assert_eq!(invalid["isError"], true, "{invalid}");
+    assert!(invalid["content"][0]["text"].as_str().unwrap().contains("10000"), "{invalid}");
+    assert_eq!(read(), saved);
+    let tasks: Value = client.get(format!("{}/api/tasks?project_id={id}", backend.url)).send().unwrap()
+        .error_for_status().unwrap().json().unwrap();
+    assert_eq!(tasks["tasks"], json!([]));
+    backend.restart();
+    assert_eq!(read(), saved);
+    assert_eq!(review(), no_decision(1));
+    let reviewed = rpc(&mut mcp, &mut output, 8, "tools/call", json!({
+        "name":"get_project_goals_review","arguments":{"project_id":id}
+    }));
+    assert_eq!(reviewed["isError"], false, "{reviewed}");
+    assert_eq!(reviewed["structuredContent"], no_decision(1));
+    assert_eq!(client.put(&path).json(&json!({"goals":"","expected_revision":1})).send().unwrap()
+        .error_for_status().unwrap().json::<Value>().unwrap(), json!({"goals":"","revision":2}));
+    let read_back = rpc(&mut mcp, &mut output, 2, "tools/call", json!({
+        "name":"get_project_goals","arguments":{"project_id":id}
+    }));
+    assert_eq!(read_back["structuredContent"], json!({"goals":"","revision":2}));
+    assert_eq!(review(), no_decision(2));
+    // Two editors read revision 2. Their distinct submissions must not both commit.
+    let barrier = std::sync::Barrier::new(2);
+    let race = |goals: &str| {
+        barrier.wait();
+        let response = client.put(&path).json(&json!({"goals":goals,"expected_revision":2}))
+            .send().unwrap();
+        (response.status().as_u16(), response.json::<Value>().unwrap())
+    };
+    let [a, b] = thread::scope(|threads| {
+        let a = threads.spawn(|| race("Prepare the release notes."));
+        let b = race("Verify the release package.");
+        [a.join().unwrap(), b]
+    });
+    let winner = match (a.0, b.0) {
+        (200, 409) => json!({"goals":"Prepare the release notes.","revision":3}),
+        (409, 200) => json!({"goals":"Verify the release package.","revision":3}),
+        _ => panic!("expected one commit and one conflict; got {a:?}, {b:?}"),
+    };
+    assert_eq!(if a.0 == 200 { a.1 } else { b.1 }, winner);
+    assert_eq!(read(), winner);
+    assert_eq!(review(), no_decision(3));
+    let queue: Value = client.get(format!("{}/api/queue?project_id={id}", backend.url))
+        .send().unwrap().error_for_status().unwrap().json().unwrap();
+    assert_eq!(queue["playing"], false);
+    assert_eq!(queue["active_task_ids"], json!([]));
 }
 
 #[test]
@@ -2116,6 +2317,69 @@ const inspect = async (f, tool, path) => {
     assert.equal(result.details.tool, tool);
     return result.details;
 };
+// The original performs one admitted native write. A fresh diagnostic on the
+// same root may compare that pinned leaf but cannot run even a generic read.
+for (const changed of [false,true]) {
+    const f = fixture("checkpoint-" + changed), ids = {projectId:crypto.randomUUID(),runtimeId:crypto.randomUUID(),
+        occupancyId:crypto.randomUUID(),attemptId:crypto.randomUUID(),goalReportRequired:true};
+    const target = "receipt.txt", content = "private proof bytes";
+    f.enableTool("write");
+    f.enableTool("inspect_attempt_checkpoint");
+    f.ctx.inspectFileApproval = () => ({policy:"allow",reason:"fixture"});
+    // Also exercise a no-op write: matching goal state, no repair credit.
+    if (changed) writeFileSync(join(f.directory,target),content);
+    await f.emit("session_start");
+    f.write(f.command(first,ids)); await f.tick();
+    await f.emit("before_agent_start",{prompt:f.prompts.at(-1)}); await f.emit("agent_start");
+    const write = {toolName:"write",toolCallId:"one",input:{path:target,content}};
+    assert.equal(await f.emit("tool_call",write),undefined);
+    assert.equal(f.read(`effect-${first}.json`).checkpoint.class,"unknown_dispatch");
+    writeFileSync(join(f.directory,target),content);
+    await f.emit("tool_execution_end",{...write,isError:false});
+    const checkpoint = f.read(`effect-${first}.json`).checkpoint;
+    assert.equal(checkpoint.changed,!changed);
+    assert.equal(checkpoint.class,"committed_action");
+    assert.ok(!JSON.stringify(checkpoint).includes(content));
+    await f.emit("agent_end",{messages:[{role:"assistant",provider:"provider",model:"model",content:[],stopReason:"error"}]});
+    assert.equal(f.read(`completion-${first}.json`).goalReport,null);
+    const fresh=crypto.randomUUID();
+    f.write(f.command(second,{...ids,attemptId:fresh,mode:"diagnostic",originalAttempt:ids.attemptId,checkpoint}));
+    await f.tick(); await f.emit("before_agent_start",{prompt:f.prompts.at(-1)}); await f.emit("agent_start");
+    for (const toolName of ["bash","write","edit","read","eval","task","ask","submit_task_list","inspect_tool_access"])
+        assert.equal((await f.emit("tool_call",{toolName,input:{}})).block,true,toolName);
+    assert.equal((await f.emit("before_subagent_spawn",{})).block,true);
+    const inspectPoint = () => f.tools.get("inspect_attempt_checkpoint").execute("fixed",{},f.signal,undefined,f.ctx);
+    f.control({quotaPaused:true}); await assert.rejects(inspectPoint); f.control();
+    if (changed) writeFileSync(join(f.directory,target),"different");
+    const seen = (await inspectPoint()).details;
+    assert.equal(seen.observed,changed ? "unverified" : "matches");
+    const payload = {attempt_id:fresh,outcome:"succeeded",reason:"Verified original goal",evidence:"Checked the enrolled effect",replay_safe:false};
+    if (changed) await assert.rejects(submit(f,payload)); else await submit(f,payload);
+    await f.emit("agent_end",completed);
+    assert.deepEqual(f.read(`completion-${second}.json`).diagnostic,{originalAttempt:ids.attemptId,matched:!changed});
+    assert.equal(readFileSync(join(f.directory,target),"utf8"),changed ? "different" : content);
+    await f.emit("session_shutdown");
+}
+{
+    const f=fixture("no-tools-provider-error");
+    await f.emit("session_start");
+    f.write(f.command(first,{goalReportRequired:true,attemptId:crypto.randomUUID()}));
+    await f.tick(); await f.emit("before_agent_start",{prompt:f.prompts.at(-1)}); await f.emit("agent_start");
+    await f.emit("agent_end",{messages:[{role:"assistant",provider:"provider",model:"model",content:[],stopReason:"error"}]});
+    assert.equal(f.read(`completion-${first}.json`).effectCheckpoint.class,"unknown_dispatch");
+    await f.emit("session_shutdown");
+}
+{
+    const f=fixture("locally-refused-before-prompt",["text"]);
+    await f.emit("session_start");
+    f.write(f.command(first,{goalReportRequired:true,attemptId:crypto.randomUUID(),runtimeId:crypto.randomUUID(),
+        occupancyId:crypto.randomUUID(),images:[{type:"image",mimeType:"image/png",data:"YQ=="}]}));
+    await f.tick(); await f.tick();
+    assert.equal(f.prompts.length,0);
+    assert.equal(f.read(`effect-${first}.json`).refusedBeforePrompt,true);
+    assert.equal(f.read(`effect-${first}.json`).checkpoint.class,"pre_send");
+    await f.emit("session_shutdown");
+}
 {
     const recovery = fixture("access-probe-recovery", undefined, undefined, true, { config: { recovery: true } });
     assert.equal(recovery.tools.has(probeName), false, "incident enrollment must not add an inspection tool");

@@ -1,5 +1,5 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use herdr_trackr::types::{NativeSourceChoice, Status, Task, TaskConfig, TaskKind, UserMode};
+use herdr_trackr::types::{Status, Task, TaskConfig, TaskKind, UserMode};
 use ratatui::{
     Frame,
     buffer::Buffer,
@@ -1023,8 +1023,8 @@ pub(super) fn continuous_animation_active(app: &App) -> bool {
             app.menu_hovered,
             Some(
                 MenuHover::ProjectRename
-                    | MenuHover::ProjectSource(_)
                     | MenuHover::ProjectDelete
+                    | MenuHover::ProjectGoals
                     | MenuHover::ProjectConfirmDelete
                     | MenuHover::ProjectCancel
                     | MenuHover::ProjectSave
@@ -1075,10 +1075,14 @@ pub(super) fn continuous_animation_active(app: &App) -> bool {
 pub enum Target {
     Project(usize),
     ProjectCreate,
-    ProjectSource(NativeSourceChoice),
     ProjectPopup,
     ProjectRename,
     ProjectDelete,
+    ProjectGoals,
+    ProjectGoalsInput { lines: Vec<VisualLine> },
+    ProjectGoalsRail { maximum: usize },
+    ProjectGoalsSave,
+    Completion(super::completion::Control),
     ProjectSave,
     ProjectLoad,
     ProjectFile(usize),
@@ -1306,6 +1310,7 @@ fn menu_icon_fallback(kind: super::graphics::IconKind, overview: bool) -> &'stat
     match kind {
         IconKind::New => "+",
         IconKind::Edit => "✎",
+        IconKind::Target => "◎",
         IconKind::Delete => "×",
         IconKind::Connect => "↔",
         IconKind::Orchestrate => "✦",
@@ -1360,12 +1365,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     app.popup_scene.elapsed_ms = elapsed_ms;
     if app.roster.active {
         // Name-only edits are overlays; full roster editors still own the frame.
-        let project = app.projects.iter().find(|project| {
-            Some(project.id) == app.project_id && !app.provisional_project(project.id)
-        });
-        app.roster.sync_project(project);
-        app.roster
-            .sync_native(project, &app.hierarchy, &app.tasks, &app.managed_agents);
+        app.sync_roster_inventory();
         app.roster.project_playback_available = app.project_playback_restriction().is_none();
     }
     if app.roster.active && !app.roster.renaming() {
@@ -1434,6 +1434,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     frame.render_widget(Block::default().style(normal()), frame.area());
     if app.deleting.is_some() {
         deletion(frame, app, &mut geometry);
+    } else if let Some(goals) = app.form.as_mut().and_then(|form| form.goals.as_mut()).filter(|g| g.completion.open) {
+        completion_sheet(frame, &mut app.popup_scene, &mut geometry.hits, &mut goals.completion, "Orchestrate · Completion check", elapsed_ms);
     } else if app.form.is_some() {
         form_view(frame, app, &mut geometry);
         let close = editor_close(frame.area());
@@ -1460,17 +1462,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             pixel_graphics,
             super::usage_display::now_ms(),
         );
-        if usage_tooltip.is_empty() && app.project_action.is_none()
-            && let Some(id) = app.project_id.filter(|_| app.confirmed_project_selected())
-            && let Some(hit) = geometry.hits.iter().find(|hit| {
-                matches!(hit.target, Target::Project(index) if app.projects[index].id == id
-                    && (app.menu_hovered == Some(MenuHover::Project(index))
-                        || app.toolbar_selected == Some(ToolbarHover::Header(super::HeaderControl::Project(id)))))
-            })
-        {
-            usage_tooltip = hover_box(frame, hover_anchor(hit.rect, pointer),
-                app.native_source_summary(), &mut 0, &mut app.usage_display.scene).0;
-        }
         if usage_tooltip.is_empty()
             && toolbar_target_is_hovered(app.menu_hovered.as_ref(), &Target::Play)
             && let Some(reason) = app.playback_blocked_reason(app.queue.playing)
@@ -2989,7 +2980,7 @@ struct LoopCardMetadata {
     percent: Option<u8>,
 }
 
-fn loop_duration(elapsed_ms: u64) -> String {
+pub(super) fn elapsed_duration(elapsed_ms: u64) -> String {
     let seconds = elapsed_ms / 1_000;
     if seconds >= 3_600 {
         format!(
@@ -3033,7 +3024,7 @@ fn loop_card_metadata(task: &Task) -> Option<LoopCardMetadata> {
     let (iteration, elapsed, percent) = match progress {
         Some((iteration, elapsed_ms)) => (
             iteration.to_string(),
-            loop_duration(elapsed_ms),
+            elapsed_duration(elapsed_ms),
             (limit_ms > 0).then(|| (elapsed_ms.saturating_mul(100) / limit_ms).min(100) as u8),
         ),
         None => ("unknown".to_owned(), "unknown".to_owned(), None),
@@ -4455,44 +4446,77 @@ struct WorkspaceDialog {
     buttons: [Rect; 2],
 }
 
+enum WorkspaceDialogKind {
+    Compact(super::graphics::IconKind),
+    Goals,
+}
+
 impl WorkspaceDialog {
     fn draw(frame: &mut Frame, scene: &mut super::graphics::Scene, title: &str,
-        icon: super::graphics::IconKind, labels: [&str; 2], body_rows: impl FnOnce(u16) -> u16) -> Self {
-        let area = frame.area();
-        let width = area.width.min(56);
+        kind: WorkspaceDialogKind, labels: [&str; 2], body_rows: impl FnOnce(u16) -> u16) -> Self {
+        let screen = frame.area();
+        let (area, width) = match kind {
+            WorkspaceDialogKind::Compact(_) => (screen, screen.width.min(56)),
+            WorkspaceDialogKind::Goals => {
+                // Leave a strip of the board visible even after a terminal resize.
+                let area = screen.inner(ratatui::layout::Margin::new(
+                    (screen.width / 16).max(u16::from(screen.width > 4)),
+                    (screen.height / 16).max(u16::from(screen.height > 8))));
+                (area, area.width)
+            }
+        };
         let pad = if width >= 44 { 2 } else { 0 };
-        let columns = width.saturating_sub(2 + 2 * pad);
-        let wanted = body_rows(columns.max(1));
-        let graphical = scene.enabled && area.height >= 10
-            && usize::from(columns.saturating_sub(7)) * 100 >= title.width() * usize::from(MENU_TITLE_SCALE);
-        let header_h = if graphical { 3 } else { 1 };
-        let buttons_h = if area.height >= 7 { 3 } else { 1 };
-        let base = (2 + header_h + buttons_h + 1u16).saturating_add(wanted);
+        let buttons_h: u16 = if area.height >= 7 { 3 } else { 1 };
         // Drop optional breathing room before shrinking the input or buttons.
-        let gap = u16::from(area.height >= base.saturating_add(2));
-        let height = base.saturating_add(2 * gap).min(area.height);
+        let (height, gap, compact_header) = match kind {
+            WorkspaceDialogKind::Compact(icon) => {
+                let columns = width.saturating_sub(2 + 2 * pad);
+                let graphical = scene.enabled && area.height >= 10
+                    && usize::from(columns.saturating_sub(7)) * 100 >= title.width() * usize::from(MENU_TITLE_SCALE);
+                let header_h = if graphical { 3 } else { 1 };
+                let base = (2 + header_h + buttons_h + 1).saturating_add(body_rows(columns.max(1)));
+                let gap = u16::from(area.height >= base.saturating_add(2));
+                (base.saturating_add(2 * gap).min(area.height), gap, Some((icon, graphical, header_h)))
+            }
+            WorkspaceDialogKind::Goals => (area.height, u16::from(area.height >= 16), None),
+        };
         let panel = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2,
             width, height);
         let inner = popup_panel(frame, scene, panel).inner(ratatui::layout::Margin::new(pad, 0));
-        let icon_cols = if graphical { 6 } else { 2 }.min(inner.width);
-        let label_dx = (icon_cols + u16::from(graphical)).min(inner.width);
-        let heading = Rect::new(inner.x, inner.y, inner.width, header_h.min(inner.height));
-        menu_icon(frame, scene, Rect::new(heading.x, heading.y, icon_cols, heading.height),
-            icon, graphical, menu_icon_fallback(icon, false));
-        let label = Rect::new(heading.x + label_dx, heading.y, heading.width - label_dx, heading.height);
-        if graphical {
-            raster_menu_title(scene, label, title);
+        let heading_rows = if let Some((icon, graphical, header_h)) = compact_header {
+            let heading = Rect::new(inner.x, inner.y, inner.width, header_h.min(inner.height));
+            let icon_cols = (if graphical { 6 } else { 2 }).min(inner.width);
+            let label_dx = (icon_cols + u16::from(graphical)).min(inner.width);
+            menu_icon(frame, scene, Rect::new(heading.x, heading.y, icon_cols, heading.height),
+                icon, graphical, menu_icon_fallback(icon, false));
+            let label = Rect::new(heading.x + label_dx, heading.y, heading.width - label_dx, heading.height);
+            if graphical {
+                raster_menu_title(scene, label, title);
+            } else {
+                frame.render_widget(Paragraph::new(title).style(normal()), label);
+            }
+            heading.height
         } else {
-            frame.render_widget(Paragraph::new(title).style(normal()), label);
-        }
-        let bh = buttons_h.min(inner.height.saturating_sub(heading.height));
+            // The board-sized editor uses the full menu heading, including its
+            // wrapped/stacked raster title and compact terminal fallback.
+            menu_heading_rows(frame, scene, inner, title, Some(super::graphics::IconKind::Target),
+                false, buttons_h + 4).saturating_sub(1)
+        };
+        let heading_bottom = inner.y + heading_rows;
+        let bh = buttons_h.min(inner.height.saturating_sub(heading_rows));
         let y = inner.bottom() - bh;
-        let rule = u16::from(y > heading.bottom() + 1);
+        let rule = u16::from(y > heading_bottom + 1);
         if rule != 0 {
-            menu_divider_at(frame, scene, inner, u32::from(heading.bottom()) * 2 + 1);
+            menu_divider_at(frame, scene, inner, u32::from(heading_bottom) * 2 + 1);
         }
-        let top = (heading.bottom() + rule + gap).min(y);
-        let body = Rect::new(inner.x, top, inner.width, y.saturating_sub(top + gap));
+        let top = (heading_bottom + rule + gap).min(y);
+        // The goals field's lower border *is* the task footer divider. Leave
+        // exactly the task footer's clearance before the same button renderer.
+        let footer_gap = match kind {
+            WorkspaceDialogKind::Goals => super::menu::FOOTER_ACTION_BLANK_ROWS,
+            WorkspaceDialogKind::Compact(_) => gap,
+        };
+        let body = Rect::new(inner.x, top, inner.width, y.saturating_sub(top + footer_gap));
         let between = u16::from(inner.width > 20);
         let slot = 12.min(inner.width.saturating_sub(between) / 2);
         // Native captions sit on whole cells. Match each button's width parity
@@ -4512,9 +4536,9 @@ impl WorkspaceDialog {
             if rect.is_empty() { continue; }
             let (focused, hovered, enabled) = state(index, rect);
             let compact = rect.height < MENU_CONTROL_HEIGHT;
-            // Hover and keyboard focus change the chrome, not the white caption.
+            // Hover animates the caption without claiming the keyboard selection.
             task_footer_button(frame, scene, rect, labels[index], Color::Rgb(255, 255, 255),
-                None, scene.elapsed_ms, focused || hovered, enabled, compact);
+                (hovered && enabled).then_some(MenuTextAnimation::Neutral), scene.elapsed_ms, focused, enabled, compact);
         }
     }
 }
@@ -4525,7 +4549,7 @@ pub(super) fn decision_dialog(
     state: impl Fn(usize, Rect) -> (bool, bool, bool),
 ) -> (Rect, [Rect; 2]) {
     let message = Paragraph::new(question).style(form_label_style()).wrap(Wrap { trim: false });
-    let dialog = WorkspaceDialog::draw(frame, scene, heading, icon, labels, |cols|
+    let dialog = WorkspaceDialog::draw(frame, scene, heading, WorkspaceDialogKind::Compact(icon), labels, |cols|
         message.line_count(cols).clamp(1, usize::from(u16::MAX)) as u16);
     frame.render_widget(message, dialog.body);
     dialog.actions(frame, scene, labels, state);
@@ -4675,7 +4699,7 @@ pub(super) fn name_dialog(
     elapsed: u128,
 ) -> Rect {
     let labels = ["Save", "Cancel"];
-    let dialog = WorkspaceDialog::draw(frame, scene, title, icon, labels, |cols| {
+    let dialog = WorkspaceDialog::draw(frame, scene, title, WorkspaceDialogKind::Compact(icon), labels, |cols| {
         if status.is_empty() { 3 } else {
             3u16.saturating_add(Paragraph::new(status).wrap(Wrap { trim: false })
                 .line_count(cols).min(u16::MAX as usize) as u16)
@@ -4712,6 +4736,116 @@ pub(super) fn name_dialog(
     dialog.panel
 }
 
+/// The same two editor surfaces own the check; the summary consumes no space
+/// unless the project is enrolled or a read failed.
+fn completion_entry(frame: &mut Frame, hits: &mut Vec<Hit>, area: Rect, check: &super::completion::Panel) -> Rect {
+    if check.summary.is_empty() || area.height == 0 { return area; }
+    let row = Rect::new(area.x, area.y, area.width, 1);
+    frame.render_widget(Paragraph::new(check.summary.as_str()).style(form_label_style()), row);
+    hits.push(Hit::plain(row, Target::Completion(super::completion::Control::Open)));
+    Rect::new(area.x, row.bottom(), area.width, area.height - 1)
+}
+
+fn completion_sheet(frame: &mut Frame, scene: &mut super::graphics::Scene, hits: &mut Vec<Hit>,
+    check: &mut super::completion::Panel, title: &str, elapsed: u128) {
+    use super::completion::Control;
+    let labels = ["Submit", "Back"];
+    let dialog = WorkspaceDialog::draw(frame, scene, title, WorkspaceDialogKind::Goals, labels, |_| 0);
+    hits.push(Hit::plain(dialog.panel, Target::ProjectPopup));
+    let b = dialog.body;
+    let reload = Rect::new(b.x, b.y, b.width, u16::from(b.height > 2));
+    frame.render_widget(Paragraph::new("F5 Reload check & reset draft · PgUp/PgDn Scroll findings").style(form_label_style()), reload);
+    if !check.busy() { hits.push(Hit::plain(reload, Target::Completion(Control::Reload))); }
+    let field_h = if b.height >= 8 { 3 } else { b.height.min(1) };
+    let label_h = u16::from(b.height >= 3);
+    let remaining = b.height.saturating_sub(field_h + label_h + reload.height);
+    let feedback = Paragraph::new(check.feedback.as_str()).wrap(Wrap { trim: false }).style(form_label_style());
+    let feedback_h = if check.feedback.is_empty() { 0 } else {
+        feedback.line_count(b.width.max(1)).min(usize::from(remaining)) as u16
+    };
+    let reader = Rect::new(b.x, reload.bottom(), b.width, remaining - feedback_h);
+    let text = Paragraph::new(check.details.as_ref()).wrap(Wrap { trim: false }).style(normal());
+    check.scroll = check.scroll.min(text.line_count(b.width.max(1)).saturating_sub(usize::from(reader.height)).min(usize::from(u16::MAX)) as u16);
+    frame.render_widget(text.scroll((check.scroll, 0)), reader);
+    let label = Rect::new(b.x, reader.bottom(), b.width, label_h);
+    frame.render_widget(Paragraph::new("Candidate SHA-256").style(form_label_style()), label);
+    let field = Rect::new(b.x, label.bottom(), b.width, field_h);
+    let focused = check.editable() && check.focus == 0;
+    let (content, _, left, cursor) = single_line_editor(frame.buffer_mut(), scene, &check.input, field,
+        focused, "64 lowercase hexadecimal characters", elapsed, button_border(focused));
+    if check.editable() { hits.push(Hit { rect: field, content, target: Target::Completion(Control::Input(left)) }); }
+    if let Some(cursor) = cursor { frame.set_cursor_position(cursor); }
+    frame.render_widget(feedback, Rect::new(b.x, field.bottom(), b.width, feedback_h));
+    dialog.actions(frame, scene, labels, |i, _| {
+        let enabled = if i == 0 { check.can_submit() } else { !check.busy() };
+        (enabled && check.focus == i + 1, false, enabled)
+    });
+    if check.can_submit() { hits.push(Hit::boxed(dialog.buttons[0], Target::Completion(Control::Submit))); }
+    if !check.busy() { hits.push(Hit::boxed(dialog.buttons[1], Target::Completion(Control::Back))); }
+}
+
+fn project_goals_dialog(frame: &mut Frame, app: &mut App, hits: &mut Vec<Hit>, elapsed: u128) {
+    use herdr_trackr::types::MAX_PROJECT_GOALS_CHARS;
+
+    let editor = &mut app.project_goals;
+    let scene = &mut app.popup_scene;
+    if editor.completion.open {
+        return completion_sheet(frame, scene, hits, &mut editor.completion, "Workspace Goals · Completion check", elapsed);
+    }
+    let labels = ["Save", "Cancel"];
+    let dialog = WorkspaceDialog::draw(frame, scene, "Set Workspace Goals",
+        WorkspaceDialogKind::Goals, labels, |_| 0);
+    hits.push(Hit::plain(dialog.panel, Target::ProjectPopup));
+    let body = completion_entry(frame, hits, dialog.body, &editor.completion);
+    let label_h = u16::from(body.height >= 3);
+    let feedback = Paragraph::new(editor.status.as_str()).style(form_label_style()).wrap(Wrap { trim: false });
+    let feedback_h = if editor.status.is_empty() { 0 } else {
+        (feedback.line_count(body.width.max(1)) as u16).min(body.height.saturating_sub(label_h + 2))
+    };
+    let caption = if editor.completion.goals_locked { "Workspace Goals (read-only)" } else { "Workspace Goals (Leave blank to auto-fill)" };
+    let label = menu_label(caption, None,
+        Some((editor.input.text.chars().count(), MAX_PROJECT_GOALS_CHARS, "")), body.width);
+    frame.render_widget(Paragraph::new(label).style(form_label_style()),
+        Rect::new(body.x, body.y, body.width, label_h));
+    frame.render_widget(feedback, Rect::new(body.x, body.bottom() - feedback_h, body.width, feedback_h));
+    let available = body.height - label_h - feedback_h;
+    let control = Rect::new(body.x, body.y + label_h, body.width, available);
+    let editable = editor.editable();
+    let focused = editable && app.menu_focus == 0;
+    let block = rounded().borders(if control.height >= 3 { Borders::ALL } else { Borders::LEFT | Borders::RIGHT })
+        .border_style(normal().fg(button_border(focused)));
+    let inner = block.inner(control);
+    frame.render_widget(block, control);
+    // Keep the rail's column stable as the draft grows. On a very small
+    // terminal preserve a usable text cell instead of drawing a partial rail.
+    let rail_w = u16::from(inner.width > 1 && inner.height >= 3);
+    let text = Rect::new(inner.x, inner.y, inner.width - rail_w, inner.height);
+    let rail = Rect::new(text.right(), inner.y, rail_w, inner.height);
+    let lines = editor.input.lines(usize::from(text.width.max(1)));
+    let cursor = super::menu::input_lines(frame.buffer_mut(), &editor.input, &lines, text,
+        focused, &mut editor.first_row, editor.follow_cursor, elapsed, normal());
+    if editor.input.text.is_empty() && editable {
+        frame.render_widget(Paragraph::new("What should this workspace achieve?")
+            .wrap(Wrap { trim: false }).style(normal().fg(PLACEHOLDER)), text);
+    }
+    if let Some(cursor) = cursor { frame.set_cursor_position(cursor); }
+    let maximum = lines.len().saturating_sub(usize::from(text.height));
+    editor.rail.draw(frame, rail, true, maximum, editor.first_row);
+    if editable && !text.is_empty() {
+        hits.push(Hit::plain(text, Target::ProjectGoalsInput { lines }));
+        if !rail.is_empty() && maximum > 0 {
+            hits.push(Hit::plain(rail, Target::ProjectGoalsRail { maximum }));
+        }
+    }
+    dialog.actions(frame, scene, labels, |i, _| {
+        let enabled = if i == 0 { editor.can_save() } else { !editor.saving };
+        let hover = if i == 0 { MenuHover::ProjectGoals } else { MenuHover::ProjectCancel };
+        (enabled && app.menu_focus == i + 1, app.menu_hovered == Some(hover), enabled)
+    });
+    if editor.can_save() { hits.push(Hit::boxed(dialog.buttons[0], Target::ProjectGoalsSave)); }
+    if !editor.saving { hits.push(Hit::boxed(dialog.buttons[1], Target::ProjectCancel)); }
+}
+
 fn render_project_action(
     frame: &mut Frame,
     app: &mut App,
@@ -4722,33 +4856,10 @@ fn render_project_action(
         return;
     };
     let id = match action {
-        ProjectAction::New => {
-            let labels = ["Legacy", "Private"];
-            let private = app.offers_private_create();
-            if !private { app.menu_focus = 0; }
-            let message = Paragraph::new(if private {
-                "Choose a native source. Legacy uses the primary Herdr. Private uses the private editor source, if configured; editing still requires live owner attestation. Esc cancels."
-            } else {
-                "Legacy uses the primary Herdr. Private editor creation is not enabled on this server. Esc cancels."
-            })
-                .style(form_label_style()).wrap(Wrap { trim: false });
-            let dialog = WorkspaceDialog::draw(frame, &mut app.popup_scene, "New Workspace",
-                super::graphics::IconKind::New, labels, |cols| message.line_count(cols) as u16);
-            frame.render_widget(message, dialog.body);
-            geometry.hits.push(Hit::plain(dialog.panel, Target::ProjectPopup));
-            for (i, source) in [NativeSourceChoice::Legacy, NativeSourceChoice::PrivateEditor].into_iter().enumerate() {
-                let rect = dialog.buttons[i];
-                if rect.is_empty() { continue; }
-                let enabled = !app.busy && (i == 0 || private);
-                compact_dialog_button(frame, &mut app.popup_scene, rect, labels[i], Color::White,
-                    enabled && app.menu_focus == i, app.menu_hovered == Some(MenuHover::ProjectSource(source)), enabled);
-                if enabled { geometry.hits.push(Hit::boxed(rect, Target::ProjectSource(source))); }
-            }
-            return;
-        }
         ProjectAction::Menu { id, .. }
         | ProjectAction::Rename { id }
         | ProjectAction::Delete { id } => id,
+        ProjectAction::Goals { .. } => return project_goals_dialog(frame, app, &mut geometry.hits, elapsed_ms),
     };
     let Some(index) = app.projects.iter().position(|project| project.id == id) else {
         return;
@@ -4762,20 +4873,20 @@ fn render_project_action(
         Rect::new(tab.x, tab.bottom(), 0, 0)
     }, |(x, y)| Rect::new(x, y, 0, 0));
     match action {
-        ProjectAction::New => unreachable!("new workspaces need no selected project"),
         ProjectAction::Menu { selected, .. } => {
             let hovered = match app.menu_hovered {
                 Some(MenuHover::ProjectRename) => Some(0),
                 Some(MenuHover::ProjectDelete) => Some(1),
+                Some(MenuHover::ProjectGoals) => Some(2),
                 _ => None,
             };
             let delete_enabled = !app.busy && app.project_creation.is_none();
-            // The bordered popup needs four rows to show its second action.
-            let selected = if delete_enabled && area.height >= 4 { selected } else { 0 };
+            let selected = if selected >= usize::from(area.height.saturating_sub(2))
+                || selected == 1 && !delete_enabled { 0 } else { selected };
             app.project_action = Some(ProjectAction::Menu { id, selected });
-            let (panel, [rename, delete]) = context_action_rows(frame, &mut app.popup_scene,
+            let (panel, [rename, delete, goals]) = context_action_rows(frame, &mut app.popup_scene,
                 anchor, selected, hovered, elapsed_ms,
-                [("Rename", !app.busy, FOCUS), ("Delete", delete_enabled, RED)]);
+                [("Rename", !app.busy, FOCUS), ("Delete", delete_enabled, RED), ("Set Workspace Goals", !app.busy, FOCUS)]);
             geometry.hits.push(Hit::plain(panel, Target::ProjectPopup));
             if !app.busy {
                 geometry.hits.push(Hit::plain(rename, Target::ProjectRename));
@@ -4783,7 +4894,11 @@ fn render_project_action(
             if delete_enabled {
                 geometry.hits.push(Hit::plain(delete, Target::ProjectDelete));
             }
+            if !app.busy && !goals.is_empty() {
+                geometry.hits.push(Hit::plain(goals, Target::ProjectGoals));
+            }
         }
+        ProjectAction::Goals { .. } => unreachable!("the centered editor does not need its original tab geometry"),
         ProjectAction::Rename { .. } => {
             let status = if app.project_draft.uncertain {
                 "Outcome unknown. Name locked; Save retries the same request."
@@ -8510,8 +8625,44 @@ pub(super) fn menu_header_at(
                 .collect::<String>(),
         ),
     };
-    let text = full_text.trim();
     let overview = icon == Some(super::graphics::IconKind::BotCompact) && close.is_none();
+    let header_rows = menu_heading_rows(frame, scene, inner, full_text.trim(), icon, overview, minimum_body_rows);
+    if let Some(enabled) = close {
+        frame.render_widget(
+            Paragraph::new("x")
+                .alignment(Alignment::Center)
+                .style(normal().fg(if enabled { Color::Gray } else { MUTED })),
+            menu_close_at(area),
+        );
+    }
+    if header_rows > 0 {
+        frame.render_widget(
+            Block::default()
+                .borders(Borders::TOP)
+                .border_style(normal().fg(MENU_DIVIDER)),
+            Rect::new(inner.x, inner.y + header_rows - 1, inner.width, 1),
+        );
+    }
+    Rect::new(
+        inner.x,
+        inner.y + header_rows,
+        inner.width,
+        inner.height.saturating_sub(header_rows),
+    )
+}
+
+/// Draw the title and icon in an already framed menu. Includes the divider row
+/// in the returned height so the caller can paint it with the shell's divider.
+fn menu_heading_rows(
+    frame: &mut Frame,
+    scene: &mut super::graphics::Scene,
+    inner: Rect,
+    text: &str,
+    icon: Option<super::graphics::IconKind>,
+    overview: bool,
+    minimum_body_rows: u16,
+) -> u16 {
+    if inner.is_empty() { return 0; }
     let label_offset: u16 = 7;
     let side_width = inner
         .width
@@ -8560,7 +8711,7 @@ pub(super) fn menu_header_at(
         header_rows = group_rows + 1;
     } else if inner.width >= (text.width().min(usize::from(u16::MAX)) as u16).saturating_add(6) {
         // Keep AGENTS' established compact placement and header height.
-        header_rows = (if area.height >= 40 { 3 } else { 2 }).min(inner.height);
+        header_rows = (if inner.height >= 38 { 3 } else { 2 }).min(inner.height);
         let label_offset = if scene.enabled && header_rows == 3 {
             5
         } else {
@@ -8601,7 +8752,8 @@ pub(super) fn menu_header_at(
         let rows = (paragraph
             .line_count(width.max(1))
             .min(usize::from(u16::MAX)) as u16)
-            .min(inner.height.saturating_sub(3));
+            .min(inner.height.saturating_sub(3))
+            .min(inner.height.saturating_sub(minimum_body_rows).max(1));
         frame.render_widget(
             paragraph,
             Rect::new(inner.x + icon_width, inner.y, width, rows),
@@ -8621,28 +8773,7 @@ pub(super) fn menu_header_at(
         }
         header_rows = (rows + 1).min(inner.height);
     }
-    if let Some(enabled) = close {
-        frame.render_widget(
-            Paragraph::new("x")
-                .alignment(Alignment::Center)
-                .style(normal().fg(if enabled { Color::Gray } else { MUTED })),
-            menu_close_at(area),
-        );
-    }
-    if header_rows > 0 {
-        frame.render_widget(
-            Block::default()
-                .borders(Borders::TOP)
-                .border_style(normal().fg(MENU_DIVIDER)),
-            Rect::new(inner.x, inner.y + header_rows - 1, inner.width, 1),
-        );
-    }
-    Rect::new(
-        inner.x,
-        inner.y + header_rows,
-        inner.width,
-        inner.height.saturating_sub(header_rows),
-    )
+    header_rows
 }
 
 pub(super) fn editor_scrollbar(frame: &mut Frame, rect: Rect, maximum: u16, position: u16) {
@@ -8801,9 +8932,9 @@ fn editor_mount_inner(
 fn label(form: &Form, field: Field, available_width: u16) -> String {
     let (title, requirement) = match field {
         Field::Mode => return String::new(),
-        Field::Title if form.is_list_maker() => ("Orchestration Goal", Some("Required")),
+        Field::WorkspaceGoals if form.goals.as_ref().is_some_and(|g| g.completion.goals_locked) => ("Workspace Goals", Some("Read-only")),
+        Field::WorkspaceGoals => ("Workspace Goals", None),
         Field::Title => ("Title", Some("Required")),
-        Field::Description if form.is_list_maker() => ("Goal Description", Some("Required")),
         Field::Description => ("Description", Some("Optional")),
         Field::Prerequisite => {
             return menu_label(
@@ -8966,7 +9097,7 @@ fn field_height(
     models: &[super::models::Model],
     loading: bool,
 ) -> u16 {
-    if form.is_list_maker() && matches!(field, Field::Title | Field::Tab | Field::Agent) {
+    if form.is_list_maker() && matches!(field, Field::Tab | Field::Agent) {
         return 5;
     }
     if Form::is_action(field) {
@@ -9264,11 +9395,8 @@ fn body(
         if let Some(input) = form.input(field) {
             let multiline = Form::multiline(field);
             let placeholder = match field {
-                Field::Title if form.is_list_maker() => "Name the orchestration outcome",
                 Field::Title => "What needs to happen?",
-                Field::Description if form.is_list_maker() => {
-                    "Describe the goal, constraints, context, and what completion should look like…"
-                }
+                Field::WorkspaceGoals => "Describe your goals, or leave blank to infer goals from existing tasks.",
                 Field::Description => {
                     "Describe the task, useful context, and what a successful result should look like…"
                 }
@@ -9664,7 +9792,9 @@ fn form_view(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
     };
     let footer_layout = super::menu::editor_footer(inner, save_label, &feedback, hint);
     let compact = footer_layout.compact;
-    let body_rect = footer_layout.body;
+    let body_rect = if let Some(goals) = &form.goals {
+        completion_entry(frame, &mut geometry.hits, footer_layout.body, &goals.completion)
+    } else { footer_layout.body };
     geometry.body = body_rect;
     geometry.description_width = body_rect.width.saturating_sub(2) as usize;
     let body = body(
@@ -10429,6 +10559,7 @@ mod tests {
             project_action: None,
             project_context_origin: None,
             project_draft: Default::default(),
+            project_goals: Default::default(),
             project_drafts: std::collections::HashMap::new(),
             project_creation: None,
             project_source: None,
@@ -10754,8 +10885,9 @@ mod tests {
     }
 
     fn make_orchestrate_valid(form: &mut Form) {
-        form.title.text = "Coordinate the work".into();
-        form.description.text = "Use the available agents to complete the goal.".into();
+        let goals = form.goals.as_mut().unwrap();
+        goals.base = super::super::form::GoalsBase::Ready(4);
+        goals.input = super::super::input::Input::new("Coordinate the work using the available agents.");
         form.model = Some("orchestrator-model".into());
         form.inherit_project(Some(&ready_project()));
         form.task_type_preferences.ask_user = 1;
@@ -10776,6 +10908,7 @@ mod tests {
                 name: "Space".into(),
                 endpoint: "http://127.0.0.1:7777".into(),
                 server_incarnation: "test-incarnation".into(),
+                native_durable_id: None,
             }],
             tabs: vec![herdr_trackr::types::AvailableTab {
                 id: "tab".into(),
@@ -10796,6 +10929,7 @@ mod tests {
                 name: "Agent".into(),
                 managed_agent_id: None,
                 native_mutable: false,
+                context_eligible: false,
                 occupancy_id: None,
                 native_session_file: None,
             }],
@@ -11172,6 +11306,7 @@ mod tests {
             subtasks: Vec::new(),
             subagents: Vec::new(),
             loop_progress: None,
+            elapsed_ms: None,
             status: Status::Doing,
             execution_state: ExecutionState::Idle,
             execution_activity: None,
@@ -12372,6 +12507,8 @@ mod tests {
             form = app.form.take().unwrap();
         }
         form = Form::new_orchestrate(
+            ready_project().id,
+            uuid::Uuid::new_v4(),
             None,
             Default::default(),
             &[],
@@ -12735,8 +12872,10 @@ mod tests {
         app.form.as_mut().unwrap().focus = Field::Model;
         assert!(!continuous_animation_active(&app));
 
-        let mut orchestrate = Form::new(TaskKind::Standard, None, None, Default::default(), &[]);
-        orchestrate.list_maker = true;
+        let mut orchestrate = Form::new_orchestrate(
+            ready_project().id, uuid::Uuid::new_v4(), None, Default::default(), &[],
+            Default::default(), Default::default(),
+        );
         make_orchestrate_valid(&mut orchestrate);
         app.form = Some(orchestrate);
         app.busy = true;
@@ -15643,6 +15782,7 @@ mod tests {
                     task.loop_progress = Some(LoopProgress {
                         iteration: 7,
                         elapsed_ms: 42_000,
+                        iteration_elapsed_ms: Some(9_000),
                     });
                     app.tasks = vec![task];
                     let buffer = render_app(&mut app, 240, 80);
@@ -15695,6 +15835,7 @@ mod tests {
                     app.tasks[0].loop_progress = Some(LoopProgress {
                         iteration: 8,
                         elapsed_ms: 43_000,
+                        iteration_elapsed_ms: Some(0),
                     });
                     let buffer = render_app(&mut app, 240, 80);
                     let rendered = if pixels && dashboard == DashboardView::Dag {
@@ -15745,6 +15886,7 @@ mod tests {
         task.loop_progress = Some(herdr_trackr::types::LoopProgress {
             iteration: 7,
             elapsed_ms: 3_661_000,
+            iteration_elapsed_ms: None,
         });
         let metadata = loop_card_metadata(&task).unwrap();
         assert_eq!(metadata.time, "Time 1:01:01 / 10m");
@@ -16884,6 +17026,19 @@ mod tests {
     }
 
     #[test]
+    fn selected_workspace_tab_does_not_cover_the_board_with_a_tooltip() {
+        let mut app = animation_app();
+        let id = app.project_id.unwrap();
+        for mouse in [true, false] {
+            app.menu_hovered = mouse.then_some(MenuHover::Project(0));
+            app.toolbar_selected = (!mouse).then_some(ToolbarHover::Header(super::super::HeaderControl::Project(id)));
+            render_app(&mut app, 124, 32);
+            assert!(app.geometry.hits.iter().any(|hit| matches!(hit.target, Target::Project(0))));
+            assert!(app.connections.scene.native_text.is_empty());
+        }
+    }
+
+    #[test]
     fn project_tab_hover_preserves_static_label_colors() {
         use ratatui::{Terminal, backend::TestBackend};
 
@@ -17064,6 +17219,24 @@ mod tests {
         ));
     }
 
+    // Each click must submit directly, including while a tab scrolls behind the button.
+    // Reject it and dismiss feedback to exercise the next position on the same strip.
+    fn finish_tab_create(app: &mut App, requests: &std::sync::mpsc::Receiver<super::super::network::Work>, previous: usize) {
+        use super::super::network::{Failure, Work};
+        let previous = app.projects[previous].id;
+        let mut creates = requests.try_iter().filter_map(|work| match work {
+            Work::CreateProject(request) => Some(request), _ => None,
+        });
+        let request = creates.next().expect("one click must create a workspace");
+        assert!(creates.next().is_none());
+        assert_eq!(app.project_action, None);
+        assert_eq!(app.project_id, Some(request.operation_id));
+        app.receive_project_creation(request.operation_id, Err(Failure { message: "Offline".into(), uncertain: false }));
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.project_id, Some(previous));
+        assert!(app.project_creation.is_none());
+    }
+
     #[test]
     fn fixed_plus_keeps_its_glyph_and_clicks_as_selected_projects_scroll_behind_it() {
         use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -17122,10 +17295,7 @@ mod tests {
                     row: 1,
                     modifiers: KeyModifiers::NONE,
                 });
-                assert_eq!(app.project_action.take(), Some(ProjectAction::New));
-                assert_eq!(app.project_id, Some(app.projects[selected].id));
-                assert!(app.project_creation.is_none());
-                assert!(requests.try_iter().next().is_none());
+                finish_tab_create(&mut app, &requests, selected);
             }
         }
     }
@@ -17214,10 +17384,7 @@ mod tests {
                 row: plus_content.y,
                 modifiers: KeyModifiers::NONE,
             });
-            assert_eq!(app.project_action.take(), Some(ProjectAction::New));
-            assert_eq!(app.project_id, Some(app.projects[2].id));
-            assert!(app.project_creation.is_none());
-            assert!(requests.try_iter().next().is_none());
+            finish_tab_create(&mut app, &requests, 2);
         }
     }
 

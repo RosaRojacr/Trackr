@@ -42,6 +42,7 @@ ratatui = { version = "0.29", features = ["unstable-rendered-line-info"] }
 crossterm = "0.28"
 cosmic-text = "0.14.2"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+ring = "0.17"
 rusqlite = { version = "0.32", features = ["bundled", "uuid"] }
 serde = { version = "1.0", features = ["derive"] }
 schemars = { version = "1.2.3", features = ["uuid1"] }

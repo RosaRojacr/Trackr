@@ -62,6 +62,74 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                 {"name", "expected_binding_revision", "operation_id"}
                 <= set(rename_schema["required"])
             )
+            goals = document["paths"]["/api/projects/{project_id}/goals"]
+            project_id, = goals["parameters"]
+            self.assertEqual((project_id["name"], project_id["in"], project_id["required"]),
+                             ("project_id", "path", True))
+            schemas = document["components"]["schemas"]
+            request_ref = goals["put"]["requestBody"]["content"]["application/json"]["schema"]["$ref"]
+            update = schemas[request_ref.rsplit("/", 1)[1]]
+            self.assertEqual(set(update["required"]), {"goals", "expected_revision"})
+            self.assertEqual(update["properties"]["goals"]["maxLength"], 10_000)
+            self.assertFalse(update["additionalProperties"])
+            for method in ["get", "put"]:
+                ref = goals[method]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
+                self.assertEqual(set(schemas[ref.rsplit("/", 1)[1]]["required"]), {"goals", "revision"})
+            self.assertIn("409", goals["put"]["responses"])
+            review = document["paths"]["/api/projects/{project_id}/goals/review"]
+            self.assertEqual(review["parameters"], goals["parameters"])
+            ref = review["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
+            fields = schemas[ref.rsplit("/", 1)[1]]["properties"]
+            self.assertEqual(set(fields), {"revision", "decision_required", "reason"})
+            self.assertEqual(fields["revision"]["type"], "integer")
+            self.assertEqual(fields["decision_required"]["type"], "boolean")
+            self.assertEqual(set(fields["reason"]["type"]), {"string", "null"})
+            check_path = "/api/projects/{project_id}/completion-check"
+            check = document["paths"][check_path]
+            candidate = document["paths"][check_path + "/candidate"]
+            self.assertEqual(set(check), {"get", "head", "parameters"})
+            self.assertEqual(set(candidate), {"put", "parameters"})
+            self.assertEqual(check["parameters"], goals["parameters"])
+            self.assertEqual(candidate["parameters"], goals["parameters"])
+            put = candidate["put"]
+            ref = put["requestBody"]["content"]["application/json"]["schema"]["$ref"]
+            submission = schemas[ref.rsplit("/", 1)[1]]
+            self.assertEqual(set(submission["required"]), {
+                "expected_goals_revision", "expected_candidate_sha256", "candidate_sha256",
+            })
+            self.assertEqual(set(submission["properties"]), set(submission["required"]))
+            self.assertFalse(submission["additionalProperties"])
+            expected = submission["properties"]["expected_candidate_sha256"]
+            self.assertEqual(set(expected["type"]), {"string", "null"})
+            self.assertEqual(submission["properties"]["candidate_sha256"]["type"], "string")
+            for digest_field in ("candidate_sha256", "expected_candidate_sha256"):
+                self.assertEqual(submission["properties"][digest_field]["pattern"], "^[0-9a-f]{64}$")
+            self.assertIn("409", put["responses"])
+            state = check["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+            self.assertEqual(put["responses"]["200"]["content"]["application/json"]["schema"], state)
+            fields = {"project_id", "goals_revision", "checker_id", "criteria",
+                      "candidate_sha256", "status", "findings"}
+            result = schemas[state["$ref"].rsplit("/", 1)[1]]
+            self.assertEqual(set(result["required"]), fields)
+            self.assertEqual(set(result["properties"]), fields)
+            for name in ("checker_id", "criteria", "candidate_sha256", "findings"):
+                self.assertEqual(set(result["properties"][name]["type"]), {"string", "null"})
+            status = result["properties"]["status"]
+            if "$ref" in status:
+                status = schemas[status["$ref"].rsplit("/", 1)[1]]
+            self.assertEqual(set(status["enum"]), {
+                "unconfigured", "awaiting_candidate", "pending", "passed", "failed", "inconclusive", "stale",
+            })
+            orchestrate = document["paths"]["/api/task-lists"]["post"]
+            ref = orchestrate["requestBody"]["content"]["application/json"]["schema"]["$ref"]
+            task_list = schemas[ref.rsplit("/", 1)[1]]
+            self.assertEqual(set(task_list["required"]), {"goals", "expected_goals_revision", "model"})
+            self.assertEqual(task_list["properties"]["goals"]["maxLength"], 10_000)
+            self.assertEqual(task_list["properties"]["expected_goals_revision"]["type"], "integer")
+            self.assertFalse({"title", "description"} & task_list["properties"].keys())
+            self.assertFalse(task_list["additionalProperties"])
+            self.assertIn("201", orchestrate["responses"])
+            self.assertIn("409", orchestrate["responses"])
             self.assertNotIn("/api/projects/{id}/binding", document["paths"])
             self.assertNotIn("/api/projects/{id}/reconnect", document["paths"])
             changes = document["paths"]["/api/project-changes"]
@@ -98,12 +166,106 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             focus_params = {p["name"]: p for p in focus["parameters"]}
             self.assertTrue(focus_params["project_id"]["required"])
             self.assertNotIn("format", focus_params["id"]["schema"])  # opaque Herdr pane, not UUID
+            focus_ref = focus["post"]["requestBody"]["content"]["application/json"]["schema"]["$ref"]
+            focus_schema = document["components"]["schemas"][focus_ref.rsplit("/", 1)[1]]
+            self.assertEqual(set(focus_schema["required"]), {"workspace_id", "tab_id", "expected_name", "expected_occupancy_id"})
+            self.assertEqual(focus_schema["properties"]["expected_occupancy_id"]["format"], "uuid")
             hierarchy = document["components"]["schemas"]["Response_HerdrHierarchy"]
             self.assertIn("focused_agent_id", hierarchy["required"])
             self.assertEqual(set(hierarchy["properties"]["focused_agent_id"]["type"]), {"string", "null"})
             cleanup = document["paths"]["/api/tasks/completed"]
             self.assertTrue(next(p for p in cleanup["parameters"] if p["name"] == "project_id")["required"])
             self.assertNotIn("requestBody", cleanup["delete"])
+
+    async def test_completion_check_preserves_null_omission_and_rust_status(self):
+        path = "/api/projects/00000000-0000-4000-8000-000000000001/completion-check"
+        submit = path + "/candidate"
+        digest = b"d" * 64
+        missing = b'{"expected_goals_revision":3,"candidate_sha256":"' + digest + b'"}'
+        explicit = missing[:-1] + b',"expected_candidate_sha256":null}'
+        stale = b'{"detail":{"code":"project_conflict","message":"Candidate changed"}}'
+        invalid = b'{"detail":"missing field `expected_candidate_sha256`"}'
+        state = b'{"project_id":"00000000-0000-4000-8000-000000000001","goals_revision":3,' \
+                b'"checker_id":"external","criteria":"acceptance","candidate_sha256":null,' \
+                b'"status":"awaiting_candidate","findings":null}'
+        calls = []
+        replies = iter([(200, state), (422, invalid), (409, stale)])
+
+        async def backend(request):
+            calls.append((request.method, request.url.raw_path, await request.aread()))
+            status, body = next(replies)
+            return upstream_response(status, body, {"content-type": "application/json"})
+
+        async with adapter(backend) as client:
+            self.assertEqual((await client.get(path)).content, state)
+            for payload, expected in [(missing, (422, invalid)), (explicit, (409, stale))]:
+                reply = await client.put(submit, content=payload, headers={"content-type": "application/json"})
+                self.assertEqual((reply.status_code, reply.content), expected)
+            self.assertEqual((await client.put(path, json={"status": "passed"})).status_code, 405)
+        self.assertEqual(calls, [("GET", path.encode(), b""), ("PUT", submit.encode(), missing),
+                                 ("PUT", submit.encode(), explicit)])
+
+    async def test_goals_preserve_plain_text_and_stale_revision_response(self):
+        path = "/api/projects/00000000-0000-4000-8000-000000000001/goals"
+        update = b'{"goals":"  first\\nsecond\\r\\n","expected_revision":0}'
+        current = b'{"goals":"other\\nwriter","revision":1}'
+        stale = b'{"detail":{"code":"project_conflict","message":"Workspace goals changed"}}'
+        seen = []
+
+        async def backend(request):
+            seen.append((request.method, request.url.path, await request.aread()))
+            status, body = (200, current) if request.method == "GET" else (409, stale)
+            return upstream_response(status, body, {"content-type": "application/json"})
+
+        async with adapter(backend) as client:
+            self.assertEqual((await client.get(path)).content, current)
+            rejected = await client.put(path, content=update, headers={"content-type": "application/json"})
+            self.assertEqual((rejected.status_code, rejected.content), (409, stale))
+        self.assertEqual(seen, [("GET", path, b""), ("PUT", path, update)])
+
+    async def test_goal_decision_forwards_project_and_original_revision(self):
+        path = "/api/projects/00000000-0000-4000-8000-000000000001/goals"
+        pending = b'{"revision":7,"decision_required":true,"reason":"Not related to this workspace"}'
+        cleared = b'{"goals":"","revision":8}'
+        conflict = b'{"detail":"Workspace goals changed"}'
+        rewrite = b'{"goals":"Retest the parser\\nKeep offline mode working.","expected_revision":7}'
+        auto_fill = b'{"goals":"","expected_revision":7}'
+        calls = []
+        replies = iter([(200, pending), (200, cleared), (409, conflict)])
+
+        async def backend(request):
+            calls.append((request.method, request.url.raw_path, await request.aread()))
+            status, body = next(replies)
+            return upstream_response(status, body, {"content-type": "application/json"})
+
+        async with adapter(backend) as client:
+            self.assertEqual((await client.get(path + "/review")).content, pending)
+            for choice, expected in [(auto_fill, (200, cleared)), (rewrite, (409, conflict))]:
+                response = await client.put(path, content=choice, headers={"content-type": "application/json"})
+                self.assertEqual((response.status_code, response.content), expected)
+        self.assertEqual(calls, [
+            ("GET", (path + "/review").encode(), b""),
+            ("PUT", path.encode(), auto_fill),
+            ("PUT", path.encode(), rewrite),
+        ])
+
+    async def test_orchestrate_forwards_verbatim_goals_and_admission_conflict(self):
+        path = "/api/task-lists?project_id=00000000-0000-4000-8000-000000000001"
+        prefix = "  Keep offline mode working.\r\n"
+        goals = prefix + "\U0001D11E" * (10_000 - len(prefix))  # One scalar, four UTF-8 bytes each.
+        payload = json.dumps({"goals": goals, "expected_goals_revision": 11, "model": "provider/model",
+                              "task_type_preferences": {"ask_user": 1}}, ensure_ascii=False).encode()
+        conflict = b'{"detail":"Workspace goals changed"}'
+        calls = []
+
+        async def backend(request):
+            calls.append((request.method, request.url.raw_path, await request.aread()))
+            return upstream_response(409, conflict, {"content-type": "application/json"})
+
+        async with adapter(backend) as client:
+            response = await client.post(path, content=payload, headers={"content-type": "application/json"})
+            self.assertEqual((response.status_code, response.content), (409, conflict))
+        self.assertEqual(calls, [("POST", path.encode(), payload)])
 
     async def test_native_source_preserves_exact_selector_and_rejection(self):
         project = "00000000-0000-4000-8000-000000000001"
@@ -168,6 +330,23 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             "execution_succeeded": True, "execution_error": None,
             "report": {"outcome": "partial", "reason": "One file remains", "evidence": "2 of 3 files", "replay_safe": True},
             "disposition": "retry_scheduled",
+        }, {
+            "attempt_id": "00000000-0000-4000-8000-000000000007",
+            "execution_succeeded": True, "execution_error": None,
+            "report": {"outcome": "partial", "reason": "One file remains", "evidence": "2 of 3 files", "replay_safe": True},
+            "disposition": "repair_scheduled",
+        }, {
+            "attempt_id": "00000000-0000-4000-8000-000000000008",
+            "execution_succeeded": True, "execution_error": None,
+            "report": {"outcome": "partial", "reason": "Input changed", "evidence": "Required source no longer complete", "replay_safe": True},
+            "disposition": "prerequisite_wait",
+            "wait_prerequisite_ids": ["00000000-0000-4000-8000-000000000009"],
+        }, {
+            "attempt_id": "00000000-0000-4000-8000-000000000010",
+            "parent_attempt_id": "00000000-0000-4000-8000-000000000007",
+            "execution_succeeded": False, "execution_error": "provider disconnected",
+            "report": None, "checkpoint": "unknown_dispatch", "diagnostic_readback": None,
+            "disposition": "diagnostic_scheduled",
         }], "recoveries": [{
             "attempt_id": "00000000-0000-4000-8000-000000000004",
             "run_id": "00000000-0000-4000-8000-000000000005",
@@ -188,9 +367,17 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
 
         async with adapter(backend) as client:
             document = (await client.get("/openapi.json")).json()
+            summary = document["paths"]["/api/tasks/{id}/goal-attempts"]["get"]["summary"]
+            for disposition in ("diagnostic_scheduled", "repair_scheduled", "prerequisite_wait"):
+                self.assertIn(disposition, summary)
             attempt = document["components"]["schemas"]["Response_GoalAttempt"]
-            self.assertEqual(set(attempt["required"]), {"attempt_id", "execution_succeeded", "execution_error", "report", "disposition"})
+            self.assertEqual(set(attempt["required"]), {"attempt_id", "execution_succeeded", "execution_error",
+                                                       "report", "disposition", "parent_attempt_id",
+                                                       "checkpoint", "diagnostic_readback"})
+            self.assertIn({"type": "null"}, attempt["properties"]["report"]["anyOf"])
             self.assertEqual(set(attempt["properties"]["execution_error"]["type"]), {"null", "string"})
+            ids = attempt["properties"]["wait_prerequisite_ids"]
+            self.assertEqual((ids["type"], ids["items"]["format"]), ("array", "uuid"))
             recovery = document["components"]["schemas"]["Response_WorkerRecovery"]["properties"]
             self.assertTrue(set(history["recoveries"][0]) <= set(recovery))
             self.assertEqual(recovery["recent_actions"]["type"], "array")
@@ -280,7 +467,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
     async def test_focus_conflicts_and_scoped_cleanup_keep_rust_results(self):
         project = "00000000-0000-4000-8000-000000000001"
         query = f"project_id={project}"
-        guards = b'{"workspace_id":"w1","tab_id":"w1:t2","expected_name":"same name"}'
+        guards = b'{"workspace_id":"w1","tab_id":"w1:t2","expected_name":"same name","expected_occupancy_id":"00000000-0000-4000-8000-000000000002"}'
         conflict = b'{"detail":"pane has been replaced; refresh"}'
         empty = b'{"deleted_ids":[]}'
         calls = []

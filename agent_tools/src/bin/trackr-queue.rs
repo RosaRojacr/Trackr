@@ -20,12 +20,16 @@ enum Command {
     /// Show the current queue state.
     /// A managed completion or cleanup hold can block admission without clearing Play intent.
     /// With Play armed and no eligible work, idle_wait identifies the observed task,
-    /// owner, stage, first-observed time and next readback; it does not grant admission.
+    /// named owner (if recorded), stage, first-observed time and next readback.
+    /// Inspect trackr-task goal-attempts TASK_UUID in the same project; neither read grants admission.
+    /// A missing outcome may schedule read-only reconciliation. Check the linked
+    /// attempt and effect checkpoint before considering any further action.
     Show,
     /// Arm playback, resuming automatically after any quota hold clears.
     /// A maintenance hold also blocks new admission: Play arms intent without
     /// bypassing the hold. Existing active turns are not paused by maintenance.
-    /// Play does not release waiting or escalated goals or grant another automatic retry.
+    /// Play is not retry permission: it does not release a waiting or escalated goal,
+    /// change owners, answer a decision or authorize replay of uncertain effects.
     /// Startup restores recorded intent; explicit Pause stays paused.
     ///
     /// On Linux the backend best-effort inhibits idle lock and sleep while any

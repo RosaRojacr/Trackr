@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     env, fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -127,8 +128,12 @@ impl Herdr {
         &self.workdir
     }
 
-    pub(crate) fn is_coexistence(&self) -> bool {
+    pub(crate) fn requires_source_witness(&self) -> bool {
         !matches!(self.authority, Authority::Single)
+    }
+
+    pub(crate) fn is_coexistence(&self) -> bool {
+        matches!(self.authority, Authority::Pair(_) | Authority::Invalid(_))
     }
 
     pub(crate) fn is_private_editor(&self) -> bool {
@@ -137,6 +142,7 @@ impl Herdr {
 
     pub(crate) fn configured_endpoint(&self) -> Option<&str> {
         match &self.authority {
+            Authority::Normal(source) => Some(&source.normal.endpoint),
             Authority::Pair(registry) => Some(&registry.descriptor(self.role).endpoint),
             _ => None,
         }
@@ -145,16 +151,58 @@ impl Herdr {
     fn select_role(&self, role: Role) -> Result<Self, HerdrError> {
         match &self.authority {
             Authority::Invalid(error) => Err(HerdrError::BindingConflict(error.to_string())),
-            Authority::Single if role == Role::PrivateEditor => Err(HerdrError::BindingConflict(
-                "No private editor source configured; no workspace was created.".into()
+            Authority::Single | Authority::Normal(_) if role == Role::PrivateEditor => Err(HerdrError::BindingConflict(
+                "No Editable source configured; no workspace was created.".into()
             )),
-            Authority::Single => Ok(self.clone()),
+            Authority::Single | Authority::Normal(_) => Ok(self.clone()),
             _ => Ok(Self { role, pin: None, ..self.clone() }),
         }
     }
 
     pub(crate) fn private_editor(&self) -> Result<Self, HerdrError> {
         self.select_role(Role::PrivateEditor)
+    }
+
+    /// Only an enrolled Editable peer (or the sole source) may host a new workspace.
+    pub(crate) fn accepts_new_workspaces(&self) -> bool {
+        !self.is_coexistence() || self.is_private_editor()
+    }
+
+    /// An admission hint from the operator login, not authority to access a pane.
+    /// Only new private native resources need it: never hold reuse, exit or cleanup.
+    pub(crate) async fn require_visible_creation(&self) -> Result<(), HerdrError> {
+        if !self.is_private_editor() { return Ok(()); }
+        let Authority::Pair(pair) = &self.authority else { unreachable!() };
+        let visible = timeout(Duration::from_secs(1), async {
+            let mut stream = UnixStream::connect(pair.viewer_address()).await?;
+            if stream.peer_cred()?.uid() != unsafe { libc::geteuid() } { return Ok(false); }
+            let mut reply = [0; 3];
+            stream.read_exact(&mut reply).await?;
+            Ok::<_, std::io::Error>(reply == *b"V1\n")
+        }).await;
+        if matches!(visible, Ok(Ok(true))) { Ok(()) } else {
+            Err(HerdrError::BindingConflict(
+                "Editable creation requires the normal Herdr workspace viewer with both sources connected. Open the configured viewer and refresh; no legacy fallback.".into()))
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn serve_test_viewer(&self) -> tokio::task::JoinHandle<()> {
+        let Authority::Pair(pair) = &self.authority else { panic!("expected paired sources") };
+        let listener = tokio::net::UnixListener::bind(pair.viewer_address()).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.write_all(b"V1\n").await;
+            }
+        })
+    }
+
+    pub(crate) fn for_new_workspace(&self) -> Result<Cow<'_, Self>, HerdrError> {
+        if self.accepts_new_workspaces() {
+            Ok(Cow::Borrowed(self))
+        } else {
+            self.private_editor().map(Cow::Owned)
+        }
     }
 
     pub(crate) fn sources(&self) -> Result<Vec<Self>, HerdrError> {
@@ -170,6 +218,8 @@ impl Herdr {
             Authority::Pair(registry) => self.select_role(registry.role(endpoint).ok_or_else(||
                 HerdrError::BindingConflict("The bound endpoint is not configured for this installation.".into())
             )?),
+            Authority::Normal(source) if source.normal.endpoint == endpoint => Ok(self.clone()),
+            Authority::Normal(_) => Err(HerdrError::BindingConflict("Not the configured normal native receiver.".into())),
             Authority::Single => Ok(self.clone()),
             Authority::Invalid(error) => Err(HerdrError::BindingConflict(error.to_string())),
         }
@@ -234,10 +284,11 @@ impl Herdr {
         let incarnation = process::ProcessIdentity::read(pid)
             .and_then(|identity| identity.incarnation())
             .ok_or(HerdrError::Unavailable)?;
-        if let Authority::Pair(registry) = &self.authority {
-            registry.verify(self.role, pid, credentials.uid(), &incarnation)
-                .map_err(|error| HerdrError::BindingConflict(format!("Native source verification failed: {error}")))?;
-        }
+        match &self.authority {
+            Authority::Pair(registry) => registry.verify(self.role, pid, credentials.uid(), &incarnation),
+            Authority::Normal(source) => source.verify(pid, credentials.uid(), &incarnation),
+            _ => Ok(()),
+        }.map_err(|error| HerdrError::BindingConflict(format!("Native source verification failed: {error}")))?;
         if self
             .pin
             .as_ref()
@@ -306,22 +357,31 @@ impl Herdr {
                 .and_then(Value::as_array)
                 .ok_or(HerdrError::InvalidResponse)
         };
+        // The public coordinates are unique on one server. Never collapse
+        // contradictory native rows by map insertion (or first-row lookup).
+        let mut seen = std::collections::HashSet::new();
+        for (collection, key) in [("workspaces","workspace_id"), ("tabs","tab_id"), ("panes","pane_id"), ("agents","pane_id")] {
+            seen.clear();
+            if records(collection)?.iter().filter_map(|row| row[key].as_str()).any(|id| !seen.insert(id)) {
+                return Err(HerdrError::InvalidResponse);
+            }
+        }
         let workspaces = records("workspaces")?
             .iter()
             .filter_map(|item| workspace(item, &connection.endpoint, &connection.incarnation))
             .collect::<Vec<_>>();
-        let workspace_ids = workspaces
+        let workspaces_by_id = workspaces
             .iter()
-            .map(|item| item.id.as_str())
-            .collect::<std::collections::HashSet<_>>();
+            .map(|item| (item.id.as_str(), item))
+            .collect::<std::collections::HashMap<_, _>>();
         let tabs = records("tabs")?
             .iter()
             .filter_map(|item| {
                 let id = string(item, "tab_id")?;
                 let workspace_id = string(item, "workspace_id")?;
                 let name = string(item, "label")?;
-                workspace_ids
-                    .contains(workspace_id.as_str())
+                workspaces_by_id
+                    .contains_key(workspace_id.as_str())
                     .then_some(AvailableTab {
                         id,
                         workspace_id,
@@ -376,10 +436,7 @@ impl Herdr {
                     .as_array()?
                     .iter()
                     .find(|record| record["pane_id"].as_str() == Some(pane_id.as_str()))?;
-                let native_workspace =
-                    snapshot["workspaces"].as_array()?.iter().find(|record| {
-                        record["workspace_id"].as_str() == Some(workspace_id.as_str())
-                    })?;
+                let native_workspace = workspaces_by_id.get(workspace_id.as_str())?;
                 let occupancy_id = native_occupancy(native_pane, item);
                 let native_mutable = string(item, "terminal_id").is_some()
                     && occupancy_id.is_some()
@@ -387,11 +444,7 @@ impl Herdr {
                     && native_pane.get("terminal_id") == item.get("terminal_id")
                     && native_pane.get("agent_session") == item.get("agent_session")
                     && native_pane.get("agent") == item.get("agent")
-                    && native_workspace["identity_persisted"] == true
-                    && native_workspace["durable_id"]
-                        .as_str()
-                        .and_then(|id| uuid::Uuid::parse_str(id).ok())
-                        .is_some_and(|id| !id.is_nil());
+                    && native_workspace.native_durable_id.is_some();
                 (pane.workspace_id == workspace_id && pane.tab_id == tab_id).then_some(
                     AvailableAgent {
                         id: pane_id.clone(),
@@ -401,6 +454,7 @@ impl Herdr {
                         name,
                         managed_agent_id: None,
                         native_mutable,
+                        context_eligible: false,
                         occupancy_id: if native_mutable { occupancy_id } else { None },
                         native_session_file: item
                             .pointer("/agent_session/value")
@@ -552,7 +606,9 @@ impl Herdr {
         &self,
         target: &NativeAgentTarget,
         witness: &NativeAgentWitness,
+        expected_occupancy_id: uuid::Uuid,
     ) -> Result<HerdrHierarchy, HerdrError> {
+        witness.require_selected_occupancy(Some(expected_occupancy_id))?;
         let (before, snapshot) = self.hierarchy_snapshot().await?;
         if !before.agents.iter().any(|agent| agent.id == witness.pane_id)
             || native_agent_witness(&snapshot, &witness.pane_id, target, witness.durable_id)? != *witness
@@ -561,7 +617,13 @@ impl Herdr {
         }
         // These are one-shot sockets. Every connection authenticates the pinned peer.
         let outcome = self.binding_connection().await?
-            .request("agent.focus", serde_json::json!({"target":witness.pane_id})).await;
+            .request("agent.compare_and_mutate", serde_json::json!({
+                "action":"focus", "pane_id":witness.pane_id,
+                "expected_name":target.expected_name, "expected_occupancy_id":expected_occupancy_id,
+            })).await;
+        if let Err(error @ HerdrError::NativeAgentConflict(_)) = outcome {
+            return Err(error);
+        }
         let (after, snapshot) = self.hierarchy_snapshot().await.map_err(|error|
             HerdrError::OperationUncertain(format!("Focus outcome unknown; refresh before selecting again: {error}"))
         )?;
@@ -897,24 +959,41 @@ impl Herdr {
     }
 
     pub(crate) async fn command(&self, args: &[&str]) -> Result<Value, HerdrError> {
-        self.command_with_launch_wait(args, None).await
+        self.command_with_launch_wait(args, None, None).await
+    }
+
+    pub(crate) async fn create_pending_tab(&self, args: &[&str], durable: uuid::Uuid) -> Result<Value, HerdrError> {
+        let (method, mut params) = pinned_command(args)?;
+        if self.pin.is_none() || method != "tab.create" || durable.is_nil() { return Err(HerdrError::InvalidResponse); }
+        params["trackr_launch_pending"] = true.into();
+        params["expected_durable_id"] = serde_json::json!(durable);
+        self.binding_connection().await?.request(method, params).await
     }
 
     pub(crate) async fn start_agent(
         &self,
         args: &[&str],
         cancellation: &mut crate::queue::Cancellation,
+        executable: Option<&Path>,
     ) -> Result<Value, HerdrError> {
-        self.command_with_launch_wait(args, Some(cancellation)).await
+        self.command_with_launch_wait(args, Some(cancellation), executable).await
     }
 
     async fn command_with_launch_wait(
         &self,
         args: &[&str],
         cancellation: Option<&mut crate::queue::Cancellation>,
+        executable: Option<&Path>,
     ) -> Result<Value, HerdrError> {
-        if self.is_coexistence() || self.pin.is_some() || self.standalone {
-            let (method, params) = pinned_command(args)?;
+        if executable.is_some() && self.pin.is_none() { return Err(HerdrError::InvalidResponse); }
+        if !matches!(self.authority, Authority::Single) || self.pin.is_some() || self.standalone {
+            let (method, mut params) = pinned_command(args)?;
+            if let Some(path) = executable {
+                if method != "agent.start" || !path.is_absolute() {
+                    return Err(HerdrError::InvalidResponse);
+                }
+                params["executable"] = path.to_str().ok_or(HerdrError::InvalidResponse)?.into();
+            }
             let wait = (method == "agent.start").then(|| {
                 serde_json::json!({
                     "target":params["pane_id"],"timeout_ms":params["timeout_ms"],
@@ -967,6 +1046,7 @@ impl Herdr {
 
     pub(crate) fn configured_program(&self) -> Option<&Path> {
         match &self.authority {
+            Authority::Normal(source) => Some(source.normal.herdr.as_path()),
             Authority::Pair(pair) => Some(pair.descriptor(self.role).herdr.as_path()),
             _ => None,
         }
@@ -1152,8 +1232,8 @@ pub(crate) struct NativeAgentWitness {
     terminal_id: String,
     agent: Value,
     session: Option<Value>,
-    durable_id: uuid::Uuid,
-    occupancy_id: Option<uuid::Uuid>,
+    pub(crate) durable_id: uuid::Uuid,
+    pub(crate) occupancy_id: Option<uuid::Uuid>,
 }
 
 impl NativeAgentWitness {
@@ -1541,10 +1621,7 @@ fn pinned_command(args: &[&str]) -> Result<(&'static str, Value), HerdrError> {
                 .map(str::parse::<u64>)
                 .transpose()
                 .map_err(|_| HerdrError::InvalidResponse)?;
-            (
-                "agent.start",
-                serde_json::json!({"name":name,"kind":flag("--kind"),"pane_id":flag("--pane"),"args":extra,"timeout_ms":timeout_ms}),
-            )
+            ("agent.start", serde_json::json!({"name":name,"kind":flag("--kind"),"pane_id":flag("--pane"),"args":extra,"timeout_ms":timeout_ms}))
         }
         ["tab", "create", ..] => {
             let mut environment = serde_json::Map::new();
@@ -1552,11 +1629,8 @@ fn pinned_command(args: &[&str]) -> Result<(&'static str, Value), HerdrError> {
                 let (key, value) = pair[1].split_once('=').ok_or(HerdrError::InvalidResponse)?;
                 environment.insert(key.to_owned(), Value::String(value.to_owned()));
             }
-            (
-                "tab.create",
-                serde_json::json!({"workspace_id":flag("--workspace"),"cwd":flag("--cwd"),
-                "label":flag("--label"),"focus":false,"env":environment}),
-            )
+            ("tab.create", serde_json::json!({"workspace_id":flag("--workspace"),"cwd":flag("--cwd"),
+                "label":flag("--label"),"focus":false,"env":environment}))
         }
         _ => return Err(HerdrError::InvalidResponse),
     };
@@ -1671,6 +1745,10 @@ fn workspace(item: &Value, endpoint: &str, incarnation: &str) -> Option<Availabl
         name: string(item, "label")?,
         endpoint: endpoint.into(),
         server_incarnation: incarnation.into(),
+        native_durable_id: item["durable_id"].as_str()
+            .filter(|_| item["identity_persisted"] == true)
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .filter(|id| !id.is_nil()),
     })
 }
 

@@ -140,7 +140,7 @@ pub(super) fn visit(view: &Inspector, tasks: &[Public], mut field: impl FnMut(So
         }
         if private || view.working.has_snapshot() {
             let mut tools = HashSet::new();
-            for (i,e) in view.entries.iter().enumerate().filter(|(_,e)| e.available) {
+            for (i,e) in view.entries.iter().enumerate().filter(|(_,e)| e.available && e.local_source().is_none()) {
                 if e.tool.is_some_and(|t| tools.insert((e.group,t))) { field(Source::Current(i, Part::Tool)); }
                 if !snapshot_page { field(Source::Current(i, Part::Label)); field(Source::Current(i, Part::Text)); }
             }

@@ -6,6 +6,8 @@ use super::*;
 pub(super) struct Grouping {
     revision: i64,
     categories: Vec<Category>,
+    owner_categories: Vec<Category>,
+    pub(super) session: Option<usize>,
 }
 
 struct Category {
@@ -18,14 +20,23 @@ struct Category {
 }
 
 impl Grouping {
+    fn get(&self, group: usize) -> Option<&Category> {
+        self.categories.get(group).or_else(|| self.owner_categories.get(group.checked_sub(GROUPS.len())?))
+    }
+    pub(super) fn clear_owner(&mut self) { self.owner_categories.clear(); self.session = None; }
+    pub(super) fn add_owner(&mut self, id: String, name: String, parent: Option<usize>) -> usize {
+        let index = GROUPS.len() + self.owner_categories.len();
+        self.owner_categories.push(Category { id, name, parent, symbol: "▤".into(), ink: LILAC, user_created: true });
+        index
+    }
     pub(super) fn parent(&self, group: usize) -> Option<usize> {
-        self.categories.get(group)?.parent
+        self.get(group).and_then(|c| c.parent).or_else(|| (group < GROUPS.len()).then_some(self.session).flatten())
     }
     pub(super) fn ancestors(&self, group: usize) -> impl Iterator<Item = usize> + '_ {
         std::iter::successors(Some(group), |&g| self.parent(g))
     }
     pub(super) fn user_created(&self, group: usize) -> bool {
-        self.categories[group].user_created
+        self.get(group).is_some_and(|c| c.user_created)
     }
     pub(super) fn path(&self, group: usize, into: &mut String) {
         if let Some(parent) = self.parent(group) {
@@ -35,17 +46,17 @@ impl Grouping {
         into.push_str(self.label(group));
     }
     pub(super) fn id(&self, group: usize) -> &str {
-        self.categories.get(group).map(|c| c.id.as_str())
+        self.get(group).map(|c| c.id.as_str())
             .or_else(|| working::source_category_id(group)).expect("visible category has an identity")
     }
     pub(super) fn label(&self, group: usize) -> &str {
-        self.categories.get(group).map_or_else(|| GROUPS[group].1, |c| c.name.as_str())
+        self.get(group).map_or_else(|| GROUPS[group].1, |c| c.name.as_str())
     }
     pub(super) fn ink(&self, group: usize) -> Color {
-        self.categories.get(group).map_or_else(|| group_ink(group), |c| c.ink)
+        self.get(group).map_or_else(|| group_ink(group), |c| c.ink)
     }
     pub(super) fn icon(&self, group: usize) -> (Option<IconKind>, &str) {
-        match self.categories.get(group) {
+        match self.get(group) {
             Some(c) => (GROUPS.iter().position(|&(symbol, _)| symbol == c.symbol).map(|i| CATEGORY_ICONS[i]), &c.symbol),
             None => (Some(CATEGORY_ICONS[group]), GROUPS[group].0),
         }
@@ -98,7 +109,7 @@ impl Inspector {
                 }
             }
             self.expanded = expanded;
-            self.grouping = Grouping { revision, categories: groups };
+            self.grouping = Grouping { revision, categories: groups, ..Default::default() };
         } else if selected.is_none() { return; }
         if let Some(id) = &selected && let Some(group) = self.grouping.categories.iter().position(|c| c.id == *id) {
             for ancestor in self.grouping.ancestors(group).skip(1) { self.expanded[ancestor] = true; }

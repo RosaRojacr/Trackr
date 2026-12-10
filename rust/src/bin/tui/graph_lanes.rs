@@ -110,8 +110,6 @@ impl App {
                 let live = self.hierarchy.agents.iter().find(|live| {
                     &live.id == id && live.workspace_id == workspace.id
                         && live.managed_agent_id.is_none()
-                        && roster::live_display_agent(project, &self.hierarchy, &self.tasks,
-                            &self.managed_agents, live).is_none()
                 })?;
                 Some(NativeIdentity {
                     endpoint: binding.endpoint.clone()?,
@@ -145,7 +143,7 @@ impl App {
         }
         let project = self.projects.iter().find(|p| Some(p.id) == self.project_id);
         self.roster.sync_project(project);
-        self.roster.sync_native(project, &self.hierarchy, &self.tasks, &self.managed_agents);
+        self.roster.sync_native(project, &self.hierarchy, &self.tasks);
         self.roster.context_action(&menu.owner.key, rename, &self.managed_agents, &self.models, &self.work);
         self.roster.context_origin = Some((menu.anchor.x, menu.anchor.y));
         self.graph_lanes.clear();
@@ -370,6 +368,12 @@ impl App {
         let Some(owner) = self.lane_owner(key) else {
             return true;
         };
+        if matches!(&owner.key, KanbanAgent::Native(_)) && !self.geometry.dag_context_headers.iter()
+            .any(|(rect, rendered)| view::contains(*rect, p.0, p.1) && rendered == &owner)
+        {
+            self.message = "Agent identity changed. Select the current header again.".into();
+            return true;
+        }
         if self.busy || self.project_loading {
             return true;
         }

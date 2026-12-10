@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use herdr_trackr::types::{CreateTaskList, DialogTarget, TaskTypePreferences, UsagePolicy};
-use serde_json::{Value, json};
+use serde_json::Value;
 use trackr_agent_tools::{ApiClient, print_json, read_json};
 
 #[derive(Debug, Parser)]
@@ -30,10 +30,13 @@ enum Command {
 
 #[derive(Debug, Args)]
 struct CreateArgs {
+    /// Workspace goals verbatim (up to 10000 Unicode scalar values); pass '' for graph-informed Auto-fill.
+    /// For a project enrolled in a completion check, supply its unchanged goals at the bound revision.
     #[arg(long)]
-    title: String,
+    goals: String,
+    /// Revision observed for this workspace with trackr-project get-goals. A stale revision conflicts.
     #[arg(long)]
-    description: String,
+    expected_goals_revision: u64,
     /// Exact canonical provider/model-id for the orchestrator.
     #[arg(long)]
     model: String,
@@ -94,8 +97,8 @@ fn create_payload(args: CreateArgs) -> Result<Value> {
     };
 
     let request = CreateTaskList {
-        title: args.title,
-        description: args.description,
+        goals: args.goals,
+        expected_goals_revision: args.expected_goals_revision,
         model: args.model,
         space_id: String::new(),
         space_name: None,
@@ -109,14 +112,7 @@ fn create_payload(args: CreateArgs) -> Result<Value> {
     }
     .normalize()?;
 
-    Ok(json!({
-        "title": request.title,
-        "description": request.description,
-        "model": request.model,
-        "usage_policy": request.usage_policy,
-        "task_type_preferences": request.task_type_preferences,
-        "ask_user_target": request.ask_user_target,
-    }))
+    Ok(serde_json::to_value(request)?)
 }
 
 fn payload_for(command: Command) -> Result<Value> {
@@ -160,10 +156,10 @@ mod tests {
         let cli = Cli::try_parse_from([
             "trackr-orchestrate",
             "create",
-            "--title",
-            "Plan",
-            "--description",
+            "--goals",
             "Plan it",
+            "--expected-goals-revision",
+            "0",
             "--model",
             "openai/gpt-5.6",
             "--usage-policy",
@@ -187,10 +183,10 @@ mod tests {
         let enabled = Cli::try_parse_from([
             "trackr-orchestrate",
             "create",
-            "--title",
-            "Plan",
-            "--description",
+            "--goals",
             "Plan it",
+            "--expected-goals-revision",
+            "0",
             "--model",
             "openai/gpt-5.6",
             "--usage-policy",
@@ -208,10 +204,10 @@ mod tests {
         let disabled = Cli::try_parse_from([
             "trackr-orchestrate",
             "create",
-            "--title",
-            "Plan",
-            "--description",
-            "Plan it",
+            "--goals",
+            " \nPlan it\r\n",
+            "--expected-goals-revision",
+            "29",
             "--model",
             "openai/gpt-5.6",
             "--usage-policy",
@@ -224,10 +220,13 @@ mod tests {
             "1",
         ])
         .unwrap();
-        assert_eq!(
-            payload_for(disabled.command).unwrap()["ask_user_target"],
-            Value::Null
-        );
+        let payload = payload_for(disabled.command).unwrap();
+        assert_eq!(payload["ask_user_target"], Value::Null);
+        assert_eq!(payload["goals"], " \nPlan it\r\n");
+        assert_eq!(payload["expected_goals_revision"], 29);
+        for key in ["title", "description", "space_id", "space_name"] {
+            assert!(payload.get(key).is_none(), "{key}");
+        }
     }
 
     #[test]
@@ -235,10 +234,10 @@ mod tests {
         let result = Cli::try_parse_from([
             "trackr-orchestrate",
             "create",
-            "--title",
-            "Plan",
-            "--description",
+            "--goals",
             "Plan it",
+            "--expected-goals-revision",
+            "0",
             "--model",
             "openai/gpt-5.6",
             "--usage-policy",
@@ -254,15 +253,15 @@ mod tests {
     }
 
     #[test]
-    fn rejects_obsolete_preference_flags_instead_of_aliasing_them() {
-        for flag in ["--todo-list-preference", "--meta-task-preference"] {
+    fn rejects_obsolete_flags_instead_of_aliasing_them() {
+        for flag in ["--title", "--description", "--todo-list-preference", "--meta-task-preference"] {
             let error = Cli::try_parse_from([
                 "trackr-orchestrate",
                 "create",
-                "--title",
-                "Plan",
-                "--description",
+                "--goals",
                 "Plan it",
+                "--expected-goals-revision",
+                "0",
                 "--model",
                 "provider/model",
                 "--usage-policy",
@@ -282,6 +281,21 @@ mod tests {
     }
 
     #[test]
+    fn blank_goals_request_autofill_but_omitted_goals_or_revision_reject() {
+        let base = ["trackr-orchestrate", "create", "--model", "provider/model",
+            "--usage-policy", "balanced", "--agentic-loop-preference", "0",
+            "--prompt-user-to-complete-task-preference", "0", "--ask-user-preference", "1"];
+        let parse = |args: &[&str]| Cli::try_parse_from(base.iter().copied().chain(args.iter().copied()));
+        assert!(parse(&["--goals", ""]).is_err());
+        assert!(parse(&["--expected-goals-revision", "0"]).is_err());
+        assert!(parse(&["--goals", "", "--expected-goals-revision", "-1"]).is_err());
+        let cli = parse(&["--goals", "", "--expected-goals-revision", "0"]).unwrap();
+        let payload = payload_for(cli.command).unwrap();
+        assert_eq!(payload["goals"], "");
+        assert_eq!(payload["expected_goals_revision"], 0);
+    }
+
+    #[test]
     fn submit_preserves_future_json_fields() {
         let path = std::env::temp_dir().join(format!(
             "trackr-orchestrate-{}-{}.json",
@@ -289,7 +303,8 @@ mod tests {
             FILE_NUMBER.fetch_add(1, Ordering::Relaxed)
         ));
         let expected = json!({
-            "title": "Future request",
+            "goals": "Future request",
+            "expected_goals_revision": 17,
             "future_field": { "kept": [true, 17] }
         });
         fs::write(&path, serde_json::to_vec(&expected).unwrap()).unwrap();
