@@ -182,7 +182,6 @@ enum Hit {
     FindStep(bool),
     Summary,
     Work(working::Command),
-    RestoreRequest,
     Tab(usize),
     Body,
     ToolFold(viewer::ToolFold),
@@ -476,10 +475,6 @@ impl Inspector {
                 if let Some(find) = &mut self.find { find.click_step(forward); }
             }
             Hit::Tree => self.focus = 0,
-            Hit::RestoreRequest => {
-                self.focus = 28;
-                if let Some(t) = self.owner_target() && let Some(panel) = &mut self.owner_panel { panel.restore_request(&t); }
-            }
             Hit::Work(command) => {
                 self.focus = match command {
                     working::Command::New => 9, working::Command::Edit => 10,
@@ -972,12 +967,17 @@ impl Inspector {
         if inside.is_empty() { return; }
         let compact = summary::compact(inside);
         let owner = self.owner_panel.as_ref().filter(|p| self.page == Page::Live && p.paper_active());
+        let owner_target = (self.page == Page::Live).then(|| self.rows.get(self.row).and_then(|&n| self.owner_tree.target(n))).flatten();
         let hint = if let Some(panel) = owner {
             panel.hint()
-        } else if self.page == Page::Live && self.owner_panel.as_ref().is_some_and(owner::Panel::observing) {
-            "In-flight request · read-only · F2: refresh · F3: task history · Esc: close"
-        } else if self.page == Page::Live && matches!(self.rows.get(self.row).and_then(|&n| self.owner_tree.target(n)), Some(owner::Target::Request(..))) {
-            "E: replace or restore excluded · Del: exclude · R: restore original · F2: refresh · Esc: close"
+        } else if matches!(owner_target, Some(owner::Target::Request(..) | owner::Target::RequestRoot | owner::Target::RequestGroup))
+            && self.owner_panel.as_ref().is_some_and(owner::Panel::observing) {
+            "In-flight inputs are read-only · N: new · F2: refresh · F3: task history · Esc: close"
+        } else if matches!(owner_target, Some(owner::Target::Request(..))) {
+            "N: new · E: replace or restore excluded · Del: exclude · R: restore original · F2: refresh · Esc: close"
+        } else if self.find.is_none() && self.page == Page::Live && self.rows.get(self.row)
+            .is_some_and(|&node| self.owner_tree.builtin_target(node).is_some()) {
+            "N: new · E: rename display name · F3: task history · F2: refresh · Ctrl+F: find · Esc: close"
         } else if self.page == Page::Live && self.find.is_none() {
             "N: new · E: edit · M: move · Del: delete · F3: task history · F2: refresh · Ctrl+F: find · Esc: close"
         } else if self.owner_panel.is_some() && !self.working.active && self.find.is_none() {
@@ -1118,25 +1118,17 @@ impl Inspector {
             self.reader_focus(4).then_some(self.focused_chronological), self.pointer, true);
         self.hits.extend(modes.into_iter().zip([false, true]).filter(|(r, _)| !r.is_empty())
             .map(|(r, chronological)| (r, Hit::TreeView(chronological))));
+        let selected_owner = self.rows.get(self.row).and_then(|&n| self.owner_tree.target(n));
         for (rect, cmd, label, focus, target) in [
             (controls[0], working::Command::New, "New", 9, view::Target::New),
             (controls[1], working::Command::Edit, "Edit", 10, view::Target::Edit),
             (controls[2], working::Command::Delete, "Delete", 11, view::Target::Delete),
         ] {
-            if self.page == Page::Live && let Some(t @ owner::Target::Request(_, id)) = self.rows.get(self.row).and_then(|&n| self.owner_tree.target(n)) {
-                let Some(p) = self.owner_panel.as_ref() else { continue };
-                let (caption,hit,enabled,focus) = match cmd {
-                    working::Command::New => ("Restore", Hit::RestoreRequest, p.can_restore(t), 28),
-                    working::Command::Edit => (if p.request_row(id).is_some_and(|r| r.effect == herdr_trackr::inspection::owner::RequestEffect::Excluded) { "Restore" } else { "Replace" },
-                        Hit::Work(cmd), p.paper_allowed(t,cmd), focus),
-                    _ => ("Exclude", Hit::Work(cmd), p.paper_allowed(t,cmd), focus),
-                };
-                if super::roster_button(f, scene, rect, caption, None, target, crate::tui::menu::ButtonState::new(self.reader_focus(focus),false), enabled, self.pointer) {
-                    self.hits.push((rect,hit));
-                }
-                continue;
-            }
-            let label = match (cmd, self.rows.get(self.row).and_then(|&n| self.owner_tree.target(n))) {
+            let label = match (cmd, selected_owner) {
+                (working::Command::Edit, Some(owner::Target::Request(_, id))) =>
+                    if self.owner_panel.as_ref().and_then(|p| p.request_row(id))
+                        .is_some_and(|r| r.effect == herdr_trackr::inspection::owner::RequestEffect::Excluded) { "Restore" } else { "Replace" },
+                (working::Command::Delete, Some(owner::Target::Request(..))) => "Exclude",
                 (working::Command::Delete, Some(owner::Target::Origin(_, _))) => "Exclude",
                 (working::Command::Edit | working::Command::Delete, Some(owner::Target::Exclusion(_, _))) => "Restore",
                 _ => label,

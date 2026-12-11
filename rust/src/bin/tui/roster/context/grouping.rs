@@ -1,11 +1,13 @@
 //! Local presentation only. A snapshot document keeps public entry indices stable;
 //! regrouping changes the display index, not an entry's original text or owner.
 use super::*;
+use herdr_trackr::inspection::owner::OwnerDocument;
 
 #[derive(Default)]
 pub(super) struct Grouping {
     revision: i64,
     categories: Vec<Category>,
+    builtin_names: [Option<String>; GROUPS.len()],
     owner_categories: Vec<Category>,
     pub(super) session: Option<usize>,
 }
@@ -19,11 +21,25 @@ struct Category {
     user_created: bool,
 }
 
+pub(super) fn builtin_label<'a>(doc: &'a OwnerDocument, id: &str) -> Option<&'a str> {
+    let group = runtime::group(id)?;
+    Some(doc.category_names.get(id).map_or(GROUPS[group].1, String::as_str))
+}
+
 impl Grouping {
     fn get(&self, group: usize) -> Option<&Category> {
         self.categories.get(group).or_else(|| self.owner_categories.get(group.checked_sub(GROUPS.len())?))
     }
-    pub(super) fn clear_owner(&mut self) { self.owner_categories.clear(); self.session = None; }
+    pub(super) fn clear_owner(&mut self) {
+        self.builtin_names.fill_with(|| None);
+        self.owner_categories.clear();
+        self.session = None;
+    }
+    pub(super) fn set_builtin_names(&mut self, doc: &OwnerDocument) {
+        for (id, name) in &doc.category_names {
+            if let Some(group) = runtime::group(id) { self.builtin_names[group] = Some(name.clone()); }
+        }
+    }
     pub(super) fn add_owner(&mut self, id: String, name: String, parent: Option<usize>) -> usize {
         let index = GROUPS.len() + self.owner_categories.len();
         self.owner_categories.push(Category { id, name, parent, symbol: "▤".into(), ink: LILAC, user_created: true });
@@ -50,7 +66,8 @@ impl Grouping {
             .or_else(|| working::source_category_id(group)).expect("visible category has an identity")
     }
     pub(super) fn label(&self, group: usize) -> &str {
-        self.get(group).map_or_else(|| GROUPS[group].1, |c| c.name.as_str())
+        if let Some(c) = self.get(group) { return &c.name; }
+        self.builtin_names[group].as_deref().unwrap_or(GROUPS[group].1)
     }
     pub(super) fn ink(&self, group: usize) -> Color {
         self.get(group).map_or_else(|| group_ink(group), |c| c.ink)

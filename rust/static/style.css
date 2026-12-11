@@ -705,7 +705,7 @@ dialog.pointer-popup { position: fixed; inset: auto; margin: 0; max-width: 100vw
 .roster-details summary { color: var(--muted); }
 .roster-details ul { max-height: 10em; margin: 7px 0; padding-left: 2em; overflow: auto; overflow-wrap: anywhere; overscroll-behavior: contain; }
 :is(#context-dialog, #roster-dialog) { --overview-gap: var(--menu-divider-gap); }
-#context-dialog { --menu-surface-padding: 0px; --context-page: #111015; --context-paper: #16141b; --context-columns: minmax(0,1fr) minmax(5ch,14%) minmax(9ch,calc(23% + 2ch)); width: calc(100vw - 2 * var(--menu-margin)); max-width: none; height: calc(100dvh - 2 * var(--menu-margin)); max-height: none; padding: 0; overflow: hidden; color: var(--toolbar-ink); background: var(--context-page); border: 1px solid var(--menu-border); border-radius: 5px; font: inherit; }
+#context-dialog { --menu-surface-padding: 0px; --context-page: #111015; --context-paper: #16141b; --context-columns: minmax(0,1fr) minmax(8ch,14%) minmax(9ch,calc(23% + 2ch)); width: calc(100vw - 2 * var(--menu-margin)); max-width: none; height: calc(100dvh - 2 * var(--menu-margin)); max-height: none; padding: 0; overflow: hidden; color: var(--toolbar-ink); background: var(--context-page); border: 1px solid var(--menu-border); border-radius: 5px; font: inherit; }
 #context-dialog[open] { display: grid; grid-template-rows: auto auto minmax(0,1fr) auto auto; gap: var(--overview-gap); }
 #context-dialog.context-expanded[open] { grid-template-rows: auto minmax(0,1fr) auto auto; }
 #context-dialog::backdrop { background: #101014; }
@@ -864,15 +864,14 @@ dialog.pointer-popup { position: fixed; inset: auto; margin: 0; max-width: 100vw
 }
 @media (max-width: 740px) {
   :is(#context-dialog, #roster-dialog) { --overview-gap: 5px; }
-  #context-dialog { --context-columns: minmax(0,1fr) 5ch 7ch; }
+  #context-dialog { --context-columns: minmax(0,1fr) 8ch 7ch; }
   :is(#context-dialog, #roster-dialog) > .overview-strip { grid-template-columns: repeat(6,minmax(0,1fr)); gap: .35em .65em; }
   .overview-strip > * { grid-column: span 2; }
   .overview-strip > :nth-child(-n+2) { grid-column: span 3; }
   #agent-limit-current { grid-column: 1 / -1; }
 }
 @media (max-width: 610px) {
-  #context-dialog { --context-columns: minmax(0,1fr) 4ch 5ch; }
-  #context-dialog[data-unknown-capacity] { --context-columns: minmax(0,1fr) 6ch; }
+  #context-dialog[data-unknown-capacity] { --context-columns: minmax(0,1fr) 8ch; }
   #context-dialog[data-unknown-capacity] :is(.context-columns-key,.context-row-button) > :last-child { display: none; }
   .context-columns { grid-template-columns: minmax(0,36fr) minmax(0,64fr); }
 }

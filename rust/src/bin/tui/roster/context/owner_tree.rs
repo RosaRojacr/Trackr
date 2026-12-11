@@ -31,6 +31,11 @@ impl OwnerTree {
             _ => None,
         }
     }
+    pub(super) fn builtin_target(&self, node: Node) -> Option<Target> {
+        let Node::Category(group) = node else { return None };
+        self.start?;
+        working::source_category_id(group).map(Target::BuiltinCategory)
+    }
     pub(super) fn source(&self, node: Node) -> Option<&'static str> {
         match node {
             Node::Entry(i) => self.leaves.get(i.checked_sub(self.start?)?).map(|p| p.1),
@@ -43,10 +48,13 @@ impl OwnerTree {
 }
 impl Inspector {
     pub(super) fn owner_target(&self) -> Option<Target> {
-        self.owner_tree.target(*self.rows.get(self.row)?).cloned()
+        let node = *self.rows.get(self.row)?;
+        self.owner_tree.target(node).cloned().or_else(|| self.owner_tree.builtin_target(node))
     }
     pub(super) fn owner_selection(&self) -> Option<Selection> {
-        let target = self.owner_target()?;
+        // Built-in rows already preserve reader position by node. Only a verified
+        // rename receipt should restore one as a new owner destination.
+        let target = self.owner_tree.target(*self.rows.get(self.row)?).cloned()?;
         let fence = match &target {
             Target::Live(id) => Some(self.owner_tree.fences.get(id)?.clone()),
             Target::Add => Some(self.owner_tree.fences.get("add")?.clone()),
@@ -57,7 +65,9 @@ impl Inspector {
     pub(super) fn owner_command_allowed(&self, command: working::Command) -> bool {
         if self.selected().and_then(|Row(_,i)| i).is_some_and(|i| self.entries[i].local_source().is_some())
             && command != working::Command::New { return false; }
-        let target = self.rows.get(self.row).and_then(|&n| self.owner_tree.target(n)).unwrap_or(&Target::Generated);
+        let node = self.rows.get(self.row).copied();
+        let fallback = node.and_then(|n| self.owner_tree.builtin_target(n)).unwrap_or(Target::Generated);
+        let target = node.and_then(|n| self.owner_tree.target(n)).unwrap_or(&fallback);
         self.owner_panel.as_ref().is_some_and(|p| p.paper_allowed(target, command))
     }
     pub(super) fn without_owner_rows(&mut self) {
@@ -103,6 +113,7 @@ impl Inspector {
         self.without_owner_rows();
         let opened = std::mem::take(&mut self.owner_tree.opened);
         if let Some(d) = panel.document() {
+            self.grouping.set_builtin_names(d);
             self.owner_tree.start = Some(self.entries.len());
             if d.live.is_some() {
                 let session = self.owner_group(Target::Session, "owner:session".into(), "Agent context".into(), None, &opened);
@@ -167,6 +178,9 @@ impl Inspector {
             }
         }
         let target = destination.as_ref().and_then(|t| {
+            if let Target::BuiltinCategory(id) = t {
+                return panel.document().and_then(|_| runtime::group(id)).map(Node::Category);
+            }
             self.owner_tree.groups.iter().position(|x| x == t).map(|i| Node::Category(GROUPS.len()+i))
                 .or_else(|| self.owner_tree.bound.iter().find(|(_,x)| *x == t).map(|(&i,_)| Node::Entry(i)))
                 .or_else(|| self.owner_tree.leaves.iter().position(|(x,_)| x == t).map(|i| Node::Entry(self.owner_tree.start.unwrap()+i)))
@@ -179,7 +193,9 @@ impl Inspector {
         });
         if let Some(node) = target {
             let (group, skip) = match node { Node::Category(g) => (g,1), Node::Entry(i) => (self.entries[i].group,0), _ => unreachable!() };
-            if self.owner_tree.is_private(Some(node)) { self.chronological = false; }
+            if self.owner_tree.is_private(Some(node)) || matches!(destination, Some(Target::BuiltinCategory(_))) {
+                self.chronological = false;
+            }
             for g in self.grouping.ancestors(group).skip(skip) { self.expanded[g] = true; }
         }
         if private || target.is_some() { self.paper = Default::default(); }
@@ -191,7 +207,6 @@ impl Inspector {
     pub(super) fn owner_point(&mut self, index: usize, scalar: usize) -> bool {
         let Some(target) = self.owner_tree.target(Node::Entry(index)) else { return false };
         let Some(panel) = &mut self.owner_panel else { return false };
-        if panel.observing() { return false; }
         match target {
             Target::Entry(_) | Target::Note(_) => (),
             Target::Request(_, id) if panel.request_row(id).is_some_and(|r| r.text.as_deref() == Some(&self.entries[index].text)

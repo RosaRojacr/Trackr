@@ -27,10 +27,10 @@ pub(in super::super) fn kind_label(kind: RequestKind) -> &'static str {
 impl Panel {
     /// Read-only presentation. Mutation paths below deliberately require the idle sample.
     pub(in super::super) fn request_inputs(&self) -> Option<&herdr_trackr::inspection::owner::RequestInputs> {
-        if self.stale { return None; }
         let doc = self.document()?;
-        doc.live.as_ref().and_then(|l| l.request_inputs.as_ref())
-            .or_else(|| doc.request_observation.as_ref().map(|o| &o.request_inputs))
+        if let Some(observation) = &doc.request_observation { return Some(&observation.request_inputs); }
+        if self.stale { return None; }
+        doc.live.as_ref()?.request_inputs.as_ref()
     }
     pub(in super::super) fn request_row(&self, id: &str) -> Option<&RequestRow> {
         self.request_inputs()?.row(id)
@@ -39,7 +39,6 @@ impl Panel {
         let Target::Request(epoch,id) = target else { return false };
         self.preset_sample().is_some_and(|(_,_,current,live)| *epoch == current && live.request_inputs.as_ref().and_then(|i| i.row(id)).is_some_and(|r| r.permits(action)))
     }
-    pub(in super::super) fn can_restore(&self, target: &Target) -> bool { self.can_request(target,RequestAction::Restore) }
     pub(in super::super) fn restore_request(&mut self, target: &Target) { self.begin_request(target,RequestAction::Restore); }
     pub(super) fn begin_request(&mut self, target: &Target, action: RequestAction) {
         let Target::Request(_,id) = target else { return };

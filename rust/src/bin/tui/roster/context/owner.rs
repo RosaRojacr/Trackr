@@ -19,7 +19,7 @@ use paper::{Form, Intent};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Target {
-    Session, Root, Category(Uuid), Entry(Uuid), Live(String), Add, Note(Uuid),
+    Session, Root, BuiltinCategory(&'static str), Category(Uuid), Entry(Uuid), Live(String), Add, Note(Uuid),
     Request(Uuid, String),
     RequestRoot, RequestGroup,
     Origin(String, String), Exclusion(String, String), Generated,
@@ -96,6 +96,7 @@ pub(super) struct Panel {
     doc: Option<OwnerDocument>,
     mode: Mode,
     stale: bool,
+    owner_stale: bool,
     draft_blocked: bool,
     resolution: Resolution,
     fresh_snapshot: bool,
@@ -126,6 +127,7 @@ impl Panel {
         Self { api: api.into(), target, pending: None, refresh_at: Some(Instant::now()), doc: None,
             trusted_login: std::env::var_os("TRACKR_CONTEXT_TRUSTED_LOCAL_SOCKET").is_some(),
             mode: Mode::Read, stale: false, draft_blocked: false, fresh_snapshot: false, verified_ms: None,
+            owner_stale: false,
             reset_observation_reader: false,
             resolution: Resolution::Idle,
             read_status: "Live context unavailable · requesting owner sample…".into(), message: String::new(),
@@ -145,6 +147,7 @@ impl Panel {
         self.controls.clear();
         self.mode = Mode::Read;
         self.stale = false;
+        self.owner_stale = false;
         self.draft_blocked = false;
         self.resolution = Resolution::Idle;
         self.fresh_snapshot = false;
@@ -159,10 +162,10 @@ impl Panel {
         if matches!(self.target, Some((_, OwnerKey::Managed { .. }))) { "Managed agent" } else { "Native occupancy" }
     }
     pub(super) fn connection(&self) -> &'static str {
-        if self.stale { return "Read-only"; }
+        if self.observing() { return "Request in flight"; }
+        if self.stale { return "Last verified"; }
         match self.doc.as_ref() {
             Some(d) if d.live.is_some() => "Live · idle",
-            Some(d) if d.request_observation.is_some() => "In-flight · read-only",
             Some(_) => "Live unavailable", None => "Unknown",
         }
     }
@@ -246,11 +249,19 @@ impl Panel {
     pub(super) fn refresh(&mut self) { self.request(self.next_read()); }
     fn writing(&self) -> bool { self.pending.as_ref().is_some_and(|p| p.write) }
     fn locked(&self) -> bool { self.stale || self.draft_blocked || self.observing() }
+    pub(super) fn stored_locked(&self) -> bool { self.owner_stale || self.draft_blocked }
+    fn paper_locked(&self) -> bool {
+        if self.mode == Mode::Stored {
+            self.stored_locked() || self.locked() && self.form.as_ref().is_some_and(|f| f.intent.origin_scoped())
+        } else {
+            self.locked()
+        }
+    }
     pub(super) fn conflict_open(&self) -> bool { matches!(self.resolution, Resolution::Choosing { .. }) }
     pub(super) fn status(&self) -> &str { &self.read_status }
     fn request(&mut self, action: Operation) {
         let write = !matches!(action, Operation::Read | Operation::ReadSince { .. });
-        if self.writing() || (!write && self.pending.is_some()) || (write && self.locked()) { return; }
+        if self.writing() || (!write && self.pending.is_some()) || (write && self.paper_locked()) { return; }
         // A CAS edit may supersede an in-flight read, never another write.
         if write { self.pending = None; }
         let expected_revision = match &action {
@@ -353,7 +364,8 @@ impl Panel {
                 let observed = doc.request_observation.is_some();
                 let observation_changed = self.doc.as_ref().and_then(|d| d.request_observation.as_ref()) != doc.request_observation.as_ref();
                 self.reset_observation_reader |= observation_changed;
-                let retain = !observed && same && doc.live.is_none();
+                let retain = same && doc.live.is_none();
+                self.owner_stale = false;
                 let live_save = write && matches!(self.mode, Mode::Edit(_) | Mode::RemoveLive(_));
                 let request_save = write && matches!(self.mode, Mode::Request(_));
                 let saved_effect = self.form.as_ref().map(Form::saved_effect);
@@ -365,9 +377,9 @@ impl Panel {
                         a.session_id == b.session_id && a.origin_id == b.origin_id && a.text == b.text));
                 let changed = doc.live.as_ref().is_some_and(|next|
                     !same || self.live().is_none_or(|old| old.stamp != next.stamp));
-                let mut keep_draft = !write && !observed && match &self.mode {
+                let mut keep_draft = !write && match &self.mode {
                     Mode::Edit(_) | Mode::RemoveLive(_) if same => true,
-                    Mode::Request(_) if same => true,
+                    Mode::Request(_) if same && !observed => true,
                     Mode::Stored if !scope_changed => true,
                     _ => false,
                 };
@@ -417,6 +429,7 @@ impl Panel {
             }
             Err(e) => {
                 let cause = e.downcast_ref::<OwnerFailure>();
+                self.owner_stale = true;
                 // A failed refresh cannot attest that the same source or turn is still authorized.
                 if self.doc.as_mut().and_then(|d| d.request_observation.take()).is_some() {
                     self.reset_observation_reader = true;
@@ -472,6 +485,7 @@ impl Panel {
     }
     fn update_status(&mut self) {
         self.read_status = match (self.live(), self.verified_ms) {
+            (Some(_), Some(ms)) if self.observing() => format!("Request in flight · context last verified {ms} ms UTC"),
             _ if self.observing() => IN_FLIGHT.into(),
             (Some(_), Some(ms)) if self.stale => format!("Read-only · last verified {ms} ms UTC · reconnecting"),
             (Some(_), Some(ms)) if self.trusted_login => format!("Live OMP context · trusted login · verified {ms} ms UTC"),
@@ -503,7 +517,7 @@ impl Panel {
                     (RequestAction::Restore | RequestAction::Exclude, Action::Confirm) => true,
                     _ => false,
                 },
-            (Mode::Stored, Action::Save | Action::Confirm) => !self.stale && self.form.as_ref().is_some_and(|f|
+            (Mode::Stored, Action::Save | Action::Confirm) => !self.paper_locked() && self.form.as_ref().is_some_and(|f|
                 self.doc.as_ref().is_some_and(|d| d.revision == f.revision && d.live_scope == f.scope
                     && f.valid(d,self.editor.as_ref()))),
             _ => false,
@@ -591,7 +605,10 @@ impl Panel {
         }
     }
     pub(super) fn paste(&mut self, text: &str) {
-        if self.locked() || self.writing() || self.conflict_open() { return; }
+        if self.writing() || self.conflict_open() || match self.mode {
+            Mode::Edit(_) => self.owner_stale || self.draft_blocked,
+            _ => self.paper_locked(),
+        } { return; }
         if let Some(editor) = self.field_editor() && let Err(err) = editor.replace_selection(text) {
             self.message = err.into();
         }
@@ -619,7 +636,8 @@ impl Panel {
         if self.editing() {
             if control(k) == Some('s') { return self.act(Action::Save); }
             if control(k) == Some('d') { return self.act(Action::Cancel); }
-            if !self.writing() && (!self.locked() || matches!(control(k), Some('a' | 'c')))
+            let draft_editable = matches!(self.mode, Mode::Edit(_)) && !self.owner_stale && !self.draft_blocked;
+            if !self.writing() && (draft_editable || !self.locked() || matches!(control(k), Some('a' | 'c')))
                 && let Some(e) = &mut self.editor && let Err(err) = e.key(k, self.formatted, clipboard) { self.message = err; }
         } else if k.code == KeyCode::Enter { self.act(Action::Confirm); }
     }
@@ -635,7 +653,7 @@ impl Panel {
     pub(super) fn hint(&self) -> &'static str {
         if self.conflict_open() { return "Tab: choose · Enter: confirm · Esc: keep editing"; }
         match &self.mode {
-            Mode::Edit(_) if self.stale && !self.draft_blocked => "Ctrl+S: check current context before saving · Esc: discard",
+            Mode::Edit(_) if self.stale && !self.draft_blocked => "Draft · Ctrl+S: check for a verified idle session · Esc: discard",
             Mode::Edit(_) if self.locked() => "Draft kept · Ctrl+A then Ctrl+C: copy text · Esc: discard and reload",
             Mode::RemoveLive(_) if self.locked() => "Removal disabled · Esc: reload current OMP context",
             Mode::Edit(_) => "Ctrl+S: apply to current OMP context · Esc: discard",
@@ -644,7 +662,7 @@ impl Panel {
             Mode::Request(d) if d.action == RequestAction::Replace && d.image => "Enter one local image path · Ctrl+S: replace bytes · Esc: cancel",
             Mode::Request(d) if d.action == RequestAction::Replace => "Ctrl+S: replace next request input · history stays intact · Esc: cancel",
             Mode::Request(_) => "Enter: confirm future request change · Esc: cancel",
-            Mode::Stored if self.locked() => "Draft blocked · Ctrl+A then Ctrl+C: copy · Esc: discard and reread",
+            Mode::Stored if self.paper_locked() => "Draft blocked · Ctrl+A then Ctrl+C: copy · Esc: discard and reread",
             Mode::Stored => self.form.as_ref().and_then(|f| f.field.as_ref()).zip(self.editor.as_ref())
                 .and_then(|(f,e)| f.problem(&e.input.text, e.generation, MAX_NOTE_BYTES))
                 .unwrap_or("Ctrl+S: save · Esc: cancel"),
@@ -658,23 +676,34 @@ impl Inspector {
         let mut panel = self.owner_panel.take().expect("roster inspector has a scoped owner panel");
         panel.poll();
         let scope = panel.doc.as_ref().filter(|d| d.live.is_some() || d.request_observation.is_some()).and_then(|d| d.live_scope.as_ref());
-        let reset = std::mem::take(&mut panel.reset_observation_reader) || self.runtime.owner_epoch != scope.map(|s| s.epoch)
+        let observation_changed = std::mem::take(&mut panel.reset_observation_reader);
+        let reset = self.runtime.owner_epoch != scope.map(|s| s.epoch)
             || self.runtime.session_id.as_deref() != scope.map(|s| s.session_id.as_str());
-        let update_tree = reset || panel.tree_dirty || panel.fresh_snapshot;
-        let previous = if update_tree && !reset { self.owner_selection() } else { None };
+        let update_tree = reset || observation_changed || panel.tree_dirty || panel.fresh_snapshot;
+        let request_selection = observation_changed && self.rows.get(self.row)
+            .and_then(|&node| self.owner_tree.target(node)).is_some_and(|target| matches!(target, Target::Request(..)));
+        let previous = if update_tree && !reset && !request_selection {
+            self.owner_selection()
+        } else { None };
         if reset {
-            // Drop every derived body, search hit and selection when an observation
-            // changes or disappears, even within a reused session/epoch.
             let was_choosing = self.preset.is_some();
             self.reset_sample();
             self.runtime.owner_epoch = scope.map(|s| s.epoch);
-            if was_choosing { self.notice = "Selected live session changed. Preset dialog closed.".into(); }
             self.runtime.session_id = scope.map(|s| s.session_id.clone());
-            if panel.observing() { panel.select_after = Some(Target::RequestRoot); }
+            if was_choosing { self.notice = "Selected live session changed. Preset dialog closed.".into(); }
+        } else if observation_changed {
+            // Clear request-derived state without dropping verified context or moving a context selection.
+            self.find = None;
+            self.return_view = None;
+            self.document = viewer::Document::default();
+        }
+        if observation_changed && panel.observing() && panel.live().is_none() {
+            panel.select_after = Some(Target::RequestRoot);
         }
         self.loaded = true;
-        let basis = if panel.observing() { IN_FLIGHT } else if scope.is_none() { UNKNOWN }
-            else if panel.stale { "Read-only · last verified" } else { "Live OMP context" };
+        let basis = if panel.stale && panel.live().is_some() { "Read-only · last verified" }
+            else if panel.observing() { IN_FLIGHT } else if scope.is_none() || panel.live().is_none() { UNKNOWN }
+            else { "Live OMP context" };
         if self.runtime.basis != Some(basis) || (self.tab == 2 && self.runtime.sampled_at_ms != panel.verified_ms) {
             // A retained projection isn't evidence that a file still has these bytes. An
             // unchanged, re-attested projection can restore the fresh label without rebuilding.

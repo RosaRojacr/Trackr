@@ -5,7 +5,7 @@ mod category_preset;
 
 pub use request::{Media, RequestAction, RequestEdit, RequestEffect, RequestInputs, RequestKind, RequestRow, MAX_REQUEST_MEDIA, MAX_REQUEST_TEXT};
 
-use std::{borrow::Cow, path::{Path, PathBuf}, time::Duration};
+use std::{borrow::Cow, collections::BTreeMap, path::{Path, PathBuf}, time::Duration};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params, types::ValueRef};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -24,6 +24,8 @@ const MAX_DOCUMENT: usize = 48 * 1024;
 const MAX_NOTES: usize = 32;
 const MAX_EXCLUSIONS: usize = 64;
 const MAX_ID: usize = 256;
+const LOADED_CATEGORY_IDS: [&str; 12] = ["system", "instructions", "skills", "builtin", "custom", "user",
+    "assistant", "reasoning", "tool_calls", "tool_results", "tool_definitions", "system_context"];
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -62,6 +64,7 @@ pub enum Operation {
     Exclude { session_id: String, origin_id: String },
     Restore { session_id: String, origin_id: String },
     Author { change: authored::Change },
+    RenameBuiltinCategory { category: String, name: String },
     ListPresets,
     SavePreset { name: String, session_id: String, stamp: String },
     LoadPreset { name: String, session_id: String, stamp: String },
@@ -131,6 +134,7 @@ struct RequestFields {
     #[serde(default, deserialize_with = "present")] stamp: Option<String>,
     #[serde(default, deserialize_with = "present")] epoch: Option<Uuid>,
     #[serde(default, deserialize_with = "present")] name: Option<String>,
+    #[serde(default, deserialize_with = "present")] category: Option<String>,
     #[serde(default, deserialize_with = "present")] category_id: Option<Uuid>,
     #[serde(default, deserialize_with = "present")] destination: Option<CategoryDestination>,
     #[serde(default, deserialize_with = "present")] change: Option<authored::Change>,
@@ -144,10 +148,12 @@ impl TryFrom<RequestFields> for OwnerRequest {
     fn try_from(r: RequestFields) -> Result<Self, Self::Error> {
         let note_id = |s: String| Uuid::parse_str(&s).map_err(|_| "Invalid note ID");
         if r.op != "read_since" && r.epoch.is_some() { return Err("Unexpected live epoch"); }
-        let named = matches!(r.op.as_str(), "save_preset" | "load_preset" | "save_category_preset" | "load_category_preset");
+        let named = matches!(r.op.as_str(), "save_preset" | "load_preset" | "save_category_preset" | "load_category_preset"
+            | "rename_builtin_category");
         if (r.op == "save_category_preset") != r.category_id.is_some() ||
             (r.op == "load_category_preset") != r.destination.is_some() { return Err("Unexpected or missing category selector"); }
-        if named != r.name.is_some() { return Err("Unexpected or missing preset name"); }
+        if (r.op == "rename_builtin_category") != r.category.is_some() { return Err("Unexpected or missing built-in category"); }
+        if named != r.name.is_some() { return Err("Unexpected or missing name"); }
         if (r.op == "author") != r.change.is_some() { return Err("Unexpected or missing authored change"); }
         if (r.op == "edit_request_input") != r.request_edit.is_some() { return Err("Unexpected or missing request edit"); }
         let action = match (r.op.as_str(), r.id, r.text, r.session_id, r.origin_id, r.stamp) {
@@ -175,6 +181,12 @@ impl TryFrom<RequestFields> for OwnerRequest {
                     Operation::ReadSince { session_id, stamp, epoch: r.epoch.filter(|e| !e.is_nil()).ok_or("Missing live epoch")? },
             ("author", None, None, None, None, None) =>
                 Operation::Author { change: r.change.ok_or("Missing authored change")? },
+            ("rename_builtin_category", None, None, None, None, None) => {
+                let category = r.category.ok_or("Missing built-in category")?;
+                let name = r.name.ok_or("Missing name")?;
+                if !valid_builtin_category_name(&category, &name) { return Err("Invalid built-in category or name"); }
+                Operation::RenameBuiltinCategory { category, name }
+            }
             ("add", None, Some(text), None, None, None) => Operation::Add { text },
             ("replace", Some(id), Some(text), None, None, None) => Operation::Replace { id: note_id(id)?, text },
             ("remove", Some(id), None, None, None, None) => Operation::Remove { id: note_id(id)? },
@@ -193,7 +205,7 @@ impl TryFrom<RequestFields> for OwnerRequest {
         if r.expected_scope.as_ref().is_some_and(|s| !valid_id(&s.session_id) || s.epoch.is_nil() ||
             !matches!(action, Operation::Author { .. } | Operation::Add { .. } | Operation::Replace { .. } |
                 Operation::Remove { .. } | Operation::Exclude { .. } | Operation::Restore { .. } | Operation::EditRequestInput { .. }
-                | Operation::SaveCategoryPreset { .. } | Operation::LoadCategoryPreset { .. })) {
+                | Operation::RenameBuiltinCategory { .. } | Operation::SaveCategoryPreset { .. } | Operation::LoadCategoryPreset { .. })) {
             return Err("Invalid durable edit scope");
         }
         Ok(Self { project_id: r.project_id, owner: r.owner, expected_revision: r.expected_revision, expected_scope: r.expected_scope, action })
@@ -310,6 +322,9 @@ pub struct OwnerDocument {
     pub notes: Vec<Note>,
     pub exclusions: Vec<Exclusion>,
     pub authored: authored::Authored,
+    /// Operator-only display overrides. Keys are stable category IDs, not provider names.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "deserialize_category_names")]
+    pub category_names: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presets: Option<Vec<String>>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -382,10 +397,12 @@ struct StoredDocument {
     // This is the only representation that accepts a missing authored tree.
     #[serde(default, deserialize_with = "present")] authored: Option<authored::Authored>,
     #[serde(default, deserialize_with = "present")] policy_revision: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_category_names")] category_names: BTreeMap<String, String>,
 }
 #[derive(Serialize)]
 struct StoredFields<'a> {
     revision: u64, policy_revision: u64, notes: &'a [Note], exclusions: &'a [Exclusion], authored: &'a authored::Authored,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")] category_names: &'a BTreeMap<String, String>,
 }
 impl OwnerDocument {
     fn effective_notes(&self) -> impl Iterator<Item = (Uuid, &str)> {
@@ -399,7 +416,7 @@ impl OwnerDocument {
     }
     fn stored(&self) -> StoredFields<'_> {
         StoredFields { revision: self.revision, policy_revision: self.policy_revision,
-            notes: &self.notes, exclusions: &self.exclusions, authored: &self.authored }
+            notes: &self.notes, exclusions: &self.exclusions, authored: &self.authored, category_names: &self.category_names }
     }
     fn counts_fit(&self) -> bool {
         self.notes.len() + self.authored.future_notes().count() <= MAX_NOTES
@@ -467,6 +484,16 @@ pub(crate) fn valid_body(s: &str, max_bytes: usize) -> bool {
     !s.trim().is_empty() && s.len() <= max_bytes && !s.chars().any(|c| c.is_control() && !matches!(c, '\r'|'\n'|'\t'))
 }
 fn valid_text(s: &str) -> bool { valid_body(s, MAX_NOTE_BYTES) }
+fn valid_builtin_category_name(category: &str, name: &str) -> bool {
+    (LOADED_CATEGORY_IDS.contains(&category) || matches!(category, "reserve" | "free")) && authored::valid_name(name)
+}
+fn deserialize_category_names<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
+    let names = BTreeMap::<String, String>::deserialize(d)?;
+    if !names.iter().all(|(category, name)| valid_builtin_category_name(category, name)) {
+        return Err(serde::de::Error::custom("Invalid built-in category or name"));
+    }
+    Ok(names)
+}
 fn valid_edit(session: &str, stamp: &str, id: Option<&str>, text: Option<&str>) -> bool {
     valid_id(session) && valid_id(stamp) && (id.is_some() || text.is_some()) && id.is_none_or(valid_id)
         && text.is_none_or(|s| valid_body(s, MAX_LIVE_BYTES))
@@ -523,15 +550,13 @@ impl LoadedSnapshot {
     fn valid(&self) -> bool {
         // These are the existing inspector source IDs. Reserve/free are window
         // metrics, not bodies. No synthetic category for empty or absent content.
-        const IDS: [&str; 12] = ["system", "instructions", "skills", "builtin", "custom", "user",
-            "assistant", "reasoning", "tool_calls", "tool_results", "tool_definitions", "system_context"];
         let number = |v: Option<u64>| v.is_none_or(|v| v < 1u64 << 53);
         if let Some(w) = &self.window {
             if ![w.capacity,w.used,w.threshold,w.headroom,w.reserve,w.free].into_iter().all(number) { return false; }
             if w.headroom != w.threshold.zip(w.used).map(|(threshold,used)| threshold.saturating_sub(used)) { return false; }
         }
-        let bit = |id: &str| IDS.iter().position(|&known| known == id).map(|i| 1u16 << i);
-        if self.categories.len() > IDS.len() || self.entries.len().saturating_add(self.local_sources.len()) > 4096 { return false; }
+        let bit = |id: &str| LOADED_CATEGORY_IDS.iter().position(|&known| known == id).map(|i| 1u16 << i);
+        if self.categories.len() > LOADED_CATEGORY_IDS.len() || self.entries.len().saturating_add(self.local_sources.len()) > 4096 { return false; }
         let mut listed = 0;
         for c in &self.categories {
             let Some(b) = bit(&c.id) else { return false };
@@ -643,7 +668,7 @@ fn load(db: &Connection, s: &Scope<'_>) -> Result<OwnerDocument, Error> {
                 _ => return Err(Error::Unavailable),
             };
             let doc = OwnerDocument { revision: row.revision, policy_revision, notes: row.notes, exclusions: row.exclusions,
-                authored, ..OwnerDocument::default() };
+                authored, category_names: row.category_names, ..OwnerDocument::default() };
             if !doc.counts_fit() { return Err(Error::Unavailable); }
             Ok(doc)
         }
@@ -658,6 +683,10 @@ fn change(doc: &mut OwnerDocument, action: Operation, proof: Option<&OwnerProof>
         Operation::Author { change } => {
             policy_changed = doc.authored.changes_policy(&change);
             doc.authored.apply(change)?;
+        }
+        Operation::RenameBuiltinCategory { category, name } if valid_builtin_category_name(&category, &name) => {
+            policy_changed = false;
+            doc.category_names.insert(category, name);
         }
         Operation::Add { text } if valid_text(&text) && doc.notes.len() < MAX_NOTES => {
             doc.notes.push(Note { id: Uuid::new_v4(), text });
@@ -708,9 +737,17 @@ fn transact(path: &Path, project: Uuid, owner: &OwnerKey, expected: Option<u64>,
 }
 
 fn store_policy(tx: &Connection, s: &Scope<'_>, doc: &OwnerDocument) -> Result<(), Error> {
+    write_stored(tx, s, &encode_stored(doc)?)
+}
+
+fn encode_stored(doc: &OwnerDocument) -> Result<String, Error> {
     if !doc.counts_fit() { return Err(Error::Invalid); }
     let encoded = serde_json::to_string(&doc.stored()).map_err(|_| Error::Unavailable)?;
     if encoded.len() > MAX_DOCUMENT { return Err(Error::Invalid); }
+    Ok(encoded)
+}
+
+fn write_stored(tx: &Connection, s: &Scope<'_>, encoded: &str) -> Result<(), Error> {
     tx.execute(
         "INSERT INTO owner_context_documents(project_id,agent_id,occupancy,endpoint,durable,tab,session_file,document)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(project_id,agent_id,occupancy,endpoint,durable)
@@ -811,8 +848,8 @@ impl PortableContext {
         let revision = expected.checked_add(1).ok_or(Error::Invalid)?;
         let notes = self.notes.into_iter().map(|text| Note { text, id: Uuid::new_v4() }).collect();
         // Source exclusions are already materialized in native; do not inherit destination exclusions.
-        // Reserve the largest possible policy_revision. An unchanged effective policy keeps
-        // its previous, potentially smaller revision when the destination CAS commits.
+        // Reserve the largest policy_revision for archive-only validation. The
+        // destination preflight keeps its previous revision if the policy is unchanged.
         let target = OwnerDocument { revision, policy_revision: revision, notes, authored, ..OwnerDocument::default() };
         if !target.policy_fits() { return Err(Error::Invalid); }
         Ok((self.native, target))
@@ -831,9 +868,11 @@ fn at_preset_revision<T>(database: &Path, proof: &OwnerProof, expected: u64,
     commit(tx, &scope, previous)
 }
 
-fn store_preset_policy(tx: &Connection, scope: &Scope<'_>, previous: &OwnerDocument, mut target: OwnerDocument) -> Result<(), Error> {
-    if target.same_policy(previous) { target.policy_revision = previous.policy_revision; }
-    store_policy(tx, scope, &target)
+fn prepare_preset_policy(previous: OwnerDocument, mut target: OwnerDocument) -> Result<String, Error> {
+    if target.same_policy(&previous) { target.policy_revision = previous.policy_revision; }
+    // Full replacement covers authored content and policy, not destination labels.
+    target.category_names = previous.category_names;
+    encode_stored(&target)
 }
 
 // The private broker serializes operator mutations. Native journaling and the
@@ -884,10 +923,18 @@ pub(super) async fn preset_operation(database: &Path, workdir: &Path, request: O
             let (native, target) = tokio::task::spawn_blocking(move || {
                 presets::load::<PortableContext>(&dir, Collection::Session, &name)?.into_target(expected)
             }).await.map_err(|_| Error::Unavailable)??;
+            let (proof, _, _, sample) = seats::verify_owner(database, project_id, &owner, None, OperatorProjection::Paper)
+                .await.ok_or(Error::Unavailable)?;
+            if proof.session != session_id || sample.context.ok_or(Error::Unavailable)?.stamp != stamp {
+                return Err(Error::Conflict);
+            }
+            // Encode at the destination CAS revision before native can commit. The
+            // checked stamp binds the same root; the broker serializes owner mutations.
+            let encoded = at_preset_revision(database, &proof, expected, |_, _, previous| prepare_preset_policy(previous, target))?;
             let proof = seats::import_preset(database, project_id, &owner, &session_id, &stamp, &native, expected).await?;
             // Native already committed. A conflicting DB write must survive; a partial import is unknown.
-            at_preset_revision(database, &proof, expected, |tx, scope, previous| {
-                store_preset_policy(&tx, scope, &previous, target)?;
+            at_preset_revision(database, &proof, expected, |tx, scope, _| {
+                write_stored(&tx, scope, &encoded)?;
                 if !proof.current() { return Err(Error::Denied); }
                 tx.commit().map_err(Error::from)
             }).map_err(|_| Error::Unknown)?;
@@ -1046,6 +1093,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn builtin_category_names_are_owner_scoped_and_do_not_advance_policy() {
+        use serde_json::{Value, json};
+        let f = Fixture::new();
+        let prior = f.apply(&f.a, 0, Operation::Add { text: " unchanged\r\npolicy ".into() }).unwrap();
+        assert!(serde_json::to_value(prior.stored()).unwrap().get("category_names").is_none());
+        let wire = json!({"project_id":DEFAULT_PROJECT_ID,"owner":f.a,"expected_revision":1,
+            "op":"rename_builtin_category","category":"system","name":" Shared notes — 私用 "});
+        let parse = |v| serde_json::from_value::<OwnerRequest>(v);
+        for category in LOADED_CATEGORY_IDS.into_iter().chain(["reserve", "free"]) {
+            let mut request = wire.clone();
+            request["category"] = json!(category);
+            assert!(parse(request).is_ok());
+        }
+        for (field, invalid) in [
+            ("category", json!("System")), ("category", Value::Null), ("name", json!(" \t")),
+            ("name", json!("two\u{2028}lines")), ("name", json!("bad\u{001b}")),
+            ("name", json!("界".repeat(43))), ("expected_revision", Value::Null),
+            ("expected_scope", json!({"session_id":"retired","epoch":Uuid::nil()})),
+        ] {
+            let mut request = wire.clone();
+            request[field] = invalid;
+            assert!(parse(request).is_err());
+        }
+        let parsed = parse(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), wire);
+        assert!(matches!(f.apply(&f.a, 1, Operation::RenameBuiltinCategory {
+            category: "unknown".into(), name: "valid title".into()
+        }), Err(Error::Invalid)));
+        let renamed = operate(&f.path, parsed, OperatorProjection::Paper).await.unwrap();
+        assert_eq!((renamed.revision, renamed.policy_revision), (2, 1));
+        let mut pinned = wire.clone();
+        pinned["expected_revision"] = json!(2);
+        pinned["name"] = json!("not the destination");
+        pinned["expected_scope"] = json!({"session_id":"retired","epoch":Uuid::new_v4()});
+        assert!(matches!(operate(&f.path, parse(pinned).unwrap(), OperatorProjection::Paper).await, Err(Error::Unavailable)));
+        assert!(matches!(operate(&f.path, parse(wire.clone()).unwrap(), OperatorProjection::Paper).await, Err(Error::Conflict)));
+        let reopened = f.read(&f.a);
+        assert_eq!(serde_json::to_value(reopened.stored()).unwrap()["category_names"], json!({"system":wire["name"]}));
+        assert_eq!(serde_json::to_vec(&reopened.policy()).unwrap(), serde_json::to_vec(&prior.policy()).unwrap());
+        assert!(f.read(&f.b).category_names.is_empty());
+    }
+
+    #[tokio::test]
     async fn a_foreign_owner_cannot_list_presets_or_redirect_the_library() {
         use serde_json::{Value, json};
         let f = Fixture::new();
@@ -1168,27 +1258,32 @@ mod tests {
             let tx = db.transaction().unwrap();
             let scope = authorize(&tx, DEFAULT_PROJECT_ID, owner, None).unwrap();
             let previous = load(&tx, &scope).unwrap();
-            store_preset_policy(&tx, &scope, &previous, doc).unwrap();
+            let encoded = prepare_preset_policy(previous, doc).unwrap();
+            write_stored(&tx, &scope, &encoded).unwrap();
             tx.commit().unwrap();
         };
         let source = preset_source();
         store(&f.a, source.clone());
+        let source = f.apply(&f.a, 6, Operation::RenameBuiltinCategory { category: "system".into(), name: "Source UI label".into() }).unwrap();
         let mut native = json!({"version":"trackr.context-preset/1","history":[],"notebook":"native notebook"});
         let original = native.clone();
         native["ownerPolicy"] = json!({"revision":4,"notes":["duplicate","duplicate","final"]});
-        let context = PortableContext::captured(native, f.read(&f.a), 6).unwrap();
+        let context = PortableContext::captured(native, f.read(&f.a), 7).unwrap();
         let root = f.root.path();
         presets::stage(root, Collection::Session, "Mixed", &context).unwrap().publish().unwrap();
         let bytes: Value = presets::load(root, Collection::Session, "Mixed").unwrap();
         assert_eq!(bytes, json!({"format":"trackr.context-preset/2","native":original,
             "notes":["duplicate"],"authored":source.authored}));
         f.apply(&f.b, 0, Operation::Add { text: "old destination".into() }).unwrap();
-        let (native, target) = presets::load::<PortableContext>(root, Collection::Session, "Mixed").unwrap().into_target(1).unwrap();
+        let destination = f.apply(&f.b, 1, Operation::RenameBuiltinCategory { category: "system".into(), name: "Destination UI label".into() }).unwrap();
+        let (native, mut target) = presets::load::<PortableContext>(root, Collection::Session, "Mixed").unwrap().into_target(2).unwrap();
+        assert!(target.category_names.is_empty());
         assert_eq!(native, original);
         store(&f.b, target.clone());
+        target.category_names = destination.category_names;
         let readback = f.read(&f.b);
         assert_eq!(serde_json::to_value(readback.stored()).unwrap(), serde_json::to_value(target.stored()).unwrap());
-        assert_eq!(readback.revision, 2);
+        assert_eq!(readback.revision, 3);
         assert_ne!(readback.notes[0].id, source.notes[0].id);
         assert_eq!(readback.authored.categories[1].parent_id, Some(readback.authored.categories[0].id));
         assert_eq!(readback.authored.entries[0].parent_id, Some(readback.authored.categories[1].id));
@@ -1199,13 +1294,14 @@ mod tests {
 
         let legacy = json!({"format":"trackr.context-preset/1","native":original,"notes":["v1 note"]});
         presets::stage(root, Collection::Session, "Legacy", &legacy).unwrap().publish().unwrap();
-        let (_, target) = presets::load::<PortableContext>(root, Collection::Session, "Legacy").unwrap().into_target(2).unwrap();
+        let (_, target) = presets::load::<PortableContext>(root, Collection::Session, "Legacy").unwrap().into_target(3).unwrap();
         store(&f.b, target);
         let v1 = f.read(&f.b);
         assert!(v1.authored.categories.is_empty() && v1.authored.entries.is_empty());
-        assert_eq!(v1.revision, 3);
+        assert_eq!(v1.revision, 4);
         assert_eq!(v1.notes.len(), 1);
         assert_eq!(v1.notes[0].text, "v1 note");
+        assert_eq!(v1.category_names, readback.category_names);
         assert_eq!(serde_json::to_value(f.read(&f.a).stored()).unwrap(), serde_json::to_value(source.stored()).unwrap());
     }
 
@@ -1221,7 +1317,8 @@ mod tests {
         let tx = db.transaction().unwrap();
         let scope = authorize(&tx, DEFAULT_PROJECT_ID, &f.b, None).unwrap();
         let previous = load(&tx, &scope).unwrap();
-        store_preset_policy(&tx, &scope, &previous, target).unwrap();
+        let encoded = prepare_preset_policy(previous, target).unwrap();
+        write_stored(&tx, &scope, &encoded).unwrap();
         tx.commit().unwrap();
         let readback = f.read(&f.b);
         assert_eq!((readback.revision, readback.policy_revision), (1, 0));
@@ -1238,6 +1335,7 @@ mod tests {
         for (key, value) in [
             ("format", json!("trackr.context-preset/1")), ("format", json!("trackr.context-preset/3")),
             ("authored", Value::Null), ("native", json!([])), ("unexpected", json!(true)),
+            ("category_names", json!({"system":"source UI label"})),
             ("notes", json!(vec!["a"; MAX_NOTES - 1])), ("notes", json!(vec!["\"".repeat(MAX_NOTE_BYTES); 6])),
         ] {
             let mut bad = base.clone();
@@ -1250,7 +1348,21 @@ mod tests {
         let mut dangling = base.clone();
         dangling["authored"]["entries"][0]["parent_id"] = json!(Uuid::new_v4());
         assert!(matches!(prepare(dangling, 0), Err(Error::Invalid)));
-        assert!(matches!(prepare(base, u64::MAX), Err(Error::Invalid)));
+        assert!(matches!(prepare(base.clone(), u64::MAX), Err(Error::Invalid)));
+
+        let mut large_archive = base;
+        let mut notes = vec!["\"".repeat(MAX_NOTE_BYTES); 5];
+        notes.push("a".into());
+        large_archive["notes"] = json!(notes);
+        let (_, mut target) = prepare(large_archive, 1).unwrap();
+        let remaining = MAX_DOCUMENT - encode_stored(&target).unwrap().len();
+        let text = "\"".repeat((remaining + 1) / 2);
+        assert!(valid_text(&text));
+        target.notes.last_mut().unwrap().text = text;
+        let mut destination = OwnerDocument { revision: 1, ..OwnerDocument::default() };
+        assert!(prepare_preset_policy(destination.clone(), target.clone()).is_ok());
+        destination.category_names.insert("system".into(), "destination label".into());
+        assert!(matches!(prepare_preset_policy(destination, target), Err(Error::Invalid)));
     }
 
     #[test]

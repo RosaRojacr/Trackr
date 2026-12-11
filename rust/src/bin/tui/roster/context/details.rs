@@ -5,10 +5,13 @@ use std::borrow::Cow;
 impl Inspector {
     pub(super) fn selection_source(&self) -> &'static str {
         if self.observation_index() { return owner::IN_FLIGHT; }
-        if let Some(source) = self.rows.get(self.row).and_then(|&n| self.owner_tree.source(n)) {
-            return if self.runtime.basis == Some("Read-only · last verified") {
-                "Last verified owner document (read-only; not a current sample)"
-            } else { source };
+        let node = self.rows.get(self.row).copied();
+        if let Some(source) = node.and_then(|n| self.owner_tree.source(n)) {
+            let stored = node.and_then(|n| self.owner_tree.target(n)).is_some_and(|target|
+                matches!(target, owner::Target::Root | owner::Target::Category(_) | owner::Target::Entry(_) | owner::Target::Note(_)));
+            let retained = self.runtime.basis == Some("Read-only · last verified")
+                && source != owner::IN_FLIGHT && (!stored || self.owner_panel.as_ref().is_some_and(owner::Panel::stored_locked));
+            return if retained { "Last verified owner document (not a current sample)" } else { source };
         }
         if self.runtime.basis == Some(UNKNOWN) { return UNKNOWN; }
         if self.runtime.owner_epoch.is_some() {

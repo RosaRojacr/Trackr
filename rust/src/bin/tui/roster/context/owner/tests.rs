@@ -350,7 +350,7 @@ fn taskless_read_renders_saved_and_witnessed_revisions_separately() {
 fn conflict_retains_unsaved_text_but_denial_clears_private_contents() {
     let mut p = Panel::new(&managed(1), ""); let mut c = Clipboard::Memory(String::new());
     p.finish(Ok(live_doc("v1", "original")), false);
-    p.paper_command(Target::Add,Command::New); p.paste("new note");
+    p.paper_command(Target::Add,Command::Edit); p.paste("new note");
     assert!(!p.can_leave()); assert!(p.action_allowed(Action::Save));
     p.finish(Err(OwnerFailure::Conflict.into()), true);
     assert_eq!(p.editor.as_ref().unwrap().input.text, "new note");
@@ -367,8 +367,8 @@ fn conflict_retains_unsaved_text_but_denial_clears_private_contents() {
 fn duplicates_never_determine_which_session_or_note_to_change() {
     let mut p = Panel::new(&managed(1), ""); let mut c = Clipboard::Memory(String::new());
     p.finish(Ok(doc()), false);
-    assert!(!p.paper_allowed(&notebook(),Command::Edit) && !p.paper_allowed(&Target::Add,Command::New));
-    p.paper_command(Target::Add,Command::New); p.paper_command(notebook(),Command::Edit); p.paste("not a policy note");
+    assert!(!p.paper_allowed(&notebook(),Command::Edit) && !p.paper_allowed(&Target::Add,Command::Edit));
+    p.paper_command(Target::Add,Command::Edit); p.paper_command(notebook(),Command::Edit); p.paste("not a policy note");
     assert!(p.mode == Mode::Read && p.editor.is_none());
     p.paper_command(Target::Note(Uuid::from_u128(9)),Command::Delete);
     assert!(matches!(operation(&p), Some(Operation::Remove { id }) if id == Uuid::from_u128(9)));
@@ -418,7 +418,7 @@ fn n_edit_and_delete_capture_live_baselines_instead_of_policy_revision_or_row() 
 fn add_without_destination_receipt_never_selects_an_unattested_last_row() {
     let mut p = Panel::new(&managed(1), "");
     p.finish(Ok(live_doc("v1", "old")), false);
-    p.paper_command(Target::Add,Command::New); p.paste("new");
+    p.paper_command(Target::Add,Command::Edit); p.paste("new");
     let mut next = live_doc("v2", "old");
     next.live.as_mut().unwrap().entries.push(LiveEntry {
         id: "message_tip".into(), label: "Operator context message".into(), text: "new".into(),
@@ -433,7 +433,7 @@ fn busy_lost_ack_and_unverified_readback_retain_draft_without_resending() {
         Err(anyhow::anyhow!("interrupted")), Ok(doc()), Ok(live_doc("v1", "original"))] {
         let mut p = Panel::new(&managed(1), "");
         p.finish(Ok(live_doc("v1", "original")), false);
-        p.paper_command(Target::Add,Command::New); p.paste("unsaved");
+        p.paper_command(Target::Add,Command::Edit); p.paste("unsaved");
         p.finish(response, true);
         assert!(p.editing() && !p.action_allowed(Action::Save) && !p.due());
         assert!(!p.message.contains("Applied"));
@@ -476,19 +476,20 @@ fn unchanged_and_busy_preserve_the_reading_position_until_the_scope_changes() {
     i.owner_panel.as_mut().unwrap().finish(Ok(conditional(true)), false);
     i.load(&[], None);
     let verified = i.runtime.sampled_at_ms.unwrap();
-    for result in [Err(anyhow::anyhow!("socket interrupted")), Ok(conditional(false))] {
+    for (result, can_draft) in [(Err(anyhow::anyhow!("socket interrupted")), false), (Ok(conditional(false)), true)] {
         i.owner_panel.as_mut().unwrap().finish(result, false);
         i.load(&[], None);
         assert_eq!(i.runtime.sampled_at_ms, Some(verified));
         let p = i.owner_panel.as_ref().unwrap();
         assert!(p.status().contains(&format!("Read-only · last verified {verified}")));
-        assert!(p.refresh_at.is_some() && !p.paper_allowed(&Target::Add,Command::New));
+        assert!(p.refresh_at.is_some());
+        assert_eq!(p.paper_allowed(&Target::Add,Command::Edit), can_draft);
         assert_eq!((i.entries[0].text.as_ptr(), i.scroll, i.focus), (original_bytes, 13, 2));
         assert!(i.find.is_some());
     }
     i.owner_panel.as_mut().unwrap().finish(Ok(conditional(true)), false);
     i.load(&[], None);
-    assert!(i.owner_panel.as_ref().unwrap().paper_allowed(&Target::Add,Command::New));
+    assert!(i.owner_panel.as_ref().unwrap().paper_allowed(&Target::Add,Command::Edit));
     assert_eq!(i.entries[0].text.as_ptr(), original_bytes);
     let mut next = live_doc("two", "new target");
     next.live.as_mut().unwrap().snapshot.entries[0].raw = Some("new scope only".into());
@@ -508,7 +509,7 @@ fn unchanged_and_busy_preserve_the_reading_position_until_the_scope_changes() {
 fn independent_category_edits_merge_but_same_category_changes_require_consent() {
     let mut p = Panel::new(&managed(1), "");
     p.finish(Ok(live_doc("v1", "original")), false);
-    p.paper_command(Target::Add,Command::New); p.paste("still unsaved");
+    p.paper_command(Target::Add,Command::Edit); p.paste("still unsaved");
     p.finish(Ok(live_doc("v2", "original")), false); // another category changed
     p.act(Action::Save);
     assert!(matches!(p.save_change(), Some(Operation::SaveLive { stamp, .. }) if stamp == "v2"));
@@ -579,7 +580,7 @@ fn mismatched_save_session_clears_both_draft_and_loaded_content() {
     i.owner_panel.as_mut().unwrap().finish(Ok(live_doc("v1", "original")), false);
     i.load(&[], None);
     let p = i.owner_panel.as_mut().unwrap();
-    p.paper_command(Target::Add,Command::New); p.paste("unsaved");
+    p.paper_command(Target::Add,Command::Edit); p.paste("unsaved");
     let mut next = live_doc("v2", "do not display");
     next.live_scope.as_mut().unwrap().session_id = "B".into();
     next.live.as_mut().unwrap().session_id = "B".into();
@@ -602,6 +603,8 @@ fn generated_alternative_is_independent_and_selects_only_the_new_id_from_its_rec
     p.paper_point(Target::Generated,2);
     assert!(!p.paper_active());
     p.paper_command(Target::Generated,Command::Edit);
+    assert!(!p.paper_active());
+    p.paper_command(Target::Generated,Command::New);
     p.paper_key(key(KeyCode::Char('e')),&mut c);
     p.paste("Same");
     p.paper_key(key(KeyCode::Tab),&mut c);
@@ -613,6 +616,98 @@ fn generated_alternative_is_independent_and_selects_only_the_new_id_from_its_rec
     d.revision += 1; d.policy_revision = d.revision;
     p.finish(Ok(d),true);
     assert!(!p.paper_active() && p.take_selection() == Some(Target::Entry(second)));
+}
+
+#[test]
+fn built_in_category_edit_changes_only_the_display_name_and_keeps_the_row() {
+    let mut v = Inspector::roster(managed(1), "A".into(), "");
+    let mut d = live_doc("idle", "notebook");
+    d.category_names.insert("instructions".into(), "Project context".into());
+    v.owner_panel.as_mut().unwrap().finish(Ok(d.clone()), false);
+    v.load(&[], None);
+    let group = runtime::group("instructions").unwrap();
+    let node = Node::Category(group);
+    v.rebuild_at(Some(node), None);
+    let mut clipboard = Clipboard::Memory(String::new());
+    assert_eq!(v.selection_label(), "Project context");
+    assert!(v.owner_command_allowed(Command::New));
+    assert!(v.owner_command_allowed(Command::Edit));
+    assert!(!v.owner_command_allowed(Command::Delete));
+    assert!(!v.owner_command_allowed(Command::Move));
+    assert!(!v.owner_command_allowed(Command::NewSubcategory));
+
+    v.open_work(Command::New);
+    v.key(key(KeyCode::Char('c')), &mut clipboard);
+    v.owner_panel.as_mut().unwrap().paste("New sibling");
+    assert!(matches!(operation(v.owner_panel.as_ref().unwrap()),
+        Some(Operation::Author { change: Change::CreateCategory { parent_id: None, name } }) if name == "New sibling"));
+    v.key(key(KeyCode::Esc), &mut clipboard);
+
+    v.activate(Hit::Work(Command::Edit), &mut clipboard);
+    let p = v.owner_panel.as_ref().unwrap();
+    let form = p.form.as_ref().unwrap();
+    assert_eq!(form.target, Target::BuiltinCategory("instructions"));
+    assert!(form.intent == Intent::Rename && p.editor.is_none());
+    assert_eq!(form.name.as_ref().unwrap().input.text, "Project context");
+    assert_eq!(form.revision, d.revision);
+    assert!(form.scope == d.live_scope);
+    assert!(!p.action_allowed(Action::Save));
+    v.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL), &mut clipboard);
+    v.owner_panel.as_mut().unwrap().paste("Local instructions");
+    let p = v.owner_panel.as_mut().unwrap();
+    assert!(p.action_allowed(Action::Save));
+    assert!(matches!(operation(p), Some(Operation::RenameBuiltinCategory { category, name })
+        if category == "instructions" && name == "Local instructions"));
+
+    d.revision += 1;
+    let mut wrong = d.clone();
+    wrong.category_names.insert("skills".into(), "Local instructions".into());
+    let receipt = |doc: &OwnerDocument| p.form.as_ref().unwrap().receipt(p.doc.as_ref().unwrap(), doc, None);
+    assert_eq!(receipt(&wrong), None);
+    d.category_names.insert("instructions".into(), "Local instructions".into());
+    wrong = d.clone();
+    wrong.policy_revision += 1;
+    assert_eq!(receipt(&wrong), None);
+    p.finish(Ok(d), true);
+    assert_eq!(p.select_after, Some(Target::BuiltinCategory("instructions")));
+    assert_eq!(p.feedback(), "Display name saved · no provider change.");
+    assert!(!p.paper_active());
+
+    v.load(&[], None);
+    assert_eq!(v.rows[v.row], node);
+    assert_eq!(v.selection_label(), "Local instructions");
+    assert_eq!(v.grouping.id(group), "instructions");
+    assert_eq!(v.runtime.estimates[group], Some(7));
+    assert_eq!(v.copy_text(false), "Loaded from selected root");
+    assert!(!v.owner_tree.is_private(Some(node)));
+}
+
+#[test]
+fn built_in_names_and_rename_drafts_do_not_survive_scope_change_or_revocation() {
+    let mut v = Inspector::roster(managed(1), "A".into(), "");
+    let mut d = live_doc("idle", "notebook");
+    d.category_names.insert("instructions".into(), "Private display name".into());
+    v.owner_panel.as_mut().unwrap().finish(Ok(d.clone()), false);
+    v.load(&[], None);
+    let group = runtime::group("instructions").unwrap();
+    v.rebuild_at(Some(Node::Category(group)), None);
+    v.open_work(Command::Edit);
+    assert!(v.owner_panel.as_ref().unwrap().paper_active());
+
+    let mut next = live_doc("same name, different epoch", "new notebook");
+    next.live_scope.as_mut().unwrap().epoch = Uuid::from_u128(124);
+    v.owner_panel.as_mut().unwrap().finish(Ok(next), false);
+    v.load(&[], None);
+    assert!(!v.owner_panel.as_ref().unwrap().paper_active());
+    assert_eq!(v.grouping.label(group), "Instruction Files");
+
+    v.owner_panel.as_mut().unwrap().finish(Ok(d), false);
+    v.load(&[], None);
+    assert_eq!(v.grouping.label(group), "Private display name");
+    v.owner_panel.as_mut().unwrap().finish(Err(OwnerFailure::Denied.into()), false);
+    v.load(&[], None);
+    assert_eq!(v.grouping.label(group), "Instruction Files");
+    assert!(!v.owner_command_allowed(Command::Edit));
 }
 
 #[test]
@@ -776,15 +871,20 @@ fn in_flight_inputs_are_reachable_typed_read_only_leaves_not_a_live_or_aggregate
     let mut v = Inspector::roster(managed(1), "A".into(), "");
     v.owner_panel.as_mut().unwrap().finish(Ok(live_doc("idle", "old target")), false);
     v.load(&[], None);
+    let verified = v.runtime.sampled_at_ms;
+    let selection = v.selection_label().to_owned();
     v.owner_panel.as_mut().unwrap().finish(Ok(observed_doc(raw)), false);
     v.load(&[], None);
     let p = v.owner_panel.as_ref().unwrap();
-    assert_eq!(p.status(), IN_FLIGHT);
-    assert!(p.live().is_none() && p.pin_preset(PresetTarget::Session).is_none() && matches!(p.next_read(), Operation::Read));
-    assert!(v.runtime.sampled_at_ms.is_none() && v.usage.capacity().is_none());
-    assert!(!v.entries.iter().any(|e| e.text == "old target" || e.text == "Loaded from selected root"));
-    assert_eq!(v.owner_target(), Some(Target::RequestRoot));
+    assert!(p.status().contains("context last verified"));
+    assert!(p.pin_preset(PresetTarget::Session).is_none() && matches!(p.next_read(), Operation::ReadSince { .. }));
+    assert_eq!(v.runtime.sampled_at_ms, verified);
+    assert_eq!(v.usage.capacity(), Some(12345));
+    assert_eq!(v.selection_label(), selection);
+    assert_eq!(v.copy_text(false), "Loaded from selected root");
     let mut c = Clipboard::Memory("unchanged".into());
+    let root = v.rows.iter().position(|&n| v.owner_tree.target(n) == Some(&Target::RequestRoot)).unwrap();
+    v.activate(Hit::Row(root), &mut c);
     v.key(key(KeyCode::Char('c')), &mut c);
     assert_eq!(c.paste().unwrap(), "unchanged");
     let mut term = Terminal::new(TestBackend::new(140, 35)).unwrap();
@@ -828,6 +928,45 @@ fn in_flight_inputs_are_reachable_typed_read_only_leaves_not_a_live_or_aggregate
     assert!(matches!(v.owner_target(), Some(Target::Request(_, id)) if id == "d"));
     v.change_page(Page::History);
     assert!(v.entries.is_empty() && !v.owner_panel.as_ref().unwrap().observing());
+}
+
+#[test]
+fn busy_context_retains_authored_drafts_and_separately_fences_native_edits() {
+    use herdr_trackr::inspection::owner::authored::Category;
+    let mut p = Panel::new(&managed(1), "");
+    let mut clipboard = Clipboard::Memory(String::new());
+    let idle = live_doc("idle", "original");
+    let busy = observed_doc("wire body");
+    p.finish(Ok(idle), false);
+    p.paper_command(Target::Generated, Command::New);
+    p.paper_key(key(KeyCode::Char('c')), &mut clipboard);
+    p.paste("While ");
+    p.finish(Ok(busy.clone()), false);
+    p.paste("working");
+    assert!(p.action_allowed(Action::Save));
+    assert!(matches!(operation(&p), Some(Operation::Author { change: Change::CreateCategory { parent_id: None, name } }) if name == "While working"));
+    let category = Uuid::from_u128(32);
+    let mut saved = busy.clone();
+    saved.request_observation = None; // mutation replies never include the read-only observation
+    saved.authored.categories.push(Category { id: category, parent_id: None, name: "While working".into() });
+    saved.revision += 1;
+    p.finish(Ok(saved.clone()), true);
+    assert_eq!(p.take_selection(), Some(Target::Category(category)));
+    saved.request_observation = busy.request_observation;
+    p.finish(Ok(saved), false);
+    p.paper_command(Target::Category(category), Command::Edit);
+    p.paper_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL), &mut clipboard);
+    p.paste("Renamed while working");
+    assert!(p.action_allowed(Action::Save));
+    assert!(matches!(operation(&p), Some(Operation::Author { change: Change::Rename { id, name } }) if id == category && name == "Renamed while working"));
+    p.paper_key(key(KeyCode::Esc), &mut clipboard);
+    assert!(!p.paper_allowed(&notebook(), Command::Delete));
+    p.paper_command(notebook(), Command::Edit);
+    p.paper_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL), &mut clipboard);
+    p.paste("draft while working");
+    p.act(Action::Save);
+    assert!(p.stale && p.pending.is_none());
+    assert_eq!(p.editor.as_ref().unwrap().input.text, "draft while working");
 }
 
 #[test]

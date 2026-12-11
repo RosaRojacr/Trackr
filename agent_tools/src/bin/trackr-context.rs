@@ -38,8 +38,12 @@ enum Command {
     /// Native builtin/custom definitions are read-only. The TUI formats them; this command returns the disclosed raw string.
     /// Editing a tool field on an operator-selected authored reference uses the same guarded edit_entry, not a registry write.
     /// For durable edits from a live selection, copy its live_scope to expected_scope to pin session and epoch.
+    /// Authored category and entry changes can save while OMP is busy. Live text still requires an idle sample.
     /// For guarded CRUD use op "author", expected_revision from this owner's read, and a "change" object with "action":
     /// create_category, create_entry, rename, move, edit_entry, delete or import. parent_id:null selects root.
+    /// Rename a built-in category's display label with op "rename_builtin_category", its stable "category"
+    /// ID and "name", plus expected_revision (and expected_scope for a live selection). Read .category_names
+    /// for saved overrides. These labels do not alter provider inputs or travel in preset archives.
     /// "reference" stays private to the operator; "next_request" contributes its exact body as a policy note.
     /// Read .authored to export; import appends with fresh IDs. Nonempty category deletion is refused.
     /// `revision` guards stored owner edits; `policy_revision` tracks effective notes/exclusions. OMP edits use the live stamp.

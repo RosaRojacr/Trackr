@@ -208,17 +208,18 @@ impl Document {
             if let Some(w) = &owner.usage.reported && let Some(n) = w.threshold {
                 field("Threshold", &n.to_string());
             }
-            let (count, bytes, estimate) = owner.items().fold((0usize, 0usize, Some(0usize)), |(n,b,t), e| {
+            let (count, bytes) = owner.items().fold((0usize, 0usize), |(n,b), e| {
                 if !e.available { *missing.entry(e.label.as_ref()).or_default() += 1; }
-                (n+1, b+e.text.len(), t.zip(e.estimate).and_then(|(a,b)| a.checked_add(b)))
+                (n+1, b+e.text.len())
             });
+            let (tokens, share) = owner.selected_amounts();
+            field(if tokens.starts_with('~') { "Est. tokens" } else { "Tokens" },
+                if tokens == "—" { "Not measured in this sample" } else { tokens.as_ref() });
+            field("Capacity %", if share == "—" { "Unavailable" } else { share.as_ref() });
+            if tokens.ends_with('+') { field("Coverage", "Subtotal of measured items; other items have no estimate."); }
             if count != 0 {
                 field("Items", &count.to_string());
                 field("Shown bytes", &bytes.to_string());
-                if let Some(estimate) = estimate {
-                    field("Est. tokens", &format!("~{estimate} (visible entries)"));
-                    if let Some(pct) = owner.usage.percent(estimate) { field("Capacity %", &pct); }
-                }
                 if let Some(entry) = owner.items().next().filter(|_| count == 1) {
                     if let Some(ms) = entry.timestamp_ms { field("Time (ms)", &ms.to_string()); }
                     if entry.truncated { field("Raw", "Truncated; copying disabled"); }
@@ -281,15 +282,19 @@ impl Document {
                 }
             }
         }
+        let no_text = doc.logical.is_empty();
+        if no_text && let Node::Category(g) = node {
+            if owner.grouping.id(g) == "reasoning" {
+                doc.line("Private reasoning is not collected.", LINE_NUMBER);
+            } else if owner.entries.iter().any(|e| e.group == g && e.local_source().is_some()) {
+                doc.line("Expand this category to read its separately disclosed sources.", LINE_NUMBER);
+            }
+        }
         // Keep Raw Text free of invented bytes when any actual text is available.
         // Otherwise explain the absence once, with the labels the source did send.
-        if tab == 0 || doc.logical.is_empty() { doc.missing_summary(missing); }
+        if tab == 0 || no_text { doc.missing_summary(missing); }
         if doc.logical.is_empty() {
-            doc.line(if owner.selected().is_some_and(|Row(g, _)| owner.grouping.id(g) == "reasoning") { "Private reasoning is not collected." }
-                else if let Node::Category(g) = node && owner.entries.iter().any(|e| e.group == g && e.local_source().is_some()) {
-                    "No assembled text in this category. Expand it to read the separate source leaves."
-                }
-                else if owner.owner_tree.is_private(Some(node)) { "No entries in this owner grouping." }
+            doc.line(if owner.owner_tree.is_private(Some(node)) { "No entries in this owner grouping." }
                 else if owner.grouping.local() { "No entries in this grouping." }
                 else if owner.runtime.basis.is_some() { "No disclosed entry in this sample." }
                 else { "Unavailable in this task snapshot." }, LINE_NUMBER);
@@ -300,7 +305,7 @@ impl Document {
     fn missing_summary(&mut self, labels: BTreeMap<&str, usize>) {
         if labels.is_empty() { return; }
         if !self.logical.is_empty() { self.line("", FG); }
-        self.line("Metadata only — the sample did not include text for:", LINE_NUMBER);
+        self.line("Metadata only — text was not disclosed for:", LINE_NUMBER);
         for (label, count) in labels {
             if count == 1 { self.line(label, KEY); }
             else { self.line(&format!("{label} ×{count}"), KEY); }
@@ -647,7 +652,7 @@ mod tests {
         let mut doc = Document::build(&v, 2);
         assert!(doc.text.contains("Est. tokens   ~2"));
         assert!(!doc.numbered);
-        assert!(!doc.text.contains("Capacity %"));
+        assert!(doc.text.contains("Capacity %    Unavailable"));
         doc.layout(Some(34));
         let row = doc.visual.iter().position(|v| doc.text[v.bytes.clone()].contains("eight")).unwrap();
         let (_, gap, _) = doc.clip(row, 0, 34);

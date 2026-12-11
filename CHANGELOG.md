@@ -2,6 +2,8 @@
 
 ## Unreleased (`0.1.0` development)
 
+- Native Context keeps the last verified tree and usage visible during a request. New categories and authored edits remain available while the agent works, and Edit no longer opens a creation form for protected content.
+- Context renames built-in categories in the same private editor as authored categories, without changing provider inputs. Narrow breakdowns show token counts and small percentages; partly measured categories show a subtotal instead of a blank.
 - Right-click a workspace tab or the header of a named Graph lane to rename or delete that specific workspace or agent. Rename changes only the name; the existing deletion guards still apply.
 - The Agents dialog now has a keyboard-selectable **Edit** action between Details and Delete. Compact rename dialogs, cursor-anchored menus and short-window graph controls keep their labels and outlines visible near viewport edges.
 

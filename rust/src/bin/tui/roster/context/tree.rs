@@ -279,11 +279,22 @@ impl Inspector {
             let percent = usize::try_from(tokens).ok().and_then(|t| self.usage.percent(t));
             return (Cow::Owned(format!("~{tokens}")), percent.map_or(Cow::Borrowed("—"), |p| Cow::Owned(format!("~{p}"))));
         }
-        let mut entries = self.node_items(node);
-        let Some(first) = entries.next() else { return (Cow::Borrowed("—"), Cow::Borrowed("—")) };
-        let Some(tokens) = first.estimate.and_then(|n| entries.try_fold(n, |sum, e| sum.checked_add(e.estimate?)))
-            else { return (Cow::Borrowed("—"), Cow::Borrowed("—")) };
-        (Cow::Owned(format!("~{tokens}")), self.usage.percent(tokens).map_or(Cow::Borrowed("—"), |p| Cow::Owned(format!("~{p}"))))
+        let mut measured = None::<usize>;
+        let mut partial = false;
+        for entry in self.node_items(node) {
+            if let Some(tokens) = entry.estimate {
+                let Some(sum) = measured.unwrap_or(0).checked_add(tokens) else {
+                    return (Cow::Borrowed("—"), Cow::Borrowed("—"));
+                };
+                measured = Some(sum);
+            } else {
+                partial = true;
+            }
+        }
+        let Some(tokens) = measured else { return (Cow::Borrowed("—"), Cow::Borrowed("—")) };
+        let suffix = if partial { "+" } else { "" };
+        (Cow::Owned(format!("~{tokens}{suffix}")), self.usage.percent(tokens)
+            .map_or(Cow::Borrowed("—"), |p| Cow::Owned(format!("~{p}{suffix}"))))
     }
 
     pub(super) fn draw_tree(&mut self, f: &mut Frame, scene: &mut Scene, tree: Rect) {
@@ -305,9 +316,9 @@ impl Inspector {
         let (title_rule, heading_rule) = (divider(title), divider(heading));
         if title.height > 1 { view::menu_divider_at(f, scene, tree, title_rule); }
         let [names, counts, percents] = if self.grouping.session.is_some() && column_slot.width >= 31 {
-            // Leave room for nested authored names; organization rows do not carry token counts.
-            let names = column_slot.width - 12;
-            [slot(column_slot, 0, names), slot(column_slot, names, 7), slot(column_slot, names + 7, 5)]
+            // Keep nested names legible instead of using the full heading width for the numbers.
+            let names = column_slot.width - 15;
+            [slot(column_slot, 0, names), slot(column_slot, names, 8), slot(column_slot, names + 8, 7)]
         } else { columns(column_slot, self.usage.capacity().is_some()) };
         menu_text(f, scene, inset(names, heading_indent), if self.chronological { "ENTRY" } else { "CATEGORY" }, FG, BG);
         metric_label(f, scene, counts, if counts.width >= 6 { "TOKENS" } else { "TOK" }, BG);
@@ -408,8 +419,8 @@ impl Inspector {
 }
 
 fn columns(r: Rect, known_capacity: bool) -> [Rect; 3] {
-    let pct = match r.width { 54.. => 17, 31.. => 8, 22.. if known_capacity => 5, _ => 0 };
-    let tokens = match r.width { 46.. => 13, 31.. => 10, 24.. => 8, 16.. => 6, _ => 0 };
+    let pct = match r.width { 54.. => 17, 31.. => 8, 22.. if known_capacity => 7, _ => 0 };
+    let tokens = match r.width { 46.. => 13, 31.. => 10, 22.. if known_capacity => 8, 24.. => 8, 16.. => 6, _ => 0 };
     let label = r.width - pct - tokens;
     [slot(r, 0, label), slot(r, label, tokens), slot(r, label + tokens, pct)]
 }
@@ -536,6 +547,27 @@ mod tests {
         assert!(v.rows.is_empty() && v.selected().is_none());
         v.set_tree_view(false);
         assert_eq!(v.selected_node(), Some(Node::Category(6)));
+    }
+
+    #[test]
+    fn compact_live_metrics_show_measured_subtotals_and_small_percentages() {
+        let mut v = inspector();
+        v.usage.reported = Some(herdr_trackr::inspection::ContextWindow {
+            capacity: Some(500_000), used: Some(370_000), threshold: None, reserve: None, free: None, headroom: None,
+        });
+        v.entries[0].estimate = Some(27);
+        v.entries[1].estimate = Some(123_456);
+        v.entries.push(Entry { group: 9, label: "No measurement".into(), tool: None, text: String::new(),
+            estimate: None, formatted: None, available: false, truncated: false, timestamp_ms: None });
+        v.rebuild_at(Some(Node::Category(9)), None);
+        assert_eq!(v.selected_amounts(), (Cow::Borrowed("~123456+"), Cow::Borrowed("~24.7%+")));
+        let mut term = Terminal::new(TestBackend::new(24, 20)).unwrap();
+        term.draw(|f| v.draw_tree(f, &mut Scene::default(), f.area())).unwrap();
+        let buffer = term.backend().buffer();
+        for (count, share) in [("~27", "~<0.1%"), ("~123456+", "~24.7%+")] {
+            let (_, y) = locate(buffer, count).unwrap();
+            assert_eq!(locate(buffer, share).unwrap().1, y);
+        }
     }
 
     #[test]

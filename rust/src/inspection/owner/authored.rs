@@ -97,7 +97,7 @@ pub enum Change {
     Import { document: Authored },
 }
 
-fn valid_name(name: &str) -> bool {
+pub(super) fn valid_name(name: &str) -> bool {
     name.len() <= MAX_NAME_BYTES && !name.trim().is_empty()
         && !name.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
 }

@@ -28,11 +28,11 @@ impl Panel {
                 RequestAction::Restore if d.expired => ("Discard expired request edit?", "The source grant expired. Only the pending override will be cleared."),
                 RequestAction::Restore => ("Restore request input?", "Use the original source on future requests. No history changes."),
             },
-            (_, Some(Intent::Choose)) if self.form.as_ref().is_some_and(|f| f.target == Target::Generated) =>
-                ("New owner content", "Generated content is read-only; add independent owner content."),
             (_, Some(Intent::Choose)) => ("New owner content", "Choose what to create and where it takes effect"),
             (_, Some(Intent::Category)) => ("New category", "Organizes owner content only · not sent to the provider"),
             (_, Some(Intent::Entry)) => ("New entry", "Named authored content · choose its effect below"),
+            (_, Some(Intent::Rename)) if self.form.as_ref().is_some_and(|form| matches!(form.target, Target::BuiltinCategory(_))) =>
+                ("Rename built-in category", "Display name only · context and provider requests are unchanged"),
             (_, Some(Intent::Rename)) => ("Rename", "Changes only the name · no provider effect"),
             (_, Some(Intent::Body)) => ("Edit authored entry", "Change the body or its future-request effect"),
             (_, Some(Intent::ToolField)) => ("Edit tool field", "Private reference only · no changes to the registered tool"),
@@ -44,19 +44,25 @@ impl Panel {
             (_, Some(Intent::Restore)) => ("Restore this origin?", "Removes the future-policy exclusion · no history rewritten"),
             _ => return,
         };
+        let description = if matches!(self.mode, Mode::Edit(_)) && self.locked() {
+            "Draft only until a fresh idle OMP sample verifies the target"
+        } else { description };
         menu_text(f,scene,head,caption,LILAC,PAPER);
         text(f,effect,description,FG,PAPER);
-        let editable = !self.writing() && !self.conflict_open();
+        let interactive = !self.writing() && !self.conflict_open();
+        let editable = interactive && !self.paper_locked();
         let parent = self.form.as_ref().and_then(|f| f.parent);
         match intent {
             Some(Intent::Choose) => {
+                let add_live = interactive && self.guarded_live("add",false).is_some();
+                let live_label = if add_live && self.locked() { "L  Draft live text · verify when idle" } else { "L  Live text · append to OMP" };
                 for (i,(label,ctl)) in [
                     ("C  Category · organize only", Control::Choice(Intent::Category)),
                     ("E  Entry · reference or next request", Control::Choice(Intent::Entry)),
                     ("P  Policy note · next request", Control::Choice(Intent::Note)),
-                    ("L  Live text · append to OMP", Control::Live),
+                    (live_label, Control::Live),
                 ].into_iter().take(body.height.into()).enumerate() {
-                    let enabled = editable && !self.locked() && (ctl != Control::Live || self.live().is_some_and(|l| self.has_live_guard(l,"add")));
+                    let enabled = if ctl == Control::Live { add_live } else { editable };
                     let r = Rect::new(body.x,body.y+i as u16,body.width,1);
                     menu_text(f,scene,r,label,if enabled { FG } else { LINE_NUMBER },PAPER);
                     if enabled { self.controls.push((r,ctl)); }
@@ -105,8 +111,9 @@ impl Panel {
                 }
                 if effect_choice {
                     let next = self.form.as_ref().is_some_and(|f| f.effect == Effect::NextRequest);
-                    menu_text(f,scene,choice,if next { "F4  Effect: Next request · adds instruction" } else { "F4  Effect: Reference · not sent" },LILAC,PAPER);
-                    self.controls.push((choice,Control::Effect));
+                    menu_text(f,scene,choice,if next { "F4  Effect: Next request · adds instruction" } else { "F4  Effect: Reference · not sent" },
+                        if editable { LILAC } else { LINE_NUMBER },PAPER);
+                    if editable { self.controls.push((choice,Control::Effect)); }
                 }
                 if let Some(ed) = self.editor.as_mut() {
                     let field = self.form.as_ref().and_then(|form| form.field.as_ref());
@@ -141,7 +148,7 @@ impl Panel {
         }
         if rename {
             let r = slots.next().unwrap();
-            if roster_button(f,scene,r,"Rename (F2)",None,view::Target::Edit,ButtonState::new(false,false),editable && !self.locked(),None) {
+            if roster_button(f,scene,r,"Rename (F2)",None,view::Target::Edit,ButtonState::new(false,false),editable,None) {
                 self.controls.push((r,Control::Rename));
             }
         }

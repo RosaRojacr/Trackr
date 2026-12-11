@@ -160,7 +160,7 @@ impl Inspector {
     /// A group is an index, not a serialization. Never join observed field values
     /// with invented separators and offer the result as the outgoing request.
     pub(super) fn observation_index(&self) -> bool {
-        self.page == Page::Live && self.runtime.basis == Some(owner::IN_FLIGHT) && matches!(
+        self.page == Page::Live && self.owner_panel.as_ref().is_some_and(owner::Panel::observing) && matches!(
             self.rows.get(self.row).and_then(|&n| self.owner_tree.target(n)), Some(owner::Target::RequestRoot | owner::Target::RequestGroup))
     }
     pub(super) fn copy_text(&self, formatted: bool) -> Cow<'_, str> {
@@ -211,7 +211,8 @@ impl Inspector {
         let amount = match (tokens.as_ref(), percent.as_ref()) {
             ("—", _) if area.width < 42 => "tok n/a".into(),
             ("—", _) => "Tokens unavailable".into(),
-            (n, _) if area.width < 42 => format!("{n} tok"),
+            (n, "—") if area.width < 42 => format!("{n} tok"),
+            (n, pct) if area.width < 42 => format!("{n} tok ({pct})"),
             (n, "—") => format!("{n} tokens"),
             (n, pct) => format!("{n} tokens ({pct})"),
         };
