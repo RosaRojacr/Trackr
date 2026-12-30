@@ -817,6 +817,64 @@ mod tests {
     }
 
     #[test]
+    fn reboot_archives_only_unused_paused_tabs_and_keeps_them_dormant_across_boots() {
+        use rusqlite::params;
+        use serde_json::json;
+        use uuid::Uuid;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("board.sqlite3");
+        crate::store::initialize(&path).unwrap();
+        let db = crate::executor::runtime_database(&path).unwrap();
+        let endpoint = "/test/sessions/installed/herdr.sock";
+        let project = Uuid::new_v4().to_string();
+        let owner = Uuid::new_v4().to_string();
+        let runtime = Uuid::new_v4().to_string();
+        let slot = format!("agent:{owner}");
+        let boot = Uuid::new_v4();
+        let old = format!("{boot}:11:22");
+        let next = format!("{}:33:44", Uuid::new_v4());
+        let current = crate::process::ProcessIdentity::read(std::process::id()).unwrap().incarnation().unwrap();
+        let durable = Uuid::new_v4();
+        let cwd = dir.path().canonicalize().unwrap();
+        let binding = json!({"status":"ready","revision":1,"endpoint":endpoint,"server_incarnation":old,
+            "workspace_id":"w1","durable_id":durable,"cwd":cwd,"observed_name":"Study","candidates":[]});
+        let layout = json!({"workspaces":[{"id":"w1","durable_id":durable,"identity_cwd":cwd,"custom_name":"Study"}]});
+        let snapshot = json!({"identity_version":1,"workspaces":[{"workspace_id":"w1","durable_id":durable,
+            "identity_persisted":true,"label":"Study","cwd":cwd}]});
+        let evidence = json!({"phase":"tab_created","workspace":"w1","cwd":cwd,"model":"model","name":"Owner",
+            "directory":cwd,"extension":cwd.join("bridge.ts"),"identity":{"id":runtime,"project":project,
+            "slot":slot,"endpoint":endpoint,"boot":boot,"incarnation":old,"workspace_durable_id":durable}});
+        db.execute_batch("DELETE FROM project_workspace_bindings; DELETE FROM projects;
+            UPDATE user_presence SET mode='afk'; PRAGMA user_version=3;
+            CREATE TABLE native_source_policy(id INTEGER PRIMARY KEY,endpoint_roles_sha256 TEXT);").unwrap();
+        db.execute("INSERT INTO native_source_policy VALUES(1,?1)",
+            [format!("{:x}", installation_digest("installed", endpoint).finalize())]).unwrap();
+        db.execute("INSERT INTO projects(id,name) VALUES(?1,'Study')", [&project]).unwrap();
+        db.execute("INSERT INTO project_workspace_bindings VALUES(?1,?2,?3,'w1',?4,'[]')",
+            params![project,endpoint,old,binding.to_string()]).unwrap();
+        db.execute("INSERT INTO managed_agents(id,project_id,name,model,color,paused,provision_pending)
+            VALUES(?1,?2,'Owner','model','#abcdef',1,1)", params![owner,project]).unwrap();
+        db.execute("INSERT INTO project_managed_runtimes VALUES(?1,?2,?3,?4,'[]')",
+            params![project,slot,runtime,evidence.to_string()]).unwrap();
+        let recover = |from: &str, to: &str| crate::project_binding::reattest_cold_installation(
+            &path, "installed", endpoint, to, &snapshot, Some(from), Some(&layout));
+        db.execute("INSERT INTO tasks(id,project_id,title,agent_id,status,execution_state)
+            VALUES('work',?1,'Unfinished',?2,'todo','idle')", params![project,owner]).unwrap();
+        assert!(recover(&old, &next).is_err());
+        db.execute("DELETE FROM tasks WHERE id='work'", []).unwrap();
+        db.execute("UPDATE project_managed_runtimes SET evidence=json_set(evidence,'$.session','uncertain')", []).unwrap();
+        assert!(recover(&old, &next).is_err());
+        db.execute("UPDATE project_managed_runtimes SET evidence=?1", [evidence.to_string()]).unwrap();
+        assert_eq!(recover(&old, &next).unwrap(), 1);
+        assert_eq!(recover(&next, &current).unwrap(), 1);
+        assert!(db.query_row("SELECT paused AND provision_pending AND NOT deleted
+            AND (SELECT mode='afk' FROM user_presence) AND NOT EXISTS(SELECT 1 FROM project_managed_runtimes)
+            AND (SELECT evidence=?1 FROM native_installation_cold_runtimes WHERE runtime_id=?2)
+            FROM managed_agents WHERE id=?3", params![evidence.to_string(),runtime,owner], |r| r.get::<_,bool>(0)).unwrap());
+    }
+
+    #[test]
     fn cold_named_recovery_keeps_history_but_never_reuses_owner_authority() {
         use rusqlite::params;
         use serde_json::json;

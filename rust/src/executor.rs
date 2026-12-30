@@ -5869,7 +5869,7 @@ do not replace it with a file reference or text remembered from an earlier item.
         let db = runtime_database(&self.database)?;
         let eligible: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM managed_agents WHERE project_id=?1 AND id=?2
-                AND paused=1 AND deleted=0 AND provision_pending=0)
+                AND paused=1 AND deleted=0)
              AND NOT EXISTS(SELECT 1 FROM project_managed_runtimes WHERE project_id=?1 AND slot_key=?3)
              AND NOT EXISTS(SELECT 1 FROM pending_native_exits WHERE project_id=?1 AND slot_key=?3)",
             params![project.id.to_string(), owner.to_string(), slot], |r| r.get(0)).map_err(|e| e.to_string())?;
@@ -8916,6 +8916,11 @@ mod tests {
             UPDATE managed_agents SET paused=1,provision_pending=0;").unwrap();
         db.execute("INSERT INTO native_installation_cold_sources VALUES(?1,?2)",
             params![evidence.identity.endpoint,evidence.identity.incarnation]).unwrap();
+        db.execute("UPDATE managed_agents SET provision_pending=1", []).unwrap();
+        db.execute("UPDATE native_installation_cold_runtimes SET evidence=json_set(?1,'$.phase','tab_created')",
+            [serde_json::to_string(&evidence).unwrap()]).unwrap();
+        assert!(executor.paused_cold_root(&project, owner, &slot).unwrap());
+        db.execute("UPDATE managed_agents SET provision_pending=0", []).unwrap();
         db.execute("INSERT INTO project_managed_sessions VALUES(?1,?2,?3)",
             params![project.id.to_string(),slot,serde_json::to_string(&evidence).unwrap()]).unwrap();
         assert!(executor.paused_cold_root(&project, owner, &slot).unwrap());

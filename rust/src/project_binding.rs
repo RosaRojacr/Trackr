@@ -170,6 +170,25 @@ pub(crate) fn check_idle_crash(db: &Connection, session: &str, endpoint: &str, o
     crate::executor::verify_retired_leases(db,endpoint,old,true).map_err(conflict)?;
     let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(|e| conflict(e.to_string()))?;
     let reboot = old.split_once(':').is_some_and(|(previous,_)| previous != boot.trim());
+    // A failed roster creation can leave just a shell. verify_retired_leases
+    // already excluded any process, root or journal. Never retry that launch
+    // or treat it as a conversation; retain the paused reservation and archive.
+    if reboot && db.query_row("SELECT EXISTS(
+        SELECT 1 FROM managed_agents a JOIN project_workspace_bindings b USING(project_id)
+        LEFT JOIN project_managed_runtimes r ON r.project_id=a.project_id AND r.slot_key='agent:'||a.id
+        WHERE NOT a.deleted AND a.provision_pending AND (
+            NOT a.paused OR EXISTS(SELECT 1 FROM tasks WHERE agent_id=a.id)
+            OR EXISTS(SELECT 1 FROM project_managed_sessions s WHERE s.project_id=a.project_id AND s.slot_key='agent:'||a.id)
+            OR EXISTS(SELECT 1 FROM project_session_provenance p WHERE p.project_id=a.project_id AND p.slot_key='agent:'||a.id)
+            OR EXISTS(SELECT 1 FROM project_managed_prompt_sources WHERE runtime_id=r.runtime_id)
+            OR (r.runtime_id IS NOT NULL AND (
+                r.evidence->>'$.phase' IS NOT 'tab_created' OR r.evidence->>'$.identity.occupancy_id' IS NOT NULL
+                OR r.runtime_id IS NOT r.evidence->>'$.identity.id' OR r.evidence->>'$.model' IS NOT a.model
+                OR r.evidence->>'$.workspace' IS NOT b.workspace_id OR r.evidence->>'$.cwd' IS NOT b.binding->>'$.cwd'
+                OR r.evidence->>'$.identity.workspace_durable_id' IS NOT b.binding->>'$.durable_id'))))",
+        [], |r| r.get::<_,bool>(0))? {
+        return Err(conflict("An incomplete agent launch may own work; no bindings changed."));
+    }
     // An already paused owner may have survived an earlier cold recovery.
     // Require the exact archived session, not merely a familiar slot name.
     if reboot && db.query_row("SELECT EXISTS(SELECT 1 FROM managed_agents a
@@ -178,11 +197,13 @@ pub(crate) fn check_idle_crash(db: &Connection, session: &str, endpoint: &str, o
         let missing: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM managed_agents a
             WHERE NOT deleted AND paused AND NOT EXISTS(SELECT 1 FROM project_managed_runtimes r
                 WHERE r.project_id=a.project_id AND r.slot_key='agent:'||a.id)
-            AND NOT EXISTS(SELECT 1 FROM project_managed_sessions s
-                JOIN native_installation_cold_runtimes h USING(project_id,slot_key)
+            AND NOT EXISTS(SELECT 1 FROM native_installation_cold_runtimes h
+                LEFT JOIN project_managed_sessions s USING(project_id,slot_key)
                 JOIN native_installation_cold_sources c ON c.incarnation=h.evidence->>'$.identity.incarnation'
-                WHERE s.project_id=a.project_id AND s.slot_key='agent:'||a.id
-                AND s.evidence=h.evidence AND c.endpoint=?1 AND c.incarnation!=?2))",
+                WHERE h.project_id=a.project_id AND h.slot_key='agent:'||a.id
+                AND c.endpoint=?1 AND c.incarnation!=?2 AND (s.evidence=h.evidence OR
+                    (a.provision_pending AND h.evidence->>'$.phase'='tab_created'
+                     AND h.evidence->>'$.identity.endpoint'=?1 AND h.evidence->>'$.model'=a.model))))",
             params![endpoint,old], |r| r.get(0))?;
         if missing { return Err(conflict("Paused owner lacks an archived session receipt.")); }
     }
@@ -197,7 +218,8 @@ pub(crate) fn check_idle_crash(db: &Connection, session: &str, endpoint: &str, o
         OR EXISTS(SELECT 1 FROM project_workspace_operations WHERE state!='completed')
         OR EXISTS(SELECT 1 FROM pending_native_exits)
         OR EXISTS(SELECT 1 FROM managed_model_changes)
-        OR EXISTS(SELECT 1 FROM managed_agents a WHERE NOT deleted AND (provision_pending OR
+        OR EXISTS(SELECT 1 FROM managed_agents a WHERE NOT deleted AND NOT (?3 AND provision_pending)
+            AND (provision_pending OR
             NOT (?3 AND a.paused AND NOT EXISTS(SELECT 1 FROM project_managed_runtimes r
                 WHERE r.project_id=a.project_id AND r.slot_key='agent:'||a.id)) AND NOT EXISTS(
             SELECT 1 FROM project_managed_runtimes r JOIN project_managed_sessions s USING(project_id,slot_key)
@@ -323,6 +345,7 @@ fn reattest_cold_source(
                 .map_err(|e|conflict(e.to_string()))?;
         }
     }
+    let reboot = crash && retired.and_then(|old| parse_boot(old)).is_some_and(|old| old != boot);
     let compatible: bool = tx.query_row("SELECT
         (?2 OR NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='native_source_policy'))
         AND (SELECT count(*) FROM projects)=?1 AND (SELECT count(*) FROM project_workspace_bindings)=?1
@@ -331,14 +354,15 @@ fn reattest_cold_source(
         AND (?2 OR NOT EXISTS(SELECT 1 FROM project_managed_runtimes))
         AND NOT EXISTS(SELECT 1 FROM project_session_provenance WHERE active=1)
         AND NOT EXISTS(SELECT 1 FROM pending_native_exits)
-        AND NOT EXISTS(SELECT 1 FROM managed_agents WHERE deleted=0 AND ((NOT ?2 AND paused=0) OR provision_pending!=0))
-        AND NOT EXISTS(SELECT 1 FROM user_presence WHERE mode!='active')
+        AND NOT EXISTS(SELECT 1 FROM managed_agents WHERE deleted=0 AND ((NOT ?2 AND paused=0) OR (NOT ?3 AND provision_pending!=0)))
+        AND NOT EXISTS(SELECT 1 FROM user_presence WHERE mode!='active'
+            AND NOT (?3 AND mode='afk' AND NOT EXISTS(SELECT 1 FROM presence_deferred_tasks)))
         AND NOT EXISTS(SELECT 1 FROM todo_bindings WHERE active=1)
         AND NOT EXISTS(SELECT 1 FROM todo_transitions WHERE outcome IN ('pending','uncertain'))
         AND NOT EXISTS(SELECT 1 FROM shared_questions WHERE status='pending')
         AND NOT EXISTS(SELECT 1 FROM question_bindings)
         AND NOT EXISTS(SELECT 1 FROM connection_decisions WHERE status NOT IN ('resolved','failed','cancelled'))
-        AND NOT EXISTS(SELECT 1 FROM connection_task_admissions)", params![count as i64, enrolled], |r| r.get(0))?;
+        AND NOT EXISTS(SELECT 1 FROM connection_task_admissions)", params![count as i64, enrolled, reboot], |r| r.get(0))?;
     if count == 0 || !compatible || cold_installation_task_blocks_reattest(&tx)? {
         return Err(denied());
     }
@@ -354,7 +378,8 @@ fn reattest_cold_source(
     let owners: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM managed_agents WHERE deleted=0)", [], |r| r.get(0))?;
     if owners && (!has("project_managed_sessions")? || tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM managed_agents a JOIN project_workspace_bindings b USING(project_id)
-            WHERE a.deleted=0 AND NOT EXISTS(SELECT 1 FROM project_managed_sessions s
+            WHERE a.deleted=0 AND NOT (?3 AND a.provision_pending)
+            AND NOT EXISTS(SELECT 1 FROM project_managed_sessions s
                 WHERE s.project_id=a.project_id AND s.slot_key='agent:'||a.id
                 AND json_extract(s.evidence,'$.identity.project')=a.project_id
                 AND json_extract(s.evidence,'$.identity.slot')=s.slot_key
@@ -368,7 +393,7 @@ fn reattest_cold_source(
             AND NOT (?2 IS NOT NULL AND EXISTS(SELECT 1 FROM project_managed_runtimes r
                 WHERE r.project_id=a.project_id AND r.slot_key='agent:'||a.id
                     AND r.evidence->>'$.identity.incarnation'=?2)))",
-        params![boot.to_string(), retired], |r| r.get::<_, bool>(0))?) { return Err(denied()); }
+        params![boot.to_string(), retired, reboot], |r| r.get::<_, bool>(0))?) { return Err(denied()); }
     let mut prior = None;
     let mut query = tx.prepare("SELECT p.id,p.name,b.binding,b.endpoint,b.incarnation,b.workspace_id
         FROM projects p JOIN project_workspace_bindings b ON b.project_id=p.id")?;
@@ -458,7 +483,9 @@ fn archive_cold_runtimes(db: &Connection, endpoint: &str, prior: &str, same_boot
                 AND r.evidence->>'$.identity.boot'=?1 AND r.evidence->>'$.identity.incarnation'=?2
                 AND r.evidence->>'$.identity.workspace_durable_id'=b.binding->>'$.durable_id'
                 AND (((r.evidence=s.evidence OR (?4 AND json_set(s.evidence,'$.model',a.model)=r.evidence)) AND r.evidence->>'$.phase'='running')
-                    OR (?3 AND s.evidence IS NULL AND r.evidence->>'$.phase' IN ('creating_tab','tab_created','starting_agent'))))
+                    OR (?3 AND s.evidence IS NULL AND r.evidence->>'$.phase' IN ('creating_tab','tab_created','starting_agent'))
+                    OR (?4 AND NOT ?3 AND a.paused AND a.provision_pending AND s.evidence IS NULL
+                        AND r.evidence->>'$.phase'='tab_created')))
             AND NOT EXISTS(SELECT 1 FROM project_session_provenance p JOIN tasks t
                 ON t.project_id=p.project_id AND t.id=p.task_id
                 JOIN project_workspace_bindings pb ON pb.project_id=r.project_id

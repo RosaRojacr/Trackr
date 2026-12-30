@@ -935,6 +935,25 @@ pub async fn reattest_cold_installation(path: &Path, config: &LaunchConfig, reti
     runtime.reattest_receiver(&Units::for_config(path, config)?, &source, retired, saved.as_ref()).await
 }
 
+// An interrupted reboot can leave the client usable before Trackr starts.
+// An OMP pane is not an owner grant. The executor checks live journal inodes
+// again before resuming each retained conversation.
+fn check_recovery_panes(panes: &serde_json::Value, reboot: bool) -> Result<()> {
+    let rows = panes["panes"].as_array().filter(|rows| !rows.is_empty())
+        .context("Missing Herdr pane inventory during cold recovery")?;
+    for pane in rows {
+        ensure!(pane["launch_pending"] != true, "A Herdr agent is still starting");
+        if pane["agent"].is_null() { continue; }
+        let session = &pane["agent_session"];
+        ensure!(reboot && pane["agent"] == "omp"
+            && pane["occupancy_id"].as_str().is_some_and(|s| uuid::Uuid::parse_str(s).is_ok_and(|id| !id.is_nil()))
+            && session["source"] == "herdr:omp" && session["kind"] == "path"
+            && session["value"].as_str().is_some_and(|s| Path::new(s).is_absolute()),
+            "Cannot verify a live agent during cold recovery (pane {})", pane["pane_id"]);
+    }
+    Ok(())
+}
+
 impl Runtime {
     async fn reattest_receiver(&self, units: &Units, source: &NormalSource, retired: Option<&str>, saved: Option<&serde_json::Value>) -> Result<usize> {
         let peer = &source.normal;
@@ -942,8 +961,9 @@ impl Runtime {
         let pinned = crate::herdr::Herdr::new(self.config.workdir.clone()).pinned(peer.endpoint.clone(), peer.incarnation.clone());
         let snapshot = pinned.binding_connection().await?.request("workspace.list", serde_json::json!({})).await?;
         let panes = pinned.binding_connection().await?.request("pane.list", serde_json::json!({})).await?;
-        ensure!(panes["panes"].as_array().is_some_and(|panes| !panes.is_empty() && panes.iter().all(|p| p["agent"].is_null())),
-            "Cold recovery requires the saved layout without resumed agents");
+        let reboot = saved.is_some() && retired.zip(peer.incarnation.split_once(':'))
+            .is_some_and(|(old, (boot, _))| crate::native_sources::old_birth(old, boot).is_some());
+        check_recovery_panes(&panes, reboot)?;
         let owned = self.state(&units.herdr, &units.description).await?
             .and_then(|s| s.identity()).and_then(|p| p.incarnation());
         ensure!(owned.as_ref() == Some(&peer.incarnation)
@@ -3349,6 +3369,20 @@ exec /usr/bin/env -i TRACKR_TEST_EDITOR_DIR="$fixture" TRACKR_CONTEXT_TRUSTED_LO
         assert!(normal_client_on_path(&env::join_paths([&stock, &selected]).unwrap(), &herdr).is_err());
         assert!(normal_client_on_path(std::ffi::OsStr::new("."), &herdr).is_err());
         normal_client_on_path(&env::join_paths([&selected, &stock]).unwrap(), &herdr).unwrap();
+    }
+
+    #[test]
+    fn reboot_accepts_a_witnessed_omp_neighbor_but_not_an_unknown_launch() {
+        use serde_json::json;
+        let mut inventory = json!({"panes":[{"pane_id":"w1:p1"},{"pane_id":"w1:p2","agent":"omp",
+            "occupancy_id":uuid::Uuid::new_v4(),"agent_session":{"source":"herdr:omp","kind":"path","value":"/work/session.jsonl"}}]});
+        check_recovery_panes(&inventory, true).unwrap();
+        assert!(check_recovery_panes(&inventory, false).is_err());
+        inventory["panes"][0]["launch_pending"] = json!(true);
+        assert!(check_recovery_panes(&inventory, true).is_err());
+        inventory["panes"][0]["launch_pending"] = json!(false);
+        inventory["panes"][1]["agent_session"] = json!(null);
+        assert!(check_recovery_panes(&inventory, true).is_err());
     }
 
     #[test]
