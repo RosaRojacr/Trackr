@@ -86,7 +86,12 @@ pub(crate) struct Scope {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Ticket { pub(super) scope: Scope, pub reason: Reason, key: String }
+pub(crate) struct Ticket {
+    pub(super) scope: Scope,
+    pub reason: Reason,
+    key: String,
+    pub after_hold: bool,
+}
 
 pub(crate) fn scope(db: &Connection, project: Uuid) -> Result<Option<Scope>, StoreError> {
     Ok(db.query_row("SELECT p.goals_revision,p.goals_graph_epoch,p.supervision_epoch,json_extract(w.binding,'$.revision'),i.generation
@@ -150,10 +155,39 @@ pub(super) fn current(db:&Connection,t:&Ticket,now:u64)->Result<bool,StoreError>
 pub(super) fn reviewed(db:&Connection,t:&Ticket)->Result<bool,StoreError> {
     let s=t.scope;
     let hourly=matches!(t.reason,Reason::Hourly{..}|Reason::LoopHourly{..});
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM workspace_supervision_reviews WHERE project_id=?1 AND goals_revision=?2 AND binding_revision=?3
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM workspace_supervision_reviews WHERE project_id=?1 AND goals_revision=?2 AND binding_revision=?3 AND outcome!='assessing_hold'
         AND ((outcome='met' AND graph_epoch=?4 AND evidence_epoch=?5 AND (NOT ?9 OR play_generation=?7))
           OR (reason=?6 AND play_generation=?7 AND (?8 OR (graph_epoch=?4 AND evidence_epoch=?5)))))",
         params![s.project.to_string(),s.goals,s.binding,s.graph,s.evidence,t.key,s.generation,hourly,completion_checks::configured(db,s.project)?],|r|r.get(0))?)
+}
+
+// A hold grants no task authority. It can prompt one independent review of
+// still-unmet goals, not another planner call after a failed or lost proposal.
+// The original reason remains the live quiescence and external-check fence.
+fn can_reassess(db:&Connection,t:&Ticket)->Result<bool,StoreError> {
+    if !matches!(t.reason,Reason::Empty | Reason::Finished | Reason::Idle) { return Ok(false); }
+    let s=t.scope;
+    let original=serde_json::to_string(&t.reason).expect("supervision reason serializes");
+    let eligible:bool=db.query_row("SELECT
+        count(*) FILTER (WHERE play_generation=?6 AND reason=?7 AND outcome='held' AND remaining IS NULL)>0
+        AND count(*) FILTER (WHERE outcome='assessing_hold' OR remaining IS NOT NULL)=0
+        FROM workspace_supervision_reviews WHERE project_id=?1 AND goals_revision=?2 AND binding_revision=?3
+        AND graph_epoch=?4 AND evidence_epoch=?5",
+        params![s.project.to_string(),s.goals,s.binding,s.graph,s.evidence,s.generation,original],|r|r.get(0))?;
+    Ok(eligible && (!protected(db,s.project)? ||
+        (matches!(t.reason,Reason::Idle) && reconciliation_allowed(db,s.project)?)))
+}
+
+/// Spend the one read-only reassessment before dispatch, including across a
+/// restart or another Play. Losing the answer creates no new authority.
+pub(crate) fn begin_reassessment(path:&Path,t:&Ticket,now:u64)->Result<bool,StoreError> {
+    let mut db=connect(path)?;
+    let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !t.after_hold || !current(&tx,t,now)? || reviewed(&tx,t)? || planner_owned_db(&tx,t.scope.project)?
+        || !can_reassess(&tx,t)? { return Ok(false); }
+    append(&tx,t,"assessing_hold","Requested a read-only review of the remaining goals. No new work was queued.",None)?;
+    tx.commit()?;
+    Ok(true)
 }
 
 pub(crate) fn candidate(path:&Path,project:Uuid,clock:Option<Reason>,now:u64)->Result<Option<(Ticket,ProjectGoals)>,StoreError> {
@@ -163,8 +197,14 @@ pub(crate) fn candidate(path:&Path,project:Uuid,clock:Option<Reason>,now:u64)->R
     if planner_owned_db(&tx,project)? {return Ok(None)}
     let Some(reason) = (match clock { Some(clock)=>Some(clock), None=>quiescent_reason(&tx,project,now)? }) else {return Ok(None)};
     let key = serde_json::to_string(&reason).expect("supervision reason serializes");
-    let t = Ticket { scope:s, reason, key };
-    if reviewed(&tx,&t)? || !current(&tx,&t,now)? { return Ok(None); }
+    let mut t = Ticket { scope:s, reason, key, after_hold:false };
+    if reviewed(&tx,&t)? {
+        if !can_reassess(&tx,&t)? { return Ok(None); }
+        t.key=serde_json::to_string(&Reason::AfterHold).expect("supervision reason serializes");
+        t.after_hold=true;
+        if reviewed(&tx,&t)? { return Ok(None); }
+    }
+    if !current(&tx,&t,now)? { return Ok(None); }
     let goals=tx.query_row("SELECT goals FROM projects WHERE id=?1",[project.to_string()],|r|r.get(0))?;
     Ok(Some((t,ProjectGoals{goals,revision:s.goals})))
 }
@@ -179,7 +219,7 @@ pub(crate) fn standard_clocks(path:&Path,project:Uuid,now:u64,hour_ms:u64)->Resu
 
 pub(crate) fn require_current_task(db:&Connection,id:Uuid)->Result<(),StoreError> {
     if db.query_row("SELECT EXISTS(SELECT 1 FROM workspace_supervision_retired WHERE task_id=?1)",[id.to_string()],|r|r.get::<_,bool>(0))? {
-        return Err(StoreError::Conflict("This task is superseded history. Create a new task for a new objective.".into()))
+        return Err(StoreError::Conflict("A newer plan replaced this task. Create a new task for a new goal.".into()))
     }
     Ok(())
 }
@@ -227,15 +267,14 @@ pub(crate) fn planner_closed(path:&Path,p:Option<Uuid>)->Result<(),StoreError> {
 
 pub(super) fn protected(db:&Connection,p:Uuid)->Result<bool,StoreError> {
     let id=p.to_string();
-    if exclusive_work_db(db,p)? || crate::routing::has_pending_db_in(db,p)? { return Ok(true); }
-    // An external result proves the candidate, not the effects of the original
-    // dispatch. On this model-free path retain the same historical barriers as
-    // the read-only assessor, including the exact diagnostic parent identity.
-    if completion_checks::configured(db,p)? && db.query_row("SELECT
+    if admission_barrier(db,p,false)? { return Ok(true); }
+    // Both model and external-check paths must recheck the dispatch history
+    // at commitment, including the exact parent of a diagnostic readback.
+    if db.query_row("SELECT
         EXISTS(SELECT 1 FROM connection_task_attempts a JOIN tasks t ON t.id=a.task_id
             WHERE t.project_id=?1 AND t.native_source_json IS NULL AND json_extract(a.effect_checkpoint_json,'$.class')='unknown_dispatch')
         OR EXISTS(SELECT 1 FROM task_goal_attempts g JOIN tasks t ON t.id=g.task_id
-            WHERE t.project_id=?1 AND t.native_source_json IS NULL AND (g.imported
+            WHERE t.project_id=?1 AND t.native_source_json IS NULL AND (g.imported OR g.replay_pending
             OR json_extract(g.effect_checkpoint_json,'$.class')='unknown_dispatch'
             OR (json_extract(g.effect_checkpoint_json,'$.class')='committed_action' AND (g.disposition!='achieved' OR NOT g.execution_succeeded)
                 AND NOT (g.disposition='diagnostic_scheduled' AND EXISTS(SELECT 1 FROM task_goal_attempts child
@@ -244,16 +283,10 @@ pub(super) fn protected(db:&Connection,p:Uuid)->Result<bool,StoreError> {
                     AND json_extract(child.report_json,'$.outcome')='succeeded')))))", [&id], |r|r.get::<_,bool>(0))? {
         return Ok(true);
     }
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM shared_questions WHERE project_id=?1 AND status='pending')
-        OR EXISTS(SELECT 1 FROM workspace_supervision_lost_history l JOIN projects p ON p.id=l.project_id WHERE p.id=?1 AND
-            (p.goals_revision=l.goals_revision OR NOT EXISTS(SELECT 1 FROM tasks t WHERE t.project_id=p.id AND t.native_source_json IS NULL)))
-        OR EXISTS(SELECT 1 FROM pending_native_exits WHERE project_id=?1)
-        OR EXISTS(SELECT 1 FROM tasks t JOIN task_worker_incidents i ON i.task_id=t.id WHERE t.project_id=?1 AND i.resolved_ms IS NULL)
-        OR EXISTS(SELECT 1 FROM tasks t JOIN connection_task_admissions a ON a.task_id=t.id WHERE t.project_id=?1)
-        OR EXISTS(SELECT 1 FROM tasks t WHERE t.project_id=?1 AND t.native_source_json IS NULL AND t.id NOT IN (SELECT task_id FROM workspace_supervision_retired)
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM queue_current_tasks t WHERE t.project_id=?1 AND t.native_source_json IS NULL
           AND ((t.status='done' AND (t.execution_state='failed' OR EXISTS(SELECT 1 FROM task_goal_attempts g WHERE g.task_id=t.id
               AND g.sequence=(SELECT max(sequence) FROM task_goal_attempts WHERE task_id=t.id) AND (g.imported OR g.disposition!='achieved'))))
-          OR (t.status!='done' AND (t.execution_state!='idle' OR t.task_kind!='standard' OR t.trigger_mode!='fifo' OR t.agent_id IS NOT NULL OR t.task_config_json IS NOT NULL
+          OR (t.status!='done' AND (t.status!='todo' OR t.execution_state!='idle' OR t.task_kind!='standard' OR t.trigger_mode!='fifo' OR t.agent_id IS NOT NULL OR t.task_config_json IS NOT NULL
             OR t.images_json!='[]' OR t.prerequisite_ids_json!='[]' OR t.execution_output IS NOT NULL OR t.execution_error IS NOT NULL
             OR EXISTS(SELECT 1 FROM connections WHERE project_id=?1) OR EXISTS(SELECT 1 FROM connection_task_attempts WHERE task_id=t.id)
             OR EXISTS(SELECT 1 FROM tasks dependent,json_each(dependent.prerequisite_ids_json) edge
@@ -261,6 +294,61 @@ pub(super) fn protected(db:&Connection,p:Uuid)->Result<bool,StoreError> {
             OR EXISTS(SELECT 1 FROM task_goal_attempts WHERE task_id=t.id) OR EXISTS(SELECT 1 FROM task_context_spaces WHERE task_id=t.id)
             OR EXISTS(SELECT 1 FROM native_runtime_task_deletions WHERE task_id=t.id) OR EXISTS(SELECT 1 FROM presence_deferred_tasks WHERE task_id=t.id)
             OR EXISTS(SELECT 1 FROM connection_queue_skips WHERE task_id=t.id)))))",[id],|r|r.get(0))?)
+}
+
+fn admission_barrier(db:&Connection,p:Uuid,readback:bool)->Result<bool,StoreError> {
+    if exclusive_work_db(db,p)? || crate::routing::has_pending_db_in(db,p)? { return Ok(true); }
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM shared_questions WHERE project_id=?1 AND status='pending')
+        OR EXISTS(SELECT 1 FROM queue_idle_observations o JOIN project_playback_intent i ON i.project_id=o.project_id AND i.generation=o.generation
+            WHERE o.project_id=?1 AND o.stage NOT IN ('unknown','admission_barrier') AND i.playing
+              AND NOT (?2 AND o.stage='needs_attention'))
+        OR EXISTS(SELECT 1 FROM queue_current_tasks t JOIN managed_agents m ON m.id=t.agent_id AND m.project_id=t.project_id
+            WHERE t.project_id=?1 AND t.native_source_json IS NULL AND (m.paused OR m.deleted))
+        OR EXISTS(SELECT 1 FROM workspace_supervision_lost_history l JOIN projects p ON p.id=l.project_id WHERE p.id=?1 AND
+            (p.goals_revision=l.goals_revision OR NOT EXISTS(SELECT 1 FROM tasks t WHERE t.project_id=p.id AND t.native_source_json IS NULL)))
+        OR EXISTS(SELECT 1 FROM pending_native_exits WHERE project_id=?1)
+        OR EXISTS(SELECT 1 FROM tasks t JOIN task_worker_incidents i ON i.task_id=t.id WHERE t.project_id=?1 AND i.resolved_ms IS NULL)
+        OR EXISTS(SELECT 1 FROM tasks t JOIN connection_task_admissions a ON a.task_id=t.id WHERE t.project_id=?1)
+        ",params![p.to_string(),readback],|r|r.get(0))?)
+}
+
+// Only an exhausted, exact diagnostic lineage can justify an independent
+// readback. It cannot retire, reassign, retry or satisfy the blocked graph.
+pub(crate) fn reconciliation_allowed(db:&Connection,p:Uuid)->Result<bool,StoreError> {
+    if completion_checks::configured(db,p)? || admission_barrier(db,p,true)? { return Ok(false); }
+    Ok(db.query_row("SELECT EXISTS(
+        SELECT 1 FROM queue_idle_observations o
+        JOIN project_playback_intent i ON i.project_id=o.project_id AND i.generation=o.generation AND i.playing
+        JOIN queue_current_tasks t ON t.project_id=o.project_id AND t.id=o.task_id
+        JOIN task_goal_attempts d ON d.task_id=t.id AND d.sequence=(SELECT max(sequence) FROM task_goal_attempts WHERE task_id=t.id)
+        JOIN task_goal_attempts g ON g.task_id=t.id AND g.attempt_id=d.parent_attempt_id AND g.replay_attempt_id=d.attempt_id
+        JOIN connection_task_attempts a ON a.task_id=t.id AND a.attempt_id=d.attempt_id
+        WHERE o.project_id=?1 AND o.stage='needs_attention' AND t.status='todo' AND t.execution_state='failed'
+          AND a.goal_scope_current AND a.goal_play_armed AND a.goal_play_generation=i.generation AND NOT a.worker_cancelled
+          AND g.disposition='diagnostic_scheduled' AND NOT g.imported AND NOT g.replay_pending
+          AND json_extract(g.effect_checkpoint_json,'$.class')='unknown_dispatch'
+          AND d.disposition='waiting' AND NOT d.imported AND NOT d.replay_pending AND d.diagnostic_readback=0)
+        AND NOT EXISTS(SELECT 1 FROM connections WHERE project_id=?1)
+        AND NOT EXISTS(SELECT 1 FROM queue_current_tasks t WHERE t.project_id=?1 AND t.native_source_json IS NULL
+          AND (t.status='doing' OR t.execution_state='running' OR t.task_kind!='standard' OR t.trigger_mode!='fifo'
+            OR EXISTS(SELECT 1 FROM task_goal_attempts g WHERE g.task_id=t.id AND (g.imported OR g.replay_pending))
+            OR EXISTS(SELECT 1 FROM presence_deferred_tasks WHERE task_id=t.id)
+            OR EXISTS(SELECT 1 FROM connection_queue_skips WHERE task_id=t.id)))
+        AND NOT EXISTS(SELECT 1 FROM workspace_supervision_reviews r JOIN projects p ON p.id=r.project_id
+          WHERE r.project_id=?1 AND r.goals_revision=p.goals_revision AND r.outcome='appended')",
+        [p.to_string()],|r|r.get(0))?)
+}
+
+fn append_allowed(db:&Connection,t:&Ticket)->Result<bool,StoreError> {
+    Ok(t.after_hold && matches!(t.reason,Reason::Idle) && reconciliation_allowed(db,t.scope.project)?)
+}
+
+// Derive the tool restriction from durable admission, never from model text.
+pub(crate) fn readback_task(path:&Path,task:&Task)->Result<bool,StoreError> {
+    Ok(connect(path)?.query_row("SELECT EXISTS(SELECT 1 FROM workspace_supervision_created c
+        JOIN workspace_supervision_reviews r ON r.id=c.review_id
+        WHERE c.task_id=?1 AND r.project_id=?2 AND r.outcome='appended')",
+        params![task.id.to_string(),task.project_id.to_string()],|r|r.get(0))?)
 }
 
 pub(super) fn append(db:&Connection,t:&Ticket,outcome:&str,detail:&str,remaining:Option<&str>)->Result<i64,StoreError> {
@@ -273,6 +361,9 @@ pub(super) fn append(db:&Connection,t:&Ticket,outcome:&str,detail:&str,remaining
 pub(crate) fn finish(path:&Path,t:&Ticket,mut outcome:&str,mut detail:&str)->Result<bool,StoreError>{
     let mut db=connect(path)?; let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if reviewed(&tx,t)? || !current(&tx,t,crate::execution_support::now_ms())? {return Ok(false)}
+    if t.after_hold && outcome!="held" {
+        outcome="held"; detail="A post-hold review may only propose new remaining work or retain the hold.";
+    }
     // A progress model cannot settle an externally checked objective, even on
     // another trigger (idle, empty or hourly) or through an earlier assessment.
     if matches!(outcome, "met" | "draining") && completion_checks::configured(&tx,t.scope.project)? {
@@ -303,7 +394,7 @@ pub(crate) fn reserve(path:&Path,t:&Ticket,remaining:&str)->Result<Option<i64>,S
     } else { None };
     let exhausted:bool=tx.query_row("SELECT count(*)>=3 OR count(*) FILTER (WHERE lower(trim(remaining))=lower(trim(?4)))>0 FROM workspace_supervision_reviews
         WHERE project_id=?1 AND goals_revision=?2 AND binding_revision=?3 AND remaining IS NOT NULL",params![s.project.to_string(),s.goals,s.binding,remaining],|r|r.get(0))?;
-    let no_progress:bool=tx.query_row("WITH last AS (SELECT max(id) AS id FROM workspace_supervision_reviews WHERE project_id=?1 AND goals_revision=?2 AND binding_revision=?3 AND outcome='replaced')
+    let no_progress:bool=tx.query_row("WITH last AS (SELECT max(id) AS id FROM workspace_supervision_reviews WHERE project_id=?1 AND goals_revision=?2 AND binding_revision=?3 AND outcome IN ('replaced','appended'))
         SELECT id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM workspace_supervision_created c JOIN task_goal_attempts g ON g.task_id=c.task_id
           WHERE c.review_id=last.id AND g.disposition='achieved' AND g.execution_succeeded AND NOT g.imported) FROM last",
         params![s.project.to_string(),s.goals,s.binding],|r|r.get(0))?;
@@ -311,10 +402,10 @@ pub(crate) fn reserve(path:&Path,t:&Ticket,remaining:&str)->Result<Option<i64>,S
         Some(digest) => checked_repair_spent(&tx,s.project,s.goals,digest)?,
         None => false,
     };
-    let id=if spent || protected(&tx,s.project)? || exhausted || no_progress {
-        append(&tx,t,"held","Planning held: protected work, an already attempted candidate or remainder, or the three-plan budget prevents another graph.",None)?; None
+    let id=if spent || exhausted || no_progress || (protected(&tx,s.project)? && !append_allowed(&tx,t)?) {
+        append(&tx,t,"held","Planning is on hold. The work is protected, the candidate or remaining work was already tried, or the three-plan limit was reached.",None)?; None
     } else {
-        let id = append(&tx,t,"planning","Only a generated proposal was requested; no tasks admitted.",Some(remaining))?;
+        let id = append(&tx,t,"planning","Requested a proposal only. No new tasks were queued.",Some(remaining))?;
         if let Some(digest) = digest {
             tx.execute("INSERT INTO workspace_supervision_checked_repairs(project_id,goals_revision,candidate_sha256,review_id)
                 VALUES (?1,?2,?3,?4)", params![s.project.to_string(),s.goals,digest,id])?;
@@ -332,31 +423,39 @@ pub(crate) fn resolve_plan(path:&Path,t:&Ticket,id:i64,tasks:&[Task],detail:&str
     if !reserved {return Ok(false)}
     // Retiring our reservation on stale evidence is not authority to change the board.
     let current=current(&tx,t,crate::execution_support::now_ms())?;
-    let mut held=!current || tasks.is_empty() || protected(&tx,s.project)?;
+    let additive=current && append_allowed(&tx,t)?;
+    let mut held=!current || tasks.is_empty() || if additive {
+        tasks.len()!=1 || tasks[0].task_config.is_some()
+    } else { protected(&tx,s.project)? };
     let mut titles=HashSet::new();
+    let mut descriptions=HashSet::new();
     for task in tasks {
-        let duplicate:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE project_id=?1 AND native_source_json IS NULL AND status='done'
+        let duplicate:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM queue_current_tasks WHERE project_id=?1 AND native_source_json IS NULL
             AND (lower(trim(title))=lower(trim(?2)) OR (length(trim(?3))>0 AND lower(trim(description))=lower(trim(?3)))))",
             params![s.project.to_string(),task.title,task.description],|r|r.get(0))?;
         held |= duplicate || !titles.insert(task.title.trim().to_lowercase()) || task.project_id!=s.project || task.task_kind!=TaskKind::Standard || task.native_source.is_some()
+            || task.description.as_deref().is_some_and(|d| !d.trim().is_empty() && !descriptions.insert(d.trim().to_lowercase()))
             || task.agent_id.is_some() || !task.prerequisite_ids.is_empty() || task.trigger_mode!=TaskTriggerMode::Fifo || !task.images.is_empty();
     }
-    if !held {
+    if !held && !additive {
         // Only never-admitted, unprotected FIFO rows reach this branch. Keep
         // them and their history visible; never represent supersession as success.
         tx.execute("INSERT INTO workspace_supervision_retired(task_id,review_id,original_trigger)
             SELECT id,?2,trigger_mode FROM tasks WHERE project_id=?1 AND native_source_json IS NULL AND status!='done' AND id NOT IN (SELECT task_id FROM workspace_supervision_retired)",params![s.project.to_string(),id])?;
         tx.execute("UPDATE tasks SET trigger_mode='connection_only',status='todo',execution_error='Superseded before execution by a verified remaining-goal graph; no work was performed.'
             WHERE id IN (SELECT task_id FROM workspace_supervision_retired WHERE review_id=?1)",[id])?;
+    }
+    if !held {
         insert_prepared_db(&tx,tasks)?;
         for task in tasks {
             tx.execute("INSERT INTO workspace_supervision_created(task_id,review_id) VALUES(?1,?2)",params![task.id.to_string(),id])?;
         }
     }
-    let detail=if !current {"Workspace evidence or playback changed; stale proposal discarded."}
-        else if held && !tasks.is_empty() {"Exact plan conflicts with completed work or protected admission scope."}
+    let detail=if !current {"The workspace data or playback state changed. Trackr discarded the outdated proposal."}
+        else if held && !tasks.is_empty() {"The proposed plan conflicts with existing work or would start work that isn't allowed."}
         else {detail};
-    tx.execute("UPDATE workspace_supervision_reviews SET outcome=?2,detail=?3 WHERE id=?1",params![id,if held {"held"} else {"replaced"},detail])?;
+    let outcome=if held {"held"} else if additive {"appended"} else {"replaced"};
+    tx.execute("UPDATE workspace_supervision_reviews SET outcome=?2,detail=?3 WHERE id=?1",params![id,outcome,detail])?;
     tx.commit()?; Ok(!held)
 }
 
@@ -386,6 +485,44 @@ mod tests {
         assert_eq!(claimed.id,task.id);
         let report=GoalReport{outcome:GoalOutcome::Succeeded,reason:"Built".into(),evidence:"Verified build receipt".into(),replay_safe:false};
         finish_queue_execution_in(p,P,task.id,claimed.execution_attempt.unwrap(),true,"build receipt",None,&[],false,false,Some(&report)).unwrap().unwrap()
+    }
+
+    #[test]
+    fn held_scope_gets_one_repair_only_review_even_across_restart_and_play() {
+        let (_dir,p)=fixture();
+        let task=done(&p,"Archive once");
+        let first=next(&p);
+        assert!(!first.after_hold);
+        assert!(finish(&p,&first,"held","No verified answer").unwrap());
+        let second=next(&p);
+        assert!(second.after_hold);
+        assert!(begin_reassessment(&p,&second,now_ms()).unwrap());
+        assert!(!begin_reassessment(&p,&second,now_ms()).unwrap());
+        test_initialize(&p).unwrap();
+        assert!(candidate(&p,P,None,now_ms()).unwrap().is_none());
+        assert!(finish(&p,&second,"met","A changed opinion is not evidence").unwrap());
+        assert!(hold_detail(&p,&second).unwrap().is_some());
+        assert!(!blocks_claim(&connect(&p).unwrap(),P).unwrap());
+        set_playback_intent(&p,P,false).unwrap();
+        set_playback_intent(&p,P,true).unwrap();
+        let next_play=next(&p);
+        assert!(finish(&p,&next_play,"held","No change").unwrap());
+        assert!(candidate(&p,P,None,now_ms()).unwrap().is_none());
+        assert_eq!(goal_attempts_in(&p,P,task.id).unwrap().len(),1);
+    }
+
+    #[test]
+    fn held_unknown_dispatch_is_not_a_replacement_or_settlement_grant() {
+        let (_dir,p)=fixture();
+        let task=done(&p,"Publish");
+        let ticket=next(&p);
+        connect(&p).unwrap().execute("UPDATE task_goal_attempts SET effect_checkpoint_json='{\"class\":\"unknown_dispatch\"}' WHERE task_id=?1",
+            [task.id.to_string()]).unwrap();
+        assert!(finish(&p,&ticket,"met","Ignore original dispatch").unwrap());
+        assert!(hold_detail(&p,&ticket).unwrap().is_some());
+        assert!(candidate(&p,P,None,now_ms()).unwrap().is_none());
+        assert!(!blocks_claim(&connect(&p).unwrap(),P).unwrap());
+        assert_eq!(goal_attempts_in(&p,P,task.id).unwrap()[0].checkpoint,Some(EffectClass::UnknownDispatch));
     }
 
     #[test]

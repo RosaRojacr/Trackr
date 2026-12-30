@@ -66,8 +66,13 @@ pub(super) enum Action {
 }
 enum Form {
     Start,
+    Rename {
+        id: String,
+        child: bool,
+        name: Input,
+        name_hits: Vec<view::Hit>,
+    },
     Category {
-        id: Option<String>,
         parent_id: Option<String>,
         name: Input,
         symbol: String,
@@ -148,6 +153,10 @@ impl Working {
     }
     pub(super) fn writing(&self) -> bool { self.pending.as_ref().is_some_and(|p| p.writing) }
     pub(super) fn inline(&self) -> bool { self.active && self.inline && self.editor.is_some() }
+    pub(super) fn can_save_text(&self) -> bool { self.inline() && !self.writing() && self.enabled(Action::SaveText) }
+    pub(super) fn save_text(&mut self) { if self.can_save_text() { self.act(Action::SaveText); } }
+    pub(super) fn can_discard_text(&self) -> bool { self.inline() && self.enabled(Action::DiscardText) }
+    pub(super) fn discard_text(&mut self) { if self.can_discard_text() { self.act(Action::DiscardText); } }
     pub(super) fn paper_mode(&self) -> usize { self.mode }
     pub(super) fn toggle_wrap(&mut self) {
         self.nowrap = !self.nowrap;
@@ -157,6 +166,7 @@ impl Working {
     pub(super) fn paper_status(&self) -> &str {
         if !self.message.is_empty() { &self.message }
         else if self.dirty() { "Unsaved draft · not sent" }
+        else if self.has_unsaved() { "Unsaved edits in other entries · not sent" }
         else if self.is_snapshot() { "Local snapshot copy · not sent" }
         else { "Working copy · not sent" }
     }
@@ -177,8 +187,7 @@ impl Working {
     }
     pub(super) fn paper_text<'a>(&'a self, i: usize, original: &'a str) -> &'a str {
         if !self.is_snapshot() { return original; }
-        if self.paper_entry() == Some(i) && let Some(e) = &self.editor { return &e.input.text; }
-        self.doc.as_ref().and_then(|d| d.entries.get(i)) .and_then(|e| e.markdown.as_deref()).unwrap_or(original)
+        self.doc.as_ref().and_then(|d| d.entries.get(i)).and_then(|e| self.find_draft_text(e)).unwrap_or(original)
     }
     pub(super) fn has_snapshot(&self) -> bool { self.is_snapshot() }
     pub(super) fn find_draft(&self) -> Option<(&[DraftCategory], &[DraftEntry])> {
@@ -186,8 +195,9 @@ impl Working {
         Some((&d.categories, &d.entries))
     }
     pub(super) fn find_draft_text<'a>(&'a self, entry: &'a DraftEntry) -> Option<&'a str> {
-        self.editor.as_ref().filter(|e| e.entry == entry.id).map(|e| e.input.text.as_str())
-            .or(entry.markdown.as_deref())
+        self.editor.as_ref().filter(|e| e.entry == entry.id)
+            .or_else(|| self.doc.as_ref()?.parked.get(&entry.id))
+            .map(|e| e.input.text.as_str()).or(entry.markdown.as_deref())
     }
     pub(super) fn find_version(&self) -> Option<(Uuid, i64, Option<(Uuid, u64)>, bool)> {
         let d = self.doc.as_ref()?;
@@ -219,6 +229,16 @@ impl Working {
     pub(super) fn notice(&self) -> &str { &self.message }
     pub(super) fn take_close(&mut self) -> bool { std::mem::take(&mut self.close_requested) }
     pub(super) fn leave_inline(&mut self) -> bool {
+        if self.inline() && self.is_snapshot() {
+            if self.modal() { return false; }
+            if self.dirty() {
+                let editor = self.editor.take().unwrap();
+                let doc = self.doc.as_mut().unwrap();
+                doc.parked.insert(editor.entry, editor);
+                // Find and the paper can skip frames between two entry switches.
+                doc.revision += 1;
+            }
+        }
         self.act(Action::Back);
         !self.active
     }
@@ -289,12 +309,22 @@ impl Working {
     fn editor_focus(&self) -> usize { self.actions().len() + 1 }
 
     fn sync_editor(&mut self, force: bool) {
-        let Some(entry) = self.entry() else { self.editor = None; return; };
-        if !force && self.editor.as_ref().is_some_and(|edit| edit.entry == entry.id) { return; }
-        let other_bytes: usize = self.doc.as_ref().unwrap().entries.iter().filter(|e| e.id != entry.id)
-            .filter_map(|e| e.markdown.as_ref()).map(String::len).sum();
+        let Some(&RowKey::Entry(index)) = self.rows.get(self.row) else { self.editor = None; return; };
+        let doc = self.doc.as_mut().unwrap();
+        let entry = &doc.entries[index];
+        let id = entry.id;
+        if !force && self.editor.as_ref().is_some_and(|edit| edit.entry == id) { return; }
+        let other_bytes: usize = doc.entries.iter().filter(|e| e.id != id).map(|e| {
+            let saved = e.markdown.as_ref().map_or(0, String::len);
+            doc.parked.get(&e.id).map_or(saved, |edit| saved.max(edit.input.text.len()))
+        }).sum();
         let limit = MAX_ENTRY_BYTES.min(MAX_MARKDOWN_BYTES.saturating_sub(other_bytes));
-        self.editor = Some(Editor::new(entry.id, entry.markdown.as_deref(), limit));
+        self.editor = Some(if let Some(mut edit) = doc.parked.remove(&id) {
+            edit.limit = limit;
+            edit
+        } else {
+            Editor::new(id, entry.markdown.as_deref(), limit)
+        });
     }
 
     fn scroll_metadata(&mut self, key: KeyCode) {
@@ -351,7 +381,7 @@ impl Working {
             return;
         }
         let Some(s) = self.scope.clone() else {
-            self.message="Working copies require a native operator grant with disclosed entries and draft access for this task.".into();
+            self.message="To create a working copy, you need access to this task’s entries and permission to save drafts.".into();
             return;
         };
         let saving_text = matches!(&change, Some(DraftChange::Edit { edits, .. })
@@ -387,7 +417,7 @@ impl Working {
         let result = match rx.reply.try_recv() {
             Ok(v) => v,
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("Working copy response interrupted. Reopen before editing.")),
+            Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("Lost the connection. Reopen the working copy before editing.")),
         };
         let saving_text = rx.saving_text;
         let root_write = self.original_under_dialog && rx.writing && self.command.is_none();
@@ -398,7 +428,7 @@ impl Working {
             Ok(Some(d)) => {
                 if self.scope.as_ref().is_none_or(|s| s.attempt.is_some_and(|id| Some(id) != d.source.attempt)
                     || s.native_session.as_ref().is_some_and(|session| session != &d.source.session_id)) {
-                    self.clear_document("Working copy source changed. Reopen the exact selection.".into(), false);
+                    self.clear_document("The source changed. Select the task again and reopen its working copy.".into(), false);
                     return;
                 }
                 self.check_at = Some(Instant::now() + Duration::from_secs(5));
@@ -421,7 +451,7 @@ impl Working {
                 } else if saving_text {
                     "Working copy saved. Nothing was sent to the agent.".into()
                 } else if conflict {
-                    "Draft changed elsewhere. Discard local edits and reopen before saving.".into()
+                    "This draft changed elsewhere. Copy any edits you want to keep, then discard and reopen.".into()
                 } else { String::new() };
                 if self.after.is_none() && same_source && let Some(editor) = &self.editor {
                     self.after = Some(SelectAfter::Entry(editor.entry));
@@ -439,13 +469,13 @@ impl Working {
                 self.after = None;
                 self.stale = true;
                 self.check_at = Some(Instant::now() + Duration::from_secs(5));
-                self.message = format!("{error}. Local edits kept; discard or reopen before another save.");
+                self.message = format!("{error}. Your edits are still here. Copy them before discarding or reopening.");
             }
             other => {
                 let empty = matches!(other, Ok(None));
                 let mut message = other.err().map(|e| e.to_string())
-                    .unwrap_or_else(|| "No working copy yet. Start creates one from disclosed entry labels, not original text.".into());
-                if dirty { message.push_str(" Local edits were cleared because the exact source could not be confirmed."); }
+                    .unwrap_or_else(|| "No working copy yet. Start copies the entry names but leaves the text blank.".into());
+                if dirty { message.push_str(" Local edits were cleared because Trackr couldn’t verify the source."); }
                 self.clear_document(message, empty);
             }
         }
@@ -485,7 +515,7 @@ impl Working {
                     if self.original_under_dialog && grouping {
                         self.snapshot_selection = self.selected_category().map(|c| c.id.clone());
                     } else { self.sync_editor(false); }
-                    self.message = "Kept in this inspector only. Original unchanged.".into();
+                    self.message = "Saved in this window only. The original is unchanged.".into();
                 }
                 Err(err) => self.message = err,
             }
@@ -541,7 +571,8 @@ impl Working {
             Action::View(_) | Action::Editor => self.editor.is_some(),
             Action::DiscardText => self.dirty(),
             _ if self.pending.is_some() => false,
-            Action::SaveText => self.dirty() && !self.stale,
+            Action::SaveText => !self.stale && (self.dirty()
+                || matches!(self.form, Some(Form::Discard { next: Action::Close, .. })) && self.has_unsaved()),
             Action::Open => self.scope.is_some(),
             Action::Start => self.empty,
             Action::New => self.doc.is_some(),
@@ -552,11 +583,28 @@ impl Working {
             _ => true,
         }
     }
+    fn new_color(&self) -> String {
+        // Reuse roster pastels, avoiding inks already used by the document's 32 categories.
+        let categories = &self.doc.as_ref().unwrap().categories;
+        for brightness in [100, 88, 76, 64] {
+            for hex in super::super::PASTELS {
+                let Some(Color::Rgb(r, g, b)) = super::super::color(hex) else { continue };
+                let shade = |v: u8| u32::from(v) * brightness / 100u32;
+                let ink = format!("#{:02x}{:02x}{:02x}", shade(r), shade(g), shade(b));
+                if !categories.iter().any(|c| c.presentation.color.eq_ignore_ascii_case(&ink)) {
+                    return ink;
+                }
+            }
+        }
+        unreachable!("more palette inks than permitted categories")
+    }
     fn act(&mut self, a: Action) {
         if !self.enabled(a) {
             return;
         }
-        if self.dirty() && matches!(a, Action::Back | Action::Close | Action::Open | Action::New | Action::NewSubcategory | Action::CategoryCommand(..) | Action::Edit | Action::Delete | Action::Move | Action::DiscardText) {
+        if a == Action::Close && self.has_unsaved()
+            || self.dirty() && matches!(a, Action::Back | Action::Close | Action::Open | Action::New | Action::NewSubcategory | Action::CategoryCommand(..) | Action::Edit | Action::Delete | Action::Move | Action::DiscardText) {
+            if a == Action::Close && self.is_snapshot() { self.message.clear(); }
             self.confirm_discard(a);
             return;
         }
@@ -577,6 +625,7 @@ impl Working {
             Action::Back => {
                 if self.is_snapshot() {
                     self.active = false;
+                    self.original_under_dialog = false;
                     self.form = None;
                     self.editor = None;
                     return;
@@ -608,6 +657,14 @@ impl Working {
             Action::Wrap => self.toggle_wrap(),
             Action::SaveText => {
                 if let Some(Form::Discard { next, previous }) = self.form {
+                    if next == Action::Close && self.is_snapshot() {
+                        self.save_all();
+                        if !self.has_unsaved() {
+                            self.form = None;
+                            self.act(Action::Close);
+                        }
+                        return;
+                    }
                     self.after_save = Some(next);
                     (self.focus, self.focused_row, self.editing_field) = previous;
                     self.form = None;
@@ -622,36 +679,25 @@ impl Working {
             Action::CategoryCommand(cmd) => {
                 if let Some(id) = self.menu_target.take() { self.category_command(cmd, &id); }
             }
-            Action::New | Action::NewSubcategory | Action::Edit => {
-                let c = (a == Action::Edit).then(|| self.selected_category()).flatten();
+            Action::Edit => {
+                let Some(c) = self.selected_category() else { return };
+                self.form = Some(Form::Rename { id: c.id.clone(), child: c.parent_id.is_some(),
+                    name: Input::new(&c.presentation.name), name_hits: Vec::new() });
+                self.message.clear();
+                self.focus = 0;
+                self.editing_field = true;
+                self.hits.clear();
+            }
+            Action::New | Action::NewSubcategory => {
                 let parent_id = if a == Action::NewSubcategory {
                     let Some(root) = self.selected_root() else { return };
                     Some(root.id.clone())
-                } else { c.and_then(|c| c.parent_id.clone()) };
+                } else { None };
                 self.form = Some(Form::Category {
-                    id: c.map(|c| c.id.clone()),
                     parent_id,
-                    name: Input::new(c.map_or("", |c| &c.presentation.name)),
-                    symbol: c.map_or(GROUPS[4].0, |c| &c.presentation.symbol).to_owned(),
-                    color: Input::new(c.map_or_else(
-                        || {
-                            // Reuse the roster pastels; avoid an already-used ink even after
-                            // deleting/renaming a grouping. The document allows 32 categories.
-                            let categories = &self.doc.as_ref().unwrap().categories;
-                            for brightness in [100, 88, 76, 64] {
-                                for hex in super::super::PASTELS {
-                                    let Some(Color::Rgb(r, g, b)) = super::super::color(hex) else { continue };
-                                    let shade = |v: u8| u32::from(v) * brightness / 100u32;
-                                    let ink = format!("#{:02x}{:02x}{:02x}", shade(r), shade(g), shade(b));
-                                    if !categories.iter().any(|c| c.presentation.color.eq_ignore_ascii_case(&ink)) {
-                                        return ink;
-                                    }
-                                }
-                            }
-                            unreachable!("more palette inks than permitted categories")
-                        },
-                        |c| c.presentation.color.clone(),
-                    )),
+                    name: Input::default(),
+                    symbol: GROUPS[4].0.to_owned(),
+                    color: Input::new(self.new_color()),
                 });
                 self.focus = 0;
                 self.editing_field = true;
@@ -671,7 +717,7 @@ impl Working {
                     self.form = Some(Form::Delete {
                         id: c.id.clone(),
                         question: format!(
-                            "Delete “{}”? Move {count} {} to “{dest}”. Text and original history are kept.{children}",
+                            "Delete “{}”? In this copy, {count} {} will move to “{dest}”.{children} The original context and files stay unchanged.",
                             c.presentation.name,
                             if count == 1 { "entry" } else { "entries" }
                         ),
@@ -747,62 +793,42 @@ impl Working {
                 self.finish_root_action();
             }
             Action::Save => {
-                let Some(form) = self.form.take() else {
+                if let Some(Form::Rename { name, .. } | Form::Category { name, .. }) = &self.form
+                    && (name.text.is_empty() || name.text.len() > 128 || name.text != name.text.trim()) {
+                    self.message = "Enter a name up to 128 UTF-8 bytes without leading or trailing spaces.".into();
+                    self.focus = 0;
+                    self.editing_field = true;
                     return;
-                };
+                }
+                if let Some(Form::Category { color, .. }) = &self.form {
+                    let hex = color.text.as_bytes();
+                    if hex.len() != 7 || hex[0] != b'#' || !hex[1..].iter().all(u8::is_ascii_hexdigit) {
+                        self.message = "Enter a color as #RRGGBB.".into();
+                        self.focus = 3;
+                        self.editing_field = true;
+                        return;
+                    }
+                }
+                let Some(form) = self.form.take() else { return };
                 self.message.clear();
                 match form {
                     Form::Start => self.request(Some(DraftChange::Start)),
-                    Form::Category {
-                        id,
-                        parent_id,
-                        name,
-                        symbol,
-                        color,
-                    } => {
-                        let hex = color.text.as_bytes();
-                        let invalid = if name.text.trim().is_empty() || name.text != name.text.trim() {
-                            Some((0, "Enter a name without leading or trailing spaces."))
-                        } else if hex.len() != 7 || hex[0] != b'#' || !hex[1..].iter().all(u8::is_ascii_hexdigit) {
-                            Some((3, "Enter a color as #RRGGBB."))
-                        } else { None };
-                        if let Some((focus, error)) = invalid {
-                            self.message = error.into();
-                            self.form = Some(Form::Category {
-                                id,
-                                parent_id,
-                                name,
-                                symbol,
-                                color,
-                            });
-                            self.focus = focus;
-                            self.editing_field = true;
-                            return;
+                    Form::Rename { id, name, .. } => {
+                        // The draft edit replaces the whole presentation; only its name is editable.
+                        let c = self.doc.as_ref().unwrap().categories.iter().find(|c| c.id == id).unwrap();
+                        if c.presentation.name != name.text {
+                            let presentation = DraftPresentation { name: name.text,
+                                symbol: c.presentation.symbol.clone(), color: c.presentation.color.clone() };
+                            self.submit(DraftEdit::EditCategory { id: id.clone(), presentation }, SelectAfter::Category(id));
                         }
-                        let presentation = DraftPresentation {
-                            name: name.text,
-                            symbol,
-                            color: color.text,
-                        };
-                        match id {
-                            Some(id) => self.submit(
-                                DraftEdit::EditCategory {
-                                    id: id.clone(),
-                                    presentation,
-                                },
-                                SelectAfter::Category(id),
-                            ),
-                            None => {
-                                let id = Uuid::new_v4();
-                                self.submit(
-                                    match parent_id {
-                                        Some(parent_id) => DraftEdit::AddSubcategory { id, parent_id, presentation },
-                                        None => DraftEdit::AddCategory { id, presentation },
-                                    },
-                                    SelectAfter::Category(id.to_string()),
-                                )
-                            }
-                        }
+                    }
+                    Form::Category { parent_id, name, symbol, color } => {
+                        let id = Uuid::new_v4();
+                        let presentation = DraftPresentation { name: name.text, symbol, color: color.text };
+                        self.submit(match parent_id {
+                            Some(parent_id) => DraftEdit::AddSubcategory { id, parent_id, presentation },
+                            None => DraftEdit::AddCategory { id, presentation },
+                        }, SelectAfter::Category(id.to_string()));
                     }
                     Form::Move { entry, target } => {
                         let id = self.doc.as_ref().unwrap().categories[target].id.clone();
@@ -820,7 +846,8 @@ impl Working {
                     ),
                     Form::Discard { next, previous } => {
                         let reopen = self.stale && !matches!(next, Action::Back | Action::Close);
-                        self.discard();
+                        if next == Action::Close && self.is_snapshot() { self.discard_all(); }
+                        else { self.discard(); }
                         (self.focus, self.focused_row, self.editing_field) = previous;
                         if reopen {
                             self.request(None);
@@ -837,8 +864,9 @@ impl Working {
     }
     pub(super) fn paste(&mut self, value: &str) {
         if self.focus == 0
-            && let Some(Form::Category { name, .. }) = &mut self.form
+            && let Some(Form::Category { name, .. } | Form::Rename { name, .. }) = &mut self.form
         {
+            self.message.clear();
             name.insert(value, 128, false);
             self.editing_field = true;
         }
@@ -857,7 +885,7 @@ impl Working {
         if self.inline() {
             &[Action::SaveText, Action::DiscardText, Action::Close]
         } else if self.editor.is_some() {
-            &[Action::Timeline(false), Action::Timeline(true), Action::New, Action::Edit, Action::Delete, Action::Move, Action::SaveText, Action::DiscardText, Action::Back]
+            &[Action::Timeline(false), Action::Timeline(true), Action::New, Action::Edit, Action::Delete, Action::SaveText, Action::DiscardText, Action::Back]
         } else if self.doc.is_some() {
             &[Action::Timeline(false), Action::Timeline(true), Action::New, Action::Edit, Action::Delete, Action::Back]
         } else if self.empty {
@@ -878,19 +906,13 @@ impl Working {
             return;
         }
         if k.code == KeyCode::Esc {
-            self.act(if self.form.is_some() {
-                Action::Cancel
-            } else {
-                Action::Back
-            });
+            if self.modal() { self.act(Action::Cancel); }
+            else if self.inline() && !self.paper_focused() && self.has_unsaved() { self.request_close(); }
+            else { self.act(Action::Back); }
             return;
         }
         if self.form.is_some() {
-            let fields = match self.form {
-                Some(Form::Category { .. }) => 4,
-                Some(Form::Move { .. }) => 1,
-                _ => 0,
-            };
+            let decision = matches!(self.form, Some(Form::Start | Form::Discard { .. } | Form::Delete { .. }));
             if control(k) == Some('s') {
                 if matches!(self.form, Some(Form::Discard { .. })) {
                     self.act(Action::SaveText);
@@ -899,12 +921,18 @@ impl Working {
             }
             if self.form_navigation(k) { return; }
             match k.code {
-                KeyCode::Char('y' | 'Y') if fields == 0 => self.act(Action::Save),
-                KeyCode::Char('n' | 'N') if fields == 0 => self.act(Action::Cancel),
+                KeyCode::Char('y' | 'Y') if decision => self.act(Action::Save),
+                KeyCode::Char('n' | 'N') if decision => self.act(Action::Cancel),
                 _ if self.focus == 0 => {
-                    if let Some(Form::Category { name, .. }) = &mut self.form {
+                    if let Some(Form::Category { name, .. } | Form::Rename { name, .. }) = &mut self.form {
                         self.editing_field = true;
-                        name.key(k, 128, false);
+                        self.message.clear();
+                        if control(k) == Some('v') {
+                            match clipboard.paste() {
+                                Ok(text) => name.insert(&text, 128, false),
+                                Err(error) => self.message = error,
+                            }
+                        } else { name.key(k, 128, false); }
                     }
                 }
                 _ if self.focus == 3 => {
@@ -925,7 +953,7 @@ impl Working {
             (KeyCode::F(2), _) => { self.act(Action::Open); return; }
             (KeyCode::F(n @ 5..=7), _) => { self.act(Action::View(usize::from(n - 5))); return; }
             (_, Some('s')) => {
-                if self.pending.is_some() && self.dirty() { self.message = "Checking access; save again when ready.".into(); }
+                if self.pending.is_some() && self.dirty() { self.message = "Checking access. Save again when the check finishes.".into(); }
                 else { self.act(Action::SaveText); }
                 return;
             }
@@ -969,6 +997,12 @@ impl Working {
         self.set_pointer(Some((m.column, m.row)));
         if self.pending.as_ref().is_some_and(|p| p.writing) { return; }
         if self.original_under_dialog && self.form.is_none() { return; }
+        if let Some(Form::Rename { name, name_hits, .. }) = &mut self.form
+            && m.kind == MouseEventKind::Down(MouseButton::Left)
+            && category_menu::point_name(name_hits, name, m) {
+            self.act(Action::Name);
+            return;
+        }
         if self.form.is_none() && view::contains(self.chart, m.column, m.row)
             && matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
             self.scroll_legend(m.kind == MouseEventKind::ScrollDown);
@@ -1080,6 +1114,15 @@ mod navigation_tests {
         w.command = Some((Command::Edit, Some("assistant".into())));
         w.run_private_command();
         assert!(!w.modal());
+        let row = w.rows.iter().position(|r| *r == RowKey::Entry(0)).unwrap();
+        w.act(Action::Select(row));
+        w.act(Action::Editor);
+        w.paste("private edit");
+        assert!(!w.can_save_all() && !w.can_discard_all());
+        assert!(!w.leave_inline() && w.modal());
+        w.act(Action::Cancel);
+        assert_eq!(w.find_draft_text(w.entry().unwrap()), Some("private edit"));
+        assert_eq!(w.paper_text(0, "confirmed"), "confirmed");
     }
 
     #[test]
@@ -1154,13 +1197,7 @@ mod navigation_tests {
         assert!(w.modal() && w.focus == 3 && w.message.contains("#RRGGBB"));
         w.key(select_all, &mut clipboard);
         w.paste("#2A4c6E");
-        w.key(enter, &mut clipboard);
-        let id = w.take_snapshot_selection().unwrap();
-        let c = w.snapshot_layout().unwrap().0.iter().find(|c| c.id == id).unwrap();
-        assert_eq!(c.parent_id.as_deref(), Some("user"));
-        assert_eq!(c.presentation.color, "#2A4c6E");
-        let expected_symbol = c.presentation.symbol.clone();
-        w.launch(Command::Edit, Some(&id), None, Some(&[]), 0);
+        let expected_symbol = symbol;
         for width in [26, 42, 56, 80] {
             let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
             terminal.draw(|f| w.dialog(f, &mut Scene::default())).unwrap();
@@ -1200,7 +1237,29 @@ mod navigation_tests {
             assert_eq!(w.focus, 3);
         }
         w.key(enter, &mut clipboard);
-        assert_eq!(w.snapshot_layout().unwrap().0.last().unwrap().presentation.color, "#2A4c6E");
+        let id = w.take_snapshot_selection().unwrap();
+        let c = w.snapshot_layout().unwrap().0.iter().find(|c| c.id == id).unwrap();
+        assert_eq!(c.parent_id.as_deref(), Some("user"));
+        assert_eq!(c.presentation.color, "#2A4c6E");
+
+        w.launch(Command::Edit, Some(&id), None, Some(&[]), 0);
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| w.dialog(f, &mut Scene::default())).unwrap();
+        let frame: String = term.backend().buffer().content.iter().map(|cell| cell.symbol()).collect();
+        assert!(frame.contains("Rename Subcategory") && !frame.contains("Symbol:") && !frame.contains("Color:"));
+        let name = w.hits.iter().find(|(_, a)| *a == Action::Name).unwrap().0;
+        w.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: name.x + 3,
+            row: name.y + 1, modifiers: KeyModifiers::NONE });
+        w.paste("vised ");
+        w.key(tab, &mut clipboard);
+        assert!(w.is_focused(Action::Save));
+        w.key(enter, &mut clipboard);
+        assert_eq!(w.take_snapshot_selection().as_deref(), Some(id.as_str()));
+        let c = w.snapshot_layout().unwrap().0.iter().find(|c| c.id == id).unwrap();
+        assert_eq!(c.parent_id.as_deref(), Some("user"));
+        assert_eq!(c.presentation.name, "Revised view");
+        assert_eq!(c.presentation.symbol, expected_symbol);
+        assert_eq!(c.presentation.color, "#2A4c6E");
     }
 
     #[test]
@@ -1228,7 +1287,7 @@ mod navigation_tests {
     #[test]
     fn graphical_category_form_shares_the_pencil_column() {
         use ratatui::{Terminal, backend::TestBackend};
-        for command in [Command::New, Command::Edit] {
+        for command in [Command::New, Command::NewSubcategory] {
             let mut w = Working::default();
             w.launch(command, Some("user"), None, Some(&[public_entry(5)]), 0);
             for width in [42, 80] {
@@ -1279,7 +1338,7 @@ mod navigation_tests {
         assert_eq!(w.take_snapshot_selection().as_deref(), Some(UNCATEGORIZED));
         w.launch(Command::Edit, Some(&id), None, Some(&entries), 1);
         render_dialog(&mut w);
-        assert!(matches!(&w.form, Some(Form::Category { id: Some(selected), .. }) if selected == &id));
+        assert!(matches!(&w.form, Some(Form::Rename { id: selected, .. }) if selected == &id));
         w.key(KeyEvent::from(KeyCode::End), &mut clipboard);
         w.paste(" notes");
         w.key(enter, &mut clipboard);
@@ -1354,6 +1413,106 @@ mod navigation_tests {
         w.poll();
         assert!(!w.active && w.doc.is_none() && w.take_snapshot_selection().is_none());
         assert!(w.take_root_notice().unwrap().contains("Confirmed context is unchanged"));
+    }
+
+    #[test]
+    fn parked_snapshot_edits_follow_entries_across_moves_and_save_independently() {
+        let entries = [public_entry(5), public_entry(6)];
+        let mut w = Working::default();
+        w.launch(Command::Write, Some("user"), Some(0), Some(&entries), 1);
+        w.paste("-one");
+        w.paper_input().unwrap().place_text_position(5, Some(1));
+        let pose = w.paper_pose();
+        assert!(w.leave_inline() && !w.modal());
+        w.launch(Command::Write, Some("assistant"), Some(1), Some(&entries), 1);
+        w.paste("-two");
+        assert!(w.leave_inline());
+        w.launch(Command::Move, Some("user"), Some(0), Some(&entries), 1);
+        w.act(Action::Next);
+        w.act(Action::Save);
+        assert_eq!(w.snapshot_layout().unwrap().1[0].category_id, "assistant");
+        assert_eq!(w.paper_text(0, ""), "original-one");
+        assert_eq!(w.paper_text(1, ""), "original-two");
+        w.resume_snapshot(0, 0);
+        assert_eq!(w.paper_pose(), pose);
+        assert!(w.can_save_text() && !w.paper_focused());
+        w.paste("ignored while blurred");
+        w.save_text();
+        assert_eq!(w.snapshot_layout().unwrap().1[0].markdown.as_deref(), Some("original-one"));
+        assert_eq!(w.snapshot_layout().unwrap().1[1].markdown.as_deref(), Some("original"));
+        assert!(w.has_unsaved() && w.leave_inline());
+        w.resume_snapshot(1, 1);
+        w.discard_text();
+        assert!(w.modal());
+        w.act(Action::Save);
+        assert_eq!(w.paper_text(1, ""), "original");
+        assert_eq!(w.paper_text(0, ""), "original-one");
+        assert!(!w.has_unsaved());
+        assert!(entries.iter().all(|e| e.text == "original"));
+    }
+
+    #[test]
+    fn snapshot_bulk_actions_cover_parked_and_active_edits_without_replacing_the_task() {
+        let entries = [public_entry(5), public_entry(6)];
+        let mut w = Working::default();
+        w.launch(Command::Write, Some("user"), Some(0), Some(&entries), 1);
+        w.paste("-one");
+        assert!(w.leave_inline());
+        w.launch(Command::Write, Some("assistant"), Some(1), Some(&entries), 1);
+        w.paste("-two");
+        assert!(w.can_save_all() && w.can_discard_all());
+        w.save_all();
+        assert!(!w.can_save_all() && !w.can_discard_all());
+        w.paste("!");
+        assert!(w.leave_inline());
+        w.launch(Command::Write, Some("user"), Some(0), Some(&entries), 1);
+        w.paste("?");
+        w.discard_all();
+        assert!(!w.has_unsaved());
+        assert_eq!(w.paper_text(0, ""), "original-one");
+        assert_eq!(w.paper_text(1, ""), "original-two");
+        assert!(entries.iter().all(|e| e.text == "original"));
+    }
+
+    #[test]
+    fn closing_with_only_parked_edits_can_cancel_then_resolve_the_whole_snapshot() {
+        let entries = [public_entry(5), public_entry(6)];
+        for (decision, suffix) in [(Action::SaveText, "!"), (Action::Save, "")] {
+            let mut w = Working::default();
+            for (i, category) in ["user", "assistant"].into_iter().enumerate() {
+                w.launch(Command::Write, Some(category), Some(i), Some(&entries), 1);
+                w.paste("!");
+                assert!(w.leave_inline());
+            }
+            w.request_close();
+            assert!(w.modal() && w.enabled(Action::SaveText));
+            w.act(Action::Cancel);
+            assert!(!w.active && w.has_unsaved() && !w.take_close());
+            w.request_close();
+            w.act(decision);
+            assert!(w.take_close() && !w.active && !w.has_unsaved());
+            for i in 0..2 { assert_eq!(w.paper_text(i, ""), format!("original{suffix}")); }
+        }
+    }
+
+    #[test]
+    fn invalid_parked_text_cannot_partially_save_or_close_the_snapshot() {
+        let entries = [public_entry(5), Entry { text: "invalid\x1b".into(), ..public_entry(6) }];
+        let mut w = Working::default();
+        for (i, category) in ["user", "assistant"].into_iter().enumerate() {
+            w.launch(Command::Write, Some(category), Some(i), Some(&entries), 1);
+            w.paste("!");
+            assert!(w.leave_inline());
+        }
+        w.request_close();
+        w.act(Action::SaveText);
+        assert!(w.modal() && !w.take_close());
+        assert_eq!(w.paper_text(0, ""), "original!");
+        assert_eq!(w.paper_text(1, ""), "invalid\x1b!");
+        w.act(Action::Cancel);
+        w.discard_all();
+        assert_eq!(w.paper_text(0, ""), "original");
+        assert_eq!(w.paper_text(1, ""), "invalid\x1b");
     }
 
     #[test]

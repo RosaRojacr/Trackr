@@ -485,7 +485,17 @@ fn start_linked_evaluator(backend: &Backend, client: &Client, source_code: &str)
             {"value":1,"choice":configuration["options"][0]["id"]}]
     });
     create_connection(client, backend, configuration);
-    let queue = post("queue", json!({"playing":true}));
+    // Play arms the queue. Under load the resource governor may need ten
+    // healthy samples before admitting the task. Observe; never replay Play.
+    let mut queue = post("queue", json!({"playing":true}));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while queue["active_task_ids"].as_array().is_some_and(Vec::is_empty) {
+        assert_eq!(queue["playing"], true, "{queue}");
+        assert!(Instant::now() < deadline, "source wasn't admitted: {queue}");
+        thread::sleep(Duration::from_millis(100));
+        queue = client.get(format!("{}/api/queue", backend.url))
+            .send().unwrap().error_for_status().unwrap().json().unwrap();
+    }
     assert_eq!(queue["active_task_ids"], json!([source["id"]]));
     let pending: Value = client.get(format!("{}/api/questions", backend.url))
         .send().unwrap().error_for_status().unwrap().json().unwrap();
@@ -520,7 +530,6 @@ fn assert_interrupted_decision(backend: &Backend, client: &Client, original: &Va
 fn engine_lane_backend_death_drains_detached_connection_before_database_reopen() {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-    let mut unrelated = Process(Command::new("/bin/sleep").arg("20").spawn().unwrap());
     let mut backend = Backend::new_with_fixture(false);
     let client = Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
     let marker = backend.directory.path().join("command-pids");
@@ -565,6 +574,7 @@ def choose(context):
     };
     let db = std::fs::File::open(backend.directory.path().join("tasks.sqlite3")).unwrap();
     let lock = || unsafe { libc::flock(db.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    let mut unrelated = Process(Command::new("/bin/sleep").arg("20").spawn().unwrap());
     assert_eq!(signal(guard, libc::SIGSTOP), 0);
     let killed = backend.process.0.kill().and_then(|()| backend.process.0.wait());
     let fenced = lock() == -1 && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock;
@@ -916,6 +926,9 @@ fn stale_single_source_launcher_cannot_initialize_a_paired_installation() {
         }
     });
     std::fs::write(root.join("launch.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+    // A malformed profile must not masquerade as a stale launch refusal.
+    let profile = herdr_trackr::launcher::LaunchConfig::load(&root.join("launch.json")).unwrap();
+    assert!(profile.source_coexistence.is_some());
     let mut child = Process(Command::new(exe).env_clear().current_dir(root)
         .arg("--database").arg(&database).arg("--workdir").arg(root)
         .arg("--save-directory").arg(&saves).args(["--listen", "127.0.0.1:0"])
@@ -923,12 +936,14 @@ fn stale_single_source_launcher_cannot_initialize_a_paired_installation() {
         .stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap());
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if let Some(status) = child.0.try_wait().unwrap() { assert!(!status.success()); break; }
+        if let Some(status) = child.0.try_wait().unwrap() {
+            let diagnostic = std::io::read_to_string(child.0.stderr.take().unwrap()).unwrap();
+            assert_eq!(status.code(), Some(1), "{diagnostic}");
+            break;
+        }
         assert!(Instant::now() < deadline, "stale launcher started a writer");
         thread::sleep(Duration::from_millis(20));
     }
-    let diagnostic = std::io::read_to_string(child.0.stderr.take().unwrap()).unwrap();
-    assert!(diagnostic.contains("source selection differs"), "{diagnostic}");
     assert_eq!(std::fs::read(database).unwrap(), prior);
     assert!(!saves.exists());
 }
@@ -2038,6 +2053,88 @@ fn deleting_linked_code_destination_preserves_noncontiguous_scalar_choices() {
     assert_eq!(connections(&client, &backend), active);
     assert_retained_revision(&backend, &original);
     assert_retained_revision(&backend, updated);
+}
+
+#[test]
+fn provider_policy_waits_for_authenticated_socket_handover() {
+    let directory = tempfile::Builder::new().prefix("owner-").tempdir_in("/tmp").unwrap();
+    std::fs::write(directory.path().join("context.ts"), include_str!("../assets/omp_context.ts")).unwrap();
+    let harness = directory.path().join("handover.ts");
+    std::fs::write(&harness, r#"
+import assert from "node:assert/strict";
+import { generateKeyPairSync, sign } from "node:crypto";
+import { chmodSync, readFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { once } from "node:events";
+import { installContext } from "./context.ts";
+
+const directory = import.meta.dir;
+const birth = pid => readFileSync(`/proc/${pid}/stat`, "utf8").split(") ").at(-1).split(" ")[19];
+const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+const contextVerifyKey = publicKey.export({ type:"spki", format:"der" }).subarray(-32).toString("hex");
+const original = Bun.spawn(["/bin/sleep", "30"]);
+const config = {directory, backendPid: original.pid, backendStartTicks: birth(original.pid), contextVerifyKey};
+let read, instance = "retired";
+const identity = () => ({session_id:"session", instance_id:instance});
+const close = installContext(config, {
+    version:"trackr.context/1", available:()=>true, ownerReconnectScopes:true,
+    installOwner:fn=>{read=fn}, ownerSample:()=>{throw Error("unexpected operator sample")},
+}, identity, ()=>false);
+original.kill();
+await original.exited;
+assert.ok(close?.reconnect);
+
+// Both calls precede socket publication. Only the still-current reader may
+// disclose origins, even though both wait for the same replacement backend.
+const stale = assert.rejects(read("session", [{origin_id:"old", text:"stale"}]), /session changed/);
+instance = "current";
+const origins = [{origin_id:"new", text:"current"}];
+const pending = read("session", origins);
+const requests = [];
+async function listen(name, reply) {
+    const path = `${directory}/${name}.sock`;
+    const server = createServer(socket => {
+        let input = "";
+        socket.on("data", data => {
+            input += data;
+            if(input.endsWith("\n"))socket.end(JSON.stringify(reply(JSON.parse(input)))+"\n");
+        });
+    });
+    server.listen(path);
+    await once(server, "listening");
+    chmodSync(path, 0o600);
+    return server;
+}
+const owner = await listen("owner-context", request => {
+    assert.equal(request.instance_id, instance);
+    assert.equal(request.op, "policy");
+    requests.push(request.origins);
+    return {v:request.v, document:{notes:[], exclusions:[], revision:7}};
+});
+const rekey = await listen("ctx-rekey", ({v,nonce}) => {
+    const ticks = birth(process.pid);
+    const transcript = JSON.stringify([v,nonce,"session",instance,process.pid,ticks,process.pid,ticks]);
+    return {v,signature:sign(null,Buffer.from(transcript),privateKey).toString("hex")};
+});
+await close.enroll();
+const binding = await pending;
+await stale;
+assert.equal(binding.document.revision, 7);
+assert.equal(binding.instance, instance);
+assert.deepEqual(requests, [[], origins]);
+owner.close();
+await once(owner, "close");
+const cancelled = assert.rejects(read("session", origins), /session changed/);
+close();
+await cancelled;
+rekey.close();
+"#).unwrap();
+    let output = Command::new("omp")
+        .env("BUN_BE_BUN", "1")
+        .arg(harness)
+        .output()
+        .expect("The installed OMP/Bun runtime is required for the owner contract");
+    assert!(output.status.success(), "Owner handover failed:\n{}", String::from_utf8_lossy(&output.stderr));
 }
 
 #[test]

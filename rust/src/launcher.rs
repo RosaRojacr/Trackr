@@ -194,7 +194,7 @@ pub fn check_launcher_profile(
     };
     ensure!(!name.is_empty(), "Empty launch configuration name");
     let path = state.with_file_name(OsStr::from_bytes(name));
-    let cfg = LaunchConfig::load(&path).context("Read installation profile under database ownership")?;
+    let cfg = LaunchConfig::load(&path).context("Cannot read the installation profile while holding the database lock")?;
     ensure!(env::var_os(CHECKS_PATH_ENV).as_deref() == cfg.completion_checks.as_deref().map(Path::as_os_str),
         "Completion-check manifest differs from the installed launch configuration");
     ensure!(env::var_os(MCP_APPROVALS_ENV).as_deref() == cfg.mcp_approvals.as_deref().map(Path::as_os_str),
@@ -228,12 +228,12 @@ pub fn check_launcher_profile(
                 && env::var_os(crate::native_launch::MODEL).as_deref() == Some(OsStr::new(&launch.model))
                 && env::var_os(crate::context_client::TRUSTED_LOCAL_SOCKET).as_deref() == Some(ed.owner_socket.as_os_str())
                 && env::var("TASK_TRACKER_API_URL").ok() == Some(format!("http://{listen}")),
-                "Normal native receiver or editor selection disagrees with installation; no database writes admitted");
+                "The native receiver or editor doesn't match this installation. Database writes are blocked");
             return Ok(());
         }
         (None, Authority::Single) if cfg.native_launch.is_none() => return Ok(()),
         (Some(c), Authority::Pair(registry)) => (c, registry),
-        _ => bail!("Launcher source selection differs from the installed profile; no database writes admitted"),
+        _ => bail!("The launcher's source selection doesn't match the installed profile. Database writes are blocked"),
     };
     let ed = &pair.native_editor;
     let legacy = registry.descriptor(Role::Legacy);
@@ -247,7 +247,7 @@ pub fn check_launcher_profile(
         && env::var_os(crate::native_launch::SOCKET).as_deref() == cfg.broker().map(|(s, _)| s.as_os_str())
         && env::var_os(crate::native_launch::MODEL).as_deref() == cfg.broker().map(|(_, m)| OsStr::new(m))
         && env::var_os(crate::context_client::TRUSTED_LOCAL_SOCKET).as_deref() == Some(ed.owner_socket.as_os_str()),
-        "Launcher source selection differs from the installed profile; no database writes admitted");
+        "The launcher's source selection doesn't match the installed profile. Database writes are blocked");
     if pair.private_omp_sha256.is_some() || pair.private_launch.is_some() {
         // This backend owns the database lock. A queued launcher, stale snapshot
         // or direct backend invocation cannot enroll an unprofiled DB or introduce
@@ -433,7 +433,7 @@ impl LegacyHistory {
         io::copy(&mut &original, &mut digest)?;
         ensure!(record["version"] == 2 && record["config"] == path_text(path)? && record["original"] == json!({
             "dev":m.dev(),"ino":m.ino(),"mode":m.mode() & 0o7777,"sha256":format!("{:x}",digest.finalize())
-        }), "Rollback selection does not witness the restored original launch file");
+        }), "The rollback selection doesn't match the restored original launch file");
         let mut staged: LaunchConfig = serde_json::from_slice(&sealed(selection)?)?;
         let old = config.source_coexistence.as_ref().context("Rollback requires a paired original config")?;
         let pair = staged.source_coexistence.as_mut().context("Missing staged source pair")?;
@@ -456,7 +456,7 @@ impl LegacyHistory {
 
 fn trusted_profile_config(meta: &fs::Metadata) -> Result<()> {
     ensure!(meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o022 == 0,
-        "Editor profile requires a login-owned launch configuration not writable by others");
+        "The editor profile requires a launch configuration you own and others cannot write to");
     Ok(())
 }
 
@@ -485,11 +485,11 @@ fn normal_client_on_path(search: &std::ffi::OsStr, expected: &Path) -> Result<()
         let candidate = dir.join("herdr");
         if executable(&candidate).is_ok() {
             ensure!(candidate.canonicalize()? == expected,
-                "Ordinary herdr on PATH is not native_editor.herdr; nothing selected or replaced");
+                "The first herdr on PATH doesn't match native_editor.herdr. Nothing was selected or replaced");
             return Ok(());
         }
     }
-    bail!("Normal installation requires native_editor.herdr on the login PATH")
+    bail!("Your login PATH must include the herdr executable specified by native_editor.herdr")
 }
 
 impl NativeLaunch {
@@ -550,7 +550,7 @@ async fn peer_executable(socket: &Path, executable: &Path, required_pid: Option<
     let actual = fs::metadata(format!("/proc/{pid}/exe"))?;
     let expected = fs::metadata(executable)?;
     ensure!((actual.dev(), actual.ino()) == (expected.dev(), expected.ino()),
-        "Configured native socket is served by a different executable; refusing reuse without replacing it");
+        "Another executable serves the configured native socket. Trackr won't reuse or replace it");
     ensure!(identity.alive(), "Native peer changed during validation");
     Ok(identity)
 }
@@ -607,7 +607,7 @@ async fn verified_descriptor(receiver: Receiver<'_>, digest: &str, check: impl F
     ensure!(peer.alive(), "Native peer changed during attestation");
     Ok(SourceDescriptor {
         endpoint: path_text(socket)?.to_owned(), herdr: receiver.exe.to_owned(), sha256: digest.to_owned(),
-        incarnation: peer.incarnation().context("No native peer birth identity")?,
+        incarnation: peer.incarnation().context("Cannot determine the native peer's boot:pid:start ID")?,
     })
 }
 
@@ -643,7 +643,7 @@ async fn single_descriptor(config: &LaunchConfig, receiver: Receiver<'_>) -> Res
         }
         for (key, path) in [(crate::native_launch::SOCKET, &launch.broker_socket), (PRIVATE_OMP, &ed.omp)] {
             ensure!(process_env(&bytes, key)? == Some(path.as_os_str().as_bytes()),
-                "Running normal Herdr has a different {key}; refusing reuse without changing it");
+                "The running Herdr instance has a different {key}. Trackr won't reuse or change it");
         }
         Ok(())
     }).await?;
@@ -734,21 +734,30 @@ pub async fn check_source(path: &Path, pid: Option<u32>) -> Result<String> {
 async fn running_single(path: &Path, config: &LaunchConfig) -> Result<NormalSource> {
     if config.native_launch.as_ref().is_some_and(|l| l.client.is_some()) {
         let runtime = Runtime::prepare(config, LaunchMode::BackendOnly).await?;
-        runtime.installation_receiver(&Units::for_config(path, config)?, false).await
+        runtime.installation_receiver(&Units::for_config(path, config)?, ReceiverStart::Never).await
     } else {
         single_witness(config).await
     }
 }
 
-/// Open only the full native app client, never Herdr's auto-start/update path.
-pub async fn open_herdr(path: &Path) -> Result<()> {
+enum ReceiverStart {
+    Never,
+    Vacant,
+    RestoreLayout,
+}
+
+/// The terminal may restore a stopped layout, but cannot grant Trackr authority
+/// over a new receiver. Backend re-attestation remains a separate operation.
+pub async fn open_herdr(path: &Path, restore_layout: bool) -> Result<()> {
     use std::os::unix::process::CommandExt;
     let _lock = LaunchLock::acquire(path).await?;
     let config = LaunchConfig::load(path)?;
     ensure!(config.native_launch.as_ref().is_some_and(|l| l.client == Some(NativeClient::Installation)),
         "open-herdr requires an explicitly selected installation client");
     validate_config(path, &config, LaunchMode::BackendOnly).await?;
-    let source = running_single(path, &config).await?;
+    let runtime = Runtime::prepare(&config, LaunchMode::BackendOnly).await?;
+    let start = if restore_layout { ReceiverStart::RestoreLayout } else { ReceiverStart::Never };
+    let source = runtime.installation_receiver(&Units::for_config(path, &config)?, start).await?;
     let installed = source.installation.context("Missing installed receiver witness")?;
     let binary = crate::context_client::open_native_file(&source.normal.herdr, libc::O_RDONLY)?;
     let exe = PathBuf::from(format!("/proc/self/fd/{}", binary.as_raw_fd()));
@@ -808,12 +817,12 @@ pub async fn check_paired_runtime(
         canonical_native_path(backend)?;
         let meta = fs::metadata(backend)?;
         ensure!(meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o022 == 0,
-            "Prospective backend must be login-owned and not writable by others");
+            "You must own the candidate backend, and other users must not have write access");
         config.backend = backend.into();
     }
-    let pair = config.source_coexistence.as_ref().context("Runtime qualification requires source_coexistence")?;
+    let pair = config.source_coexistence.as_ref().context("check-paired-runtime requires source_coexistence")?;
     ensure!(herdr_sha256 == pair.private_herdr_sha256 && Some(omp_sha256) == pair.private_omp_sha256.as_deref(),
-        "Explicit private runtime pins differ from installed selection");
+        "The supplied Herdr or OMP hash doesn't match the installed private runtime");
     validate_config(path, &config, LaunchMode::BackendOnly).await?;
     let ed = &pair.native_editor;
     let primary = Receiver { exe: &pair.legacy.herdr, session: config.herdr_session.as_deref(), socket: Some(&pair.legacy.herdr_socket) };
@@ -829,19 +838,19 @@ pub async fn check_paired_runtime(
         cmd
     };
     let status = ["status", "server", "--json"];
-    ensure!(read_herdr_status(primary, probe(primary, &status)).await?.running, "Original legacy receiver is absent");
+    ensure!(read_herdr_status(primary, probe(primary, &status)).await?.running, "The original legacy receiver isn't running");
     let legacy = verified_descriptor(primary, &pair.legacy.sha256, |_| Ok(())).await?;
-    ensure!(legacy.incarnation == legacy_birth, "Original legacy receiver birth differs");
+    ensure!(legacy.incarnation == legacy_birth, "The running legacy receiver doesn't match --legacy-incarnation");
     check_guarded_schema(probe(private, &["api", "schema", "--json"])).await?;
     let running = read_herdr_status(private, probe(private, &status)).await?.running;
-    ensure!(running == private_birth.is_some(), "Private receiver state differs from requested cold/hot qualification");
+    ensure!(running == private_birth.is_some(), "The private receiver must be running if you supply --private-incarnation and stopped if you omit it");
     let private_editor = if let Some(birth) = private_birth {
         let descriptor = verified_descriptor(private, herdr_sha256, |pid| verify_paired_receiver(pid, pair)).await?;
         ensure!(descriptor.incarnation == birth && descriptor.incarnation != legacy.incarnation,
-            "Private receiver birth differs from distinct requested witness");
+            "The private receiver must match --private-incarnation and be distinct from the legacy receiver");
         Some(descriptor)
     } else {
-        vacant_session(&ed.herdr_socket)?;
+        vacant_session(&ed.herdr_socket, SessionUse::Inspect)?;
         None
     };
     pair.check_transition(&config.database, &legacy, private_birth, true)?;
@@ -870,6 +879,79 @@ pub async fn reattest_cold_legacy(path: &Path, config: &LaunchConfig) -> Result<
     ensure!(verified_descriptor(receiver, &pair.legacy.sha256, |_| Ok(())).await?.incarnation == peer.incarnation,
         "Stock receiver changed during workspace observation");
     Ok(crate::project_binding::reattest_cold(&config.database, &peer.endpoint, &peer.incarnation, &snapshot)?)
+}
+
+fn open_layout_backup(path: &Path) -> Result<File> {
+    canonical_native_path(path)?;
+    let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+    let meta = file.metadata()?;
+    ensure!(meta.is_file() && meta.uid()==unsafe {libc::geteuid()} && meta.mode() & 0o077 == 0 && meta.nlink()==1,
+        "The pre-restart session backup must be a private regular file you own, with a single link");
+    Ok(file)
+}
+
+/// The caller holds both DB locks. Normal cold re-attestation never starts a
+/// service. Explicit crash recovery may restore the layout, never an agent.
+pub async fn reattest_cold_installation(path: &Path, config: &LaunchConfig, retired: Option<&str>, backup: Option<&Path>) -> Result<usize> {
+    let _lock = LaunchLock::acquire(path).await?;
+    ensure!(serde_json::to_vec(config)? == serde_json::to_vec(&LaunchConfig::load(path)?)?,
+        "Launch configuration changed while waiting for ownership");
+    ensure!(env::var_os(SOURCES_ENV).is_none() && unsafe { libc::geteuid() } != 0,
+        "Use the installation login outside any inherited source registry");
+    let launch = config.native_launch.as_ref().filter(|l| l.client == Some(NativeClient::Installation))
+        .context("Cold recovery requires an explicitly selected named installation client")?;
+    let editor = config.native_editor.as_ref().context("Missing installation native_editor")?;
+    prepare_socket(&editor.owner_socket)?;
+    prepare_socket(&launch.broker_socket)?;
+    validate_config(path, config, LaunchMode::BackendOnly).await?;
+    let mut saved = None;
+    if let Some(backup) = backup {
+        let layout: serde_json::Value = serde_json::from_reader(io::BufReader::new(open_layout_backup(backup)?))?;
+        ensure!(layout["workspaces"].as_array().is_some_and(|ws| !ws.is_empty()), "No saved layout");
+        let old = retired.context("Crash recovery requires the exact retired receiver")?;
+        let session = config.herdr_session.as_deref().context("Missing named session")?;
+        let socket = &editor.herdr_socket;
+        let db = rusqlite::Connection::open_with_flags(&config.database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        crate::project_binding::check_idle_crash(&db, session, path_text(socket)?, old)?;
+        drop(db);
+        let runtime = Runtime::prepare(config, LaunchMode::BackendOnly).await?;
+        let units = Units::for_config(path, config)?;
+        ensure!(runtime.state(&units.backend, &units.description).await?.is_none(), "Cannot restore the layout while the backend service is present");
+        let receiver = runtime.primary();
+        if !runtime.herdr_status(receiver).await?.running {
+            ensure!(runtime.state(&units.herdr, &units.description).await?.is_none(), "Cannot restore the layout while the receiver service is present");
+            let (file, bytes) = runtime.saved_layout(receiver).await?;
+            ensure!(fs::metadata(&file)?.ino()!=fs::metadata(backup)?.ino()
+                && serde_json::from_slice::<serde_json::Value>(&bytes)? == layout,
+                "Saved layout differs from pre-restart backup");
+            runtime.start(&units.herdr, &units.description, receiver.exe,
+                &["--session".into(), session.into(), "server".into()], None, false).await?;
+            runtime.wait_for_installation(&units, receiver).await?;
+        }
+        saved = Some(layout);
+    }
+    let source = running_single(path, config).await?;
+    let runtime = Runtime::prepare(config, LaunchMode::BackendOnly).await?;
+    runtime.reattest_receiver(&Units::for_config(path, config)?, &source, retired, saved.as_ref()).await
+}
+
+impl Runtime {
+    async fn reattest_receiver(&self, units: &Units, source: &NormalSource, retired: Option<&str>, saved: Option<&serde_json::Value>) -> Result<usize> {
+        let peer = &source.normal;
+        let installed = source.installation.as_ref().context("Missing installed receiver witness")?;
+        let pinned = crate::herdr::Herdr::new(self.config.workdir.clone()).pinned(peer.endpoint.clone(), peer.incarnation.clone());
+        let snapshot = pinned.binding_connection().await?.request("workspace.list", serde_json::json!({})).await?;
+        let panes = pinned.binding_connection().await?.request("pane.list", serde_json::json!({})).await?;
+        ensure!(panes["panes"].as_array().is_some_and(|panes| !panes.is_empty() && panes.iter().all(|p| p["agent"].is_null())),
+            "Cold recovery requires the saved layout without resumed agents");
+        let owned = self.state(&units.herdr, &units.description).await?
+            .and_then(|s| s.identity()).and_then(|p| p.incarnation());
+        ensure!(owned.as_ref() == Some(&peer.incarnation)
+            && single_descriptor(&self.config, self.primary()).await?.normal.incarnation == peer.incarnation,
+            "Installation receiver changed during workspace observation");
+        Ok(crate::project_binding::reattest_cold_installation(
+            &self.config.database, &installed.session, &peer.endpoint, &peer.incarnation, &snapshot, retired, saved)?)
+    }
 }
 
 // Healthy HTTP plus a valid owner listener is not enough: a different process can
@@ -917,17 +999,46 @@ async fn check_guarded_schema(command: Command) -> Result<()> {
     Ok(())
 }
 
-fn vacant_session(socket: &Path) -> Result<()> {
+// A saved session is not a vacant slot. Only restore the installation's own
+// workspace identities; never infer a match from a label or socket alone.
+fn saved_receiver(db: &rusqlite::Connection, endpoint: &str, bytes: &[u8]) -> Result<String> {
+    let layout = std::str::from_utf8(bytes)?;
+    let previous: Option<String> = db.query_row(
+        "WITH saved AS (SELECT value AS w FROM json_each(?1,'$.workspaces'))
+         SELECT min(incarnation) FROM project_workspace_bindings b
+         WHERE endpoint=?2 AND binding->>'$.status' IN ('disconnected','ready')
+           AND binding->>'$.server_incarnation'=incarnation AND binding->>'$.endpoint'=endpoint
+           AND EXISTS(SELECT 1 FROM saved WHERE w->>'$.durable_id'=binding->>'$.durable_id'
+               AND w->>'$.id'=workspace_id AND w->>'$.identity_cwd'=binding->>'$.cwd'
+               AND w->>'$.custom_name'=binding->>'$.observed_name')
+         HAVING count(DISTINCT incarnation)=1 AND count(*)=(SELECT count(*) FROM project_workspace_bindings)
+            AND count(*)=json_array_length(?1,'$.workspaces')
+            AND count(*)=(SELECT count(DISTINCT w->>'$.durable_id') FROM saved)
+            AND NOT EXISTS(SELECT 1 FROM maintenance WHERE operation_id IS NOT NULL)
+            AND NOT EXISTS(SELECT 1 FROM project_workspace_operations WHERE state!='completed')",
+        [layout, endpoint], |row| row.get(0),
+    ).map_err(|e| anyhow::Error::from(e).context("Cannot establish a complete saved workspace match; nothing started"))?;
+    previous.context("Missing prior installation receiver")
+}
+
+enum SessionUse {
+    Inspect,
+    Start,
+}
+
+fn vacant_session(socket: &Path, usage: SessionUse) -> Result<()> {
     canonical_native_path(socket)?;
     let dir = socket.parent().context("Missing private session directory")?;
     match fs::read_dir(dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Ok(mut entries) => {
             let meta = fs::metadata(dir)?;
-            ensure!(meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o022 == 0
-                && entries.next().transpose()?.is_none(),
-                "Private named session directory is not vacant and login-owned; refusing to reclaim sockets or replay saved native state");
-            Ok(())
+            ensure!(meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o022 == 0,
+                "The private session directory must be owned by you and not writable by others");
+            let Some(entry) = entries.next().transpose()? else { return Ok(()); };
+            ensure!(matches!(usage, SessionUse::Start) && entry.path() == socket && entries.next().transpose()?.is_none(),
+                "The private session directory is not empty; Trackr won't replace it");
+            prepare_socket(socket)
         }
         Err(e) => Err(e.into()),
     }
@@ -936,9 +1047,37 @@ fn vacant_session(socket: &Path) -> Result<()> {
 fn vacant(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Ok(_) => bail!("Configured socket path is already occupied; nothing was removed: {}", path.display()),
+        Ok(_) => bail!("Configured path is already occupied; nothing was removed: {}", path.display()),
         Err(e) => Err(e.into()),
     }
+}
+
+fn prepare_socket(path: &Path) -> Result<()> {
+    let inode = match crate::context_client::open_native_file(path, libc::O_PATH) {
+        Ok(inode) => inode,
+        Err(e) if e.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let meta = inode.metadata()?;
+    ensure!(meta.file_type().is_socket() && meta.uid() == unsafe { libc::geteuid() },
+        "Configured socket path is already occupied; nothing was removed: {}", path.display());
+
+    // Linux rejects a datagram connect to a bound stream with EPROTOTYPE,
+    // even before listen(). It never enters or waits on the accept queue.
+    // Probe the pinned inode, not a possible replacement at the same path.
+    let probe = std::os::unix::net::UnixDatagram::unbound()?;
+    probe.set_nonblocking(true)?;
+    match probe.connect(format!("/proc/self/fd/{}", inode.as_raw_fd())) {
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {}
+        Err(e) if e.raw_os_error() != Some(libc::EPROTOTYPE) =>
+            return Err(e).with_context(|| format!("Cannot verify configured socket is stale; nothing was removed: {}", path.display())),
+        _ => bail!("Configured socket is still bound; nothing was removed: {}", path.display()),
+    }
+    let current = fs::symlink_metadata(path)?;
+    ensure!(current.dev() == meta.dev() && current.ino() == meta.ino() && current.uid() == meta.uid(),
+        "Configured socket changed during stale-socket check; nothing was removed: {}", path.display());
+    fs::remove_file(path)?;
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -962,9 +1101,49 @@ pub(crate) fn service_identity(config_path: &Path) -> (String, String) {
     (identity, prefix)
 }
 
+struct WorkspaceOrigin<'a> {
+    socket: &'a Path,
+    workspace: &'a str,
+    pane: &'a str,
+}
+
+pub async fn launch_desktop(path: &Path) -> Result<()> {
+    let config = LaunchConfig::load(path)?;
+    if config.installation_home().is_none() || env::var_os("HERDR_ENV").as_deref() != Some(OsStr::new("1")) {
+        return launch(path, LaunchMode::Desktop, SourceStart::Normal).await;
+    }
+    let socket = env::var_os("HERDR_SOCKET_PATH").context("This Herdr pane has no source socket")?;
+    let workspace = env::var_os("HERDR_WORKSPACE_ID").context("This Herdr pane has no workspace selector")?;
+    let pane = env::var_os("HERDR_PANE_ID").context("This Herdr pane has no pane selector")?;
+    // A receiver may be in a private user namespace. The local user manager
+    // runs the ordinary launcher where it can authenticate the host backend.
+    // Only selectors cross the boundary, not pane environment or credentials.
+    let mut command = Command::new("systemd-run");
+    command.args(["--user", "--quiet", "--collect", "--wait", "--pipe", "--service-type=exec",
+        "--expand-environment=no", "--"])
+        .arg(env::current_exe()?).arg("--config").arg(path).arg("open-workspace")
+        .arg("--socket").arg(socket).arg("--workspace").arg(workspace).arg("--pane").arg(pane)
+        .kill_on_drop(true);
+    let status = timeout(Duration::from_secs(126), command.status()).await
+        .context("The host Trackr launcher did not finish")??;
+    ensure!(status.success(), "Could not open the originating Herdr workspace");
+    Ok(())
+}
+
+pub async fn open_workspace(path: &Path, socket: &Path, workspace: &str, pane: &str) -> Result<()> {
+    launch_inner_locked(path, LaunchMode::Desktop, SourceStart::Normal,
+        Some(WorkspaceOrigin { socket, workspace, pane })).await
+}
+
 /// Start only missing, launcher-owned services. Reusing an HTTP backend performs
 /// read-only identity checks; the launcher never changes tasks or queue playback.
 pub async fn launch(config_path: &Path, mode: LaunchMode, sources: SourceStart<'_>) -> Result<()> {
+    launch_inner_locked(config_path, mode, sources, None).await
+}
+
+async fn launch_inner_locked(
+    config_path: &Path, mode: LaunchMode, sources: SourceStart<'_>, origin: Option<WorkspaceOrigin<'_>>,
+) -> Result<()> {
     let config_path = config_path
         .canonicalize()
         .context("Cannot resolve launcher configuration")?;
@@ -972,6 +1151,11 @@ pub async fn launch(config_path: &Path, mode: LaunchMode, sources: SourceStart<'
     // when it wins the lock, not the profile from before the transition.
     let _lock = LaunchLock::acquire(&config_path).await?;
     let config = LaunchConfig::load(&config_path)?;
+    if let Some(origin) = &origin {
+        ensure!(config.installation_home().is_some() &&
+            config.native_editor.as_ref().is_some_and(|e| e.herdr_socket == origin.socket),
+            "This Herdr pane is not on the configured named installation");
+    }
     match sources {
         SourceStart::Normal => {}
         SourceStart::LegacyRollback { .. } => ensure!(config.editor().is_none(),
@@ -980,10 +1164,10 @@ pub async fn launch(config_path: &Path, mode: LaunchMode, sources: SourceStart<'
     }
     validate_config(&config_path, &config, mode).await?;
     let units = Units::for_config(&config_path, &config)?;
-    timeout(Duration::from_secs(120), launch_inner(&config_path, &config, &units, mode, sources))
+    timeout(Duration::from_secs(120), launch_inner(&config_path, &config, &units, mode, sources, origin))
         .await
         .with_context(|| format!(
-            "Trackr launch exceeded 120 seconds. Services may still be starting; rerunning is safe. Inspect systemctl --user status {} {} {}",
+            "Trackr took longer than 120 seconds to launch. Services may still be starting. You can safely retry or check their status with systemctl --user status {} {} {}",
             units.backend, units.dashboard, units.herdr
         ))?
 }
@@ -1009,7 +1193,7 @@ pub async fn validate_config(config_path: &Path, config: &LaunchConfig, mode: La
     );
     ensure!(
         !config.database.exists() || config.database.is_file(),
-        "database names a directory or another non-file object"
+        "database must point to a regular file, not a directory or another type of object"
     );
     ensure!(
         config.save_directory.is_absolute(),
@@ -1298,7 +1482,8 @@ fn identity_variable(name: &str) -> bool {
         || matches!(name, SOURCES_ENV | PRIVATE_OMP | crate::native_launch::SOCKET | crate::native_launch::MODEL)
         || matches!(
             name,
-            "PI_SESSION_FILE" | "PI_ARTIFACTS_DIR" | "PI_EVAL_LOCAL_ROOTS"
+            // A compiled OMP binary runs as the Bun interpreter under this flag.
+            "BUN_BE_BUN" | "PI_SESSION_FILE" | "PI_ARTIFACTS_DIR" | "PI_EVAL_LOCAL_ROOTS"
         )
 }
 
@@ -1594,7 +1779,7 @@ impl Runtime {
                 reset.args(["--user", "reset-failed", unit]);
                 checked_cli(reset)
                     .await
-                    .with_context(|| format!("Cannot clear the failed, owned unit {unit}"))?;
+                    .with_context(|| format!("Cannot clear the failed state of this installation's unit {unit}"))?;
             }
             if Instant::now() >= deadline {
                 return Err(self
@@ -1800,7 +1985,7 @@ impl Runtime {
         let status = self.herdr_status(private).await?;
         let record = if let SourceStart::EnrollVacant { witness, .. } = required {
             ensure!(allow_start && !status.running,
-                "Witnessed cold launch requires a vacant private receiver slot and no running backend; nothing was adopted");
+                "Cold enrollment requires an empty private receiver slot and a stopped backend. No existing service was adopted");
             let target = crate::context_client::trusted_local_target(witness)?;
             vacant(&target.1)?;
             Some(target)
@@ -1815,7 +2000,7 @@ impl Runtime {
         if !status.running {
             ensure!(allow_start && !matches!(required, SourceStart::Existing { .. }),
                 "Configured private Herdr is missing; refusing replacement");
-            vacant_session(&ed.herdr_socket)?;
+            vacant_session(&ed.herdr_socket, SessionUse::Start)?;
             if let Some(selection) = rollback_selection {
                 let proof = LegacyHistory::from_rollback_selection(config_path, &self.config, selection)?;
                 let image = proof.open(&self.config.database, &legacy)?;
@@ -1873,40 +2058,99 @@ impl Runtime {
     }
 
 
-    async fn installation_receiver(&self, units: &Units, allow_start: bool) -> Result<NormalSource> {
+    async fn saved_layout(&self, receiver: Receiver<'_>) -> Result<(PathBuf, Vec<u8>)> {
+        let home = self.config.installation_home().context("No installation config root")?;
+        let settings = fs::read_to_string(home.join("herdr/config.toml"))?;
+        ensure!(settings.trim_end().ends_with("\n[session]\nresume_agents_on_restore = false")
+            && !settings.contains("\"\"\"") && !settings.contains("'''"),
+            "To restore only the layout, end herdr/config.toml with a [session] section containing resume_agents_on_restore = false");
+        checked_cli(self.herdr_command(receiver, &["config", "check"], None)).await?;
+        let file = receiver.socket.context("Missing installation socket")?.with_file_name("session.json");
+        canonical_native_path(&file)?;
+        let meta = fs::symlink_metadata(&file)?;
+        ensure!(meta.is_file() && meta.uid()==unsafe {libc::geteuid()} && meta.mode() & 0o077 == 0,
+            "The saved session.json must be a private regular file owned by you");
+        let bytes = fs::read(&file)?;
+        Ok((file, bytes))
+    }
+
+    async fn wait_for_installation(&self, units: &Units, receiver: Receiver<'_>) -> Result<()> {
+        // The API reports running while Herdr is still spawning the saved
+        // terminals. It publishes the renderer socket after layout restoration.
+        let renderer = receiver.socket.context("Missing installation socket")?.with_file_name("herdr-client.sock");
+        let deadline = Instant::now() + READY_TIMEOUT;
+        while !renderer.try_exists()? || !self.herdr_status(receiver).await?.running {
+            ensure!(Instant::now() < deadline
+                && self.state(&units.herdr, &units.description).await?.is_some_and(|s| !s.stopped()),
+                "Installation Herdr did not become ready");
+            sleep(POLL).await;
+        }
+        Ok(())
+    }
+
+    async fn installation_receiver(&self, units: &Units, start: ReceiverStart) -> Result<NormalSource> {
         let receiver = self.primary();
         let name = receiver.session.context("Missing private installation session")?;
         let socket = receiver.socket.context("Missing private installation socket")?;
         let status = self.herdr_status(receiver).await?;
         check_guarded_schema(self.herdr_command(receiver, &["api", "schema", "--json"], None)).await?;
         let _birth_lock;
+        let mut reboot = None;
         if !status.running {
-            ensure!(allow_start, "Missing named receiver; refusing to start or replace a service");
-            vacant_session(socket)?;
+            ensure!(!matches!(start, ReceiverStart::Never), "Missing named receiver; refusing to start or replace a service");
             ensure!(self.state(&units.herdr, &units.description).await?.is_none(),
                 "Installation Herdr unit exists without a ready receiver; nothing replaced");
             let database = &self.config.database;
-            if database.try_exists()? {
+            let layout_only = matches!(start, ReceiverStart::RestoreLayout);
+            if layout_only || (database.try_exists()? && socket.with_file_name("session.json").try_exists()?) {
+                ensure!(env::var_os(SOURCES_ENV).is_none() && unsafe { libc::geteuid() } != 0,
+                    "Restore from a login shell outside any inherited source registry");
+                ensure!(self.state(&units.backend, &units.description).await?.is_none(), "Cannot restore the layout while the backend service is present");
                 _birth_lock = DatabaseLock::open(database, false)?;
+                prepare_socket(socket)?;
+                prepare_socket(&socket.with_file_name("herdr-client.sock"))?;
+                prepare_socket(&self.config.native_editor.as_ref().context("Missing editor")?.owner_socket)?;
+                prepare_socket(self.config.broker().context("Missing broker")?.0)?;
+                let (file, bytes) = self.saved_layout(receiver).await?;
+                let db = rusqlite::Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                let old = saved_receiver(&db, path_text(socket)?, &bytes)?;
+                crate::native_sources::check_installation_history(&db, name, path_text(socket)?, Some(&old))?;
+                crate::executor::require_retired_receiver(&old).map_err(anyhow::Error::msg)?;
+                let mut backup = tempfile::NamedTempFile::new_in(file.parent().context("Missing session directory")?)?;
+                if !layout_only {
+                    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+                    ensure!(crate::native_sources::old_birth(&old, boot.trim()).is_some(),
+                        "Same-boot receiver replacement requires explicit recovery");
+                    crate::project_binding::check_idle_crash(&db, name, path_text(socket)?, &old)?;
+                    reboot = Some((old, serde_json::from_slice(&bytes)?));
+                }
+                std::io::Write::write_all(&mut backup, &bytes)?;
+                backup.as_file().sync_all()?;
+                backup.persist(file.with_file_name("session.before-restore.json"))?;
+                ensure!(fs::read(&file)? == bytes, "Session changed while preparing restoration");
+                if layout_only {
+                    eprintln!("Restoring Herdr terminals only. Trackr and managed agents remain stopped.");
+                }
             } else {
-                let mut sidecar = database.as_os_str().to_owned();
-                sidecar.push(".lock");
-                vacant(Path::new(&sidecar))?;
-                fs::create_dir_all(database.parent().context("Missing database directory")?)?;
-                _birth_lock = DatabaseLock::acquire(database)?;
-            }
-            if _birth_lock.database_file().metadata()?.len() != 0 {
-                crate::native_sources::check_installation_birth(database, name, path_text(socket)?)?;
+                vacant_session(socket, SessionUse::Start)?;
+                if database.try_exists()? {
+                    _birth_lock = DatabaseLock::open(database, false)?;
+                } else {
+                    let mut sidecar = database.as_os_str().to_owned();
+                    sidecar.push(".lock");
+                    vacant(Path::new(&sidecar))?;
+                    fs::create_dir_all(database.parent().context("Missing database directory")?)?;
+                    _birth_lock = DatabaseLock::acquire(database)?;
+                }
+                if _birth_lock.database_file().metadata()?.len() != 0 {
+                    crate::native_sources::check_installation_birth(database, name, path_text(socket)?)?;
+                }
             }
             self.start(&units.herdr, &units.description, receiver.exe,
                 &["--session".into(), name.into(), "server".into()], None, false).await?;
-            let deadline = Instant::now() + READY_TIMEOUT;
-            while !self.herdr_status(receiver).await?.running {
-                ensure!(Instant::now() < deadline
-                    && self.state(&units.herdr, &units.description).await?.is_some_and(|s| !s.stopped()),
-                    "Installation Herdr did not become ready");
-                sleep(POLL).await;
-            }
+        }
+        if !status.running || !socket.with_file_name("herdr-client.sock").try_exists()? {
+            self.wait_for_installation(units, receiver).await?;
         }
         let witness = single_descriptor(&self.config, receiver).await?;
         let owned = self.state(&units.herdr, &units.description).await?
@@ -1914,6 +2158,34 @@ impl Runtime {
         ensure!(owned.as_deref() == Some(witness.normal.incarnation.as_str()),
             "Named receiver does not belong to this installation's service; refusing adoption");
         self.snapshot(receiver, socket).await?;
+        // A launcher can exit after systemd started Herdr but before the DB
+        // commit. Only a backend start can finish that interrupted reboot.
+        // Never adopt another receiver, replay a same-boot start or overwrite
+        // the pre-restore witness with the now-running terminal layout.
+        let backup = socket.with_file_name("session.before-restore.json");
+        let _recovery_lock;
+        if status.running && matches!(start, ReceiverStart::Vacant) && backup.try_exists()? {
+            _recovery_lock = DatabaseLock::open(&self.config.database, false)?;
+            let db = rusqlite::Connection::open_with_flags(&self.config.database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let stale: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM project_workspace_bindings WHERE incarnation!=?1)",
+                [&witness.normal.incarnation], |row| row.get(0))?;
+            if stale {
+                ensure!(env::var_os(SOURCES_ENV).is_none() && unsafe { libc::geteuid() } != 0,
+                    "Restore from a login shell outside any inherited source registry");
+                prepare_socket(&self.config.native_editor.as_ref().context("Missing editor")?.owner_socket)?;
+                prepare_socket(self.config.broker().context("Missing broker")?.0)?;
+                let mut bytes = Vec::new();
+                io::Read::read_to_end(&mut open_layout_backup(&backup)?, &mut bytes)?;
+                let old = saved_receiver(&db, path_text(socket)?, &bytes)?;
+                let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+                ensure!(crate::native_sources::old_birth(&old, boot.trim()).is_some(),
+                    "Same-boot receiver replacement requires explicit recovery");
+                reboot = Some((old, serde_json::from_slice(&bytes)?));
+            }
+        }
+        if let Some((old, layout)) = reboot {
+            self.reattest_receiver(units, &witness, Some(&old), Some(&layout)).await?;
+        }
         Ok(witness)
     }
 
@@ -1926,7 +2198,7 @@ impl Runtime {
             return Ok(status.socket);
         }
         let foot = self.foot.as_deref().context(
-            "--backend-only requires the selected Herdr session to be already running; start that session explicitly before retrying",
+            "Start the selected Herdr session before retrying --backend-only",
         )?;
         if self
             .reusable_state(&units.herdr, &units.description)
@@ -1971,6 +2243,36 @@ impl Runtime {
             }
             sleep(POLL).await;
         }
+    }
+
+    async fn ensure_dashboard(&self, units: &Units, socket: &Path) -> Result<bool> {
+        // Receiver/backend qualification can outlive the dashboard sampled by
+        // preflight. Decide reuse only now, after any old owned unit is collected.
+        if self.reusable_state(&units.dashboard, &units.description).await?.is_some() {
+            return Ok(true);
+        }
+        let mut args = foot_arguments(&self.config.title);
+        // The dashboard draws its browser-style tab crown against the first
+        // terminal pixel row. Do not inherit the user's general Foot padding;
+        // that padding would reintroduce an empty band above the tab strip.
+        args.push("--override=main.pad=0x0".to_owned());
+        args.push("--override=colors-dark.alpha=1".to_owned());
+        args.push("--override=colors-dark.background=101014".to_owned());
+        args.push(format!("--app-id={}", crate::window_control::APP_ID));
+        args.extend([
+            path_text(&self.config.dashboard)?.to_owned(),
+            "--api-url".to_owned(),
+            format!("http://{}", self.config.listen),
+        ]);
+        self.start(
+            &units.dashboard,
+            &units.description,
+            self.foot.as_deref().context("Desktop launch requires Foot")?,
+            &args,
+            Some(socket),
+            false,
+        ).await?;
+        Ok(false)
     }
 
     async fn dashboard_ready(&self, units: &Units) -> Result<u32> {
@@ -2104,7 +2406,7 @@ async fn read_herdr_status(receiver: Receiver<'_>, command: Command) -> Result<H
     if status.running {
         ensure!(status.compatible == Some(true), "The selected Herdr server is incompatible with the installed CLI; Trackr will not replace it");
     } else {
-        ensure!(status.status.as_deref() == Some("not_running"), "Herdr is unhealthy, not absent; inspect herdr status server --json");
+        ensure!(status.status.as_deref() == Some("not_running"), "Herdr reported a problem, not a stopped server. Check herdr status server --json");
     }
     Ok(status)
 }
@@ -2163,7 +2465,7 @@ async fn endpoint(client: &reqwest::Client, address: SocketAddr, expected_pid: O
             });
         }
         Err(_) => bail!(
-            "Connection to {address} timed out; this is not evidence of an absent backend. Check the listener/firewall before retrying"
+            "Connection to {address} timed out. The backend may still be running. Check the listener and firewall before retrying"
         ),
     }
     if let Some(pid) = expected_pid {
@@ -2204,12 +2506,54 @@ async fn read_api<T: DeserializeOwned>(client: &reqwest::Client, url: &str) -> R
         .with_context(|| format!("Invalid Trackr response from {url}"))
 }
 
+async fn select_origin_project(
+    client: &reqwest::Client, config: &LaunchConfig, source: &NormalSource, origin: &WorkspaceOrigin<'_>,
+) -> Result<()> {
+    use crate::types::{ProjectList, SelectProject, WorkspaceBindingStatus};
+    let peer = &source.normal;
+    let herdr = crate::herdr::Herdr::new(config.workdir.clone()).pinned(peer.endpoint.clone(), peer.incarnation.clone());
+    let panes = herdr.binding_connection().await?.request("pane.list", serde_json::json!({})).await?;
+    ensure!(panes["panes"].as_array().is_some_and(|panes| panes.iter()
+        .any(|pane| pane["pane_id"] == origin.pane && pane["workspace_id"] == origin.workspace)),
+        "The originating pane no longer belongs to this Herdr workspace");
+    let snapshot = herdr.binding_connection().await?.request("workspace.list", serde_json::json!({})).await?;
+    ensure!(snapshot["identity_version"] == 1, "Herdr did not return durable workspace identities");
+    let workspace = snapshot["workspaces"].as_array().into_iter().flatten()
+        .find(|entry| entry["workspace_id"] == origin.workspace && entry["identity_persisted"] == true)
+        .context("The originating Herdr workspace has no durable identity")?;
+    let durable: uuid::Uuid = workspace["durable_id"].as_str().context("Missing durable workspace ID")?.parse()?;
+    ensure!(!durable.is_nil(), "Invalid durable workspace ID");
+    let projects_url = format!("http://{}/api/projects", config.listen);
+    let deadline = Instant::now() + READY_TIMEOUT;
+    let project_id = loop {
+        // The backend's authenticated Herdr subscription imports new workspaces.
+        // Wait for the exact binding, never create a second workspace or match by name.
+        let listing: ProjectList = read_api(client, &projects_url).await?;
+        if let Some(project) = listing.projects.into_iter().find(|project| {
+            let binding = &project.workspace_binding;
+            binding.status == WorkspaceBindingStatus::Ready && binding.durable_id == Some(durable)
+                && binding.endpoint.as_deref() == Some(peer.endpoint.as_str())
+                && binding.server_incarnation.as_deref() == Some(peer.incarnation.as_str())
+                && binding.workspace_id.as_deref() == Some(origin.workspace)
+        }) {
+            break project.id;
+        }
+        ensure!(Instant::now() < deadline, "Trackr did not import the originating Herdr workspace");
+        sleep(POLL).await;
+    };
+    let listing: ProjectList = client.put(format!("{projects_url}/selected")).json(&SelectProject { project_id })
+        .send().await?.error_for_status()?.json().await?;
+    ensure!(listing.selected_project_id == Some(project_id), "Trackr did not select the originating project");
+    Ok(())
+}
+
 async fn launch_inner(
     config_path: &Path,
     config: &LaunchConfig,
     units: &Units,
     mode: LaunchMode,
     required: SourceStart<'_>,
+    origin: Option<WorkspaceOrigin<'_>>,
 ) -> Result<()> {
     prepare_save_directory(&config.save_directory)?;
     let client = reqwest::Client::builder()
@@ -2239,7 +2583,7 @@ async fn launch_inner(
     if authenticated_http && backend.is_none() {
         drop(std::net::TcpListener::bind(config.listen).context("Configured port is already occupied; no owned backend")?);
     }
-    let dashboard = if mode == LaunchMode::Desktop {
+    let dashboard_preflight = if mode == LaunchMode::Desktop {
         runtime
             .reusable_state(&units.dashboard, &units.description)
             .await?
@@ -2248,18 +2592,18 @@ async fn launch_inner(
     };
     for (unit, state) in [
         (&units.backend, backend.as_ref()),
-        (&units.dashboard, dashboard.as_ref()),
+        (&units.dashboard, dashboard_preflight.as_ref()),
     ] {
         if let Some(state) = state.filter(|state| state.slice != APPLICATION_SLICE) {
             eprintln!(
-                "Application grouping pending for {unit}: running in slice {:?}, expected {APPLICATION_SLICE}. Reusing it without interruption; after its work is safe to stop, explicitly stop only this owned unit and relaunch to recreate it in the application slice. Restarting the old unit alone retains its old slice. KDE's Processes page will still show separate PIDs; grouping is on Applications.",
+                "Trackr will keep {unit} running in slice {:?}. To group it under KDE Applications, wait until it's safe to stop, then stop only this unit and relaunch Trackr to recreate it in {APPLICATION_SLICE}. Restarting the old unit keeps it in its old slice. KDE Processes will still show separate PIDs.",
                 state.slice
             );
         }
     }
     if let Some(editor) = config.editor().filter(|_| backend.is_none()) {
-        vacant(&editor.owner_socket)?;
-        if let Some((socket, _)) = config.broker() { vacant(socket)?; }
+        prepare_socket(&editor.owner_socket)?;
+        if let Some((socket, _)) = config.broker() { prepare_socket(socket)?; }
     }
     let socket = if let Some(c) = &config.source_coexistence {
         runtime.backend_sources = Some(runtime.coexistence_profile(units, c, backend.is_none(), required, config_path).await?);
@@ -2274,7 +2618,8 @@ async fn launch_inner(
         runtime.snapshot(receiver, &status.socket).await?;
         status.socket
     } else if config.native_launch.as_ref().is_some_and(|l| l.client.is_some()) {
-        let witness = runtime.installation_receiver(units, backend.is_none()).await?;
+        let start = if backend.is_none() { ReceiverStart::Vacant } else { ReceiverStart::Never };
+        let witness = runtime.installation_receiver(units, start).await?;
         let socket = PathBuf::from(&witness.normal.endpoint);
         runtime.backend_sources = Some(serde_json::to_string(&witness)?);
         socket
@@ -2300,8 +2645,8 @@ async fn launch_inner(
         let now = endpoint(&client, config.listen, expected_pid(backend.as_ref())).await?;
         if now == Endpoint::Absent && backend.is_none() {
             if let Some(editor) = config.editor() {
-                vacant(&editor.owner_socket)?;
-                if let Some((socket, _)) = config.broker() { vacant(socket)?; }
+                prepare_socket(&editor.owner_socket)?;
+                if let Some((socket, _)) = config.broker() { prepare_socket(socket)?; }
             }
             let args = vec![
                 "--database".to_owned(),
@@ -2381,35 +2726,12 @@ async fn launch_inner(
         );
         return Ok(());
     }
-    let reused_dashboard = dashboard.is_some();
-    if !reused_dashboard {
-        let mut args = foot_arguments(&config.title);
-        // The dashboard draws its browser-style tab crown against the first
-        // terminal pixel row. Do not inherit the user's general Foot padding;
-        // that padding would reintroduce an empty band above the tab strip.
-        args.push("--override=main.pad=0x0".to_owned());
-        args.push("--override=colors-dark.alpha=1".to_owned());
-        args.push("--override=colors-dark.background=101014".to_owned());
-        args.push(format!("--app-id={}", crate::window_control::APP_ID));
-        args.extend([
-            path_text(&config.dashboard)?.to_owned(),
-            "--api-url".to_owned(),
-            format!("http://{}", config.listen),
-        ]);
-        runtime
-            .start(
-                &units.dashboard,
-                &units.description,
-                runtime
-                    .foot
-                    .as_deref()
-                    .context("Desktop launch requires Foot")?,
-                &args,
-                Some(&socket),
-                false,
-            )
-            .await?;
+    if let Some(origin) = origin.as_ref() {
+        let source = serde_json::from_str(runtime.backend_sources.as_deref()
+            .context("Missing authenticated installation receiver")?)?;
+        select_origin_project(&client, config, &source, origin).await?;
     }
+    let reused_dashboard = runtime.ensure_dashboard(units, &socket).await?;
     let pid = runtime.dashboard_ready(units).await?;
     ensure!(
         endpoint(&client, config.listen, expected_pid(runtime.state(&units.backend, &units.description).await?.as_ref())).await? == Endpoint::Trackr,
@@ -2418,7 +2740,7 @@ async fn launch_inner(
     );
     if reused_dashboard {
         runtime.focus_dashboard(pid).await.context(
-            "The existing dashboard is running but could not be restored/focused; no duplicate was opened",
+            "Trackr couldn't restore or focus the running dashboard. No second window was opened",
         )?;
     }
     println!(
@@ -2518,6 +2840,117 @@ async fn cli(mut command: Command) -> Result<CliOutput> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dashboard_fixture() -> (tempfile::TempDir, Runtime, Units) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let config = LaunchConfig {
+            backend: env::current_exe().unwrap(), dashboard: env::current_exe().unwrap(),
+            database: root.join("tasks.sqlite"), workdir: root.clone(),
+            save_directory: root.join("saves"), listen: "127.0.0.1:12345".parse().unwrap(),
+            herdr_session: None, title: "Dashboard lifecycle fixture".into(),
+            native_editor: None, source_coexistence: None, native_launch: None,
+            completion_checks: None, mcp_approvals: None,
+        };
+        let units = Units::for_config(&root.join("launch.json"), &config).unwrap();
+        fs::write(root.join("description"), &units.description).unwrap();
+        fs::write(root.join("pid"), std::process::id().to_string()).unwrap();
+        let systemctl = root.join("systemctl");
+        // This disposable manager never contacts systemd, Foot or a compositor.
+        // Inactive/deactivating units are collected after their next observation.
+        fs::write(&systemctl, r#"#!/bin/sh
+set -eu
+root=${0%/*}
+case "$2" in
+    list-units)
+        if [ -f "$root/state" ]; then
+            for unit do :; done
+            printf '%s loaded\n' "$unit"
+        fi
+        ;;
+    show)
+        if [ ! -f "$root/state" ]; then
+            printf 'LoadState=not-found\n'
+            exit
+        fi
+        state=$(cat "$root/state")
+        printf 'LoadState=loaded\nActiveState=%s\nSubState=running\nMainPID=%s\nDescription=%s\nSlice=%s\n' \
+            "$state" "$(cat "$root/pid")" "$(cat "$root/description")" 'app-herdr\x2dtrackr.slice'
+        case "$state" in inactive|deactivating) rm "$root/state";; esac
+        ;;
+    reset-failed) rm "$root/state" ;;
+    *) exit 1 ;;
+esac
+"#).unwrap();
+        let systemd_run = root.join("systemd-run");
+        fs::write(&systemd_run, r#"#!/bin/sh
+set -eu
+root=${0%/*}
+printf 'start\n' >> "$root/starts"
+printf 'active\n' > "$root/state"
+"#).unwrap();
+        for path in [&systemctl, &systemd_run] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let runtime = Runtime {
+            config, path: "/usr/bin".into(), home: root.clone(), herdr: root.join("herdr"),
+            omp: root.join("omp"), foot: Some(root.join("unused-foot")),
+            systemctl, systemd_run, journalctl: "/bin/true".into(),
+            unset: BTreeSet::new(), forwarded: Vec::new(), backend_sources: None,
+        };
+        (directory, runtime, units)
+    }
+
+    #[tokio::test]
+    async fn dashboard_launch_rechecks_state_after_backend_qualification() {
+        for terminal_state in ["absent", "deactivating", "inactive", "failed"] {
+            let (directory, runtime, units) = dashboard_fixture();
+            let root = directory.path();
+            fs::write(root.join("state"), "active").unwrap();
+            // The old preflight decision would keep this Some until readiness,
+            // even if backend/receiver qualification outlived the old dashboard.
+            assert!(runtime.reusable_state(&units.dashboard, &units.description).await.unwrap().is_some());
+            if terminal_state == "absent" {
+                fs::remove_file(root.join("state")).unwrap();
+            } else {
+                fs::write(root.join("state"), terminal_state).unwrap();
+            }
+            assert!(!runtime.ensure_dashboard(&units, &root.join("herdr.sock")).await.unwrap());
+            assert_eq!(fs::read_to_string(root.join("starts")).unwrap(), "start\n");
+            // A live unit appearing during qualification is reused, not duplicated.
+            assert!(runtime.ensure_dashboard(&units, &root.join("herdr.sock")).await.unwrap());
+            assert_eq!(fs::read_to_string(root.join("starts")).unwrap(), "start\n");
+        }
+    }
+
+    #[tokio::test]
+    async fn dashboard_launch_rechecks_ownership_before_reuse_or_start() {
+        let (directory, runtime, units) = dashboard_fixture();
+        let root = directory.path();
+        fs::write(root.join("state"), "active").unwrap();
+        assert!(runtime.reusable_state(&units.dashboard, &units.description).await.unwrap().is_some());
+        fs::write(root.join("description"), "another launch configuration").unwrap();
+        let error = runtime.ensure_dashboard(&units, &root.join("herdr.sock")).await.unwrap_err();
+        assert!(error.to_string().contains("belongs to a different launcher configuration"));
+        assert!(!root.join("starts").exists());
+    }
+
+    #[tokio::test]
+    async fn dashboard_startup_crash_is_reported_without_relaunch() {
+        for terminal_state in ["absent", "failed", "deactivating"] {
+            let (directory, runtime, units) = dashboard_fixture();
+            let root = directory.path();
+            assert!(!runtime.ensure_dashboard(&units, &root.join("herdr.sock")).await.unwrap());
+            if terminal_state == "absent" {
+                fs::remove_file(root.join("state")).unwrap();
+            } else {
+                fs::write(root.join("state"), terminal_state).unwrap();
+            }
+            let error = runtime.dashboard_ready(&units).await.unwrap_err();
+            assert!(error.to_string().contains("The native dashboard exited during startup"));
+            assert_eq!(fs::read_to_string(root.join("starts")).unwrap(), "start\n");
+        }
+    }
 
     #[tokio::test]
     async fn current_project_api_is_recognized_as_trackr() {
@@ -2919,27 +3352,112 @@ exec /usr/bin/env -i TRACKR_TEST_EDITOR_DIR="$fixture" TRACKR_CONTEXT_TRUSTED_LO
     }
 
     #[test]
-    fn private_start_never_reclaims_stale_native_state() {
+    fn terminal_restore_requires_the_enrolled_workspace_set() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(r#"
+            CREATE TABLE project_workspace_bindings(endpoint, incarnation, workspace_id, binding);
+            CREATE TABLE maintenance(operation_id);
+            CREATE TABLE project_workspace_operations(state);
+            INSERT INTO project_workspace_bindings VALUES('/s','old','w1',
+                '{"status":"disconnected","server_incarnation":"old","endpoint":"/s","durable_id":"a","cwd":"/home","observed_name":"Main"}');
+        "#).unwrap();
+        let saved = serde_json::json!({"id":"w1","durable_id":"a","identity_cwd":"/home","custom_name":"Main"});
+        let restore = |rows| saved_receiver(&db, "/s", &serde_json::to_vec(&serde_json::json!({"workspaces":rows})).unwrap());
+        assert_eq!(restore(vec![saved.clone()]).unwrap(), "old");
+        assert!(restore(vec![saved.clone(),saved.clone()]).is_err());
+        let mut foreign = saved.clone();
+        foreign["durable_id"] = "other".into();
+        assert!(restore(vec![foreign]).is_err());
+        db.execute("INSERT INTO maintenance VALUES('in progress')", []).unwrap();
+        assert!(restore(vec![saved]).is_err());
+    }
+
+    #[test]
+    fn private_start_reclaims_only_proven_stale_socket_files() {
         let dir = tempfile::tempdir().unwrap();
         let session = dir.path().join("named");
         let socket = session.join("herdr.sock");
-        vacant_session(&socket).unwrap();
+        let start = || vacant_session(&socket, SessionUse::Start);
+        let inspect = || vacant_session(&socket, SessionUse::Inspect);
+        start().unwrap();
+        inspect().unwrap();
         fs::create_dir(&session).unwrap();
-        vacant_session(&socket).unwrap();
-        for file in ["session.json", "herdr-client.sock", "herdr.sock"] {
-            let file = session.join(file);
-            fs::write(&file, b"preserve").unwrap();
-            assert!(vacant_session(&socket).is_err());
-            assert_eq!(fs::read(&file).unwrap(), b"preserve");
-            fs::remove_file(file).unwrap();
-        }
+        start().unwrap();
+        inspect().unwrap();
+
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert!(start().is_err());
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(listener.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        drop(listener);
+        let stale = fs::symlink_metadata(&socket).unwrap().ino();
+        assert!(inspect().is_err());
+        assert!(vacant(&socket).is_err());
+        assert_eq!(fs::symlink_metadata(&socket).unwrap().ino(), stale);
+
+        fs::write(session.join("session.json"), b"preserve").unwrap();
+        assert!(start().is_err());
+        assert_eq!(fs::read(session.join("session.json")).unwrap(), b"preserve");
+        assert_eq!(fs::symlink_metadata(&socket).unwrap().ino(), stale);
+        fs::remove_file(session.join("session.json")).unwrap();
+        start().unwrap();
+        assert!(!socket.exists());
+
+        fs::write(&socket, b"not a socket").unwrap();
+        assert!(start().is_err());
+        assert_eq!(fs::read(&socket).unwrap(), b"not a socket");
         std::os::unix::fs::symlink(&session, dir.path().join("alias")).unwrap();
-        assert!(vacant_session(&dir.path().join("alias/herdr.sock")).is_err());
+        assert!(vacant_session(&dir.path().join("alias/herdr.sock"), SessionUse::Start).is_err());
+    }
+
+    #[test]
+    fn private_start_preserves_bound_and_backlogged_sockets_without_waiting() {
+        use socket2::{Domain, SockAddr, Socket, Type};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("herdr.sock");
+        let address = SockAddr::unix(&path).unwrap();
+        let server = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        server.bind(&address).unwrap();
+        let original = fs::symlink_metadata(&path).unwrap().ino();
+        assert!(prepare_socket(&path).is_err());
+        assert_eq!(fs::symlink_metadata(&path).unwrap().ino(), original);
+
+        server.listen(0).unwrap();
+        let _queued = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        let extra = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        extra.set_nonblocking(true).unwrap();
+        assert_eq!(extra.connect(&address).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let target = path.clone();
+        let worker = std::thread::spawn(move || tx.send(prepare_socket(&target)));
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        drop(server);
+        worker.join().unwrap().unwrap();
+        assert!(result.expect("probe waited for an accept slot").is_err());
+        assert_eq!(fs::symlink_metadata(&path).unwrap().ino(), original);
+    }
+
+    #[test]
+    fn private_start_never_removes_a_live_datagram_or_follows_a_socket_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("owner.sock");
+        let alias = dir.path().join("alias.sock");
+        prepare_socket(&path).unwrap();
+        prepare_socket(&dir.path().join("missing/owner.sock")).unwrap();
+        let bound = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+        assert!(prepare_socket(&path).is_err());
+        drop(bound);
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        assert!(prepare_socket(&alias).is_err());
+        assert!(alias.is_symlink() && path.exists());
     }
 
     #[test]
     fn backend_registry_and_private_omp_are_never_forwarded() {
-        assert!([SOURCES_ENV, PRIVATE_OMP, crate::native_launch::SOCKET, crate::native_launch::MODEL].into_iter().all(identity_variable));
+        assert!([SOURCES_ENV, PRIVATE_OMP, crate::native_launch::SOCKET, crate::native_launch::MODEL,
+            "BUN_BE_BUN"].into_iter().all(identity_variable));
         assert!(process_env(b"OTHER=1\0TRACKR_NATIVE_SOURCES_V1=x\0TRACKR_NATIVE_SOURCES_V1=y\0", SOURCES_ENV).is_err());
         assert_eq!(process_env(b"TRACKR_NATIVE_SOURCES_V1_OTHER=x\0", SOURCES_ENV).unwrap(), None);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

@@ -42,7 +42,7 @@ pub struct InstallOptions {
     #[arg(long)]
     pub agent_dir: Option<PathBuf>,
     /// SQLite database path (default: $XDG_DATA_HOME/herdr-trackr/tasks.sqlite3).
-    /// Backend creates private files; existing database and .lock must be user-owned, singly linked regular files with no group/other permissions (use 0600).
+    /// The backend creates private files. Existing database and .lock files must be regular files you own, with a single link and no group or other permissions (use 0600).
     #[arg(long)]
     pub database: Option<PathBuf>,
     /// Existing working directory for Trackr execution (default: current directory).
@@ -73,11 +73,11 @@ struct Manifest {
 
 #[derive(Debug, Subcommand)]
 pub enum ExtensionCommand {
-    /// Enable ordinary Trackr integration for the next OMP launch.
+    /// Enable Trackr integration for ordinary sessions the next time OMP starts.
     Enable,
-    /// Disable ordinary Trackr integration for the next OMP launch.
+    /// Disable Trackr integration for ordinary sessions the next time OMP starts.
     Disable,
-    /// Show the persisted next-launch selection without contacting Trackr or OMP.
+    /// Show whether the extension will be enabled at the next launch, without contacting Trackr or OMP.
     Status,
 }
 
@@ -148,23 +148,23 @@ pub fn run_extension(config: Option<&Path>, command: ExtensionCommand) -> Result
     println!("Launch configuration: {}", config.display());
     println!("Extension state: {}", path.display());
     println!(
-        "Trackr ordinary extension: {}{}",
+        "Trackr extension for ordinary sessions: {}{}",
         if state.as_ref().is_none_or(|state| state.enabled) {
             "enabled"
         } else {
             "disabled"
         },
         if state.is_none() {
-            " (missing state; legacy enabled)"
+            " (no state file; enabled for compatibility)"
         } else {
             ""
         }
     );
     println!(
-        "Selection applies on the next OMP launch. Restart OMP to apply changes; this does not unload hooks or replay prompts in an existing session."
+        "Restart OMP to apply changes. Existing sessions keep their hooks and won't replay prompts."
     );
     println!(
-        "Explicit managed task bridges remain independent. For an ordinary session without discovered extensions, use omp --no-extensions."
+        "This setting doesn't affect managed task bridges. To skip extension discovery for an ordinary session, run omp --no-extensions."
     );
     Ok(())
 }
@@ -246,7 +246,7 @@ fn read_manifest(path: &Path) -> Result<Option<Manifest>> {
     }
     let manifest: Manifest = serde_json::from_slice(&fs::read(path)?).with_context(|| {
         format!(
-            "Unrecognized installation manifest {}; move it aside explicitly before installing",
+            "Unrecognized installation manifest at {}. Move it aside before installing",
             path.display()
         )
     })?;
@@ -272,7 +272,7 @@ fn check_binary_destination(
             value.binaries.get(name) == Some(&actual)
                 || value.pending_binaries.get(name) == Some(&actual)
         }),
-        "Refusing to overwrite unrelated or modified executable {}. Choose another --bin-dir or explicitly move the file aside",
+        "Won't overwrite an unrelated or modified executable at {}. Choose another --bin-dir or move the file aside",
         path.display()
     );
     Ok(Some(actual))
@@ -322,7 +322,7 @@ fn check_extension(
         );
         let bytes = fs::read(ownership_path)?;
         let record: ExtensionOwnership = serde_json::from_slice(&bytes)
-            .context("Unrecognized OMP extension ownership record; move it aside explicitly")?;
+            .context("Unrecognized OMP extension ownership record. Move it aside before installing")?;
         ensure!(
             record.config.as_ref() == config
                 && (1..=2).contains(&record.sha256.len())
@@ -333,7 +333,7 @@ fn check_extension(
         );
         ensure!(
             actual.as_ref().is_none_or(|hash| record.sha256.contains(hash)),
-            "Refusing to overwrite unrelated or modified OMP extension {}; explicitly move the file aside",
+            "Won't overwrite an unrelated or modified OMP extension at {}. Move the file aside before installing",
             path.display()
         );
     } else if let Some(hash) = &actual {
@@ -344,7 +344,7 @@ fn check_extension(
             .transpose()?;
         ensure!(
             expected.is_some_and(|text| format!("{:x}", Sha256::digest(text.as_bytes())) == *hash),
-            "Refusing to overwrite unrelated or unverifiable legacy OMP extension {}. Choose another --agent-dir or explicitly move the file aside",
+            "Won't overwrite the legacy OMP extension at {}. It belongs to another installation or couldn't be verified. Choose another --agent-dir or move the file aside",
             path.display()
         );
     }
@@ -612,14 +612,14 @@ fn install_from(options: &InstallOptions, source_dir: &Path) -> Result<()> {
     for name in BINARIES {
         let source = source_dir.join(name);
         let metadata = fs::metadata(&source).with_context(|| format!(
-            "Required built sibling {} is missing; build all binaries with cargo build --release --bins first", source.display()))?;
+            "Missing executable: {}. Build all binaries first with cargo build --release --bins", source.display()))?;
         ensure!(
             metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
-            "Required sibling {} must be an executable regular file",
+            "{} must be an executable regular file",
             source.display()
         );
         File::open(&source)
-            .with_context(|| format!("Read required sibling {}", source.display()))?;
+            .with_context(|| format!("Cannot read the required executable {}", source.display()))?;
     }
     let config_path = absolute(&match &options.config {
         Some(path) => path.clone(),
@@ -630,7 +630,7 @@ fn install_from(options: &InstallOptions, source_dir: &Path) -> Result<()> {
     let (existing, migrated) = existing_config(&config_path, options.workdir.as_deref())
         .with_context(|| {
             format!(
-                "Read launch config {}; refusing to replace invalid existing configuration",
+                "Cannot read launch configuration {}. The installer won't replace an invalid configuration",
                 config_path.display()
             )
         })?;
@@ -645,7 +645,7 @@ fn install_from(options: &InstallOptions, source_dir: &Path) -> Result<()> {
                 ensure!(
                     config.backend == parent.join(BINARIES[0])
                         && config.dashboard == parent.join(BINARIES[1]),
-                    "Existing executable paths do not share an installation directory; specify --bin-dir to migrate them explicitly"
+                    "The configured executable paths don't match a single installation directory. Specify --bin-dir to migrate them"
                 );
                 parent.to_path_buf()
             }
@@ -716,6 +716,20 @@ fn install_from(options: &InstallOptions, source_dir: &Path) -> Result<()> {
     let mut hashes = BTreeMap::new();
     for name in BINARIES {
         let source = source_dir.join(name);
+        // A partial rollout may select the already-installed sibling as its
+        // source. Preserve its inode: replacing a live backend with identical
+        // bytes would still detach /proc/<pid>/exe from its owned path.
+        if let Some(verified) = installed_hashes.get(name) {
+            let dst = fs::symlink_metadata(bin_dir.join(name))?;
+            let src = fs::metadata(&source)?;
+            if dst.is_file() && dst.dev() == src.dev() && dst.ino() == src.ino()
+                && dst.mode() & 0o7777 == 0o755 && dst.nlink() == 1
+                && dst.uid() == unsafe { libc::geteuid() }
+            {
+                hashes.insert(name.to_owned(), verified.clone());
+                continue;
+            }
+        }
         let mut staged = NamedTempFile::new_in(&bin_dir)?;
         let mut input = File::open(&source)?;
         std::io::copy(&mut input, &mut staged)?;
@@ -813,29 +827,29 @@ fn install_from(options: &InstallOptions, source_dir: &Path) -> Result<()> {
     );
     println!("Project saves: {}", config.save_directory.display());
     println!(
-        "Extension modules: {} (immutable content-addressed files; older versions are retained for already-running OMP sessions).",
+        "Extension modules: {}. Files are immutable and named by content hash. Older versions stay available to running OMP sessions.",
         modules.display()
     );
     println!(
-        "Extension selection: {} (preserved on reinstall). Use herdr-trackr-launch --config {:?} extension enable|disable|status; changes require restarting OMP.",
+        "Extension setting: {} (kept on reinstall). Use herdr-trackr-launch --config {:?} extension enable|disable|status, then restart OMP to apply changes.",
         state_path.display(),
         config_path
     );
     println!(
-        "New backend/dashboard services use application slice {APPLICATION_SLICE} for KDE Applications grouping; Processes still lists separate PIDs. Existing running services are not moved or restarted. Recreate only the exact owned units after their work is safe to stop; a restart of an old unit alone retains its old slice."
+        "KDE groups new backend and dashboard services under Applications using {APPLICATION_SLICE}. Processes still shows separate PIDs. Installation doesn't move or restart running services. To update their grouping, wait until it's safe to stop them, then recreate only the units owned by this installation. Restarting an old unit keeps it in its old slice."
     );
     if migrated {
-        println!("Migrated existing launch configuration to an explicit save_directory.");
+        println!("Added save_directory to the existing launch configuration.");
     }
     println!(
-        "Installed /trackr and synchronized Ask at {}. New or resumed OMP processes enroll their exact session; already-running sessions are not hot-loaded or restarted.",
+        "Installed /trackr and synchronized Ask at {}. New and resumed OMP processes register their own sessions. Running sessions won't restart or load the changes automatically.",
         extension_path.display()
     );
     println!(
-        "Enrolled interactive sessions display authored Trackr questions directly while Active. AFK deletes eligible ordinary Prompt User to Complete Task and Ask User tasks at execution after safe cleanup, cancels their questions without answers, and blocks native prompts. Other human gates remain deferred. Active neither presses Play nor restores deleted tasks. Native human-interaction policy and bottom-widget support require the accompanying patched OMP core in a new or resumed process."
+        "In Active mode, registered interactive sessions show Trackr questions directly. In AFK mode, Trackr blocks native prompts. When an eligible ordinary Prompt User to Complete Task or Ask User task is due to run, Trackr cleans up safely, deletes the task and cancels its questions without answering. Other steps that need a person wait. Switching to Active won't press Play or restore deleted tasks. Native interaction rules and the bottom widget require a new or resumed process with the included patched OMP core."
     );
     println!(
-        "Question synchronization connects to http://{} with 10-second heartbeats and a 45-second session lease. Closing the dashboard hides its bottom presence indicator. If the backend is unreachable, ordinary sessions and idle managed roots use native Ask and todos without a Trackr warning. Active or pending managed work still requires its authority. An already-published or uncertain shared Ask is never retried as a local question.",
+        "Question sync sends a heartbeat to http://{} every 10 seconds to renew a 45-second session lease. Closing the dashboard hides the presence indicator at the bottom. If the backend is unreachable, ordinary sessions and idle managed roots use native Ask and todos without a Trackr warning. Active or pending managed work still needs Trackr authorization. If a shared Ask was published or its status is unknown, OMP won't repeat it as a local question.",
         config.listen
     );
     Ok(())
@@ -863,6 +877,22 @@ mod tests {
                 ..Default::default()
             },
         ))
+    }
+
+    #[test]
+    fn dashboard_update_keeps_the_selected_live_backend_inode() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (source, options) = fixture(root.path())?;
+        install_from(&options, &source)?;
+        let backend = options.bin_dir.as_ref().unwrap().join("herdr-trackr");
+        let live = File::open(&backend)?;
+        fs::remove_file(source.join("herdr-trackr"))?;
+        std::os::unix::fs::symlink(&backend, source.join("herdr-trackr"))?;
+        fs::write(source.join("herdr-trackr-tui"), "new dashboard")?;
+        install_from(&options, &source)?;
+        assert_eq!(live.metadata()?.ino(), fs::metadata(backend)?.ino());
+        assert_eq!(fs::read(options.bin_dir.as_ref().unwrap().join("herdr-trackr-tui"))?, b"new dashboard");
+        Ok(())
     }
 
     #[test]

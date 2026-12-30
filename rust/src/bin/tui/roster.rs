@@ -26,10 +26,9 @@ use unicode_width::UnicodeWidthStr;
 
 use super::{
     Clipboard,
-    form::{Field, Form},
     input::Input,
     menu_layout,
-    models::Model,
+    models::{Model, RosterOrder},
     network::{Failure, Work},
     view,
 };
@@ -58,7 +57,7 @@ struct Draft {
     name_only: bool,
     name: Input,
     color: Input,
-    model: Form,
+    model: Option<String>,
     focus: usize,
     editing_text: bool,
 }
@@ -205,13 +204,13 @@ fn native_agents(
     project: Option<&Project>,
     hierarchy: &HerdrHierarchy,
     tasks: &[Task],
-) -> Vec<NativeAgent> {
+) -> (Vec<NativeAgent>, Vec<(uuid::Uuid, NativeKey)>) {
     let Some(project) = project else {
-        return Vec::new();
+        return Default::default();
     };
     let binding = &project.workspace_binding;
     let Some(endpoint) = binding.endpoint.as_deref() else {
-        return Vec::new();
+        return Default::default();
     };
     fn identity(agent: &AvailableAgent) -> (&str, &str) {
         (&agent.id, &agent.tab_id)
@@ -243,8 +242,14 @@ fn native_agents(
         occupancy_id: agent.occupancy_id,
     };
     let mut result: Vec<NativeAgent> = Vec::new();
+    // A named row hides its pane, but Context still needs the hierarchy's
+    // current occupancy to identify public prompts from that exact session.
+    let mut managed = Vec::new();
     let mut present = HashSet::new();
     for agent in live {
+        if let Some(id) = agent.managed_agent_id && agent.id == agent.pane_id {
+            managed.push((id, key(agent)));
+        }
         if excluded.contains(&identity(agent)) || !present.insert(agent.id.as_str()) {
             continue;
         }
@@ -286,7 +291,7 @@ fn native_agents(
         row.model = task.model.clone().unwrap_or_default();
         row.activity = Some(source.activity);
     }
-    result
+    (result, managed)
 }
 
 enum RosterRow<'a> {
@@ -369,11 +374,13 @@ pub struct State {
     row_cursor: Option<Action>,
     suppress_default_row: bool,
     natives: Vec<NativeAgent>,
+    managed_panes: Vec<(uuid::Uuid, NativeKey)>,
     native_binding: Option<(uuid::Uuid, herdr_trackr::types::WorkspaceBinding)>,
     native_dirty: bool,
     hierarchy_unavailable: bool,
     native_reconcile: bool,
     draft: Option<Draft>,
+    model_order: RosterOrder,
     focus: usize,
     pending: bool,
     uncertain: bool,
@@ -407,6 +414,16 @@ impl State {
             context_reader: std::env::var_os("TRACKR_CONTEXT_TUI_GRANT_FILE")
                 .map(|path| (api.to_owned(), path.into())),
             ..Self::default()
+        }
+    }
+
+    pub(super) fn set_model_catalog(&mut self, order: RosterOrder, models: &[Model]) {
+        self.model_order = order;
+        // A New draft may open before discovery finishes. Never replace a selection on refresh.
+        if let Some(draft) = &mut self.draft
+            && draft.id.is_none() && draft.native.is_none() && draft.model.is_none()
+        {
+            draft.model = self.model_order.at(models, 0).map(|m| m.selector.clone());
         }
     }
 
@@ -535,13 +552,13 @@ impl State {
             Ok(_) => {
                 self.limit_uncertain = true;
                 self.error =
-                    "Unexpected project response. Close and refresh before retrying.".into();
+                    "The reply was for another project. Close Agents and refresh before trying again.".into();
             }
             Err(error) => {
                 self.limit_uncertain = error.uncertain;
                 self.error = if error.uncertain {
                     format!(
-                        "{} Outcome unknown. Close and refresh before retrying.",
+                        "{} Limit change not confirmed. Close Agents and refresh before trying again.",
                         error.message
                     )
                 } else {
@@ -565,9 +582,9 @@ impl State {
 
     fn limit_restriction(&self) -> Option<&'static str> {
         if self.pending || self.limit_pending {
-            Some("A change is saving. Wait for its result before changing limits.")
+            Some("Wait for the current change to finish before adjusting limits.")
         } else if self.limit_uncertain {
-            Some("Limit outcome unknown. Close and refresh before retrying.")
+            Some("Limit change not confirmed. Close Agents and refresh before trying again.")
         } else if self.project.is_none() {
             Some("Select an available project before changing limits.")
         } else {
@@ -644,7 +661,7 @@ impl State {
                 self.uncertain = error.uncertain;
                 self.error = if error.uncertain {
                     format!(
-                        "{} Outcome unknown. Cancel, close and refresh before trying again.",
+                        "{} Change not confirmed. Cancel any edits, close Agents and refresh before trying again.",
                         error.message
                     )
                 } else {
@@ -692,7 +709,8 @@ impl State {
             } else {
                 hierarchy
             };
-            let natives = native_agents(project, hierarchy, tasks);
+            let (natives, managed) = native_agents(project, hierarchy, tasks);
+            self.managed_panes = managed;
             if let Some(Action::SelectNative(index)) = self.row_cursor {
                 self.row_cursor = self.natives.get(index).and_then(|previous|
                     natives.iter().position(|agent| agent.key == previous.key)).map(Action::SelectNative);
@@ -763,7 +781,7 @@ impl State {
         if self.selected(agents).is_none()
             && (if rename { self.mutable_native() } else { self.deletable_native() }).is_none()
         {
-            self.error = "This agent is protected or its current identity is unavailable.".into();
+            self.error = "This agent is protected or Trackr could not verify its identity.".into();
             self.open();
             return;
         }
@@ -902,7 +920,7 @@ impl State {
                 self.native_reconcile |= error.uncertain;
                 self.error = if error.uncertain {
                     format!(
-                        "{} Outcome unknown. Hierarchy readback requested; cancel and inspect before trying again.",
+                        "{} Change not confirmed. Trackr requested an update from Herdr. Cancel any edits and check the agent before trying again.",
                         error.message
                     )
                 } else {
@@ -937,7 +955,7 @@ impl State {
                 Action::LimitFocus(_) | Action::ParallelStep(_) | Action::CapacityStep(_)
             ) {
                 self.error =
-                    "A change is saving. Wait for its result before changing limits.".into();
+                    "Wait for the current change to finish before adjusting limits.".into();
             }
             return;
         }
@@ -981,7 +999,7 @@ impl State {
                 self.hex_focused = false;
                 if matches!(action, Action::New) && self.at_capacity(agents.len()) {
                     self.error =
-                        "Project Agent Limit reached. Raise Project Agent Limit before adding an agent."
+                        "This project is at its agent limit. Raise the limit to add another agent."
                             .into();
                     return;
                 }
@@ -1016,12 +1034,8 @@ impl State {
                         edit.map(|agent| agent.color.clone())
                             .unwrap_or_else(|| "#89b4fa".into()),
                     ),
-                    model: Form::connection_context(
-                        edit.map(|agent| agent.model.clone())
-                            .or_else(|| models.first().map(|model| model.selector.clone())),
-                        HerdrHierarchy::default(),
-                        models,
-                    ),
+                    model: edit.map(|agent| agent.model.clone())
+                        .or_else(|| self.model_order.at(models, 0).map(|m| m.selector.clone())),
                     focus: 0,
                     editing_text: false,
                 });
@@ -1090,16 +1104,16 @@ impl State {
                 };
                 if next == current {
                     self.error = if parallel {
-                        "Project Concurrency must stay between 1 and 16."
+                        "Project concurrency must be between 1 and 16."
                     } else {
-                        "Project Agent Limit must stay between 1 and 65535."
+                        "The project agent limit must be between 1 and 65,535."
                     }
                     .into();
                     return;
                 }
                 if !parallel && usize::from(next) < agents.len() {
                     self.error =
-                        "Project Agent Limit cannot be lower than the current roster.".into();
+                        "The limit cannot be lower than the number of managed agents in this project.".into();
                     return;
                 }
                 let request = if parallel {
@@ -1165,7 +1179,9 @@ impl State {
             Action::Model(forward) => {
                 if let Some(draft) = &mut self.draft {
                     draft.focus = 1;
-                    draft.model.change(Field::Model, forward, models);
+                    if let Some(next) = self.model_order.step(models, draft.model.as_deref(), forward) {
+                        draft.model.get_or_insert_with(String::new).clone_from(&next.selector);
+                    }
                 }
             }
             Action::Save => {
@@ -1174,12 +1190,12 @@ impl State {
                     return;
                 };
                 if draft.name_only && draft.name.text.trim() != draft.name.text {
-                    self.error = "Names cannot have leading or trailing whitespace.".into();
+                    self.error = "Remove whitespace from the start or end of the name.".into();
                     return;
                 }
                 if let Some(agent) = &draft.native {
                     if !self.native_current(agent) {
-                        self.error = "This native identity changed or is no longer mutable. Cancel and inspect the refreshed hierarchy.".into();
+                        self.error = "This native agent changed or can no longer be renamed. Cancel and check the updated agent list.".into();
                         return;
                     }
                     let name = draft.name.text.as_str();
@@ -1205,7 +1221,7 @@ impl State {
                     return;
                 }
                 if draft.id.is_none() && self.at_capacity(agents.len()) {
-                    self.error = "Project Agent Limit reached. Cancel and raise Project Agent Limit before adding.".into();
+                    self.error = "This project is at its agent limit. Cancel and raise the limit to add another agent.".into();
                     return;
                 }
                 let name = draft.name.text.trim();
@@ -1234,14 +1250,14 @@ impl State {
                     self.error = "Color must be lowercase #rrggbb, such as #89b4fa.".into();
                     return;
                 }
-                let Some(model) = &draft.model.model else {
+                let Some(model) = &draft.model else {
                     self.error =
-                        "Select an available model. Close and Refresh if model discovery failed."
+                        "Select a model. If none loaded, close Agents and refresh."
                             .into();
                     return;
                 };
                 if !models.iter().any(|available| available.selector == *model) {
-                    self.error = "Select a credential-available model.".into();
+                    self.error = "Choose a model you have credentials for.".into();
                     return;
                 }
                 let body = json!({"name": name, "model": model, "color": color});
@@ -1654,6 +1670,10 @@ impl State {
         self.inspector = self.selected_context_row(agents).map(|row| row.inspector(&self.context_api));
     }
 
+    pub(super) fn show_legacy_context(&mut self, project: uuid::Uuid) {
+        if let Some(view) = &mut self.inspector { view.show_legacy_history(project); }
+    }
+
     fn refresh_context_choices(&mut self, agents: &[ManagedAgent]) -> bool {
         let Some(view) = &self.inspector else { return false };
         let can_switch = match &view.owner {
@@ -1686,7 +1706,9 @@ impl State {
             let next = if forward { adjacent(rows, &view.owner) } else { adjacent(rows.rev(), &view.owner) };
             let Some(row) = next else { return };
             let mut next_view = row.inspector(&self.context_api);
-            next_view.page = view.page;
+            if view.page == context::Page::LegacyHistory {
+                if let context::Owner::Managed(project, _) = view.owner { next_view.show_legacy_history(project); }
+            } else { next_view.page = view.page; }
             next_view.focus_owner();
             match row {
                 RosterRow::Managed(a) => { self.selected = Some(a.id); self.selected_native = None; }
@@ -1728,7 +1750,7 @@ impl State {
         if self.pending {
             if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
                 self.error =
-                    "A change is saving. Wait for its result before changing limits.".into();
+                    "Wait for the current change to finish before adjusting limits.".into();
             }
             return;
         }
@@ -1869,8 +1891,17 @@ impl State {
         self.clear_hits();
         self.elapsed_ms = scene.elapsed_ms;
         if self.refresh_context_choices(agents) {
+            let pane = self.inspector.as_ref().and_then(|v| match &v.owner {
+                context::Owner::Managed(project, id) => {
+                    let mut matches = self.managed_panes.iter().filter(|(a, k)| a == id && k.project == *project);
+                    let (_, key) = matches.next()?;
+                    matches.next().is_none().then_some(key)
+                }
+                _ => None,
+            }).filter(|key| self.native_key_in_scope(key));
             if let Some(inspector) = &mut self.inspector {
                 inspector.load(tasks, self.context_reader.as_ref());
+                inspector.sync_public_sources(tasks, pane);
                 // Resolve by scoped identity each frame so a recolor does not require reopening Context.
                 use herdr_trackr::inspection::ContextOwner;
                 inspector.agent_ink = match &inspector.owner {
@@ -1950,13 +1981,13 @@ impl State {
             .as_ref()
             .is_some_and(|draft| draft.native.is_some())
         {
-            "↑↓←→ focus · Tab · Enter edit/finish · Ctrl-S save · Esc cancel"
+            "↑↓←→ or Tab focus · Enter edit/finish · Ctrl-S save · Esc cancel"
         } else if self.draft.is_some() {
-            "↑↓←→ focus · Shift←/→ / </> adjust · Enter edit/activate · Ctrl-S save · Esc"
+            "↑↓←→ focus · Shift←/→ or </> adjust · Enter edit/use · Ctrl-S save · Esc cancel"
         } else if compact && inner.width < 64 {
             "N/E/D · Space · C · Esc"
         } else {
-            "↑↓←→ / Tab / Shift+Tab: focus · Enter: Select/activate · Shift←/→: adjust · PgUp/PgDn: browse agents · Space: Play/Pause · C: Context · Esc: Close"
+            "↑↓←→ / Tab / Shift+Tab focus · Enter select/activate · Shift←/→ adjust · PgUp/PgDn browse agents · Space Play/Pause · C Context · Esc close"
         };
         let hint_width = inner.width.saturating_sub(padding * 2);
         let minimum_body = if self.draft.is_some() {
@@ -2079,11 +2110,14 @@ impl State {
                 let group_enabled = !self.pending && !self.uncertain;
                 if index == 1 {
                     let group_enabled = group_enabled && !models.is_empty();
-                    let model = draft.model.selector(Field::Model, models, loading);
-                    let text = if model.1.is_empty() { model.0 } else { model.1 };
+                    let text = draft.model.as_deref().unwrap_or(if loading {
+                        "Discovering available models…"
+                    } else {
+                        "No available models"
+                    });
                     let [left, middle, right] = view::editor_selector(rect);
                     for (control, label, component) in
-                        [(left, "‹", -1), (middle, text.as_str(), 0), (right, "›", 1)]
+                        [(left, "‹", -1), (middle, text, 0), (right, "›", 1)]
                     {
                         let hovered = component != 0
                             && group_enabled
@@ -2458,7 +2492,7 @@ impl State {
         let start = selected.saturating_sub(visible / 2).min(rows.len().saturating_sub(visible));
         if agents.is_empty() && natives.is_empty() {
             frame.render_widget(
-                Paragraph::new("No agents yet. N adds an idle agent here without starting playback. If both sources are configured, open the normal two-source Herdr viewer and select an Editable workspace first.")
+                Paragraph::new("No agents yet. Press N to add an idle agent without starting playback. If both sources are configured, first select an Editable workspace in the two-source Herdr viewer.")
                     .style(view::normal())
                     .wrap(Wrap { trim: true }),
                 body,
@@ -2711,9 +2745,9 @@ impl State {
         if let Some(key) = &self.selected_native {
             if let Some(agent) = self.natives.iter().find(|agent| agent.key == *key) {
                 let provenance = if agent.activity.is_some() {
-                    "Current hierarchy name/tab; model/activity from latest task observation"
+                    "Name and tab from Herdr · model and activity from the last observed task"
                 } else {
-                    "Current hierarchy only; model/activity not reported"
+                    "Name and tab from Herdr · model and activity not reported"
                 };
                 frame.render_widget(
                     Paragraph::new(format!(
@@ -2724,9 +2758,9 @@ impl State {
                         agent.key.durable_id.map_or_else(|| "Not reported".into(), |id| id.to_string()),
                         agent.key.endpoint,
                         if self.native_current(agent) {
-                            "Name can be edited in place; Delete closes this exact pane, including active work. Model, color and playback are not editable."
+                            "Delete closes this pane and stops active work. You can rename the agent, but cannot change its model, color or playback."
                         } else {
-                            "Protected runtime: rename is unavailable. Delete requires verified Herdr guards and exact ownership; saved task/session history is retained."
+                            "You cannot rename this agent. Delete requires Herdr to verify the pane and its owner. Saved task and session history stays intact."
                         },
                     )).style(view::normal()).wrap(Wrap { trim: false }),
                     content_rect,
@@ -2745,7 +2779,7 @@ impl State {
         let retained = tasks.iter().filter(|task| owned_attempt(task, agent));
         let count = retained.clone().count();
         let heading = format!(
-            "Owner · {} · {} retained attempts",
+            "Owner · {} · Retained attempts: {}",
             RosterRow::Managed(agent).label(), count
         );
         frame.render_widget(
@@ -2756,7 +2790,7 @@ impl State {
         let slots = usize::from(content_rect.height.saturating_sub(1));
         if count == 0 {
             frame.render_widget(
-                Paragraph::new("Retained tasks: None").style(view::normal()),
+                Paragraph::new("No retained tasks").style(view::normal()),
                 Rect::new(content_rect.x, content_rect.y + 1, content_rect.width, 1),
             );
             return;
@@ -2806,7 +2840,7 @@ impl State {
         }
         if shown < count && shown < slots && y < content_rect.bottom() {
             frame.render_widget(
-                Paragraph::new(format!("+{} more owned retained tasks", count - shown))
+                Paragraph::new(format!("More retained tasks: {}", count - shown))
                     .style(view::normal().fg(view::MUTED)),
                 Rect::new(content_rect.x, y, content_rect.width, 1),
             );
@@ -2943,6 +2977,36 @@ mod tests {
                 name: "Other".into(),
             },
         ]
+    }
+
+    #[test]
+    fn roster_catalog_seeds_only_unselected_new_drafts() {
+        use super::super::models::Catalog;
+
+        let (work, _) = mpsc::channel();
+        let mut state = State::default();
+        let catalog = || serde_json::from_value::<Catalog>(json!({"models": [
+            {"selector":"provider/old", "name":"Old"},
+            {"selector":"openai-codex/gpt-6.3-new", "name":"New"}
+        ]})).unwrap();
+        let selected = |state: &State, id: &str| {
+            assert_eq!(state.draft.as_ref().unwrap().model.as_deref(), Some(id));
+        };
+        state.action(Action::New, &[], &[], &work);
+        let Catalog { models, roster_order } = catalog();
+        state.set_model_catalog(roster_order, &models);
+        selected(&state, "openai-codex/gpt-6.3-new");
+        state.action(Action::Model(true), &[], &models, &work);
+        state.set_model_catalog(catalog().roster_order, &models);
+        selected(&state, "provider/old");
+
+        state.action(Action::New, &[], &models, &work);
+        selected(&state, "openai-codex/gpt-6.3-new");
+        let agents = [agent(1)];
+        state.selected = Some(agents[0].id);
+        state.action(Action::Edit, &agents, &models, &work);
+        state.set_model_catalog(catalog().roster_order, &models);
+        selected(&state, &agents[0].model); // Saved selector is not advertised.
     }
 
     fn key(state: &mut State, code: KeyCode, agents: &[ManagedAgent], work: &Sender<Work>) {
@@ -3913,7 +3977,7 @@ mod tests {
         key(&mut state, KeyCode::Down, &agents, &work);
         key(&mut state, KeyCode::Enter, &agents, &work); // Value click, not the right arrow.
         assert_eq!(
-            state.draft.as_ref().unwrap().model.model.as_deref(),
+            state.draft.as_ref().unwrap().model.as_deref(),
             Some("provider/same")
         );
         state.key(
@@ -3924,7 +3988,7 @@ mod tests {
             &mut clipboard,
         );
         assert_eq!(
-            state.draft.as_ref().unwrap().model.model.as_deref(),
+            state.draft.as_ref().unwrap().model.as_deref(),
             Some("provider/other")
         );
         state.key(
@@ -3935,12 +3999,12 @@ mod tests {
             &mut clipboard,
         );
         assert_eq!(
-            state.draft.as_ref().unwrap().model.model.as_deref(),
+            state.draft.as_ref().unwrap().model.as_deref(),
             Some("provider/other")
         );
         key(&mut state, KeyCode::Char('<'), &agents, &work);
         assert_eq!(
-            state.draft.as_ref().unwrap().model.model.as_deref(),
+            state.draft.as_ref().unwrap().model.as_deref(),
             Some("provider/same")
         );
         assert!(
@@ -4548,7 +4612,6 @@ mod tests {
         state.hierarchy_received(true);
         state.sync_native(Some(&project), &hierarchy, &tasks);
         key(&mut state, KeyCode::Char('c'), &[], &work);
-        key(&mut state, KeyCode::F(3), &[], &work);
         state.inspector.as_mut().unwrap().focus_owner();
         render_roster(&mut state, &[], &tasks, (180, 60));
         let exit = state.inspector.as_mut().unwrap().key(
@@ -4638,7 +4701,10 @@ mod tests {
         state.sync_native(Some(&project), &hierarchy, &tasks);
         state.action(Action::SelectNative(0), &[], &[], &work);
         state.action(Action::Details, &[], &[], &work);
-        key(&mut state, KeyCode::F(3), &[], &work); // Explicit historical view.
+        key(&mut state, KeyCode::F(3), &[], &work);
+        assert!(state.inspector.as_ref().unwrap().page == context::Page::Live);
+        assert!(!render_roster(&mut state, &[], &tasks, (180,60)).contains("visible request"));
+        state.inspector.as_mut().unwrap().page = context::Page::History;
         let page = render_roster(&mut state, &[], &tasks, (180,60));
         assert!(page.contains("visible request"));
         assert!(!page.contains("different session request"));
@@ -4665,7 +4731,7 @@ mod tests {
         state.action(Action::SelectNative(0), &[], &[], &work);
         state.take_pick();
         key(&mut state, KeyCode::Char('c'), &[], &work);
-        key(&mut state, KeyCode::F(3), &[], &work);
+        state.inspector.as_mut().unwrap().page = context::Page::History;
         assert!(render_roster(&mut state, &[], &tasks, (180, 60)).contains("Document for native-a"));
         state.inspector.as_mut().unwrap().focus_owner();
         key(&mut state, KeyCode::Char('>'), &[], &work);
@@ -4721,6 +4787,8 @@ mod tests {
         for (name, model, expected) in [
             ("Architecture", "openai-codex/gpt-6.2-astra", "Architecture (Astra)"),
             ("Engineering", "openai-codex/gpt-6-sol", "Engineering (Sol)"),
+            ("Engineering", "openai-codex/gpt-6-luna", "Engineering (Luna)"),
+            ("Engineering", "openai-codex/gpt-6.1-terra", "Engineering (Terra)"),
             ("Quality", "provider/custom", "Quality (provider/custom)"),
             ("Quality", "", "Quality"),
         ] {
@@ -4862,7 +4930,7 @@ mod tests {
                 6 => task.native_source.as_mut().unwrap().occupancy_id = None,
                 _ => {}
             }
-            let rows = native_agents(Some(&project), &hierarchy, &[task]);
+            let (rows, _) = native_agents(Some(&project), &hierarchy, &[task]);
             assert_eq!(
                 rows.iter()
                     .map(|row| row.key.agent_id.as_str())
@@ -4888,7 +4956,7 @@ mod tests {
                     Some(&scoped),
                     &hierarchy,
                     std::slice::from_ref(&observation),
-                )
+                ).0
                 .is_empty()
             );
         }

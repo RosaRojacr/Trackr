@@ -42,7 +42,8 @@ const ui = {
 	setStatus() {},
 	setWidget(key, factory, options) {
 		if (!factory) { widgets.delete(key); return; }
-		const component = factory({ hasOverlay: () => false, getFocused: () => editor }, { fg: (_color, text) => text });
+		const component = Array.isArray(factory) ? { render: () => factory } :
+			factory({ hasOverlay: () => false, getFocused: () => editor }, { fg: (_color, text) => text });
 		widgets.set(key, { component, placement: options?.placement ?? "aboveEditor" });
 	},
 	getEditorText: () => "preserve this draft",
@@ -179,10 +180,13 @@ assert.equal(widgets.has("trackr-questions"), false);
 await nativeOfflineAsk();
 assert.equal(publications, 0, "offline native Ask must not publish or queue a Trackr question");
 offline = false;
+// Stock OMP 19 does not export the private Image constructor.
+delete api.pi.Image;
 mode = "active";
 await controller.refreshPolicy();
 assert.equal(policies.size, 0);
 assert.match(widgets.get("trackr-questions").component.render(100)[0], /User Active/);
+api.pi.Image = Image;
 assert.equal(await emit("tool_call", { toolName: "ask" }), undefined);
 
 // Presence authorization must not override an explicit native tool selection.
@@ -595,10 +599,25 @@ lostCallbacks.clear();
 class HtmlAsk extends NativeAsk {
 	parameters = { toJsonSchema: () => ({ required: ["html"] }) };
 }
-installQuestions({ ...lostApi, pi: { ...api.pi, AskTool: HtmlAsk } }, { apiUrl: "http://127.0.0.1:1" });
+const stockApi = { ...lostApi, pi: { ...api.pi, AskTool: HtmlAsk } };
+delete stockApi.setHumanInteractionPolicy;
+const stockOptions = { apiUrl: "http://127.0.0.1:1", isOpen: async () => true };
+assert.throws(() => installQuestions(stockApi, { ...stockOptions, managed: true }), /require the bundled OMP/);
+mode = "afk";
+const stock = installQuestions(stockApi, stockOptions);
 for (const fn of lostCallbacks.get("session_start")) await fn({}, ctx);
 await new Promise(resolve => setImmediate(resolve));
+assert.equal(stock.currentIdentity(ctx)?.session_id, "owned");
+assert.match(widgets.get("trackr-questions").component.render(100)[0], /Connected.*AFK/);
 const priorPublications = publications;
+for (const fn of lostCallbacks.get("tool_call")) {
+	assert.equal((await fn({ toolName: "ask" }, ctx))?.block, true);
+}
+await assert.rejects(lostTool.execute("afk-stock", params, undefined, undefined, ctx),
+	{ code: "HUMAN_INTERACTION_DENIED" });
+mode = "active";
+await stock.refreshPolicy();
+assert.match(widgets.get("trackr-questions").component.render(100)[0], /Connected.*Active/);
 for (const input of [{ html: "<form></form>" }, params]) {
 	await assert.rejects(lostTool.execute("wrong-abi", input, undefined, undefined, {
 		...ctx, invokeTool() { throw new Error("unexpected native dialog"); },

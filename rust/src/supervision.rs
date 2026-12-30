@@ -9,6 +9,8 @@ pub enum Reason {
     Empty,
     Finished,
     Idle,
+    /// One independent, repair-only assessment for a quiescent held scope.
+    AfterHold,
     Hourly { task: Uuid, attempt: Uuid, hour: u64 },
     LoopHourly { task: Uuid, attempt: Uuid, iteration: u32, hour: u64 },
     /// Checker evidence is data for remainder planning, never a model vote on

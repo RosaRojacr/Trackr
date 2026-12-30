@@ -24,6 +24,7 @@ pub mod project_binding;
 pub mod project_saves;
 pub mod questions;
 pub mod queue;
+mod resources;
 #[cfg(feature = "private-review")]
 pub mod review_dashboard;
 pub mod routing;

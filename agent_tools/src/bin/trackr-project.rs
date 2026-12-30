@@ -10,7 +10,7 @@ use uuid::Uuid;
 #[command(
     name = "trackr-project",
     about = "Manage projects and their Herdr workspaces, snapshots and imported history",
-    after_help = "Create needs no workspace identity or directory. The backend creates the workspace on Editable in coexistence, or on the sole source in a single-source installation. Paired creation requires the connected normal two-source Herdr viewer. It never falls back. Omitting NAME requests Workspace N. Create generates an operation UUID unless --operation-id is supplied, and prints the exact request to stderr before sending it. Retain that evidence; retry only the same API origin, path, name and operation UUID. Do not resubmit a pre-upgrade primary request on Editable; inspect the original workspace first. Never use a fresh UUID to retry an unknown outcome. Rename requires the observed binding revision and your retained operation UUID. For a disconnected workspace, restore its exact configured directory then reconcile ID. Reconcile refreshes the same durable workspace and can reopen a safely closed queue paused; it never creates a workspace or executes a task. Project selection never focuses Herdr."
+    after_help = "You don't need a workspace ID or directory to create a project. With paired sources, the backend creates the workspace on Editable. Otherwise it uses the only source. There's no fallback. An empty workspace doesn't require an open Herdr viewer. Omit NAME to request Workspace N.\n\nCreate generates a UUID unless you supply --operation-id. It prints the exact request to stderr before sending it. Keep that request. If the outcome is unclear, never retry with a new UUID. Use the same API origin, path, name and operation UUID. Don't resubmit a pre-upgrade primary request on Editable. Check the original workspace first.\n\nRename requires the binding revision you observed and the operation UUID you kept. For a disconnected workspace, restore its configured directory, then run reconcile ID. This reconnects the same workspace and can reopen a safely closed queue in Pause. It won't create a workspace or run a task. Selecting a project doesn't focus Herdr."
 )]
 struct Arguments {
     #[command(subcommand)]
@@ -28,13 +28,13 @@ enum Command {
         #[arg(long, value_parser = parse_id)]
         operation_id: Option<String>,
     },
-    /// Inspect an enrolled project's source and editor capability; never an edit grant.
+    /// Check the project's enrolled source and editor support. This doesn't grant edit access.
     NativeSource {
         #[arg(value_parser = parse_id)]
         id: String,
     },
     /// Rename the bound project/workspace using the last observed binding revision.
-    /// Workspace-tab Rename opens a cursor-anchored compact overlay with Name, Save and Cancel.
+    /// On the workspace tab, Rename opens a small dialog near the pointer with Name, Save and Cancel.
     Rename {
         #[arg(value_parser = parse_id)]
         id: String,
@@ -53,9 +53,9 @@ enum Command {
         id: Uuid,
     },
     /// Replace goals using {"goals":"plain text","expected_revision":N} from FILE or - (stdin).
-    /// Up to 10000 Unicode scalar values, verbatim. Empty requests fresh inference from the graph.
+    /// Enter up to 10,000 Unicode scalar values. Trackr keeps the text as entered. Empty text requests a fresh Auto-fill from the graph.
     /// Resolve a decision by rewriting the goals or submitting empty text at its revision. Never presses Play.
-    /// A project enrolled in a completion check rejects all goals writes, even identical text.
+    /// You can't save goals during a completion check, even if the text is unchanged.
     SetGoals {
         id: Uuid,
         #[arg(value_name = "FILE|-")]
@@ -68,15 +68,15 @@ enum Command {
     /// Submit an artifact digest from the checker's store, not a file to execute or a verdict.
     /// Read get-completion-check first. FILE or - contains expected_goals_revision,
     /// expected_candidate_sha256 (explicit null if none), and candidate_sha256 (64 lowercase hex).
-    /// Stale or unconfigured submissions conflict; submission never presses Play.
+    /// A stale submission or missing check configuration causes a conflict. Submitting never presses Play.
     SubmitCompletionCandidate {
         id: Uuid,
         #[arg(value_name = "FILE|-")]
         json_source: String,
     },
-    /// Set concurrency even while active (1 = serial default, 2..16 = independent owners); never presses Play.
-    /// Raising admits eligible work when same-owner, physical-agent, prerequisite and exclusive barriers permit.
-    /// Lowering holds new admissions above the cap without cancelling or restarting active work; Pause stays paused.
+    /// Set concurrency, even while work is active (1 = serial by default, 2–16 = independent owners).
+    /// Raising the limit lets eligible work start. Owner, physical agent, prerequisite and exclusivity checks still apply.
+    /// Lowering it blocks new starts above the limit without cancelling or restarting active work. This never presses Play or clears Pause.
     Parallelism {
         #[arg(value_parser = parse_id)]
         id: String,
@@ -84,23 +84,24 @@ enum Command {
         limit: u16,
     },
     /// Set managed roster capacity (1..65535, project default 16), not task concurrency.
-    /// A limit below the current roster rejects with 409; existing agents are never removed.
+    /// A limit below the current roster size returns 409. No agents are removed.
     AgentLimit {
         #[arg(long, value_parser = parse_id)]
         id: String,
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..=65535))]
         limit: u16,
     },
-    /// Delete this project and its native workspace after owned-work cleanup; the last project is allowed.
-    /// A project enrolled in a completion check rejects deletion before cleanup or native close.
+    /// Delete the project and its native workspace after cleaning up the project's work. You can delete the last project.
+    /// Terminals that have returned to an idle shell close with the workspace, not one pane at a time.
+    /// If the project is enrolled in a completion check, deletion stops before cleanup or workspace closure.
     /// Workspace-tab menus offer Rename, Delete and Set Workspace Goals; recovery/history remain separate.
     Delete {
         #[arg(value_parser = parse_id)]
         id: String,
     },
     /// Reconnect the exact workspace after restoring its directory; safely closed queues reopen paused.
-    /// Exact Ready readback wakes an existing queue for guarded attempt reconciliation.
-    /// The wake does not advance watchdog evidence, change Play/Pause intent or release holds.
+    /// When Trackr confirms the same workspace is Ready, the existing queue checks its attempts again.
+    /// This doesn't advance the watchdog, change Play/Pause or release holds.
     Reconcile {
         #[arg(value_parser = parse_id)]
         id: String,
@@ -111,19 +112,19 @@ enum Command {
         #[arg(long, value_parser = parse_id)]
         project_id: Option<String>,
     },
-    /// List valid project save filenames and the backend's saves directory globally.
+    /// List valid save filenames across all projects and show the backend's saves directory.
     ListSaves,
-    /// Create and select a NEW paused project from a save; ignore pinned scope.
-    /// Validate the save, then verify Editable in coexistence (otherwise the sole source) before import. Paired creation requires the connected normal two-source Herdr viewer.
-    /// Imported managed Doing stays Doing/Idle. Archived native failures appear as Done/Failed; neither restores execution authority.
+    /// Create and select a new paused project from a save, ignoring the pinned project.
+    /// Trackr validates the save and verifies the source before import. For paired sources, connect both in the standard Herdr viewer and use Editable. Otherwise, Trackr uses the only source.
+    /// Imported managed tasks in Doing stay Doing/Idle. Archived native failures appear as Done/Failed. Neither can resume execution from the save.
     /// A save cannot restore a completion-check enrollment, candidate or verdict.
-    /// On 201 the returned project UUID is committed. If workspace_binding.status is not ready, inspect this exact UUID with list; do not repeat Load.
+    /// HTTP 201 means the new project was saved. If workspace_binding.status isn't ready, find the returned UUID with list. Don't repeat Load.
     Load {
         /// Single .json filename from list-saves, never a path.
         #[arg(value_parser = parse_filename)]
         filename: String,
     },
-    /// Read imported historical evidence, never live execution claims.
+    /// Read imported history. It doesn't show what's running now.
     History {
         /// Override TASK_TRACKER_PROJECT_ID for this history read.
         #[arg(long, value_parser = parse_id)]

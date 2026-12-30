@@ -9,7 +9,7 @@ use trackr_agent_tools::{ApiClient, print_json};
 #[command(
     name = "trackr-presence",
     about = "Inspect or set backend-wide Active/AFK mode",
-    after_help = "Uses TASK_TRACKER_API_URL (default http://127.0.0.1:8000). TASK_TRACKER_PROJECT_ID is ignored. AFK deletes eligible ordinary Ask User and Prompt User to Complete Task tasks at execution after safe cleanup, without inventing answers; other human gates defer. Explicit Pause/Stop, hard provider limits and execution budgets remain authoritative. Active neither presses Play nor restores deleted tasks. No automatic retries: use show after an uncertain write."
+    after_help = "Uses TASK_TRACKER_API_URL (default http://127.0.0.1:8000) and ignores TASK_TRACKER_PROJECT_ID.\n\nIn AFK mode, Trackr deletes eligible ordinary Ask User and Prompt User to Complete Task tasks when they're due to run, after safe cleanup. It doesn't answer their questions. Other steps that need a person wait. Pause, Stop, hard provider limits and execution budgets still apply.\n\nSwitching to Active won't press Play or restore deleted tasks. The CLI never retries automatically. If you're unsure whether the mode changed, run show."
 )]
 struct Cli {
     #[command(subcommand)]

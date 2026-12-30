@@ -5,7 +5,7 @@ use super::*;
 impl Working {
     fn focus_id(&self, a: Action) -> Option<usize> {
         if let Some(form) = &self.form {
-            let fields = match form { Form::Category { .. } => 4, Form::Move { .. } => 1, _ => 0 };
+            let fields = match form { Form::Category { .. } => 4, Form::Move { .. } | Form::Rename { .. } => 1, _ => 0 };
             return match a {
                 Action::Name => Some(0), Action::Hex => Some(3),
                 Action::Choose => Some(usize::from(fields == 4)), Action::ColorFocus => Some(2),
@@ -39,7 +39,7 @@ impl Working {
             self.reveal_row(i);
             Some(i)
         } else { None };
-        self.editing_field = false;
+        self.editing_field = a == Action::Name && matches!(self.form, Some(Form::Rename { .. }));
     }
     pub(in super::super) fn activate_focus(&mut self, a: Action) {
         let restore = self.form.is_none().then_some((self.focus, self.focused_row, self.editing_field));

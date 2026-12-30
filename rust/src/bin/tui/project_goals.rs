@@ -27,7 +27,7 @@ pub(super) fn insert_goals(input: &mut Input, text: &str) -> Result<(), &'static
     let (start, end) = input.selection().unwrap_or((input.cursor, input.cursor));
     let capacity = MAX_PROJECT_GOALS_CHARS.saturating_sub(input.text.chars().count() - (end - start));
     if text.chars().nth(capacity).is_some() {
-        return Err("Limit: 10000 characters. Nothing was inserted.");
+        return Err("Workspace goals can have up to 10000 characters. Nothing was inserted.");
     }
     input.replace_exact(start, end, text);
     Ok(())
@@ -66,7 +66,7 @@ impl App {
         self.menu_focus = 0;
         self.set_menu_hover(None);
         if self.work.send(Work::ReadProjectGoals(id, session)).is_err() {
-            self.project_goals.status = "Could not load goals: the API worker stopped.".into();
+            self.project_goals.status = "Could not load goals. The API worker stopped. Restart the dashboard.".into();
         }
     }
 
@@ -103,7 +103,7 @@ impl App {
         let request = UpdateProjectGoals { expected_revision, goals: self.project_goals.input.text.clone() };
         if self.work.send(Work::SaveProjectGoals(id, session, request)).is_err() {
             self.project_goals.blocked = true;
-            self.project_goals.status = "Could not save goals: the API worker stopped. Your draft is still here.".into();
+            self.project_goals.status = "Goals not saved. The API worker stopped. Copy your draft before restarting the dashboard.".into();
             return;
         }
         self.project_goals.saving = true;
@@ -128,7 +128,7 @@ impl App {
             }
             Ok(_) if saving => {
                 editor.blocked = true;
-                editor.status = "Save not confirmed. Copy your draft, then cancel and reopen to read the current goals.".into();
+                editor.status = "Save not confirmed. Copy your draft, then cancel and reopen to check the current goals.".into();
             }
             Ok(goals) => {
                 if editor.decision_revision.is_some_and(|expected| expected != goals.revision) {
@@ -149,8 +149,8 @@ impl App {
             Err(error) if saving => {
                 // In particular, never rebase a stale draft by quietly adopting a new revision.
                 editor.blocked = true;
-                let outcome = if error.uncertain { "Save outcome unknown." } else { "Not saved." };
-                editor.status = format!("{outcome} {} Draft kept. Copy it before reopening to review the saved goals.", error.message);
+                let outcome = if error.uncertain { "Save not confirmed." } else { "Goals not saved." };
+                editor.status = format!("{outcome} {} Your draft is still here. Copy it before reopening to check the saved goals.", error.message);
             }
             Err(error) => {
                 editor.status = format!("Could not load goals: {} Cancel and reopen to retry.", error.message);

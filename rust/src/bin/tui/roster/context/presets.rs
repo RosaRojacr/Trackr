@@ -142,7 +142,7 @@ impl Inspector {
             Form::Save { input: Input::new(prefill), focus: 0, caption, error: String::new() }
         } else {
             match panel.preset_request(&guard, PresetCommand::List) {
-                Ok(reply) => { self.notice = "Listing private presets…".into(); Form::Listing(reply) }
+                Ok(reply) => { self.notice = "Loading private presets…".into(); Form::Listing(reply) }
                 Err(error) => { self.preset_failure(error); return; }
             }
         };
@@ -164,7 +164,7 @@ impl Inspector {
         }
         let Form::Save { input, error, .. } = &mut dialog.form else { return; };
         if !valid_preset_name(&input.text) {
-            *error = "Use a filename without .zip, a leading dot, outer spaces, or path separators (251 bytes max).".into();
+            *error = "Use up to 251 bytes. Omit .zip, path separators, a leading dot and spaces at either end.".into();
             return;
         }
         let name = input.text.clone();
@@ -180,7 +180,7 @@ impl Inspector {
             Ok(reply) => {
                 self.notice = match (save, dialog.guard.target.category()) {
                     (true, true) => "Saving category preset…", (false, true) => "Adding category from preset…",
-                    (true, false) => "Saving context preset…", (false, false) => "Replacing selected agent context…",
+                    (true, false) => "Saving context preset…", (false, false) => "Replacing the selected agent’s context…",
                 }.into();
                 self.preset.as_mut().unwrap().form = Form::Submitted { filename, save, reply };
             }
@@ -197,7 +197,7 @@ impl Inspector {
                 Err(TryRecvError::Empty) => {}
                 Ok(PickerResult::Cancelled) => { self.preset = None; self.notice.clear(); }
                 Ok(PickerResult::Explorer(reason)) => { self.preset = None; self.notice = format!("Cannot open preset: {reason}"); }
-                Err(TryRecvError::Disconnected) => { self.preset = None; self.notice = "Preset file chooser disconnected.".into(); }
+                Err(TryRecvError::Disconnected) => { self.preset = None; self.notice = "Lost contact with the preset file picker.".into(); }
                 Ok(PickerResult::Selected(filename)) => match listed_name(names, &filename) {
                     Some(name) => self.submit_preset(name.to_owned(), false),
                     None => self.preset_failure(OwnerFailure::Conflict.into()),
@@ -246,12 +246,12 @@ impl Inspector {
         let denied = matches!(cause, Some(OwnerFailure::Denied));
         if denied { self.reset_sample(); }
         self.notice = match cause {
-            Some(OwnerFailure::Denied) => "Private preset access denied for this owner.",
-            Some(OwnerFailure::Conflict) => "Preset or selected context changed. Reopen after refresh; no automatic retry.",
-            Some(OwnerFailure::Nonportable) => "Protected or incompatible context (including differing tools) cannot be transferred. No change made.",
+            Some(OwnerFailure::Denied) => "You don’t have permission to use this agent’s presets.",
+            Some(OwnerFailure::Conflict) => "The preset or context changed. Reopen it after the refresh; no automatic retry.",
+            Some(OwnerFailure::Nonportable) => "Nothing changed. The context is protected, incompatible or uses different tools.",
             Some(OwnerFailure::Invalid) => "Invalid preset name or archive. No preset applied.",
-            Some(OwnerFailure::Unavailable) => "Preset or selected agent is unavailable; an idle verified session is required.",
-            _ => "Preset operation not confirmed. Refreshing live context; no automatic retry.",
+            Some(OwnerFailure::Unavailable) => "Preset or agent unavailable. Trackr needs to verify the session while the agent is idle.",
+            _ => "Couldn’t confirm the preset change. Refreshing context; no automatic retry.",
         }.into();
         if let Some(panel) = &mut self.owner_panel { panel.reread_preset(denied); }
     }

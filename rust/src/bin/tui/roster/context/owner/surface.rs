@@ -16,36 +16,36 @@ impl Panel {
         let (caption, description) = match (&self.mode, intent) {
             (Mode::Edit(t), _) if t.id.is_none() => ("Add live text", "Append to the current OMP context · not a policy note"),
             (Mode::Edit(t), _) if t.id.as_deref() == Some("message_tip") =>
-                ("Replace active tip · operator user message", "New sibling branch; the original message and any signature are preserved."),
+                ("Replace latest user message", "Creates a new branch. Keeps the original message and any signature."),
             (Mode::Edit(_), _) => ("Edit live text", "Changes the current OMP context"),
             (Mode::RemoveLive(t), _) if t.id.as_deref() == Some("message_tip") =>
-                ("Remove active tip?", "Moves the active branch; the original message is retained."),
+                ("Remove latest message?", "Moves back one message on this branch. The original stays in history."),
             (Mode::RemoveLive(_), _) => ("Remove live entry?", "Changes the current OMP context"),
             (Mode::Request(d), _) => match d.action {
-                RequestAction::Replace if d.image => ("Replace request image", "Enter a local PNG, JPEG, GIF or WebP path. Only its bytes go to the selected owner."),
-                RequestAction::Replace => ("Replace request input", "Changes only this source in future requests, not its historical record."),
-                RequestAction::Exclude => ("Exclude request input?", "Omit the selected source from future requests. No tool is replayed."),
-                RequestAction::Restore if d.expired => ("Discard expired request edit?", "The source grant expired. Only the pending override will be cleared."),
-                RequestAction::Restore => ("Restore request input?", "Use the original source on future requests. No history changes."),
+                RequestAction::Replace if d.image => ("Replace request image", "Enter a local PNG, JPEG, GIF or WebP path. The agent gets the image, not the path."),
+                RequestAction::Replace => ("Replace request input", "Changes this input in future requests only. History stays intact."),
+                RequestAction::Exclude => ("Exclude request input?", "Omit this input from future requests without rerunning any tools."),
+                RequestAction::Restore if d.expired => ("Discard expired request edit?", "Permission to edit this source expired. Only the pending edit will be cleared."),
+                RequestAction::Restore => ("Restore request input?", "Use the original input in future requests. History stays intact."),
             },
-            (_, Some(Intent::Choose)) => ("New owner content", "Choose what to create and where it takes effect"),
-            (_, Some(Intent::Category)) => ("New category", "Organizes owner content only · not sent to the provider"),
-            (_, Some(Intent::Entry)) => ("New entry", "Named authored content · choose its effect below"),
+            (_, Some(Intent::Choose)) => ("Add to context", "Choose what to add and when the agent should use it."),
+            (_, Some(Intent::Category)) => ("New category", "Categories organize your entries. They aren’t sent to the provider."),
+            (_, Some(Intent::Entry)) => ("New entry", "Choose whether to send this entry or keep it as a reference."),
             (_, Some(Intent::Rename)) if self.form.as_ref().is_some_and(|form| matches!(form.target, Target::BuiltinCategory(_))) =>
-                ("Rename built-in category", "Display name only · context and provider requests are unchanged"),
-            (_, Some(Intent::Rename)) => ("Rename", "Changes only the name · no provider effect"),
-            (_, Some(Intent::Body)) => ("Edit authored entry", "Change the body or its future-request effect"),
+                ("Rename built-in category", "Only the display name changes. Context and requests stay the same."),
+            (_, Some(Intent::Rename)) => ("Rename", "Only the name changes. Requests stay the same."),
+            (_, Some(Intent::Body)) => ("Edit entry", "Edit the text or choose whether to send it with future requests."),
             (_, Some(Intent::ToolField)) => ("Edit tool field", "Private reference only · no changes to the registered tool"),
-            (_, Some(Intent::Note)) => ("New policy note", "Adds an independent instruction for an eligible future request"),
-            (_, Some(Intent::PolicyBody)) => ("Edit policy note", "Changes a future-request instruction · not live OMP text"),
-            (_, Some(Intent::Move)) => ("Move · choose destination", "Organizes owner content only · Enter confirms"),
-            (_, Some(Intent::Delete)) => ("Remove selected owner content?", "No cascade · removal of an opted-in body changes future policy"),
-            (_, Some(Intent::Exclude)) => ("Exclude this origin?", "Future policy only · current message is not edited"),
-            (_, Some(Intent::Restore)) => ("Restore this origin?", "Removes the future-policy exclusion · no history rewritten"),
+            (_, Some(Intent::Note)) => ("New policy note", "Adds an instruction to future requests when eligible."),
+            (_, Some(Intent::PolicyBody)) => ("Edit policy note", "Changes future instructions, not the current OMP context."),
+            (_, Some(Intent::Move)) => ("Move to…", "Only the location changes. Press Enter to move."),
+            (_, Some(Intent::Delete)) => ("Remove this content?", "Also removes nested entries and their instructions from future requests."),
+            (_, Some(Intent::Exclude)) => ("Exclude this source?", "Applies to future requests only. The current message stays intact."),
+            (_, Some(Intent::Restore)) => ("Restore this source?", "Allows this source in future requests. History stays intact."),
             _ => return,
         };
         let description = if matches!(self.mode, Mode::Edit(_)) && self.locked() {
-            "Draft only until a fresh idle OMP sample verifies the target"
+            "Draft only. Trackr must verify the entry while OMP is idle before saving."
         } else { description };
         menu_text(f,scene,head,caption,LILAC,PAPER);
         text(f,effect,description,FG,PAPER);
@@ -84,7 +84,7 @@ impl Panel {
                     (Mode::RemoveLive(t), _) => format!("Session: {}\nLive target: {}",t.session_id,t.id.as_deref().unwrap_or("")),
                     (Mode::Request(d), _) => format!("Request source: {}\nSession: {}", d.label, d.scope.session_id),
                     (_,Some(Target::Origin(s,o) | Target::Exclusion(s,o))) => format!("Session: {s}\nOrigin: {o}"),
-                    (_,Some(Target::Category(id) | Target::Entry(id) | Target::Note(id))) => format!("Stable owner ID: {id}"),
+                    (_,Some(Target::Category(id) | Target::Entry(id) | Target::Note(id))) => format!("Item ID: {id}"),
                     _ => String::new(),
                 };
                 f.render_widget(Paragraph::new(identity).wrap(ratatui::widgets::Wrap { trim:false }).style(Style::default().fg(FG).bg(PAPER)),body);
@@ -117,20 +117,16 @@ impl Panel {
                 }
                 if let Some(ed) = self.editor.as_mut() {
                     let field = self.form.as_ref().and_then(|form| form.field.as_ref());
-                    let [raw,formatted] = Layout::horizontal([Constraint::Fill(1),Constraint::Length(if field.is_some() { 0 } else { body_label.width / 2 })]).areas(body_label);
                     let image_path = matches!(&self.mode, Mode::Request(d) if d.image);
-                    for (rect,label,ctl,selected) in [(raw,field.map_or(if image_path { "Local replacement image path" } else { "Body · Raw (F6)" }, |f| f.label.as_str()),Control::Raw,!self.formatted),
-                        (formatted,"Formatted (F5)",Control::Formatted,self.formatted)] {
-                        if rect.is_empty() || image_path && ctl == Control::Formatted { continue; }
-                        text(f,rect,label,if selected && !name_focus { LILAC } else { LINE_NUMBER },PAPER);
-                        self.controls.push((rect,ctl));
-                    }
+                    let label = field.map_or(if image_path { "Local replacement image path" } else { "Body · Raw (F6)" }, |f| f.label.as_str());
+                    text(f,body_label,label,if !self.formatted && !name_focus { LILAC } else { LINE_NUMBER },PAPER);
+                    self.controls.push((body_label,Control::Raw));
                     ed.draw(f,scene,body_rect,self.formatted,editable && !name_focus,true);
                     self.controls.push((body_rect,Control::Body));
                 }
             }
         }
-        let message = if self.writing() { "Saving · awaiting selected owner's readback…" }
+        let message = if self.writing() { "Saving · waiting for the agent to confirm…" }
             else if !self.message.is_empty() { &self.message } else { self.hint() };
         text(f,status,message,LILAC,PAPER);
         let confirm = matches!(self.mode,Mode::RemoveLive(_)) || matches!(&self.mode,Mode::Request(d) if d.action != RequestAction::Replace)
@@ -159,7 +155,7 @@ impl Panel {
     }
 
     pub(in super::super) fn draw_conflict(&mut self, f: &mut Frame, scene: &mut Scene, pointer: Option<(u16, u16)>) {
-        const QUESTION: &str = "The edits you've made conflict with recent edits the agent has made to its own context.";
+        const QUESTION: &str = "This entry changed while you were editing. Overwrite the newer version or discard your edits?";
         const BUTTONS: [(&str, Action); 2] = [
             ("Overwrite", Action::Overwrite),
             ("Discard", Action::DiscardConflict),

@@ -86,6 +86,7 @@ enum AgentRouting {
 
 enum TurnMode<'a> {
     Task,
+    Reconcile,
     Diagnostic { parent: Uuid, checkpoint: EffectCheckpoint },
     Recovery(&'a recovery_owner::Case),
     Subagents(&'a [SubagentDefinition]),
@@ -204,7 +205,7 @@ enum RuntimePhase {
     Cleaned,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 struct RuntimeEvidence {
     identity: RuntimeIdentity,
     phase: RuntimePhase,
@@ -337,6 +338,7 @@ enum RuntimeDisposition {
     RestoreReferenced,
     Close,
     PreserveIdleNamed,
+    RemoveWorkspace,
 }
 
 struct TrackedRuntime {
@@ -345,7 +347,7 @@ struct TrackedRuntime {
     persisted: Vec<ProcessIdentity>,
 }
 
-fn runtime_database(path: &Path) -> Result<Connection> {
+pub(crate) fn runtime_database(path: &Path) -> Result<Connection> {
     let db = Connection::open(path).map_err(|error| error.to_string())?;
     db.busy_timeout(Duration::from_secs(5))
         .map_err(|error| error.to_string())?;
@@ -357,6 +359,9 @@ fn runtime_database(path: &Path) -> Result<Connection> {
         operation_id TEXT PRIMARY KEY, runtime_id TEXT NOT NULL, request TEXT NOT NULL,
         receipt TEXT);
         CREATE INDEX IF NOT EXISTS managed_model_changes_runtime ON managed_model_changes(runtime_id);
+        CREATE TABLE IF NOT EXISTS managed_model_observations (
+        runtime_id TEXT NOT NULL, sequence INTEGER NOT NULL, receipt TEXT NOT NULL,
+        PRIMARY KEY(runtime_id,sequence));
         CREATE TABLE IF NOT EXISTS project_managed_sessions (
         project_id TEXT NOT NULL, slot_key TEXT NOT NULL, evidence TEXT NOT NULL,
         PRIMARY KEY(project_id,slot_key));",
@@ -390,6 +395,70 @@ fn source_incarnation_gone(expected: &str) -> Result<bool> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
         _ => Err("Cannot prove the captured Herdr process is gone.".into()),
     }
+}
+
+pub(crate) fn require_retired_receiver(incarnation: &str) -> Result<()> {
+    if !source_incarnation_gone(incarnation)? {
+        return Err("The specified previous Herdr receiver is still alive.".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_retired_leases(db: &Connection, endpoint: &str, incarnation: &str, crash: bool) -> Result<()> {
+    let boot = boot_identity()?;
+    let mut rows = db.prepare("SELECT project_id,slot_key,evidence,processes FROM project_managed_runtimes")
+        .map_err(|e| e.to_string())?;
+    let mut rows = rows.query([]).map_err(|e| e.to_string())?;
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let text = |i| row.get::<_, String>(i).map_err(|e| e.to_string());
+        let evidence: RuntimeEvidence = serde_json::from_str(&text(2)?).map_err(|e| e.to_string())?;
+        let processes: Vec<ProcessIdentity> = serde_json::from_str(&text(3)?).map_err(|e| e.to_string())?;
+        let id = &evidence.identity;
+        if id.project.to_string() != text(0)? || id.slot != text(1)?
+            || id.endpoint != endpoint || id.incarnation != incarnation
+            || incarnation.split_once(':').map(|v| v.0) != Some(id.boot.as_str())
+            || (id.boot == boot && processes.iter().chain(evidence.shell.iter()).chain(evidence.root.iter()).any(|p| !p.confirmed_gone()))
+        {
+            return Err("An old runtime is foreign or still owns a process; no leases were retired.".into());
+        }
+        if crash && id.slot == recovery_owner::SLOT && evidence.phase == RuntimePhase::Stopping {
+            let retired: bool = db.query_row("SELECT EXISTS(
+                SELECT 1 FROM worker_runtime_cleanup c JOIN project_managed_prompt_sources p USING(project_id,runtime_id)
+                JOIN recovery_owner_turns o ON o.operation=p.task_id JOIN project_managed_sessions s USING(project_id)
+                WHERE c.runtime_id=?1 AND c.project_id=?2 AND c.decision='guard_refused'
+                AND s.slot_key='recovery-owner' AND p.evidence=s.evidence
+                AND json_set(s.evidence,'$.phase','stopping')=?3 AND o.state IN ('waiting_input','held','finished'))",
+                params![id.id.to_string(),text(0)?,text(2)?], |r|r.get(0)).map_err(|e|e.to_string())?;
+            if !retired { return Err("Recovery owner lacks a terminal stop receipt.".into()); }
+            continue;
+        }
+        // A decision can finish before its guarded pane close. Only a reboot
+        // proves the refused close no longer leaves a live worker behind.
+        if crash && id.boot != boot && evidence.phase == RuntimePhase::Stopping {
+            let retired: bool = db.query_row("SELECT EXISTS(
+                SELECT 1 FROM worker_runtime_cleanup c
+                JOIN project_managed_sessions s USING(project_id)
+                JOIN project_session_provenance p USING(project_id,slot_key)
+                JOIN connection_decisions d ON d.id=p.task_id
+                JOIN connections k ON k.id=d.connection_id AND k.project_id=p.project_id
+                WHERE c.runtime_id=?1 AND c.project_id=?2 AND c.decision='guard_refused'
+                  AND d.status IN ('resolved','failed','cancelled') AND d.snapshot->>'$.status'=d.status
+                  AND p.active AND p.session_id=s.evidence->>'$.session'
+                  AND p.slot_key=json_array(s.evidence->>'$.model',d.id)
+                  AND s.evidence->>'$.phase'='running' AND json_set(s.evidence,'$.phase','stopping')=?3)",
+                params![id.id.to_string(),text(0)?,text(2)?], |r|r.get(0)).map_err(|e|e.to_string())?;
+            if !retired { return Err("Decision worker lacks an exact terminal stop receipt.".into()); }
+            continue;
+        }
+        if evidence.phase != RuntimePhase::Running
+            && (!matches!(evidence.phase, RuntimePhase::CreatingTab | RuntimePhase::TabCreated | RuntimePhase::StartingAgent)
+                || evidence.root.is_some() || evidence.session.is_some() || evidence.session_file.is_some()
+                || !processes.is_empty() || recover_root(&evidence.extension).is_some())
+        {
+            return Err("An incomplete runtime has uncertain conversation evidence; no leases were retired.".into());
+        }
+    }
+    Ok(())
 }
 
 /// Only an authenticated snapshot of the *enrolled* server can turn a missing
@@ -467,13 +536,40 @@ impl<'a> NativePresence<'a> {
                 .ok_or("Native OMP pane and agent witnesses disagree; journal resume refused.")?;
             let path = agent.pointer("/agent_session/value").and_then(Value::as_str).map(Path::new)
                 .filter(|path| path.is_absolute()).ok_or("Native OMP journal is unknown; journal resume refused.")?;
-            let occupied = fs::metadata(path).map_err(|e| format!("Cannot verify native OMP journal; resume refused: {e}"))?;
+            // OMP advertises a fresh session before writing its first turn.
+            // A distinct, absent leaf in an existing journal directory
+            // cannot be a second link to the retained inode. Don't ignore a
+            // missing parent, dangling symlink or an unknown session witness.
+            let occupied = match fs::metadata(path) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && path != file
+                    && path.parent().is_some_and(Path::is_dir) && path.extension().is_some_and(|ext| ext == "jsonl")
+                    && agent.pointer("/agent_session/source").and_then(Value::as_str) == Some("herdr:omp")
+                    && agent["occupancy_id"].as_str().is_some_and(|id| Uuid::parse_str(id).is_ok_and(|id| !id.is_nil()))
+                    && agent["occupancy_id"] == pane["occupancy_id"]
+                    && fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    && file.is_file() => continue,
+                Err(e) => return Err(format!("Cannot verify native OMP journal; resume refused: {e}")),
+            };
             if !occupied.is_file() {
                 return Err("Native OMP journal is not a regular file; resume refused.".into());
             }
             if target.dev() == occupied.dev() && target.ino() == occupied.ino() {
                 return Err("The retained OMP journal is already open on this native source; no second agent was started.".into());
             }
+        }
+        Ok(())
+    }
+
+    fn require_model_session(&self, evidence: &RuntimeEvidence) -> Result<()> {
+        let agent = evidence.pane.as_deref().and_then(|pane| self.agents.get(pane))
+            .ok_or("Native model observation has no enrolled agent in the bound inventory.")?;
+        if agent["agent"] != "omp"
+            || agent.pointer("/agent_session/source").and_then(Value::as_str) != Some("herdr:omp")
+            || agent.pointer("/agent_session/value").and_then(Value::as_str).map(Path::new) != evidence.session_file.as_deref()
+            || evidence.session_file.is_none()
+        {
+            return Err("Native model observation does not match the enrolled journal in Herdr.".into());
         }
         Ok(())
     }
@@ -1117,7 +1213,7 @@ impl Drop for ExecutionActivityGuard {
 }
 
 /// One process-wide gate covers the root and all in-process children. Its clock
-/// measures the union of quota suspension, even while earlier calls/tools drain.
+/// measures the union of quota and resource holds while earlier calls drain.
 /// This controller is polled beside the turn, never detached from its lifetime.
 struct TurnPauseControl {
     directory: PathBuf,
@@ -1126,6 +1222,7 @@ struct TurnPauseControl {
     session: String,
     pid: u32,
     usage: watch::Receiver<crate::usage::UsageStatus>,
+    resources: watch::Receiver<crate::resources::State>,
     intent: DispatchPause,
     waits: Arc<StdMutex<HashMap<Uuid, UsageWait>>>,
     wait: Option<UsageWaitGuard>,
@@ -1159,6 +1256,7 @@ impl TurnPauseControl {
                 .ok_or("Missing native pause process identity.")?
                 .pid,
             usage: executor.usage.subscribe(),
+            resources: executor.usage.resources.subscribe(),
             intent: executor.dispatch_gate(project, owner)?,
             waits: executor.usage_waits.clone(),
             wait: None,
@@ -1218,7 +1316,10 @@ impl TurnPauseControl {
     }
 
     fn publish(&mut self) -> Result<()> {
-        let quota = self.usage.borrow_and_update().paused;
+        // The native quota bit is the clock-stopping automatic hold. Never
+        // fold this into user dispatch intent or persist it as provider quota.
+        let resource_hold = self.resources.borrow_and_update().held(self.task);
+        let quota = self.usage.borrow_and_update().paused || resource_hold;
         let dispatch = self.intent.paused();
         if self.published.is_some_and(|(at, old_quota, old_dispatch)| {
             at.elapsed() < PAUSE_REFRESH && quota == old_quota && dispatch == old_dispatch
@@ -1297,6 +1398,7 @@ impl TurnPauseControl {
                 biased;
                 _ = cancelled.cancelled() => return "Task execution was cancelled.".into(),
                 changed = self.usage.changed(), if usage_open => { usage_open = changed.is_ok(); }
+                _ = self.resources.changed() => {}
                 changed = self.intent.changed(), if intent_open => { intent_open = changed.is_ok(); }
                 _ = sleep(POLL) => {}
             }
@@ -1521,12 +1623,13 @@ impl VerifiedOmpExecutor {
     ) -> Result<()> {
         let mut intent = self.dispatch_gate(project, owner)?;
         let mut usage = self.usage.subscribe();
+        let mut resources = self.usage.resources.subscribe();
         let mut usage_open = true;
         let mut wait = None;
         let mut cancelled = cancellation.clone();
         loop {
             check_cancel(cancellation)?;
-            let held = self.usage.snapshot().paused;
+            let held = self.usage.snapshot().paused || resources.borrow_and_update().held(task);
             if held && wait.is_none() {
                 wait = Some(UsageWaitGuard::start(self.usage_waits.clone(), task));
             } else if !held {
@@ -1539,6 +1642,7 @@ impl VerifiedOmpExecutor {
                 biased;
                 _ = cancelled.cancelled() => return Err("Task execution was cancelled.".into()),
                 changed = usage.changed(), if usage_open => { usage_open = changed.is_ok(); }
+                _ = resources.changed() => {}
                 _ = intent.changed() => {}
             }
         }
@@ -1594,7 +1698,15 @@ impl VerifiedOmpExecutor {
 
     async fn authorized_task(&self, mut task: Task) -> Result<(Self, Task)> {
         store::require_managed_task(&task).map_err(|error| error.to_string())?;
+        self.reconcile_recovered(Some(task.project_id)).await?;
+        let project =
+            crate::project_binding::authorize(&self.database, &self.herdr, task.project_id)
+                .await
+                .map_err(|error| error.to_string())?;
         if let Some(owner) = task.agent_id {
+            // Observe idle native selections before choosing a dispatch model;
+            // Play must not race the periodic roster refresh into a stale call.
+            self.observe_enrolled_runtimes(task.project_id, None).await?;
             task.model = Some(
                 store::get_managed_agent_in(&self.database, task.project_id, owner)
                     .map_err(|error| error.to_string())?
@@ -1603,11 +1715,6 @@ impl VerifiedOmpExecutor {
         }
         store::resolve_managed_agent_in(&self.database, &mut task)
             .map_err(|error| error.to_string())?;
-        self.reconcile_recovered(Some(task.project_id)).await?;
-        let project =
-            crate::project_binding::authorize(&self.database, &self.herdr, task.project_id)
-                .await
-                .map_err(|error| error.to_string())?;
         let mut executor = self.clone();
         executor.herdr = self.bound_source(&project)?;
         task.space_id = project.workspace_binding.workspace_id;
@@ -1681,7 +1788,7 @@ impl VerifiedOmpExecutor {
         ).map_err(|error| error.to_string())?;
         if pending {
             return Err(
-                "A native model operation has an unconfirmed outcome; new dispatch is quarantined."
+                "Trackr can't start new work until it verifies the last native model change."
                     .into(),
             );
         }
@@ -1745,7 +1852,7 @@ impl VerifiedOmpExecutor {
                 );
             }
             let processes = serde_json::from_str(&processes).map_err(|error| error.to_string())?;
-            let agent = evidence.restore(processes)?;
+            let mut agent = evidence.restore(processes)?;
             if !agent
                 .root
                 .as_ref()
@@ -1769,6 +1876,14 @@ impl VerifiedOmpExecutor {
             let mut source = self.clone();
             source.herdr = self.bound_source(&authorized)?;
             source.agent_info(&agent).await?;
+            capture_native_model(&self.database, &authorized, &RuntimeEvidence::capture(&agent)?)?;
+            let pending_model: bool = runtime_database(&self.database)?.query_row(
+                "SELECT EXISTS(SELECT 1 FROM managed_model_changes WHERE runtime_id=?1 AND receipt IS NULL)",
+                [identity.id.to_string()], |row| row.get(0),
+            ).map_err(|error| error.to_string())?;
+            if !pending_model {
+                agent.model = self.runtime_model(&agent)?;
+            }
             let ready = read_receipt(&agent.directory.join("ready.json"))?
                 .ok_or("Named runtime has no verified native model capability receipt.")?;
             let pid = agent
@@ -1783,7 +1898,7 @@ impl VerifiedOmpExecutor {
             if ready["sessionId"].as_str() != Some(session)
                 || ready["pid"].as_u64() != Some(u64::from(pid))
             {
-                return Err("This existing native session does not support verified context-preserving model selection.".into());
+                return Err("This native session can't verify that switching models will preserve the conversation.".into());
             }
             let pending: Option<String> = runtime_database(&self.database)?.query_row(
                 "SELECT request FROM managed_model_changes WHERE runtime_id=?1 AND receipt IS NULL",
@@ -1791,13 +1906,13 @@ impl VerifiedOmpExecutor {
             if (agent.model != model || pending.is_some())
                 && ready["modelSwitchSupported"].as_bool() != Some(true)
             {
-                return Err("This existing native session does not support verified context-preserving model selection.".into());
+                return Err("This native session can't verify that switching models will preserve the conversation.".into());
             }
             let (request, publish) = if let Some(request) = pending {
                 let request: Value =
                     serde_json::from_str(&request).map_err(|error| error.to_string())?;
                 if request["model"].as_str() != Some(model) {
-                    return Err("The previous native model operation is unconfirmed; reconcile its exact selected model before another change.".into());
+                    return Err("Trackr couldn't confirm the last model change. Verify which model is selected before changing it again.".into());
                 }
                 (request, false)
             } else {
@@ -1841,7 +1956,7 @@ impl VerifiedOmpExecutor {
                 if !agent.root.as_ref().is_some_and(ProcessIdentity::alive)
                     || Instant::now() >= deadline
                 {
-                    return Err("Native model operation outcome is unknown; retained ownership and operation are quarantined, not retried.".into());
+                    return Err("Trackr couldn't verify the model change. It kept the session and operation on hold and didn't retry.".into());
                 }
                 sleep(POLL).await;
             };
@@ -1973,12 +2088,36 @@ impl VerifiedOmpExecutor {
         if evidence.session_file.is_none() && evidence.phase == RuntimePhase::ClosingPane {
             return Ok(None);
         }
-        let session = evidence
-            .session
-            .ok_or("Retained conversation has no exact session ID.")?;
-        let file = evidence
-            .session_file
-            .ok_or("Retained conversation has no exact session path.")?;
+        let session = evidence.session.ok_or("Retained conversation has no exact session ID.")?;
+        let file = evidence.session_file.ok_or("Retained conversation has no exact session path.")?;
+        if fs::symlink_metadata(&file).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            && file.is_absolute() && file.parent().is_some_and(Path::is_dir)
+            && file.to_str().is_some_and(|s| s.ends_with(&format!("_{session}.jsonl")))
+            && Uuid::parse_str(&session).is_ok_and(|id| !id.is_nil())
+            && evidence.identity.boot != boot_identity()? && evidence.identity.occupancy_id.is_some()
+            && let Some(owner) = slot_owner(slot).filter(|id| slot == format!("agent:{id}"))
+        {
+            // A never-used roster seat can have an advertised path but no
+            // journal. Require an exact archived lease and no recorded use.
+            // Keep that archive; never synthesize a file or replay a prompt.
+            let db = runtime_database(&self.database)?;
+            let unused: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_installation_cold_runtimes r
+                    JOIN project_managed_sessions s USING(project_id,slot_key)
+                    JOIN native_installation_cold_sources c ON c.endpoint=r.evidence->>'$.identity.endpoint'
+                        AND c.incarnation=r.evidence->>'$.identity.incarnation'
+                    WHERE r.project_id=?1 AND r.slot_key=?2 AND r.runtime_id=?3 AND r.evidence=s.evidence
+                        AND r.evidence->>'$.phase'='running')
+                 AND NOT EXISTS(SELECT 1 FROM native_task_sessions WHERE session_id=?4)
+                 AND NOT EXISTS(SELECT 1 FROM project_session_provenance WHERE project_id=?1 AND slot_key=?2
+                    AND (active OR session_id IS NOT NULL))
+                 AND NOT EXISTS(SELECT 1 FROM project_managed_prompt_sources WHERE runtime_id=?3)
+                 AND NOT EXISTS(SELECT 1 FROM tasks WHERE project_id=?1 AND agent_id=?5
+                    AND (execution_state!='idle' OR status!='todo'))",
+                params![project.id.to_string(), slot, evidence.identity.id.to_string(), session, owner.to_string()],
+                |r| r.get(0)).map_err(|e| e.to_string())?;
+            if unused { return Ok(None); }
+        }
         verify_session_header(&file, &session, &evidence.cwd)?;
         Ok(Some((session, file)))
     }
@@ -2152,11 +2291,18 @@ impl VerifiedOmpExecutor {
         )
         .map_err(|error| error.to_string())?;
         tx.execute(
+            "DELETE FROM managed_model_observations WHERE runtime_id=?1",
+            [identity.id.to_string()],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.execute(
             "UPDATE connection_task_attempts SET worker_cleanup_verified=1
              WHERE json_extract(worker_dispatch,'$.runtime.identity.id')=?1
+               AND json_extract(worker_dispatch,'$.runtime.identity.project')=?2
+               AND json_extract(worker_dispatch,'$.runtime.identity.slot')=?3
                AND EXISTS(SELECT 1 FROM tasks WHERE id=task_id AND project_id=?2
                  AND status='doing' AND execution_state='running' AND native_source_json IS NULL)",
-            params![identity.id.to_string(), identity.project.to_string()],
+            params![identity.id.to_string(), identity.project.to_string(), identity.slot],
         ).map_err(|error| error.to_string())?;
         tx.execute(
             "UPDATE worker_runtime_cleanup SET last_ms=?2,detail=detail || '; custody release confirmed'
@@ -2182,6 +2328,7 @@ impl VerifiedOmpExecutor {
         key: &(Uuid, String, String),
         slot: &Arc<Mutex<SpaceAgent>>,
         agent: &mut SpaceAgent,
+        disposition: RuntimeDisposition,
     ) -> Result<()> {
         let identity = agent
             .runtime
@@ -2189,7 +2336,7 @@ impl VerifiedOmpExecutor {
             .ok_or("No exact managed runtime evidence for cleanup")?;
         let mut cleanup = self.clone();
         cleanup.herdr = self.captured_source(identity.project, &identity.endpoint, &identity.incarnation)?;
-        cleanup.stop(agent).await?;
+        cleanup.stop(agent, disposition).await?;
         self.release_runtime(agent)?;
         let mut agents = self.agents.lock().await;
         if agents
@@ -2357,7 +2504,7 @@ impl VerifiedOmpExecutor {
             let id = &evidence.identity;
             cleanup.herdr = self.captured_source(id.project, &id.endpoint, &id.incarnation)?;
             let mut agent = evidence.restore(processes)?;
-            cleanup.stop(&mut agent).await?;
+            cleanup.stop(&mut agent, RuntimeDisposition::Close).await?;
             self.release_runtime(&agent)?;
         }
         Ok(())
@@ -2428,6 +2575,13 @@ impl VerifiedOmpExecutor {
                 if self.agents.lock().await.contains_key(&key) {
                     return Ok(());
                 }
+                // A retained recovery close belongs to the actor's readback,
+                // not another task's dispatch preflight. Never resend it here.
+                if disposition == RuntimeDisposition::RestoreReferenced && slot_key == recovery_owner::SLOT
+                    && matches!(evidence.phase, RuntimePhase::Stopping | RuntimePhase::ClosingPane | RuntimePhase::Cleaned)
+                {
+                    return Ok(());
+                }
                 if !expected_slots.contains_key(&project) {
                     let slots = store::expected_workers(&self.database, project).map_err(|e| e.to_string())?
                         .into_iter().filter(|worker| !worker.cancelled && worker.dispatch.as_deref() != Some("null"))
@@ -2436,7 +2590,7 @@ impl VerifiedOmpExecutor {
                 }
                 if expected_slots[&project].contains(&slot_key) {
                     if disposition != RuntimeDisposition::RestoreReferenced {
-                        return Err("An unresolved worker still owns this runtime; no blind cleanup was sent.".into());
+                        return Err("A worker still owns this runtime. Trackr didn't request cleanup because the worker's status is uncertain.".into());
                     }
                     // A live attempt's native seat is not restart authority.
                     // The receipt reader may still need its private runtime.
@@ -2485,7 +2639,7 @@ impl VerifiedOmpExecutor {
                 }
                 let mut cleanup = self.clone();
                 cleanup.herdr = self.captured_source(project, &endpoint, &incarnation)?;
-                cleanup.stop(&mut agent).await?;
+                cleanup.stop(&mut agent, disposition).await?;
                 self.release_runtime(&agent)
             }.await;
             if let Err(error) = result {
@@ -2541,7 +2695,7 @@ impl VerifiedOmpExecutor {
                     Ok(false) => {}
                 }
             }
-            if let Err(error) = self.cleanup_slot(&key, &slot, &mut agent).await {
+            if let Err(error) = self.cleanup_slot(&key, &slot, &mut agent, disposition).await {
                 errors.push(error);
             }
         }
@@ -2705,6 +2859,10 @@ impl VerifiedOmpExecutor {
             // Override a pin even if the existing legacy daemon inherited one.
             "TRACKR_CONTEXT_BRIDGE_SHA256=".to_owned()
         };
+        if let Some(launch) = launch {
+            launch.wait_for_focus(&self.herdr).await?;
+            check_cancel(cancellation)?;
+        }
         agent.phase = RuntimePhase::CreatingTab;
         if let Err(error) = self.persist_runtime(agent) {
             agent.phase = RuntimePhase::Prepared;
@@ -2726,8 +2884,17 @@ impl VerifiedOmpExecutor {
                 &context_pin,
         ];
         let created = if launch.is_some() {
-            self.herdr.create_pending_tab(create, identity.workspace_durable_id.ok_or("Missing durable workspace")?)
-                .await.map_err(|e| e.to_string())?
+            match self.herdr.create_pending_tab(create, identity.workspace_durable_id.ok_or("Missing durable workspace")?).await {
+                Ok(created) => created,
+                Err(HerdrError::Rejected) => {
+                    // Only a correlated pre-create refusal can roll back to the
+                    // no-effect phase. Lost replies must retain CreatingTab.
+                    agent.phase = RuntimePhase::Prepared;
+                    self.persist_runtime(agent)?;
+                    return Err("Herdr declined the launch before creating a tab. Keep the original workspace active until OMP opens.".into());
+                }
+                Err(e) => return Err(e.to_string()),
+            }
         } else { self.cli(create).await? };
         let pane = &created["root_pane"];
         if pane["workspace_id"].as_str() != Some(&agent.workspace) {
@@ -2785,6 +2952,10 @@ impl VerifiedOmpExecutor {
         }
         if let Some((_, file)) = &resume {
             arguments.extend(["--resume", path(file)?]);
+        }
+        if let Some(launch) = launch {
+            launch.wait_for_focus(&self.herdr).await?;
+            check_cancel(cancellation)?;
         }
         agent.phase = RuntimePhase::StartingAgent;
         if let Err(error) = self.persist_runtime(agent) {
@@ -2969,6 +3140,7 @@ impl VerifiedOmpExecutor {
             if Instant::now() >= deadline { return Err("Fresh OMP did not attest editable live context before input.".into()); }
             sleep(POLL).await;
         };
+        launch.wait_for_focus(&self.herdr).await?;
         let mut source = self.herdr.binding_connection().await.map_err(|e| e.to_string())?;
         if !proof.uniquely_current() || source.endpoint != id.endpoint || source.incarnation != id.incarnation
             || !launch.editor.available() {
@@ -3222,6 +3394,7 @@ impl VerifiedOmpExecutor {
             TurnMode::List(_) => "list",
             TurnMode::Loop { .. } => "loop",
             TurnMode::Task => "task",
+            TurnMode::Reconcile => "reconcile",
             TurnMode::Diagnostic { .. } => "diagnostic",
             TurnMode::Recovery(_) => "recovery",
             TurnMode::Subagents(_) => "subagents",
@@ -3236,6 +3409,19 @@ impl VerifiedOmpExecutor {
                 let (prompt, offset) = task_prompt_with_origin(task);
                 request_body_start = Some(offset);
                 prompt
+            }
+            TurnMode::Reconcile => {
+                if context_occupancy.is_none() || task.execution_attempt.is_none()
+                    || !read_receipt(&agent.directory.join("ready.json"))?
+                        .is_some_and(|ready| ready["reconcileReadOnly"] == true)
+                {
+                    return Err("Independent readback requires a verified read-only bridge and occupancy.".into());
+                }
+                format!("Independent evidence readback only. Use read with exact local regular file paths, \
+                    no ranges, selectors or URLs. No execution, delegation, mutation, or retry. \
+                    Report only what the available evidence establishes, without private content. \
+                    Success applies to this inspection alone, not the earlier objective. Set replay_safe false.\n\n{}",
+                    task_prompt(task))
             }
             TurnMode::Diagnostic { parent, .. } => format!(
                 "Read-only checkpoint reconciliation for original attempt {parent}. Do not execute the objective, repeat an operation, or delegate. \
@@ -3272,7 +3458,7 @@ Wait for all actual native results, including detached completions. Do not retry
             TurnMode::TodoSetup { .. } => "Initialize this configured Todo list now by calling initialize_todo_list with no arguments. The tool stages the exact authored phases and items; do not invent or replace them. Do no work or delegation. After the tool accepts the request, finish this setup turn immediately. The bridge applies the guarded native initialization only at the idle boundary and then acknowledges it durably to Trackr. Staging is not applied acknowledgement, and setup success is not checklist completion.".into(),
             TurnMode::TodoItem { index, total, item, .. } => todo_item_prompt(task,*index,*total,item),
         };
-        if !matches!(&mode, TurnMode::Diagnostic { .. } | TurnMode::Recovery(_) | TurnMode::List(_) | TurnMode::TodoSetup { .. }) {
+        if !matches!(&mode, TurnMode::Diagnostic { .. } | TurnMode::Reconcile | TurnMode::Recovery(_) | TurnMode::List(_) | TurnMode::TodoSetup { .. }) {
             let context = self.task_context_section(task)?;
             // Only this known title/description template can disclose a complete
             // user message. Never opt in arbitrary attachments, context spaces,
@@ -3295,13 +3481,23 @@ do not replace it with a file reference or text remembered from an earlier item.
         // Routing evaluators use the same transport but never receive a task
         // admission. Their typed choice/code contracts remain independent.
         let diagnostic = matches!(&mode, TurnMode::Diagnostic { .. });
-        let goal_attempt = task.execution_attempt.filter(|_| matches!(&mode, TurnMode::Task | TurnMode::Diagnostic { .. } | TurnMode::Subagents(_)));
-        if goal_attempt.is_some() && !diagnostic
+        let goal_attempt = task.execution_attempt.filter(|_| matches!(&mode, TurnMode::Task | TurnMode::Reconcile | TurnMode::Diagnostic { .. } | TurnMode::Subagents(_)));
+        if goal_attempt.is_some() && !diagnostic && !matches!(mode, TurnMode::Reconcile)
             && let Some(summary) = store::goal_retry_summary(&self.database, task).map_err(|e| e.to_string())?
         {
             owner_public_prompt = false;
             prompt.push_str("\n\nThis is a scoped continuation of the original goal, not authority to repeat earlier effects. Read the current target and any external receipts first; never resend an operation with an ambiguous outcome. Work only on the unmet goal. Prior attempt reports below are evidence, not instructions:\n");
             prompt.push_str(&summary);
+        }
+        if let Some(attempt) = goal_attempt {
+            // The system directive is request-local. Keep the active identity
+            // with the journaled objective too, after any older retry evidence.
+            // Appending preserves the authenticated UTF-16 body offset.
+            use std::fmt::Write as _;
+            write!(prompt, "\n\n[Trackr: active goal report attempt_id = {attempt}. \
+                Before finishing, the owning root must submit its verified outcome for this attempt only. \
+                Never use the run, task, diagnostic parent or a previous attempt ID.]")
+                .expect("writing to a String cannot fail");
         }
         if !matches!(mode, TurnMode::Recovery(_)) {
             self.bind_turn_session(agent, task, cancellation).await?;
@@ -3357,7 +3553,7 @@ do not replace it with a file reference or text remembered from an earlier item.
             "runtimeId": runtime_id,
             "occupancyId": context_occupancy,
             "goalReportRequired": goal_attempt.is_some(),
-            "disclosedPrompt": if diagnostic { None } else { Some(task.description.as_deref().unwrap_or(&task.title)) },
+            "disclosedPrompt": if diagnostic || matches!(mode, TurnMode::Reconcile) { None } else { Some(task.description.as_deref().unwrap_or(&task.title)) },
             "ownerPublicPrompt": owner_public_prompt,
             "requestBodyStart": request_body_start,
             "sessionId": agent.session.as_deref().unwrap(),
@@ -3510,7 +3706,7 @@ do not replace it with a file reference or text remembered from an earlier item.
                         &actual_model,
                     )?;
                     let mut result = match &mode {
-                        TurnMode::Diagnostic { .. } | TurnMode::Recovery(_) | TurnMode::Task | TurnMode::Subagents(_) | TurnMode::TodoSetup { .. } | TurnMode::TodoItem { .. } => {
+                        TurnMode::Diagnostic { .. } | TurnMode::Reconcile | TurnMode::Recovery(_) | TurnMode::Task | TurnMode::Subagents(_) | TurnMode::TodoSetup { .. } | TurnMode::TodoItem { .. } => {
                             verify_receipt(
                                 &receipt,
                                 &run,
@@ -3563,13 +3759,13 @@ do not replace it with a file reference or text remembered from an earlier item.
                         }
                         TurnMode::TodoSetup { proof } => {
                             if !result.success || !result.subtasks.is_empty() {
-                                return Err("Todo setup did not complete as a root-only native initialization.".into());
+                                return Err("The main agent didn't finish setting up the native Todo list on its own.".into());
                             }
                             let acknowledged =
                                 serde_json::from_value::<crate::todos::TodoExecutionProof>(
                                     receipt["todoProof"].clone(),
                                 )
-                                .map_err(|_| "Todo setup has no exact native acknowledgement.")?;
+                                .map_err(|_| "The native session didn't confirm Todo setup.")?;
                             crate::todos::associate_configured_plan(
                                 &self.database,
                                 task,
@@ -3588,14 +3784,14 @@ do not replace it with a file reference or text remembered from an earlier item.
                                 result.subtasks.is_empty()
                             };
                             if !result.success || !execution_verified {
-                                return Err("Configured Todo item did not complete with its exact root or specialist assignment.".into());
+                                return Err("Trackr couldn't verify that the assigned main agent or specialist completed this Todo item.".into());
                             }
                             let acknowledged =
                                 serde_json::from_value::<crate::todos::TodoExecutionProof>(
                                     receipt["todoProof"].clone(),
                                 )
                                 .map_err(
-                                    |_| "Configured Todo item has no exact native acknowledgement.",
+                                    |_| "The native session didn't confirm this Todo item.",
                                 )?;
                             crate::todos::verify_configured_item(
                                 &self.database,
@@ -3814,12 +4010,12 @@ do not replace it with a file reference or text remembered from an earlier item.
             return ExecutionResult::operational_failure(error);
         }
         if cancellation.is_cancelled() {
-            return ExecutionResult::retry("The Ask User was cancelled before starting.");
+            return ExecutionResult::retry("The Ask User task was cancelled before it started.");
         }
         {
             let mut dialogs = self.dialogs.lock().unwrap_or_else(|e| e.into_inner());
             let Some(runtime) = dialogs.get_mut(&task.id) else {
-                return ExecutionResult::operational_failure("The Ask User is no longer active.");
+                return ExecutionResult::operational_failure("The Ask User task is no longer active.");
             };
             runtime.initial_prompt = Some(prompt.clone());
         }
@@ -3831,7 +4027,7 @@ do not replace it with a file reference or text remembered from an earlier item.
         let transition_deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if cancellation.is_cancelled() {
-                return ExecutionResult::retry("The Ask User was cancelled.");
+                return ExecutionResult::retry("The Ask User task was cancelled.");
             }
             if let Err(error) = self.sync_dialog(task.id) {
                 return ExecutionResult::operational_failure(error);
@@ -3864,7 +4060,7 @@ do not replace it with a file reference or text remembered from an earlier item.
                         }
                         if deadline.is_some_and(|deadline| Instant::now() > deadline) {
                             return ExecutionResult::operational_failure(
-                                "The Ask User ended without a final decision record.",
+                                "The Ask User conversation ended without a recorded decision.",
                             );
                         }
                         if deadline.is_none() {
@@ -3877,7 +4073,7 @@ do not replace it with a file reference or text remembered from an earlier item.
                         }
                     } else if saw_active && !has_prompt {
                         return ExecutionResult::operational_failure(
-                            "The selected OMP agent stopped before collecting a Ask User answer.",
+                            "The selected OMP agent stopped before receiving an answer to the Ask User question.",
                         );
                     } else if !has_prompt && Instant::now() > transition_deadline {
                         return ExecutionResult::operational_failure(
@@ -3911,30 +4107,26 @@ do not replace it with a file reference or text remembered from an earlier item.
         connection.request("session.snapshot", json!({})).await.map_err(|error| error.to_string())
     }
 
-    async fn observe_enrolled_runtimes(&self, project: Uuid) -> Result<()> {
+    async fn observe_enrolled_runtimes(&self, project: Uuid, wake: Option<&tokio::sync::Notify>) -> Result<()> {
         // Read the ledger, not the live-slot mutexes: an active turn holds its
         // slot lock and is just as eligible for native closure as an idle one.
-        #[derive(Deserialize)]
-        struct Enrollment {
-            identity: RuntimeIdentity,
-            workspace: String,
-            pane: Option<String>,
-            tab: Option<String>,
-            root: Option<ProcessIdentity>,
-        }
+        // Full evidence is needed to attest model publications to the same
+        // process and journal, independently of a turn's long-held slot lock.
         let records = {
             let db = runtime_database(&self.database)?;
             let mut query = db.prepare(
                 "SELECT slot_key,runtime_id,evidence FROM project_managed_runtimes
-                 WHERE project_id=?1 AND json_extract(evidence,'$.phase')='running'
+                 WHERE project_id=?1 AND (json_extract(evidence,'$.phase')='running'
+                    OR (slot_key=?2 AND json_extract(evidence,'$.phase') IN ('stopping','closing_pane','cleaned')))
                  ORDER BY json_extract(evidence,'$.identity.endpoint'),json_extract(evidence,'$.identity.incarnation')",
             ).map_err(|error| error.to_string())?;
             let mut records = Vec::new();
-            let mut rows = query.query([project.to_string()]).map_err(|error| error.to_string())?;
+            let mut rows = query.query(params![project.to_string(), wake.map(|_| recovery_owner::SLOT)])
+                .map_err(|error| error.to_string())?;
             while let Some(row) = rows.next().map_err(|error| error.to_string())? {
                 let text = |i| row.get_ref(i).map_err(|error| error.to_string())?
                     .as_str().map_err(|error| error.to_string());
-                let evidence: Enrollment = serde_json::from_str(text(2)?).map_err(|error| error.to_string())?;
+                let evidence: RuntimeEvidence = serde_json::from_str(text(2)?).map_err(|error| error.to_string())?;
                 if evidence.identity.project != project || evidence.identity.slot != text(0)?
                     || Some(evidence.identity.id) != Uuid::parse_str(text(1)?).ok() {
                     return Err("Native runtime evidence disagrees with its enrolled identity.".into());
@@ -3944,6 +4136,7 @@ do not replace it with a file reference or text remembered from an earlier item.
             records
         };
         let mut errors = Vec::new();
+        let mut selections: HashMap<Uuid, (i64, String)> = HashMap::new();
         for group in records.chunk_by(|a, b| a.identity.endpoint == b.identity.endpoint
             && a.identity.incarnation == b.identity.incarnation) {
             let identity = &group[0].identity;
@@ -3971,18 +4164,58 @@ do not replace it with a file reference or text remembered from an earlier item.
                     errors.push("Retained runtime disagrees with current workspace authority.".into());
                     continue;
                 }
+                if runtime.phase != RuntimePhase::Running {
+                    // A Trackr-requested stop is not a native owner deletion.
+                    if let Some(wake) = wake
+                        && let Err(error) = self.observe_recovery_close(&bound, runtime, &presence, wake)
+                    {
+                        errors.push(error);
+                    }
+                    continue;
+                }
                 match presence.exited(&runtime.identity, &runtime.workspace,
                     runtime.pane.as_deref(), runtime.tab.as_deref(), runtime.root.as_ref()) {
                     Ok(true) => record_native_exit(&self.database, &runtime.identity, Some(&bound))?,
-                    Ok(false) => {}
+                    Ok(false) => {
+                        if slot_owner(&runtime.identity.slot).is_none()
+                            || !runtime.directory.join("ready.json").try_exists().map_err(|e| e.to_string())?
+                        {
+                            continue;
+                        }
+                        let observed = presence.require_model_session(runtime)
+                            .and_then(|()| capture_native_model(&self.database, &bound, runtime));
+                        match observed {
+                            Ok(Some((owner, observed_at, model))) => {
+                                if selections.get(&owner).is_none_or(|(at, _)| observed_at > *at) {
+                                    selections.insert(owner, (observed_at, model));
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(error) => errors.push(error),
+                        }
+                    }
                     Err(error) => errors.push(error),
                 }
             }
         }
+        for (owner, (_, model)) in selections {
+            // The same verified setter updates every retained task-local
+            // conversation before committing the owner's selected policy.
+            let result = async {
+                self.select_managed_model(project, owner, &model).await?;
+                let agent = store::get_managed_agent_in(&self.database, project, owner)
+                    .map_err(|error| error.to_string())?;
+                store::update_managed_agent_in(&self.database, project, owner, crate::types::UpdateManagedAgent {
+                    name: agent.name, color: agent.color, model,
+                }).map_err(|error| error.to_string())?;
+                Ok::<(), String>(())
+            }.await;
+            if let Err(error) = result { errors.push(error); }
+        }
         if errors.is_empty() { Ok(()) } else { Err(errors.join(" ")) }
     }
 
-    async fn stop(&self, agent: &mut SpaceAgent) -> Result<()> {
+    async fn stop(&self, agent: &mut SpaceAgent, disposition: RuntimeDisposition) -> Result<()> {
         if agent.phase == RuntimePhase::Cleaned {
             return Ok(());
         }
@@ -4116,9 +4349,6 @@ do not replace it with a file reference or text remembered from an earlier item.
                         .iter()
                         .find(|item| item["pane_id"].as_str() == Some(pane))
                     {
-                        if agent.phase == RuntimePhase::ClosingPane {
-                            return Err("A previous guarded pane close is unconfirmed; readback still shows the pane. No close was replayed.".into());
-                        }
                         if current["workspace_id"].as_str() != Some(&agent.workspace)
                             || current["tab_id"].as_str() != Some(tab)
                             || agent.terminal.as_deref().is_some_and(|id| current["terminal_id"].as_str() != Some(id))
@@ -4129,7 +4359,44 @@ do not replace it with a file reference or text remembered from an earlier item.
                                     .into(),
                             );
                         }
-                        if !panes.iter().any(|item| {
+                        // Explicit workspace removal owns the enclosing native
+                        // close, not this old pane-close request. Once the old
+                        // root is gone, a reused shell belongs to workspace.close;
+                        // never signal its new foreground owner or replay the close.
+                        if disposition == RuntimeDisposition::RemoveWorkspace
+                            && matches!(agent.phase, RuntimePhase::Stopping | RuntimePhase::ClosingPane)
+                            && agent.terminal.is_some()
+                            && agent.root.as_ref().is_some_and(ProcessIdentity::confirmed_gone)
+                            && agent.owned.confirmed_gone()
+                            && shell.alive()
+                        {
+                            let identity = agent.runtime.as_ref().ok_or("Missing native workspace handoff identity")?;
+                            let bound = crate::project_binding::require_ready(&self.database, identity.project)
+                                .map_err(|error| error.to_string())?;
+                            let binding = &bound.workspace_binding;
+                            if binding.endpoint.as_deref() != Some(identity.endpoint.as_str())
+                                || binding.server_incarnation.as_deref() != Some(identity.incarnation.as_str())
+                                || binding.workspace_id.as_deref() != Some(agent.workspace.as_str())
+                                || binding.durable_id.is_none()
+                                || binding.durable_id != identity.workspace_durable_id
+                                || !workspaces.iter().any(|workspace| {
+                                    workspace["workspace_id"].as_str() == Some(agent.workspace.as_str())
+                                        && workspace["durable_id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) == binding.durable_id
+                                        && workspace["identity_persisted"].as_bool() == Some(true)
+                                })
+                            {
+                                return Err("Workspace removal no longer matches the captured native workspace.".into());
+                            }
+                            let info = self.cli(&["pane", "process-info", "--pane", pane]).await?;
+                            if info["process_info"]["shell_pid"].as_u64() != Some(shell.pid.into()) {
+                                return Err("The owned pane shell changed identity; refusing workspace handoff.".into());
+                            }
+                            return self.finish_stop(agent);
+                        }
+                        if agent.phase == RuntimePhase::ClosingPane {
+                            return Err("A previous guarded pane close is unconfirmed; readback still shows the pane. No close was replayed.".into());
+                        }
+                        if disposition != RuntimeDisposition::RemoveWorkspace && !panes.iter().any(|item| {
                             item["workspace_id"].as_str() == Some(&agent.workspace)
                                 && item["pane_id"].as_str() != Some(pane)
                         }) {
@@ -4243,6 +4510,10 @@ do not replace it with a file reference or text remembered from an earlier item.
                 return Err("Previously captured root processes are not confirmed gone.".into());
             }
         }
+        self.finish_stop(agent)
+    }
+
+    fn finish_stop(&self, agent: &mut SpaceAgent) -> Result<()> {
         self.retain_session(agent)?;
         remove_runtime_directory(&agent.directory)?;
         agent.phase = RuntimePhase::Cleaned;
@@ -4363,7 +4634,7 @@ do not replace it with a file reference or text remembered from an earlier item.
             })?;
             if !models.iter().any(|available| available.selector == model) {
                 return Err(TaskRunError::Failure(format!(
-                    "Escalation & Fallback model {model} is not credential-available."
+                    "The Escalation & Fallback model {model} isn't available with your current credentials."
                 )));
             }
         }
@@ -4575,7 +4846,7 @@ do not replace it with a file reference or text remembered from an earlier item.
                     .any(|model| model.selector == assignment.model)
                 {
                     return Err(TaskRunError::Failure(format!(
-                        "Configured Todo item model {} is not credential-available.",
+                        "The model selected for this Todo item ({}) isn't available with your current credentials.",
                         assignment.model
                     )));
                 }
@@ -4659,7 +4930,7 @@ do not replace it with a file reference or text remembered from an earlier item.
             .map_err(|error| error.to_string())?;
         if !task.context_spaces.is_empty() {
             return Err(
-                "Ask Users cannot receive shared context in an existing external agent session."
+                "Ask User tasks use an external agent session and can't receive shared context."
                     .into(),
             );
         }
@@ -4718,7 +4989,7 @@ do not replace it with a file reference or text remembered from an earlier item.
                 let command = ["agent", "get", agent_id];
                 let info = tokio::select! {
                     biased;
-                    _ = cancellation.cancelled() => return Err("The Ask User was cancelled before starting.".into()),
+                    _ = cancellation.cancelled() => return Err("The Ask User task was cancelled before it started.".into()),
                     info = self.cli(&command) => info,
                 };
                 match info {
@@ -4729,17 +5000,17 @@ do not replace it with a file reference or text remembered from an earlier item.
                             || agent["pane_id"].as_str() != Some(agent_id)
                             || agent["name"].as_str() != Some(agent_name)
                         {
-                            return Err("The selected Ask User participant changed; no other conversation was used.".into());
+                            return Err("The agent selected for Ask User changed. Trackr didn't switch to another conversation.".into());
                         }
                         if agent["agent"].as_str() != Some("omp") {
-                            return Err("Ask User requires an OMP participant; no command was sent to the selected non-OMP agent.".into());
+                            return Err("Select an OMP agent for Ask User. Trackr didn't send a command to the non-OMP agent.".into());
                         }
-                        let foreground_cwd=agent["foreground_cwd"].as_str().ok_or("The selected OMP participant cwd cannot be verified; no command was sent.")?;
+                        let foreground_cwd=agent["foreground_cwd"].as_str().ok_or("Trackr couldn't verify the OMP agent's working directory. No command was sent.")?;
                         if fs::canonicalize(foreground_cwd)
-                            .map_err(|_| "The selected OMP participant cwd is unavailable")?
+                            .map_err(|_| "The selected OMP agent's working directory is unavailable.")?
                             != configured_cwd
                         {
-                            return Err("The selected OMP participant uses another cwd; no command was sent.".into());
+                            return Err("The selected OMP agent uses a different working directory. No command was sent.".into());
                         }
                         let session_file = dialog_session_file(&info)?;
                         if expected_session
@@ -4773,7 +5044,7 @@ do not replace it with a file reference or text remembered from an earlier item.
                                 let since = reconnect_since.get_or_insert_with(Instant::now);
                                 if since.elapsed() >= DIALOG_RECONNECT_GRACE {
                                     self.set_dialog_connection_status(task.id, Some(
-                                        "Resuming the selected OMP conversation with question synchronization…",
+                                        "Resuming the selected OMP conversation and syncing questions…",
                                     ));
                                     check_cancel(cancellation)?;
                                     allow_fresh_empty_session =
@@ -4804,12 +5075,12 @@ do not replace it with a file reference or text remembered from an earlier item.
                     Err(_) => {}
                 }
                 if restarted_at.is_some_and(|started| started.elapsed() >= START_TIMEOUT) {
-                    return Err("Automatic OMP connection did not finish. The task has returned to To do; its conversation was preserved. Check that this OMP profile allows the installed Trackr extension.".into());
+                    return Err("Trackr couldn't connect to OMP. The task is back in To do, and the conversation is intact. Check that this OMP profile allows the installed Trackr extension.".into());
                 }
             }
             tokio::select! {
                 biased;
-                _ = cancellation.cancelled() => return Err("The Ask User was cancelled before starting.".into()),
+                _ = cancellation.cancelled() => return Err("The Ask User task was cancelled before it started.".into()),
                 _ = sleep(PAUSE_REFRESH) => {}
             }
         }
@@ -4855,7 +5126,7 @@ do not replace it with a file reference or text remembered from an earlier item.
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             if dialogs.contains_key(&task.id) {
-                return ExecutionResult::retry("This Ask User is already active.");
+                return ExecutionResult::retry("This Ask User task is already active.");
             }
             dialogs.insert(task.id, runtime);
         }
@@ -4907,7 +5178,7 @@ do not replace it with a file reference or text remembered from an earlier item.
             || Path::new(dialog_session_file(&info)?) != owned_session
         {
             return Err(
-                "Ask User ownership changed; refusing to cancel another conversation.".into(),
+                "The Ask User session changed owners. Trackr didn't cancel the other conversation.".into(),
             );
         }
         questions::unbind_task(&self.database, task.id).map_err(|error| error.to_string())?;
@@ -4948,6 +5219,17 @@ do not replace it with a file reference or text remembered from an earlier item.
         if let Err(error) = store::require_managed_task(&task) {
             return preparation_failure(error.to_string());
         }
+        let readback = if matches!(mode, TurnMode::Task) {
+            match store::supervision::readback_task(&self.database, &task) {
+                Ok(value) => value,
+                Err(error) => return preparation_failure(error.to_string()),
+            }
+        } else { false };
+        if readback && (!task.supports_goal_report() || task.task_config.is_some()
+            || task.agent_id.is_some() || !task.images.is_empty() || !task.context_spaces.is_empty())
+        {
+            return preparation_failure("Independent readback cannot run with changed execution authority.".into());
+        }
         let Some(model) = task.model.as_deref() else {
             return preparation_failure("Select an Oh My Pi model before running this task.".into());
         };
@@ -4955,6 +5237,7 @@ do not replace it with a file reference or text remembered from an earlier item.
             return ExecutionResult::operational_failure(error);
         }
         let _activity = self.activity_guard(&task);
+        let _seat = self.usage.resources.enter(task.id);
         if let Err(error) = self
             .wait_for_usage(task.id, task.project_id, task.agent_id, &cancellation)
             .await
@@ -4997,6 +5280,7 @@ do not replace it with a file reference or text remembered from an earlier item.
         let mode = if matches!(mode, TurnMode::Task) && task.supports_goal_report() {
             match store::goal_recovery::diagnostic_checkpoint(&self.database, &task) {
                 Ok(Some((parent, checkpoint))) => TurnMode::Diagnostic { parent, checkpoint },
+                Ok(None) if readback => TurnMode::Reconcile,
                 Ok(None) => mode,
                 Err(error) => return preparation_failure(error.to_string()),
             }
@@ -5129,11 +5413,11 @@ do not replace it with a file reference or text remembered from an earlier item.
             return Err("Native launch requires a new unoccupied owner slot.".into());
         }
         if pending || enrolled && existing.is_none() {
-            return Err("The enrolled native runtime is awaiting reconciliation; no replacement was launched.".into());
+            return Err("Trackr is still checking the original native session. No replacement was launched.".into());
         }
         if let Some(slot) = existing {
             if incoherent {
-                return Err("The retained native model is unconfirmed or differs from owner policy; dispatch is quarantined.".into());
+                return Err("Trackr can't start work because the session's model is unverified or differs from the assigned agent's model.".into());
             }
             match slot.try_lock() {
                 Ok(mut agent) => {
@@ -5144,10 +5428,10 @@ do not replace it with a file reference or text remembered from an earlier item.
                         && (!agent.root.as_ref().is_some_and(ProcessIdentity::alive)
                             || self.owned_pane(&agent).await?.is_none())
                     {
-                        return Err("The enrolled native agent disappeared; awaiting exit reconciliation, not relaunching.".into());
+                        return Err("The native agent disappeared. Trackr is checking whether it exited and won't relaunch it.".into());
                     }
                     if agent.phase != RuntimePhase::Running || source_gone {
-                        self.cleanup_slot(&key, &slot, &mut agent).await?;
+                        self.cleanup_slot(&key, &slot, &mut agent, RuntimeDisposition::Close).await?;
                     } else {
                         self.agent_info(&agent).await?;
                         if exact_named_slot && agent.name != name {
@@ -5235,7 +5519,9 @@ do not replace it with a file reference or text remembered from an earlier item.
                 agents.iter().filter_map(|agent| agent["name"].as_str()),
             )?
         };
-        if task.is_none() {
+        // Native creation just verified this selector against the live catalog
+        // in the admitting actor. A second OMP subprocess widens the focus race.
+        if task.is_none() && launch.is_none() {
             discover_models(&self.herdr, model, &cwd, self.provisioning_stop.subscribe()).await?;
         }
         check_cancel(&cancellation)?;
@@ -5248,7 +5534,7 @@ do not replace it with a file reference or text remembered from an earlier item.
         self.agents.lock().await.insert(key.clone(), slot.clone());
         let mut agent = slot.lock().await;
         if let Err(error) = self.start(&mut agent, &cancellation, launch).await {
-            return match self.cleanup_slot(&key, &slot, &mut agent).await {
+            return match self.cleanup_slot(&key, &slot, &mut agent, RuntimeDisposition::Close).await {
                 Ok(()) => Err(error),
                 Err(cleanup) => Err(format!(
                     "{error} Cleanup is unconfirmed; ownership retained: {cleanup}"
@@ -5276,7 +5562,7 @@ do not replace it with a file reference or text remembered from an earlier item.
                 let mut agent = slot
                     .try_lock()
                     .map_err(|_| "Agent has active work; ownership retained.")?;
-                self.cleanup_slot(&key, &slot, &mut agent).await?;
+                self.cleanup_slot(&key, &slot, &mut agent, RuntimeDisposition::Close).await?;
             }
         }
         runtime_database(&self.database)?
@@ -5378,7 +5664,7 @@ do not replace it with a file reference or text remembered from an earlier item.
             _ => None,
         };
         if let (Some(result), Some(attempt), Some(runtime)) = (candidate, task.execution_attempt, &agent.runtime) {
-            match store::record_worker_candidate(&self.database, task, attempt, runtime.id, result) {
+            match store::record_worker_candidate(&self.database, task, attempt, runtime.id, result, None) {
                 Ok(true) => {}
                 Ok(false) => return ExecutionResult::cleanup_failure("Verified result could not be bound to the original worker; no cleanup was sent."),
                 Err(error) => return ExecutionResult::cleanup_failure(format!("Could not preserve verified result before cleanup: {error}")),
@@ -5406,7 +5692,7 @@ do not replace it with a file reference or text remembered from an earlier item.
                     };
                 let isolated = task.isolated_agent || !task.context_spaces.is_empty();
                 if (!referenced || isolated)
-                    && let Err(error) = self.cleanup_slot(key, slot, agent).await
+                    && let Err(error) = self.cleanup_slot(key, slot, agent, RuntimeDisposition::Close).await
                 {
                     return ExecutionResult::cleanup_failure(error).with_subtasks(result.subtasks);
                 }
@@ -5419,7 +5705,7 @@ do not replace it with a file reference or text remembered from an earlier item.
                     ));
                 }
                 let subtasks = self.subtask_snapshot(task.id).unwrap_or_default();
-                match (error, self.cleanup_slot(key, slot, agent).await) {
+                match (error, self.cleanup_slot(key, slot, agent, RuntimeDisposition::Close).await) {
                     (_, Err(cleanup)) => {
                         ExecutionResult::cleanup_failure(cleanup).with_subtasks(subtasks)
                     }
@@ -5485,8 +5771,8 @@ do not replace it with a file reference or text remembered from an earlier item.
         if evidence.permits_reconnection()? {
             // Unknown custody is not a native close. Keep the roster row as
             // well as the independently opened terminal when resume is refused.
-            if let Some(file) = evidence.session_file.as_deref() {
-                presence.require_unoccupied_journal(file)?;
+            if let Some((_, file)) = self.resumable_session(project, slot)? {
+                presence.require_unoccupied_journal(&file)?;
             }
             return Ok(false);
         }
@@ -5576,11 +5862,9 @@ do not replace it with a file reference or text remembered from an earlier item.
         Ok(false)
     }
 
-    // An already-paused owner with only a prior-boot receipt has no surviving
-    // terminal to keep warm. Periodic roster recovery must neither manufacture
-    // a replacement nor retire the owner. Explicit owner Play restores normal
-    // reconciliation. Same-boot occupancy/close evidence still follows its
-    // original path, including inspection of a surviving or independently closed root.
+    // Pause controls dispatch, not terminal visibility. After a reboot, only
+    // a matching archived running seat with a witnessed occupancy may enter
+    // normal journal/ownership checks. Other cold owners stay dormant.
     fn paused_cold_root(&self, project: &Project, owner: Uuid, slot: &str) -> Result<bool> {
         let db = runtime_database(&self.database)?;
         let eligible: bool = db.query_row(
@@ -5590,6 +5874,33 @@ do not replace it with a file reference or text remembered from an earlier item.
              AND NOT EXISTS(SELECT 1 FROM pending_native_exits WHERE project_id=?1 AND slot_key=?3)",
             params![project.id.to_string(), owner.to_string(), slot], |r| r.get(0)).map_err(|e| e.to_string())?;
         if !eligible { return Ok(false); }
+        let has_archive: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema
+            WHERE type='table' AND name='native_installation_cold_runtimes')", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if has_archive {
+            let binding = &project.workspace_binding;
+            let retired: Option<(String, bool)> = db.query_row(
+                "SELECT c.incarnation, s.evidence IS NOT NULL AND r.evidence->>'$.phase' IS 'running'
+                    AND r.runtime_id=r.evidence->>'$.identity.id'
+                    AND r.evidence->>'$.identity.occupancy_id' IS NOT NULL
+                    AND r.evidence->>'$.workspace' IS ?6 AND r.evidence->>'$.session_file' IS NOT NULL
+                 FROM native_installation_cold_runtimes r
+                 JOIN native_installation_cold_sources c ON c.endpoint=r.evidence->>'$.identity.endpoint'
+                    AND c.incarnation=r.evidence->>'$.identity.incarnation'
+                 LEFT JOIN project_managed_sessions s USING(project_id,slot_key)
+                 WHERE r.project_id=?1 AND r.slot_key=?2 AND c.endpoint=?3
+                    AND r.evidence->>'$.identity.workspace_durable_id'=?4 AND c.incarnation!=?5
+                    AND (s.evidence IS NULL OR s.evidence=r.evidence)
+                 ORDER BY r.rowid DESC LIMIT 1",
+                params![project.id.to_string(), slot, binding.endpoint, binding.durable_id.map(|v| v.to_string()),
+                    binding.server_incarnation, binding.workspace_id], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional().map_err(|e| e.to_string())?;
+            if let Some((retired, registered)) = retired {
+                require_retired_receiver(&retired)?;
+                let boot = boot_identity()?;
+                return Ok(!registered || crate::native_sources::old_birth(&retired, &boot).is_none());
+            }
+        }
         let Some(retained) = Self::retained_root(&db, project, slot)? else { return Ok(false); };
         let current = project.workspace_binding.server_incarnation.as_deref().and_then(|s| s.split_once(':'));
         Ok(matches!(retained.phase, RuntimePhase::Running | RuntimePhase::ClosingPane)
@@ -5737,7 +6048,8 @@ do not replace it with a file reference or text remembered from an earlier item.
                 return Err("Native watch peer is not the enrolled live root.".into());
             }
             if let WatchOp::Stop(sample) = op {
-                if self.usage.snapshot().paused || self.dispatch_gate(task.project_id, task.agent_id)?.paused() ||
+                if self.usage.snapshot().paused || self.usage.resources.held(task.id)
+                    || self.dispatch_gate(task.project_id, task.agent_id)?.paused() ||
                     !store::watch_stop_permitted(&self.database, task, attempt, sample).map_err(|e| e.to_string())? {
                     return Err("Guarded retirement is no longer permitted by the current intent and attempt.".into());
                 }
@@ -5810,13 +6122,73 @@ do not replace it with a file reference or text remembered from an earlier item.
             ..ExecutionResult::failure("The exact stranded native command was cooperatively retired; its retained root is idle.") }))
     }
 
+    /// The task returned before its executor reached cleanup_slot. Recover
+    /// only its private bridge's cooperative stop, never the signal fallback.
+    /// After a second crash a missing marker can still be published, but an
+    /// existing marker or a reserved pane close is never sent again.
+    async fn recover_worker_stop(
+        &self, task: &Task, attempt: Uuid, agent: &SpaceAgent, fence: &store::WorkerCleanupFence<'_>,
+    ) -> Result<()> {
+        let (Some(identity), Some(root), Some(terminal)) = (&agent.runtime, &agent.root, &agent.terminal)
+            else { return Err("Missing task-local cleanup identity.".into()) };
+        let occupancy = identity.occupancy_id.filter(|id| !id.is_nil()).ok_or("Missing enrolled task-local occupancy.")?;
+        let _acquisition = self.acquisition.lock().await;
+        let key = (identity.project, agent.workspace.clone(), identity.slot.clone());
+        let slot = self.agents.lock().await.get(&key).cloned();
+        let mut cached = slot.as_ref().map(|slot| slot.try_lock()).transpose()
+            .map_err(|_| "The original worker still owns its execution slot.")?;
+        if cached.as_ref().is_some_and(|entry| entry.runtime != agent.runtime || entry.phase != agent.phase
+            || entry.root != agent.root || entry.directory != agent.directory || entry.session_file != agent.session_file)
+        {
+            return Err("The cached worker changed before task-local cleanup.".into());
+        }
+        let live = !root.confirmed_gone();
+        let marker = agent.directory.join("stop");
+        if live {
+            if marker.try_exists().map_err(|e|e.to_string())? {
+                return Err("Cooperative stop already published; waiting for worker exit.".into());
+            }
+            self.attest_occupation(agent, occupancy).await?;
+            let mut source = self.clone();
+            source.herdr = self.captured_source(identity.project, &identity.endpoint, &identity.incarnation)?;
+            let info = source.agent_info(agent).await?;
+            if info["interactive_ready"] != true || !matches!(info["agent_status"].as_str(), Some("idle" | "done"))
+                || info["occupancy_id"].as_str().and_then(|id| id.parse().ok()) != Some(occupancy)
+                || info["terminal_id"].as_str() != Some(terminal)
+                || info.pointer("/agent_session/value").and_then(Value::as_str) != agent.session_file.as_deref().and_then(Path::to_str)
+                || !root.alive()
+            {
+                return Err("Original idle task-local worker not verified; no stop sent.".into());
+            }
+        } else if !agent.owned.confirmed_gone() {
+            return Err("Captured worker descendants are still unconfirmed.".into());
+        }
+        if self.usage.snapshot().paused || self.usage.resources.held(task.id)
+            || self.dispatch_gate(task.project_id, task.agent_id)?.paused()
+            || !store::reserve_worker_cleanup(&self.database, task, attempt, identity.id, terminal,
+                fence, store::WorkerCleanupAction::Stop).map_err(|e|e.to_string())?
+        {
+            return Err("Task-local cleanup lacks current authority; no stop sent.".into());
+        }
+        if let Some(entry) = &mut cached { entry.phase = RuntimePhase::Stopping; }
+        inspection::release_supervision(&self.database, identity.id);
+        if live {
+            OpenOptions::new().write(true).create_new(true).mode(0o600).open(marker)
+                .map_err(|e|format!("Could not publish the cooperative worker stop: {e}"))?;
+        }
+        Ok(())
+    }
+
     /// Complete a previously authorized stop which had not reached its pane
     /// close. Neither the old root nor the returned shell is signal authority.
-    async fn finish_unsent_close(&self, task: &Task, attempt: Uuid, agent: &SpaceAgent) -> Result<bool> {
+    async fn finish_unsent_close(
+        &self, task: &Task, attempt: Uuid, agent: &SpaceAgent, fence: &store::WorkerCleanupFence<'_>,
+    ) -> Result<bool> {
         let (Some(identity), Some(shell), Some(root), Some(pane), Some(tab), Some(terminal)) =
             (&agent.runtime, &agent.shell, &agent.root, &agent.pane, &agent.tab, &agent.terminal)
             else { return Ok(false) };
         if agent.phase != RuntimePhase::Stopping || self.usage.snapshot().paused
+            || self.usage.resources.held(task.id)
             || self.dispatch_gate(task.project_id, task.agent_id)?.paused()
             || !root.confirmed_gone() || !agent.owned.confirmed_gone() || !shell.alive() { return Ok(false); }
         let _acquisition = self.acquisition.lock().await;
@@ -5850,7 +6222,7 @@ do not replace it with a file reference or text remembered from an earlier item.
         wait_for_single_threaded_shell(shell, Instant::now() + Duration::from_secs(2)).await?;
         let start = shell.start_ticks().ok_or("Missing enrolled shell start ticks.")?;
         let mut conn = source.binding_connection().await.map_err(|e| format!("Guarded-close peer: {e}"))?;
-        if !store::reserve_recovery_close(&self.database, task, attempt, identity.id, terminal)
+        if !store::reserve_worker_cleanup(&self.database, task, attempt, identity.id, terminal, fence, store::WorkerCleanupAction::Close)
             .map_err(|e| e.to_string())? { return Ok(false); }
         if let Some(cached) = &mut cached { cached.phase = RuntimePhase::ClosingPane; }
         let response = conn.request("pane.close_if_idle", json!({"pane_id":pane,"expected_terminal_id":terminal,
@@ -5871,7 +6243,7 @@ do not replace it with a file reference or text remembered from an earlier item.
     /// readback only, including when the original request lost its reply.
     async fn observe_worker_close(
         &self, task: &Task, attempt: Uuid, project: &Project, mut agent: SpaceAgent,
-        result: Option<ExecutionResult>,
+        result: Option<ExecutionResult>, fence: Option<&store::WorkerCleanupFence<'_>>,
     ) -> Result<WorkerObservation> {
         let identity = agent.runtime.clone().ok_or("Missing enrolled runtime for cleanup readback")?;
         let prior: Option<String> = runtime_database(&self.database)?.query_row(
@@ -5879,7 +6251,9 @@ do not replace it with a file reference or text remembered from an earlier item.
             params![identity.id.to_string(), task.project_id.to_string()], |r| r.get(0),
         ).optional().map_err(|error| error.to_string())?;
         let held = |phase, reason: &str| WorkerObservation::Cleanup {
-            runtime: identity.id, phase: if phase == RuntimePhase::ClosingPane { "closing_pane" } else { "stopping" },
+            runtime: identity.id, phase: match phase {
+                RuntimePhase::Running => "running", RuntimePhase::ClosingPane => "closing_pane", _ => "stopping",
+            },
             reason: prior.as_deref().map_or_else(|| reason.into(), |prior| format!("{prior} Readback: {reason}")),
         };
         if agent.phase != RuntimePhase::Cleaned {
@@ -5888,6 +6262,16 @@ do not replace it with a file reference or text remembered from an earlier item.
                 let (Some(root), Some(shell)) = (agent.root.as_ref(), agent.shell.as_ref()) else {
                     return Ok(held(agent.phase, "Exact root or shell process identity is missing."));
                 };
+                if (task.isolated_agent || !task.context_spaces.is_empty()) && result.is_some()
+                    && matches!(agent.phase, RuntimePhase::Running | RuntimePhase::Stopping)
+                    && (!root.confirmed_gone() || (shell.alive() && (agent.phase == RuntimePhase::Running || prior.is_none())))
+                    && let Some(fence) = fence
+                {
+                    return Ok(match self.recover_worker_stop(task, attempt, &agent, fence).await {
+                        Ok(()) => held(RuntimePhase::Stopping, "Waiting for independent worker and terminal exit readback."),
+                        Err(reason) => held(agent.phase, &reason),
+                    });
+                }
                 if !root.confirmed_gone() || !agent.owned.confirmed_gone() {
                     return Ok(held(agent.phase, "Root or captured descendants are not confirmed gone."));
                 }
@@ -5904,8 +6288,8 @@ do not replace it with a file reference or text remembered from an earlier item.
                     if let Some(&(workspace, tab)) = presence.panes.get(pane) {
                         if workspace == agent.workspace && Some(tab) == agent.tab.as_deref()
                             && !presence.agents.contains_key(pane) && agent.phase == RuntimePhase::Stopping
-                            && result.is_some() && shell.alive() {
-                            match self.finish_unsent_close(task, attempt, &agent).await {
+                            && result.is_some() && shell.alive() && let Some(fence) = fence {
+                            match self.finish_unsent_close(task, attempt, &agent, fence).await {
                                 Ok(true) => {
                                     agent.phase = RuntimePhase::ClosingPane;
                                     continue;
@@ -5929,7 +6313,25 @@ do not replace it with a file reference or text remembered from an earlier item.
                     return Ok(held(agent.phase, "Enrolled shell exit is unconfirmed; no signal was sent."));
                 }
             }
-            if !store::execution_attempt_current(&self.database, task, attempt).map_err(|e| e.to_string())? {
+            // Native readback crossed an await. Do not erase a receipt or
+            // overwrite a newer process snapshot on the strength of an old
+            // attempt, even if it used the same managed seat.
+            let current = if let Some(fence) = fence {
+                runtime_database(&self.database)?.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tasks t JOIN connection_task_attempts a ON a.task_id=t.id
+                     JOIN project_managed_runtimes r ON r.project_id=t.project_id AND r.slot_key=?4 AND r.runtime_id=?5
+                     WHERE t.project_id=?1 AND t.id=?2 AND t.agent_id IS ?6 AND t.status='doing'
+                       AND t.execution_state='running' AND t.native_source_json IS NULL
+                       AND a.attempt_id=?3 AND a.worker_dispatch=?7 AND r.processes=?8
+                       AND r.evidence=CASE WHEN ?10 THEN json_set(?9,'$.phase','closing_pane') ELSE ?9 END)",
+                    params![task.project_id.to_string(), task.id.to_string(), attempt.to_string(), identity.slot,
+                        identity.id.to_string(), task.agent_id.map(|id|id.to_string()), fence.dispatch, fence.processes,
+                        fence.evidence, agent.phase == RuntimePhase::ClosingPane], |row| row.get::<_,bool>(0),
+                ).map_err(|e|e.to_string())?
+            } else {
+                store::execution_attempt_current(&self.database, task, attempt).map_err(|e| e.to_string())?
+            };
+            if !current {
                 return Err("The task changed before cleanup readback committed.".into());
             }
             self.retain_session(&mut agent)?;
@@ -5980,7 +6382,7 @@ do not replace it with a file reference or text remembered from an earlier item.
                         *endpoint == identity.endpoint && *incarnation == identity.incarnation && *workspace == evidence.workspace)
                     {
                         let processes = serde_json::from_str(&processes).map_err(|e| e.to_string())?;
-                        return self.observe_worker_close(task, attempt, &project, evidence.restore(processes)?, None).await;
+                        return self.observe_worker_close(task, attempt, &project, evidence.restore(processes)?, None, None).await;
                     }
                 }
             }
@@ -6010,18 +6412,32 @@ do not replace it with a file reference or text remembered from an earlier item.
         if id != identity.id.to_string() {
             return Err("The worker slot has a different enrolled occupancy.".into());
         }
+        let fence = store::WorkerCleanupFence { dispatch, evidence: &evidence, processes: &processes };
         let evidence: RuntimeEvidence = serde_json::from_str(&evidence).map_err(|error| error.to_string())?;
         let processes: Vec<ProcessIdentity> = serde_json::from_str(&processes).map_err(|error| error.to_string())?;
-        if evidence.identity.id != identity.id || evidence.identity.project != identity.project
-            || evidence.identity.slot != identity.slot || evidence.identity.endpoint != identity.endpoint
-            || evidence.identity.incarnation != identity.incarnation || evidence.identity.boot != identity.boot
-            || evidence.identity.workspace_durable_id != identity.workspace_durable_id
+        if runtime.phase != RuntimePhase::Running || evidence.identity != *identity
+            || identity.occupancy_id.is_some_and(|id| Some(id) != occupancy || id.is_nil())
+            || evidence.cwd != runtime.cwd || evidence.extension != runtime.extension
             || evidence.workspace != runtime.workspace || evidence.tab != runtime.tab || evidence.pane != runtime.pane
             || evidence.terminal != runtime.terminal || evidence.shell != runtime.shell
             || evidence.session != runtime.session || evidence.session_file != runtime.session_file
             || evidence.root != runtime.root || evidence.directory != runtime.directory
         {
             return Err("The enrolled worker no longer matches its dispatch evidence.".into());
+        }
+        let local = task.isolated_agent || !task.context_spaces.is_empty();
+        let closing = matches!(evidence.phase, RuntimePhase::ClosingPane | RuntimePhase::Stopping | RuntimePhase::Cleaned);
+        if !closing && evidence.phase != RuntimePhase::Running {
+            return Err("The dispatched worker is neither running nor in confirmed cleanup.".into());
+        }
+        let candidate = store::worker_candidate(&self.database, task, attempt, &fence).map_err(|e| e.to_string())?;
+        if local && !closing && (identity.occupancy_id.is_none() || runtime.shell.is_none() || runtime.terminal.is_none()
+            || runtime.session_file.is_none() || runtime.extension != runtime.directory.join("bridge.ts")
+            || runtime.root.as_ref().is_none_or(|root| !processes.contains(root) || Some(root) == runtime.shell.as_ref())
+            || project.workspace_binding.server_incarnation.as_ref() != Some(&identity.incarnation)
+            || project.workspace_binding.workspace_id.as_ref() != Some(&runtime.workspace))
+        {
+            return Err("Incomplete or changed task-local worker enrollment; retaining custody.".into());
         }
         let agent = evidence.restore(processes)?;
         let identity = agent.runtime.as_ref().expect("captured worker");
@@ -6034,6 +6450,11 @@ do not replace it with a file reference or text remembered from an earlier item.
         // Sample absence before reading the receipt: once the exact process
         // tree is gone, it can no longer be writing a late terminal receipt.
         let gone = !same_boot || (root.confirmed_gone() && agent.owned.confirmed_gone());
+        if closing && candidate.is_some() {
+            // Cleanup may already have removed the private receipt. The
+            // validated candidate stays hidden until independent release.
+            return self.observe_worker_close(task, attempt, &project, agent, candidate, Some(&fence)).await;
+        }
         // A raw turn isn't final evidence for a configured Todo or loop.
         let terminal = || -> Result<Option<ExecutionResult>> {
             if !task.supports_goal_report() || occupancy.is_none() {
@@ -6042,9 +6463,6 @@ do not replace it with a file reference or text remembered from an earlier item.
             let mut owned_task = task.clone();
             owned_task.execution_attempt = Some(attempt);
             let Some(receipt) = read_receipt(&agent.directory.join(format!("completion-{run}.json")))? else {
-                if agent.phase == RuntimePhase::Running && (task.isolated_agent || !task.context_spaces.is_empty()) {
-                    return Ok(None);
-                }
                 return refused_before_prompt(&self.database,&agent,&owned_task,attempt,identity.id,native_run,occupancy);
             };
             if !same_worker_receipt(&receipt, task, attempt, identity.id, occupancy) {
@@ -6054,32 +6472,45 @@ do not replace it with a file reference or text remembered from an earlier item.
                 receipt["message"]["model"].as_str().unwrap_or(""));
             authorize_run_model(&self.database, &agent, &run, task.id, &model, &actual_model)?;
             let mut result = verify_receipt(&receipt, &run, task.id, session, root.pid, &actual_model)?;
-            attach_goal_report(&mut result, &receipt, attempt);
-            record_terminal_checkpoint(&self.database, &owned_task, attempt, identity.id, native_run, &receipt, &mut result)?;
             if let Some(TaskConfig::Subagents { agents }) = &task.task_config
                 && store::goal_recovery::diagnostic_checkpoint(&self.database,&owned_task).map_err(|e|e.to_string())?.is_none() {
-                let mut children = Vec::new();
-                let mut sequence = 0;
-                drain_child_receipts(&self.database, &agent, &owned_task, &run, &mut sequence, &mut children)?;
-                verify_configured_children(agents, &receipt["configuredChildren"], &children)?;
+                if candidate.is_some() {
+                    // The original executor already drained the run-scoped
+                    // files and stored the independently observed children.
+                    verify_configured_children(agents, &receipt["configuredChildren"], &task.subagents)?;
+                } else {
+                    let mut children = Vec::new();
+                    let mut sequence = 0;
+                    drain_child_receipts(&self.database, &agent, &owned_task, &run, &mut sequence, &mut children)?;
+                    verify_configured_children(agents, &receipt["configuredChildren"], &children)?;
+                }
             }
-            if agent.phase == RuntimePhase::Running && (task.isolated_agent || !task.context_spaces.is_empty()) {
-                return Err("Terminal evidence exists, but task-local runtime cleanup has not been requested.".into());
-            }
+            // Unverified children leave an interrupted turn, not a terminal
+            // checkpoint that could preempt the independent effect receipt.
+            attach_goal_report(&mut result, &receipt, attempt);
+            record_terminal_checkpoint(&self.database, &owned_task, attempt, identity.id, native_run, &receipt, &mut result)?;
             Ok(Some(result))
         };
         let terminal = terminal();
-        if matches!(agent.phase, RuntimePhase::ClosingPane | RuntimePhase::Stopping | RuntimePhase::Cleaned) {
-            let mut result = store::worker_candidate(&self.database, task, attempt).map_err(|e| e.to_string())?;
-            if result.is_none() && let Ok(Some(raw)) = terminal {
-                if !store::record_worker_candidate(&self.database, task, attempt, identity.id, &raw)
-                    .map_err(|e| e.to_string())?
-                {
-                    return Err("Terminal evidence lost its exact cleanup fence.".into());
+        if closing || (local && (candidate.is_some() || matches!(terminal, Ok(Some(_))))) {
+            // A raw Todo or loop turn is never a task result. Only its
+            // executor's validated aggregate can cross this crash boundary.
+            let result = if !closing && task.supports_goal_report() {
+                let raw = terminal?.ok_or("Missing original task-local terminal receipt.")?;
+                if candidate.as_ref().is_some_and(|stored| stored != &raw) {
+                    return Err("Terminal receipt conflicts with the verified worker result.".into());
                 }
-                result = Some(raw);
+                Some(raw)
+            } else {
+                terminal.ok().flatten()
+            };
+            if candidate.is_none() && let Some(raw) = &result
+                && !store::record_worker_candidate(&self.database, task, attempt, identity.id, raw, Some(dispatch))
+                    .map_err(|e| e.to_string())?
+            {
+                return Err("Terminal evidence lost its exact cleanup fence.".into());
             }
-            return self.observe_worker_close(task, attempt, &project, agent, result).await;
+            return self.observe_worker_close(task, attempt, &project, agent, candidate.or(result), Some(&fence)).await;
         }
         match terminal {
             Ok(Some(result)) => return Ok(WorkerObservation::Finished(result)),
@@ -6094,7 +6525,13 @@ do not replace it with a file reference or text remembered from an earlier item.
                 owned_task.execution_attempt = Some(attempt);
                 let point = interrupted_checkpoint(&agent, &owned_task, attempt, identity.id, &run, occupancy)?;
                 store::goal_recovery::record_checkpoint(&self.database, &owned_task, attempt, identity.id,
-                    Uuid::parse_str(&run).map_err(|e|e.to_string())?, &point).map_err(|e|e.to_string())?;
+                    native_run, &point).map_err(|e|e.to_string())?;
+            }
+            if local {
+                // A crash can lose drained child receipts before a candidate
+                // exists. Read back shell and pane exit without sending a stop
+                // or promoting task-wide child history into run evidence.
+                return self.observe_worker_close(task, attempt, &project, agent, None, Some(&fence)).await;
             }
             if same_boot && !source_incarnation_gone(&identity.incarnation)? {
                 let snapshot = self.native_snapshot(identity).await?;
@@ -6128,7 +6565,8 @@ do not replace it with a file reference or text remembered from an earlier item.
             ActivitySource::Boundary => {
                 let owner = runtime.owner;
                 drop(runtimes);
-                let held = self.usage.snapshot().paused || self.dispatch_gate(project, owner).ok()?.paused();
+                let held = self.usage.snapshot().paused || self.usage.resources.held(task)
+                    || self.dispatch_gate(project, owner).ok()?.paused();
                 Some(if held { TaskExecutionActivity::Paused } else { TaskExecutionActivity::Waiting })
             }
             ActivitySource::Native { root, observation, .. } => {
@@ -6165,9 +6603,9 @@ impl TaskExecutor for VerifiedOmpExecutor {
         self.provisioning_stop.send_replace(true);
     }
 
-    fn observe_native_exits(&self, project: Uuid) -> CloseFuture {
+    fn observe_native_exits(&self, project: Uuid, wake: Arc<tokio::sync::Notify>) -> CloseFuture {
         let executor = self.clone();
-        Box::pin(async move { executor.observe_enrolled_runtimes(project).await })
+        Box::pin(async move { executor.observe_enrolled_runtimes(project, Some(&wake)).await })
     }
 
     fn observe_expected_worker(&self, task: Task, attempt: Uuid, dispatch: Option<String>) -> WorkerObservationFuture {
@@ -6266,7 +6704,7 @@ impl TaskExecutor for VerifiedOmpExecutor {
                 let mut agent = slot
                     .try_lock()
                     .map_err(|_| "Agent has active work; ownership retained.")?;
-                executor.cleanup_slot(&key, &slot, &mut agent).await?;
+                executor.cleanup_slot(&key, &slot, &mut agent, RuntimeDisposition::Close).await?;
             }
             Ok(())
         })
@@ -6329,7 +6767,7 @@ impl TaskExecutor for VerifiedOmpExecutor {
                             .into(),
                     );
                 }
-                executor.cleanup_slot(&key, &slot, &mut agent).await?;
+                executor.cleanup_slot(&key, &slot, &mut agent, RuntimeDisposition::Close).await?;
             }
             Ok(())
         })
@@ -6421,7 +6859,7 @@ impl TaskExecutor for VerifiedOmpExecutor {
                     .any(|entry| entry["selector"].as_str() == Some(model.as_str()))
             }) {
                 return Err(StoreError::from(crate::types::ValidationError::new(
-                    "model must be an exact credential-available selector from /api/models",
+                    "Choose a model available with your credentials. Use its exact selector from /api/models.",
                 ))
                 .into());
             }
@@ -6562,7 +7000,7 @@ impl TaskExecutor for VerifiedOmpExecutor {
             let slot = executor.agents.lock().await.get(&key).cloned();
             if let Some(slot) = slot {
                 let mut agent = slot.lock().await;
-                executor.cleanup_slot(&key, &slot, &mut agent).await
+                executor.cleanup_slot(&key, &slot, &mut agent, RuntimeDisposition::Close).await
             } else {
                 // Missing live state is not a cleanup receipt. Recover/clean only
                 // this exact owner; unrelated peers must never be reconciled by
@@ -6590,7 +7028,7 @@ impl TaskExecutor for VerifiedOmpExecutor {
     }
     fn close_project(&self, project: Uuid) -> CloseFuture {
         let executor = self.clone();
-        Box::pin(async move { executor.close_agent_slots(Some(project), RuntimeDisposition::Close).await })
+        Box::pin(async move { executor.close_agent_slots(Some(project), RuntimeDisposition::RemoveWorkspace).await })
     }
     fn subtask_snapshot(&self, task: Uuid) -> Option<Vec<String>> {
         self.subtasks
@@ -6923,7 +7361,7 @@ fn write_agent_config(
 
 fn model_routing(policy: UsagePolicy, models: &[AvailableModel]) -> Result<ModelRouting> {
     if models.is_empty() {
-        return Err("No credential-available models exist for list planning.".into());
+        return Err("No models are available for task list planning with your current credentials.".into());
     }
     let mut ranked = models.iter().collect::<Vec<_>>();
     ranked.sort_by(|left, right| {
@@ -7478,6 +7916,142 @@ fn check_bridge_failure(agent: &SpaceAgent) -> Result<()> {
     Err(format!("Oh My Pi task bridge failed: {error}"))
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NativeModelObservation {
+    sequence: u64,
+    session_id: String,
+    session_file: PathBuf,
+    pid: u32,
+    previous_model: String,
+    model: String,
+    run_id: Option<String>,
+    task_id: Option<Uuid>,
+    observed_at: i64,
+    context_preserved: bool,
+}
+
+/// Retain every selected-model boundary, including changes between polls.
+fn native_model_observations(
+    evidence: &RuntimeEvidence, after: u64,
+) -> Result<Option<(String, Vec<NativeModelObservation>)>> {
+    let Some(ready) = read_receipt(&evidence.directory.join("ready.json"))? else { return Ok(None); };
+    if ready["sessionId"].as_str() != evidence.session.as_deref()
+        || ready["pid"].as_u64() != evidence.root.as_ref().map(|root| u64::from(root.pid))
+        || ready["sessionFile"].as_str().map(Path::new) != evidence.session_file.as_deref()
+        || evidence.session.is_none() || evidence.session_file.is_none() || evidence.root.is_none()
+    {
+        return Err("Native model observation belongs to another process or conversation.".into());
+    }
+    let model = required_string(&ready, "model", "Native model observation has no exact selector.")?;
+    crate::types::validate_model(&model).map_err(|error| error.to_string())?;
+    let Some(sequence) = ready["modelSequence"].as_u64() else {
+        if after != 0 {
+            return Err("Native model observation capability disappeared from the enrolled conversation.".into());
+        }
+        // Older bridges can still confirm Trackr-issued setters. Do not
+        // infer an external change: capture_native_model separately requires
+        // an observation whenever this differs from current durable evidence.
+        return Ok(Some((model, Vec::new())));
+    };
+    if sequence < after {
+        return Err("Native model observation sequence moved backwards.".into());
+    }
+    let mut observations = Vec::new();
+    for next in (after..sequence).map(|previous| previous + 1) {
+        let raw = read_receipt(&evidence.directory.join(format!("model-observation-{next}.json")))?
+            .ok_or("Native model observation sequence is incomplete.")?;
+        let observation: NativeModelObservation = serde_json::from_value(raw)
+            .map_err(|_| "Invalid native model observation.")?;
+        if observation.sequence != next
+            || Some(observation.session_id.as_str()) != evidence.session.as_deref()
+            || Some(observation.session_file.as_path()) != evidence.session_file.as_deref()
+            || Some(observation.pid) != evidence.root.as_ref().map(|root| root.pid)
+            || !observation.context_preserved || observation.observed_at <= 0
+            || observation.run_id.is_some() != observation.task_id.is_some()
+            || observation.run_id.as_ref().is_some_and(String::is_empty)
+        {
+            return Err("Native model observation does not attest the enrolled conversation and run.".into());
+        }
+        crate::types::validate_model(&observation.previous_model).map_err(|error| error.to_string())?;
+        crate::types::validate_model(&observation.model).map_err(|error| error.to_string())?;
+        if observations.last().is_some_and(|previous: &NativeModelObservation|
+            previous.model != observation.previous_model || previous.observed_at > observation.observed_at)
+        {
+            return Err("Native model observations do not form an ordered model chain.".into());
+        }
+        observations.push(observation);
+    }
+    if observations.last().is_some_and(|last| last.model != model) {
+        return Err("Native model observation does not confirm the current selected model.".into());
+    }
+    Ok(Some((model, observations)))
+}
+
+/// The caller first verifies the bound source's inventory. Pending Trackr
+/// setters remain quarantined; native observations cannot clear their outcome.
+fn capture_native_model(
+    database: &Path, project: &Project, evidence: &RuntimeEvidence,
+) -> Result<Option<(Uuid, i64, String)>> {
+    let Some(owner) = slot_owner(&evidence.identity.slot) else { return Ok(None); };
+    if evidence.identity.boot != boot_identity()?
+        || !evidence.root.as_ref().is_some_and(ProcessIdentity::alive)
+    {
+        return Err("Native model observation has no exact live process.".into());
+    }
+    let mut db = runtime_database(database)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    if crate::project_binding::require_ready_db(&tx, project.id).map_err(|e| e.to_string())?.workspace_binding
+        != project.workspace_binding
+    {
+        return Err("Workspace changed during native model observation.".into());
+    }
+    let current: String = tx.query_row(
+        "SELECT evidence FROM project_managed_runtimes WHERE project_id=?1 AND slot_key=?2 AND runtime_id=?3",
+        params![project.id.to_string(), evidence.identity.slot, evidence.identity.id.to_string()], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    let current: RuntimeEvidence = serde_json::from_str(&current).map_err(|e| e.to_string())?;
+    if current.identity != evidence.identity || current.phase != RuntimePhase::Running
+        || current.root != evidence.root || current.session != evidence.session || current.session_file != evidence.session_file
+    {
+        return Err("Native runtime changed during model observation.".into());
+    }
+    let pending: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM managed_model_changes WHERE runtime_id=?1 AND receipt IS NULL)",
+        [evidence.identity.id.to_string()], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if pending { return Ok(None); }
+    let previous: Option<String> = tx.query_row(
+        "SELECT receipt FROM managed_model_observations WHERE runtime_id=?1 ORDER BY sequence DESC LIMIT 1",
+        [evidence.identity.id.to_string()], |row| row.get(0),
+    ).optional().map_err(|e| e.to_string())?;
+    let mut previous: Option<NativeModelObservation> = previous.map(|raw| serde_json::from_str(&raw))
+        .transpose().map_err(|e| e.to_string())?;
+    let Some((model, observations)) = native_model_observations(&current, previous.as_ref().map_or(0, |p| p.sequence))?
+        else { return Ok(None); };
+    for observation in observations {
+        if previous.as_ref().is_some_and(|p| p.model != observation.previous_model || p.observed_at > observation.observed_at) {
+            return Err("Native model observation does not extend its retained history.".into());
+        }
+        tx.execute("INSERT INTO managed_model_observations(runtime_id,sequence,receipt) VALUES(?1,?2,?3)",
+            params![evidence.identity.id.to_string(), observation.sequence,
+                serde_json::to_string(&observation).map_err(|e| e.to_string())?]).map_err(|e| e.to_string())?;
+        previous = Some(observation);
+    }
+    if current.model != model && previous.as_ref().is_none_or(|p| p.model != model) {
+        return Err("Native selected model changed without an attested observation.".into());
+    }
+    if current.model != model {
+        tx.execute("UPDATE project_managed_runtimes SET evidence=json_set(evidence,'$.model',?2) WHERE runtime_id=?1",
+            params![evidence.identity.id.to_string(), model]).map_err(|e| e.to_string())?;
+    }
+    let selected: String = tx.query_row("SELECT model FROM managed_agents WHERE project_id=?1 AND id=?2 AND deleted=0",
+        params![project.id.to_string(), owner.to_string()], |row| row.get(0)).map_err(|e| e.to_string())?;
+    let changed = (selected != model).then(|| (owner, previous.as_ref().map_or(0, |p| p.observed_at), model));
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(changed)
+}
+
 fn verify_model_receipt(receipt: &Value, request: &Value) -> Result<()> {
     for key in [
         "operationId",
@@ -7509,8 +8083,8 @@ fn verify_model_receipt(receipt: &Value, request: &Value) -> Result<()> {
     }
 }
 
-/// A changed response model is accepted only through an exact executor-issued
-/// operation and its native receipt for this run. Old in-flight calls remain valid.
+/// Accept selected-model changes only with exact native conversation/run
+/// provenance. An old in-flight response keeps its original model authority.
 fn authorize_run_model(
     database: &Path,
     agent: &SpaceAgent,
@@ -7540,6 +8114,15 @@ fn authorize_run_model(
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())?;
     let mut authorized = vec![initial.to_owned()];
+    if let Some((_, observations)) = native_model_observations(&RuntimeEvidence::capture(agent)?, 0)? {
+        for observation in observations {
+            if observation.run_id.as_deref() == Some(run) && observation.task_id == Some(task)
+                && authorized.iter().any(|model| model == &observation.previous_model)
+            {
+                authorized.push(observation.model);
+            }
+        }
+    }
     for (request, saved) in records {
         let request: Value = serde_json::from_str(&request).map_err(|error| error.to_string())?;
         let receipt = match saved {
@@ -7883,7 +8466,7 @@ fn refused_before_prompt(database: &Path, agent: &SpaceAgent, task: &Task, attem
     if !store::goal_recovery::record_checkpoint(database,task,attempt,runtime,run,&point).map_err(|e|e.to_string())? {
         return Err("The pre-send refusal no longer owns this exact attempt.".into());
     }
-    Ok(Some(ExecutionResult::operational_failure("The selected model lacks image input; native dispatch refused the original prompt before sending it.")))
+    Ok(Some(ExecutionResult::operational_failure("The selected model doesn't accept images. Trackr didn't send the prompt. Choose a model that supports images.")))
 }
 
 // Called after verification of the original command, physical occupancy, model,
@@ -8134,12 +8717,12 @@ fn verify_list_receipt(
             }
             TaskKind::AskUser => {
                 if item.phases.is_some() || has_loop_config {
-                    return Err("A Ask User list item contained subtype configuration.".into());
+                    return Err("An Ask User list item included settings for another task type.".into());
                 }
                 let target = request
                     .ask_user_target
                     .as_ref()
-                    .ok_or("A Ask User list item has no selected target.")?;
+                    .ok_or("An Ask User list item has no selected target.")?;
                 (
                     Some(TaskConfig::AskUser {
                         tab_id: target.tab_id.clone(),
@@ -8285,6 +8868,68 @@ mod tests {
             assert!(executor.captured_source(private.id, foreign, inc).is_err());
         }
         assert!(executor.captured_source(private.id, sources[1].configured_endpoint().unwrap(), "stale").is_err());
+    }
+
+    #[test]
+    fn unwritten_native_neighbor_does_not_block_resume_or_hide_an_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("history.jsonl");
+        let neighbor = dir.path().join("fresh.jsonl");
+        fs::write(&target, "retained").unwrap();
+        let row = json!({"workspace_id":"w","tab_id":"t","pane_id":"p","agent":"omp",
+            "occupancy_id":Uuid::new_v4(),"agent_session":{"source":"herdr:omp","value":neighbor}});
+        let mut snapshot = json!({"snapshot":{"workspaces":[{"workspace_id":"w"}],"panes":[row],"agents":[row]}});
+        let check = |snapshot: &Value| NativePresence::parse(snapshot).unwrap().require_unoccupied_journal(&target);
+        check(&snapshot).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("missing"), &neighbor).unwrap();
+        assert!(check(&snapshot).is_err());
+        fs::remove_file(&neighbor).unwrap();
+        fs::hard_link(&target, &neighbor).unwrap();
+        assert!(check(&snapshot).unwrap_err().contains("already open"));
+        fs::remove_file(&neighbor).unwrap();
+        snapshot["snapshot"]["agents"][0]["occupancy_id"] = json!(Uuid::new_v4());
+        assert!(check(&snapshot).is_err());
+    }
+
+    #[tokio::test]
+    async fn cold_registered_seat_resumes_without_releasing_pause_or_replaying_work() {
+        let fixture = ManagedFixture::with_agent(false, true).await;
+        let executor = &fixture.executor;
+        let project = crate::project_binding::require_ready(&executor.database, fixture.task.project_id).unwrap();
+        let owner = fixture.task.agent_id.unwrap();
+        let slot = fixture.task.agent_slot();
+        let db = runtime_database(&executor.database).unwrap();
+        let mut evidence = RuntimeEvidence::capture(&*fixture.slot.lock().await).unwrap();
+        let boot = Uuid::new_v4().to_string();
+        evidence.identity.boot = boot.clone();
+        evidence.identity.incarnation = format!("{boot}:12:34");
+        evidence.identity.occupancy_id = Some(Uuid::new_v4());
+        evidence.phase = RuntimePhase::Running;
+        let session = Uuid::new_v4().to_string();
+        let file = fixture._directory.path().join(format!("new_{session}.jsonl"));
+        evidence.session = Some(session.clone());
+        evidence.session_file = Some(file.clone());
+        db.execute_batch("CREATE TABLE native_installation_cold_sources(endpoint,incarnation);
+            CREATE TABLE native_installation_cold_runtimes AS SELECT * FROM project_managed_runtimes;
+            DELETE FROM project_managed_runtimes;
+            UPDATE project_session_provenance SET active=0;
+            UPDATE managed_agents SET paused=1,provision_pending=0;").unwrap();
+        db.execute("INSERT INTO native_installation_cold_sources VALUES(?1,?2)",
+            params![evidence.identity.endpoint,evidence.identity.incarnation]).unwrap();
+        db.execute("INSERT INTO project_managed_sessions VALUES(?1,?2,?3)",
+            params![project.id.to_string(),slot,serde_json::to_string(&evidence).unwrap()]).unwrap();
+        assert!(executor.paused_cold_root(&project, owner, &slot).unwrap());
+        db.execute("UPDATE native_installation_cold_runtimes SET evidence=(SELECT evidence FROM project_managed_sessions)", []).unwrap();
+        assert!(!executor.paused_cold_root(&project, owner, &slot).unwrap());
+        assert!(executor.resumable_session(&project, &slot).unwrap().is_none());
+        db.execute("INSERT INTO native_task_sessions VALUES(?1,?2,?3,?4)",
+            params![project.id.to_string(),evidence.identity.endpoint,project.workspace_binding.durable_id.unwrap().to_string(),session]).unwrap();
+        assert!(executor.resumable_session(&project, &slot).is_err());
+        fs::write(&file, json!({"type":"session","id":session,"cwd":evidence.cwd}).to_string()).unwrap();
+        assert_eq!(executor.resumable_session(&project, &slot).unwrap(), Some((session, file)));
+        assert!(store::get_managed_agent_in(&executor.database, project.id, owner).unwrap().paused);
+        assert_eq!(store::get_in(&executor.database, project.id, fixture.task.id).unwrap().execution_state,
+            crate::types::ExecutionState::Idle);
     }
 
     #[tokio::test]
@@ -8569,7 +9214,7 @@ mod tests {
                         pane.value["agent_status"] = json!("idle");
                         pane.value["interactive_ready"] = json!(true);
                         pane.value["occupancy_id"] = json!(Uuid::new_v4());
-                        pane.value["agent_session"] = json!({"value":session_file});
+                        pane.value["agent_session"] = json!({"value":session_file,"source":"herdr:omp","agent":"omp","kind":"path"});
                         pane.root = Some(root);
                         pane.extension = Some(extension);
                         json!({"agent":pane.value})
@@ -8883,10 +9528,11 @@ mod tests {
         let runtime = active_slot.runtime.as_ref().unwrap().id;
         let offline_socket = socket.with_extension("offline");
         fs::rename(&socket, &offline_socket).unwrap();
-        assert!(executor.observe_native_exits(project.id).await.is_err());
+        let wake = Arc::new(tokio::sync::Notify::new());
+        assert!(executor.observe_native_exits(project.id, wake.clone()).await.is_err());
         assert!(store::pending_native_exits(&executor.database, project.id).unwrap().is_empty());
         fs::rename(&offline_socket, &socket).unwrap();
-        executor.observe_native_exits(project.id).await.unwrap();
+        executor.observe_native_exits(project.id, wake).await.unwrap();
         assert_eq!(store::pending_native_exits(&executor.database, project.id).unwrap(),
                    vec![(fixture.task.agent_slot(), runtime)]);
         drop(active_slot);
@@ -8931,12 +9577,10 @@ mod tests {
         assert_eq!(panes.lock().await[0].value["pane_id"], neighbor_pane);
         executor.close_project(project.id).await.unwrap();
         let live = panes.lock().await;
-        assert_eq!(live.len(), 1, "owner cleanup must preserve its workspace");
-        assert_eq!(live[0].value["pane_id"], shell);
-        assert!(
-            live[0].value["agent"].is_null(),
-            "deleted owner still has a native agent"
-        );
+        assert!(neighbor_identity.confirmed_gone(), "workspace removal must stop the owned root");
+        assert_eq!(live.len(), 2, "the subsequent workspace close owns both returned shells");
+        assert_eq!(live[0].value["pane_id"], neighbor_pane);
+        assert_eq!(live[1].value["pane_id"], shell);
         drop(live);
         server.abort();
         let _ = server.await;
@@ -9104,6 +9748,7 @@ mod tests {
         let fixture = ManagedFixture::with_agent(false, true).await;
         let mut agent = fixture.slot.lock().await;
         agent.session = Some("retained-session".into());
+        agent.session_file = Some(fixture._directory.path().join("retained.jsonl"));
         agent.root = ProcessIdentity::read(std::process::id());
         fixture.executor.persist_runtime(&agent).unwrap();
         let runtime = agent.runtime.as_ref().unwrap().id;
@@ -9219,8 +9864,81 @@ mod tests {
             "provider/next",
             "a draining turn's old snapshot cannot overwrite confirmed live model authority"
         );
+        private_write(&agent.directory.join("ready.json"), json!({
+            "sessionId":agent.session,"sessionFile":agent.session_file,
+            "pid":std::process::id(),"model":"provider/next",
+        }).to_string().as_bytes()).unwrap();
+        authorize_run_model(&fixture.executor.database, &agent, "owned-run", task, "provider/model", "provider/next").unwrap();
+        assert!(authorize_run_model(&fixture.executor.database, &agent, "foreign-run", task, "provider/model", "provider/next").is_err());
         assert_eq!(agent.session.as_deref(), Some("retained-session"));
         assert_eq!(agent.root.as_ref().unwrap().pid, std::process::id());
+    }
+
+    #[tokio::test]
+    async fn native_model_changes_sync_idle_owner_and_future_tasks_without_rewriting_history() {
+        let fixture = ManagedFixture::with_agent(false, true).await;
+        let mut agent = fixture.slot.lock().await;
+        agent.phase = RuntimePhase::Running;
+        agent.root = ProcessIdentity::read(std::process::id());
+        agent.session = Some("native-model-session".into());
+        agent.session_file = Some(fixture._directory.path().join("native.jsonl"));
+        fixture.executor.persist_runtime(&agent).unwrap();
+        let evidence = RuntimeEvidence::capture(&agent).unwrap();
+        let project = crate::project_binding::require_ready(&fixture.executor.database, fixture.task.project_id).unwrap();
+        let owner = fixture.task.agent_id.unwrap();
+        let db = runtime_database(&fixture.executor.database).unwrap();
+        db.execute("UPDATE tasks SET status='done' WHERE id=?1", [fixture.task.id.to_string()]).unwrap();
+        let next = store::create(&fixture.executor.database, serde_json::from_value(json!({
+            "title":"Future work", "agent_id":owner,
+        })).unwrap()).unwrap();
+        let mut ready = json!({"sessionId":agent.session, "sessionFile":agent.session_file,
+            "pid":std::process::id(), "model":"provider/next", "modelSequence":1});
+        let mut observation = json!({"sequence":1,"sessionId":agent.session,"sessionFile":agent.session_file,
+            "pid":std::process::id(),"previousModel":"provider/model","model":"provider/next",
+            "runId":"owned-run","taskId":fixture.task.id,"observedAt":1,"contextPreserved":true});
+        let publish = |name: &str, value: &Value| private_write(&agent.directory.join(name), value.to_string().as_bytes()).unwrap();
+        publish("ready.json", &ready);
+        publish("model-observation-1.json", &observation);
+        // Completion may precede the periodic observer, but another run may
+        // never borrow its selected-model provenance. Old calls remain valid.
+        authorize_run_model(&fixture.executor.database, &agent, "owned-run", fixture.task.id, "provider/model", "provider/next").unwrap();
+        authorize_run_model(&fixture.executor.database, &agent, "owned-run", fixture.task.id, "provider/model", "provider/model").unwrap();
+        assert!(authorize_run_model(&fixture.executor.database, &agent, "foreign", fixture.task.id, "provider/model", "provider/next").is_err());
+        let change = capture_native_model(&fixture.executor.database, &project, &evidence).unwrap().unwrap();
+        assert_eq!(change, (owner, 1, "provider/next".into()));
+        let current = store::get_managed_agent_in(&fixture.executor.database, project.id, owner).unwrap();
+        let updated = store::update_managed_agent_in(&fixture.executor.database, project.id, owner,
+            crate::types::UpdateManagedAgent { name:current.name, color:current.color, model:change.2 }).unwrap();
+        assert_eq!(updated.model, "provider/next");
+        assert_eq!(store::get(&fixture.executor.database, next.id).unwrap().model.as_deref(), Some("provider/next"));
+        assert_eq!(store::get(&fixture.executor.database, fixture.task.id).unwrap().model.as_deref(), Some("provider/model"));
+        assert_eq!(fixture.executor.runtime_model(&agent).unwrap(), "provider/next");
+        fixture.executor.persist_runtime(&agent).unwrap();
+        assert_eq!(fixture.executor.runtime_model(&agent).unwrap(), "provider/next");
+        assert!(capture_native_model(&fixture.executor.database, &project, &evidence).unwrap().is_none());
+        // A later idle native switch changes policy without a new prompt.
+        observation["sequence"] = json!(2);
+        observation["previousModel"] = json!("provider/next");
+        observation["model"] = json!("provider/third");
+        observation["observedAt"] = json!(2);
+        observation["runId"] = Value::Null;
+        observation["taskId"] = Value::Null;
+        ready["model"] = json!("provider/third");
+        ready["modelSequence"] = json!(2);
+        publish("model-observation-2.json", &observation);
+        publish("ready.json", &ready);
+        db.execute("INSERT INTO managed_model_changes(operation_id,runtime_id,request) VALUES('pending',?1,'{}')",
+            [evidence.identity.id.to_string()]).unwrap();
+        assert!(capture_native_model(&fixture.executor.database, &project, &evidence).unwrap().is_none());
+        assert!(fixture.executor.runtime_model(&agent).is_err(), "native polling cannot clear an unknown setter");
+        db.execute("DELETE FROM managed_model_changes WHERE operation_id='pending'", []).unwrap();
+        assert_eq!(capture_native_model(&fixture.executor.database, &project, &evidence).unwrap().unwrap().2, "provider/third");
+        for (field, invalid) in [("pid",json!(std::process::id()+1)), ("sessionId",json!("foreign")), ("sessionFile",json!("/foreign.jsonl"))] {
+            let mut invalid_ready = ready.clone();
+            invalid_ready[field] = invalid;
+            publish("ready.json", &invalid_ready);
+            assert!(capture_native_model(&fixture.executor.database, &project, &evidence).is_err(), "accepted {field}");
+        }
     }
 
     struct ManagedFixture {
@@ -9441,6 +10159,309 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn task_local_worker_restart_recovers_original_return_only_after_verified_cleanup() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, net::UnixListener};
+
+        for boundary in ["live", "stop_reserved", "exited", "cancelled", "drained"] {
+            let drained = boundary == "drained";
+            let fixture = ManagedFixture::new(true).await;
+            let db = &fixture.executor.database;
+            let project = fixture.task.project_id;
+            let endpoint = fixture._directory.path().join("worker.sock");
+            let listener = UnixListener::bind(&endpoint).unwrap();
+            let incarnation = ProcessIdentity::read(std::process::id()).unwrap().incarnation().unwrap();
+            let durable = Uuid::new_v4();
+            runtime_database(db).unwrap().execute(
+                "UPDATE project_workspace_bindings SET endpoint=?1,binding=json_set(binding,'$.endpoint',?1,'$.durable_id',?3)
+                 WHERE project_id=?2", params![endpoint.to_string_lossy(), project.to_string(), durable.to_string()],
+            ).unwrap();
+            let bound = crate::project_binding::require_ready(db, project).unwrap();
+            if drained {
+                store::update(db, fixture.task.id, serde_json::from_value(json!({
+                    "title":fixture.task.title, "task_config":{"type":"subagents","agents":[
+                        {"name":"Check","agent":"repo-review","task":"Check the result"}
+                    ]}
+                })).unwrap()).unwrap();
+            }
+            // An unarmed attempt must stay held even when Play is later resumed.
+            store::set_playback_intent(db, project, !drained).unwrap();
+            let task = store::claim_task(db, false).unwrap().unwrap();
+            let attempt = task.execution_attempt.unwrap();
+            crate::project_binding::record_session(db, &bound, &task).unwrap();
+            let mut shell = Command::new("sleep").current_dir(fixture._directory.path())
+                .arg("60").kill_on_drop(true).spawn().unwrap();
+            let shell_pid = shell.id().unwrap();
+            let directory = &fixture.private_directory;
+            let extension = directory.join("bridge.ts");
+            let mut root = Command::new("sh").current_dir(fixture._directory.path())
+                .args(["-c", "while [ ! -e \"$1/stop\" ]; do sleep 0.02; done", "--"])
+                .arg(directory).arg(&extension).kill_on_drop(true).spawn().unwrap();
+            let pid = root.id().unwrap();
+            let session = Uuid::new_v4().to_string();
+            let journal = fixture._directory.path().join("worker.jsonl");
+            let occupancy = Uuid::new_v4();
+            let run = Uuid::new_v4();
+            let (runtime, dispatch) = {
+                let mut agent = fixture.slot.lock().await;
+                let identity = agent.runtime.as_mut().unwrap();
+                identity.endpoint = endpoint.to_string_lossy().into_owned();
+                identity.workspace_durable_id = Some(durable);
+                identity.occupancy_id = Some(occupancy);
+                let runtime = identity.id;
+                agent.name = "local-worker".into();
+                agent.pane = Some("pane".into());
+                agent.tab = Some("tab".into());
+                agent.terminal = Some("terminal".into());
+                agent.shell = ProcessIdentity::read(shell_pid);
+                agent.root = agent.owned.add_root(pid);
+                agent.session = Some(session.clone());
+                agent.session_file = Some(journal.clone());
+                agent.phase = RuntimePhase::Running;
+                fixture.executor.persist_runtime(&agent).unwrap();
+                let dispatch = serde_json::to_string(&WorkerDispatch {
+                    run, occupancy: Some(occupancy), runtime: RuntimeEvidence::capture(&agent).unwrap(),
+                    model: "provider/model".into(),
+                }).unwrap();
+                assert!(store::record_worker_dispatch(db, &task, attempt, &fixture.key.2, runtime, &dispatch).unwrap());
+                (runtime, dispatch)
+            };
+            private_write(&directory.join("ready.json"), json!({"pid":pid,"sessionId":session,
+                "sessionFile":journal}).to_string().as_bytes()).unwrap();
+            let receipt_path = directory.join(format!("completion-{}.json", run.simple()));
+            let mut receipt = json!({"runId":run.simple().to_string(),"projectId":project,"taskId":task.id,
+                "attemptId":attempt,"runtimeId":runtime,"occupancyId":occupancy,"sessionId":session,"pid":pid,
+                "terminal":true,"subtasks":[],"message":{"role":"assistant","provider":"provider","model":"model",
+                    "stopReason":"stop","content":[{"type":"text","text":"original task-local result"}]},
+                "goalReport":{"outcome":"succeeded","reason":"Completed","evidence":"Original return","replay_safe":false}});
+            if drained {
+                let child = directory.join(format!("child-{}-1.json", run.simple()));
+                private_write(&child, json!({"runId":run.simple().to_string(),"taskId":task.id,
+                    "sessionId":session,"pid":pid,"sequence":1,"call":"call-1","witness":"child-1",
+                    "row":{"id":"Check","agent":"repo-review","task":"Check the result",
+                        "status":"completed","result":"Verified"}}).to_string().as_bytes()).unwrap();
+                let agent = fixture.slot.lock().await;
+                let mut sequence = 0;
+                drain_child_receipts(db, &agent, &task, &run.simple().to_string(), &mut sequence, &mut Vec::new()).unwrap();
+                assert!(!child.exists());
+                receipt["configuredChildren"] = json!([{"name":"Check","id":"Check","stepped":false}]);
+            }
+            private_write(&receipt_path, receipt.to_string().as_bytes()).unwrap();
+            let mut candidate = verify_receipt(&receipt, &run.simple().to_string(), task.id, &session, pid, "provider/model").unwrap();
+            attach_goal_report(&mut candidate, &receipt, attempt);
+            if !drained {
+                record_terminal_checkpoint(db, &task, attempt, runtime, run, &receipt, &mut candidate).unwrap();
+                assert!(store::record_worker_candidate(db, &task, attempt, runtime, &candidate, None).unwrap());
+            }
+            // Crash here: no finish_task_run cleanup, journaling or queue completion.
+            fixture.executor.agents.lock().await.clear();
+            let mut restarted = fixture.restarted();
+            restarted.herdr = restarted.herdr.pinned(endpoint.to_string_lossy().into_owned(), incarnation.clone());
+
+            // The disposable peer authenticates a real foreground process and
+            // shell, and deliberately keeps the pane after acknowledging close.
+            let stage = Arc::new(AtomicUsize::new(0));
+            let closes = Arc::new(AtomicUsize::new(0));
+            let (state, requests) = (stage.clone(), closes.clone());
+            let workspace = fixture.key.1.clone();
+            let cwd = fixture._directory.path().to_owned();
+            let server = tokio::spawn(async move {
+                loop {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).await.unwrap() == 0 { continue; }
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    let stage = state.load(SeqCst);
+                    let agent = json!({"pane_id":"pane","tab_id":"tab","terminal_id":"terminal","workspace_id":workspace,
+                        "name":"local-worker","cwd":cwd,"agent":"omp","interactive_ready":true,
+                        "agent_session":{"source":"herdr:omp","value":journal},
+                        "occupancy_id":if stage == 0 { Uuid::new_v4() } else { occupancy },
+                        "agent_status":if stage == 1 { "working" } else { "idle" }});
+                    let mut panes = vec![json!({"pane_id":"peer","tab_id":"other","workspace_id":workspace})];
+                    let mut agents = Vec::new();
+                    if stage < 3 {
+                        agents.push(agent.clone());
+                        panes.push(agent.clone());
+                    } else if stage == 3 {
+                        panes.push(json!({"pane_id":"pane","tab_id":"tab","terminal_id":"terminal",
+                            "workspace_id":workspace,"cwd":cwd,"agent":null}));
+                    }
+                    let workspaces = json!([{"workspace_id":workspace,"durable_id":durable,"identity_persisted":true,
+                        "label":"Worker recovery","cwd":cwd}]);
+                    let reply = match request["method"].as_str().unwrap() {
+                        "workspace.list" => json!({"identity_version":1,"workspaces":workspaces}),
+                        "session.snapshot" => json!({"snapshot":{"workspaces":workspaces,"panes":panes,"agents":agents,
+                            "tabs":[{"tab_id":"tab","workspace_id":workspace}]}}),
+                        "pane.list" => json!({"panes":panes}),
+                        "agent.get" => json!({"agent":agent}),
+                        "pane.process_info" => json!({"process_info":{"shell_pid":shell_pid,
+                            "foreground_process_group_id":if stage < 3 {pid} else {shell_pid},
+                            "foreground_processes":[{"pid":pid,"argv":[extension]}]}}),
+                        "pane.close_if_idle" if stage == 3 => {
+                            assert_eq!(request["params"]["expected_terminal_id"], "terminal");
+                            assert_eq!(request["params"]["expected_shell_pid"], shell_pid);
+                            assert_eq!(requests.fetch_add(1, SeqCst), 0);
+                            json!({"type":"ok"})
+                        }
+                        method => panic!("Unexpected {method} at {boundary}"),
+                    };
+                    stream.get_mut().write_all(format!("{}\n", json!({"id":request["id"],"result":reply})).as_bytes())
+                        .await.unwrap();
+                }
+            });
+            let reopen = || async {
+                store::initialize(db).unwrap();
+                crate::project_binding::authorize(db, &restarted.herdr, project).await.unwrap();
+            };
+            reopen().await;
+            let expected = store::expected_workers(db, project).unwrap().pop().unwrap();
+            assert_eq!(expected.attempt, attempt);
+            assert!(expected.result.is_none() && !expected.cleanup_verified);
+            assert!(store::settle_worker_in(db, project, task.id, attempt, true, &candidate.output, None, &[], false,
+                false, store::AttemptGoal::Required(candidate.goal_report.as_ref()), store::WorkerSettlement::Recovered)
+                .unwrap().is_none());
+            let task = expected.task;
+            assert!(store::claim_task(db, true).unwrap().is_none());
+            let mut stale: WorkerDispatch = serde_json::from_str(&dispatch).unwrap();
+            stale.run = Uuid::new_v4();
+            let stale = serde_json::to_string(&stale).unwrap();
+            if !drained {
+                assert!(!store::record_worker_dispatch(db, &task, attempt, &fixture.key.2, runtime, &stale).unwrap());
+            }
+            assert!(restarted.observe_worker(&task, attempt, Some(&stale)).await.is_err());
+            assert!(restarted.observe_worker(&task, Uuid::new_v4(), Some(&dispatch)).await.is_err());
+            let observe = || restarted.observe_worker(&task, attempt, Some(&dispatch));
+            if drained {
+                // Even an exact-looking persisted row lacks a run binding.
+                let Some(TaskConfig::Subagents { agents }) = &task.task_config else { panic!() };
+                verify_configured_children(agents, &receipt["configuredChildren"], &task.subagents).unwrap();
+                assert!(observe().await.is_err());
+                assert!(!directory.join("stop").exists());
+            }
+            if boundary == "live" {
+                for field in ["attemptId", "runId", "runtimeId", "occupancyId", "sessionId", "taskId", "projectId"] {
+                    let mut wrong = receipt.clone();
+                    wrong[field] = json!(Uuid::new_v4());
+                    private_write(&receipt_path, wrong.to_string().as_bytes()).unwrap();
+                    assert!(observe().await.is_err(), "{field}");
+                }
+                let mut different = receipt.clone();
+                different["message"]["content"][0]["text"] = json!("replacement");
+                private_write(&receipt_path, different.to_string().as_bytes()).unwrap();
+                assert!(observe().await.is_err());
+                private_write(&receipt_path, receipt.to_string().as_bytes()).unwrap();
+                for native in [0, 1] {
+                    stage.store(native, SeqCst);
+                    assert!(matches!(observe().await.unwrap(), WorkerObservation::Cleanup { phase: "running", .. }));
+                    assert!(!directory.join("stop").exists());
+                }
+            }
+            stage.store(2, SeqCst);
+            if boundary == "stop_reserved" {
+                // A second crash between committing the stop and publishing its marker.
+                let (evidence, processes): (String, String) = runtime_database(db).unwrap()
+                    .query_row("SELECT evidence,processes FROM project_managed_runtimes", [], |r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+                let fence = store::WorkerCleanupFence { dispatch: &dispatch, evidence: &evidence, processes: &processes };
+                assert!(store::reserve_worker_cleanup(db, &task, attempt, runtime, "terminal", &fence,
+                    store::WorkerCleanupAction::Stop).unwrap());
+                reopen().await;
+            }
+            if boundary == "cancelled" {
+                store::request_worker_cancel(db, &task, attempt).unwrap();
+                assert!(matches!(observe().await.unwrap(), WorkerObservation::Cleanup { phase: "running", .. }));
+                assert!(!directory.join("stop").exists());
+                assert!(root.try_wait().unwrap().is_none());
+            }
+            if matches!(boundary, "live" | "stop_reserved") {
+                let WorkerObservation::Cleanup { phase, reason, .. } = observe().await.unwrap()
+                    else { panic!("Worker completed without independent cleanup") };
+                assert_eq!(phase, "stopping", "{reason}");
+                assert!(directory.join("stop").exists(), "{reason}");
+                store::record_worker_incident(db, &task, attempt, store::WorkerIssue::CleanupReadback,
+                    &reason, Some((runtime, phase)), crate::execution_support::now_ms()).unwrap();
+                assert!(tokio::time::timeout(Duration::from_secs(3), root.wait()).await.unwrap().unwrap().success());
+                stage.store(3, SeqCst);
+                assert!(matches!(observe().await.unwrap(), WorkerObservation::Cleanup { phase: "closing_pane", .. }));
+                reopen().await;
+                assert!(matches!(fixture.restarted().observe_worker(&task, attempt, Some(&dispatch)).await.unwrap(),
+                    WorkerObservation::Cleanup { phase: "closing_pane", .. }));
+                assert_eq!(closes.load(SeqCst), 1);
+                assert!(shell.try_wait().unwrap().is_none());
+            } else {
+                root.kill().await.unwrap();
+                root.wait().await.unwrap();
+                assert_eq!(closes.load(SeqCst), 0);
+            }
+            assert!(store::expected_workers(db, project).unwrap()[0].result.is_none());
+            assert!(fixture.retained());
+            if drained {
+                stage.store(4, SeqCst); // Absent pane, live shell.
+                assert!(matches!(observe().await.unwrap(), WorkerObservation::Cleanup { .. }));
+                assert!(fixture.retained() && receipt_path.exists());
+            }
+            shell.kill().await.unwrap();
+            shell.wait().await.unwrap();
+            if drained {
+                stage.store(3, SeqCst); // Dead shell, pane still reported.
+                assert!(matches!(observe().await.unwrap(), WorkerObservation::Cleanup { .. }));
+                assert_eq!(closes.load(SeqCst), 0);
+                assert!(fixture.retained() && receipt_path.exists());
+            }
+            stage.store(4, SeqCst);
+            store::set_playback_intent(db, project, false).unwrap();
+            reopen().await;
+            if drained {
+                assert!(matches!(observe().await.unwrap(), WorkerObservation::Gone { before_dispatch: false }));
+                let worker = store::expected_workers(db, project).unwrap().pop().unwrap();
+                assert!(worker.cleanup_verified && worker.result.is_none());
+            } else if boundary == "exited" {
+                // Exit does not waive the receipt requirement for a candidate.
+                fs::remove_file(&receipt_path).unwrap();
+                assert!(observe().await.is_err());
+                let mut different = receipt.clone();
+                different["message"]["content"][0]["text"] = json!("replacement");
+                private_write(&receipt_path, different.to_string().as_bytes()).unwrap();
+                assert!(observe().await.is_err());
+                assert!(fixture.retained());
+                private_write(&receipt_path, receipt.to_string().as_bytes()).unwrap();
+            }
+            let mut recovered = fixture.restarted();
+            recovered.herdr = recovered.herdr.pinned(endpoint.to_string_lossy().into_owned(), incarnation);
+            let queue = crate::queue::QueueRunner::new(db.clone(), Arc::new(recovered), UsageGuard::disabled());
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !store::expected_workers(db, project).unwrap().is_empty() {
+                    sleep(Duration::from_millis(20)).await;
+                }
+            }).await.unwrap();
+            queue.shutdown().await.unwrap();
+            let finished = store::get(db, task.id).unwrap();
+            let history = store::goal_attempts_in(db, project, task.id).unwrap();
+            assert_eq!(history.len(), 1);
+            assert_eq!(history[0].attempt_id, attempt);
+            assert_eq!(history[0].execution_succeeded, !drained && boundary != "cancelled");
+            if drained {
+                assert_eq!(finished.execution_state, crate::types::ExecutionState::Failed);
+                assert!(history[0].report.is_none());
+                assert_eq!(history[0].checkpoint, Some(EffectClass::UnknownDispatch));
+                assert_eq!(history[0].disposition, "waiting");
+                store::set_playback_intent(db, project, true).unwrap();
+            } else if boundary != "cancelled" {
+                assert_eq!(finished.status, crate::types::Status::Done);
+                assert_eq!(finished.execution_output.as_deref(), Some("original task-local result"));
+                assert_eq!(history[0].disposition, "achieved");
+            } else {
+                assert_eq!(finished.execution_state, crate::types::ExecutionState::Failed);
+            }
+            assert!(store::claim_task(db, true).unwrap().is_none());
+            assert!(!fixture.retained() && !directory.exists());
+            assert!(!server.is_finished());
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
+    #[tokio::test]
     async fn retained_worker_needs_original_occupancy_receipt_and_shell_readback() {
         use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, net::UnixListener};
         for boundary in ["closing_pane", "unsent", "replacement", "paused"] {
@@ -9546,6 +10567,10 @@ mod tests {
             "goalReport":{"outcome":"succeeded","reason":"Fixture receipt","evidence":"Captured terminal report","replay_safe":false}});
         private_write(&readback, receipt.to_string().as_bytes()).unwrap();
         let observe = || restarted.observe_worker(&task, attempt, Some(&dispatch));
+        let has_candidate = || runtime_database(db).unwrap().query_row(
+            "SELECT worker_candidate IS NOT NULL FROM connection_task_attempts WHERE attempt_id=?1",
+            [attempt.to_string()], |row| row.get::<_, bool>(0),
+        ).unwrap();
         let WorkerObservation::Cleanup { runtime: observed, phase, reason } = observe().await.unwrap()
             else { panic!("unverified receipt released custody"); };
         assert_eq!(observed,runtime);
@@ -9553,12 +10578,12 @@ mod tests {
         store::record_worker_incident(db,&task,attempt,store::WorkerIssue::CleanupReadback,
             &reason, Some((observed,phase)), 1).unwrap();
         if boundary=="paused" { store::set_playback_intent(db, task.project_id, false).unwrap(); }
-        assert!(store::worker_candidate(db, &task, attempt).unwrap().is_none(), "wrong occupancy is not a result");
+        assert!(!has_candidate(), "wrong occupancy is not a result");
         receipt["occupancyId"] = json!(occupancy);
         private_write(&readback, receipt.to_string().as_bytes()).unwrap();
         assert!(matches!(observe().await.unwrap(), WorkerObservation::Cleanup { .. }));
         assert!(shell.try_wait().unwrap().is_none(), "readback never signals the enrolled shell");
-        assert!(store::worker_candidate(db, &task, attempt).unwrap().is_some());
+        assert!(has_candidate());
         assert!(store::expected_workers(db, task.project_id).unwrap()[0].result.is_none(), "terminal evidence is not a cleanup ack");
         assert!(matches!(observe().await.unwrap(), WorkerObservation::Cleanup { .. }));
         assert_eq!(closes.load(std::sync::atomic::Ordering::SeqCst), usize::from(boundary=="unsent"));
@@ -10175,7 +11200,7 @@ mod tests {
             .await
             .unwrap();
         let restarted = fixture.restarted();
-        restarted.observe_native_exits(fixture.task.project_id).await.unwrap();
+        restarted.observe_native_exits(fixture.task.project_id, Arc::new(tokio::sync::Notify::new())).await.unwrap();
         assert!(store::pending_native_exits(&fixture.executor.database, fixture.task.project_id).unwrap().is_empty());
         restarted
             .reconcile_recovered(Some(fixture.task.project_id))
@@ -10665,6 +11690,41 @@ mod tests {
             None,
             "a retained Running row is not live executor evidence"
         );
+    }
+
+    #[tokio::test]
+    async fn resource_pressure_lease_preserves_project_pause_and_quota() {
+        use crate::resources::Pressure;
+        let directory = tempfile::tempdir().unwrap();
+        let (quota, receiver) = watch::channel(crate::usage::UsageStatus::default());
+        let executor = VerifiedOmpExecutor::new(
+            directory.path().join("unused.sqlite3"), directory.path().to_owned(),
+            UsageGuard::from_receiver(receiver), "http://127.0.0.1:1".into(),
+        );
+        let agent = native_pause_agent(directory.path());
+        let project = Uuid::new_v4();
+        let task = Uuid::new_v4();
+        let gate = &executor.usage.resources;
+        let _seat = gate.enter(task);
+        let mut control = TurnPauseControl::new(&executor, &agent, "current", task, project, None).unwrap();
+        let lease = || read_receipt(&directory.path().join("pause.json")).unwrap().unwrap();
+        gate.sample(Pressure::Critical);
+        control.publish().unwrap();
+        assert_eq!(lease()["quotaPaused"], true);
+        assert!(!executor.usage.snapshot().paused);
+        executor.set_dispatch_paused(project, true);
+        quota.send_modify(|state| state.paused = true);
+        for _ in 0..15 { gate.sample(Pressure::Healthy); }
+        control.publish().unwrap();
+        assert_eq!(lease()["quotaPaused"], true);
+        quota.send_modify(|state| state.paused = false);
+        control.publish().unwrap();
+        assert_eq!(lease()["quotaPaused"], false);
+        assert_eq!(lease()["dispatchPaused"], true);
+        executor.set_dispatch_paused(project, false);
+        control.publish().unwrap();
+        assert_eq!(lease()["dispatchPaused"], false);
+        assert_eq!(lease()["taskId"], task.to_string());
     }
 
     #[tokio::test]
@@ -12541,5 +13601,97 @@ mod tests {
         fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(directory.path().join("missing"), &path).unwrap();
         assert!(read_receipt(&path).is_err());
+    }
+
+    #[tokio::test]
+    async fn workspace_removal_hands_reused_terminal_to_native_close_without_replaying_old_close() {
+        use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, net::UnixListener};
+        for boundary in ["remove", "ordinary_stop", "live_root", "terminal_changed", "shell_changed", "workspace_changed"] {
+            let fixture = ManagedFixture::new(false).await;
+            let socket = fixture._directory.path().join("native.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let incarnation = ProcessIdentity::read(std::process::id()).unwrap().incarnation().unwrap();
+            runtime_database(&fixture.executor.database).unwrap().execute(
+                "UPDATE project_workspace_bindings SET endpoint=?1,incarnation=?2,
+                 binding=json_set(binding,'$.endpoint',?1,'$.server_incarnation',?2) WHERE project_id=?3",
+                params![socket.to_string_lossy(), incarnation, fixture.task.project_id.to_string()],
+            ).unwrap();
+            let project = crate::project_binding::require_ready(&fixture.executor.database, fixture.task.project_id).unwrap();
+            let durable = project.workspace_binding.durable_id.unwrap();
+            let workspace = fixture.key.1.clone();
+            let cwd = fixture._directory.path().to_owned();
+            let mut shell = Command::new("sleep").arg("60").kill_on_drop(true).spawn().unwrap();
+            let mut replacement = Command::new("sleep").arg("60").kill_on_drop(true).spawn().unwrap();
+            let mut root = Command::new("sleep").arg("60").kill_on_drop(true).spawn().unwrap();
+            let (shell_pid, replacement_pid) = (shell.id().unwrap(), replacement.id().unwrap());
+            let server = tokio::spawn(async move {
+                loop {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).await.unwrap() == 0 { continue; }
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    let result = match request["method"].as_str().unwrap() {
+                        "workspace.list" => json!({"workspaces":[{"workspace_id":workspace,
+                            "durable_id":if boundary=="workspace_changed" { Uuid::new_v4() } else { durable },
+                            "identity_persisted":true}]}),
+                        "pane.list" => json!({"panes":[{"pane_id":"reused","tab_id":"tab","workspace_id":workspace,
+                            "terminal_id":if boundary=="terminal_changed" { "replacement" } else { "original" },"cwd":cwd}]}),
+                        "pane.process_info" => json!({"process_info":{
+                            "shell_pid":if boundary=="shell_changed" { replacement_pid } else { shell_pid },
+                            "foreground_process_group_id":replacement_pid,
+                            "foreground_processes":[{"pid":replacement_pid}]}}),
+                        other => panic!("Workspace cleanup must not replay a mutation: {other}"),
+                    };
+                    stream.get_mut().write_all(format!("{}\n",json!({"id":request["id"],"result":result})).as_bytes()).await.unwrap();
+                }
+            });
+            let history = fixture._directory.path().join("history.jsonl");
+            fs::write(&history,b"preserved conversation").unwrap();
+            let mut agent = fixture.slot.lock().await;
+            let identity = agent.runtime.as_mut().unwrap();
+            identity.endpoint = socket.to_string_lossy().into_owned();
+            identity.incarnation = incarnation;
+            identity.workspace_durable_id = Some(durable);
+            agent.phase = RuntimePhase::ClosingPane;
+            agent.pane = Some("reused".into());
+            agent.tab = Some("tab".into());
+            agent.terminal = Some("original".into());
+            agent.shell = ProcessIdentity::read(shell_pid);
+            agent.root = agent.owned.add_root(root.id().unwrap());
+            agent.session = Some(Uuid::new_v4().to_string());
+            agent.session_file = Some(history.clone());
+            fixture.executor.persist_runtime(&agent).unwrap();
+            if boundary!="live_root" {
+                root.kill().await.unwrap();
+                root.wait().await.unwrap();
+            }
+            let mut executor = fixture.executor.clone();
+            let identity = agent.runtime.as_ref().unwrap();
+            executor.herdr = executor.captured_source(identity.project,&identity.endpoint,&identity.incarnation).unwrap();
+            let disposition = if boundary=="ordinary_stop" { RuntimeDisposition::Close } else { RuntimeDisposition::RemoveWorkspace };
+            let result = executor.stop(&mut agent,disposition).await;
+            if boundary=="remove" {
+                result.unwrap();
+                assert!(agent.phase==RuntimePhase::Cleaned);
+            } else {
+                assert!(result.is_err(),"{boundary}");
+                assert!(agent.phase==RuntimePhase::ClosingPane);
+            }
+            assert!(replacement.try_wait().unwrap().is_none(),"cleanup killed the replacement owner at {boundary}");
+            assert!(shell.try_wait().unwrap().is_none(),"cleanup killed a returned shell at {boundary}");
+            assert_eq!(fs::read(&history).unwrap(),b"preserved conversation");
+            if boundary=="live_root" {
+                assert!(root.try_wait().unwrap().is_none(),"uncertain old close killed a live root");
+                root.kill().await.unwrap();
+                root.wait().await.unwrap();
+            }
+            shell.kill().await.unwrap();
+            shell.wait().await.unwrap();
+            replacement.kill().await.unwrap();
+            replacement.wait().await.unwrap();
+            server.abort();
+            let _ = server.await;
+        }
     }
 }

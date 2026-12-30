@@ -315,7 +315,7 @@ fn positive_ticks(s: &str) -> bool {
     !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok_and(|n| n > 0)
 }
 
-fn old_birth<'a>(value: &'a str, current_boot: &str) -> Option<&'a str> {
+pub(crate) fn old_birth<'a>(value: &'a str, current_boot: &str) -> Option<&'a str> {
     let (boot, process) = value.split_once(':')?;
     let (pid, start) = process.split_once(':')?;
     (boot != current_boot && !canonical_uuid(boot)?.is_nil()
@@ -559,6 +559,17 @@ fn runtime_history(
     let legacy_endpoint = legacy.map(|(d,_)| d.endpoint.as_str());
     let legacy_birth = legacy.map(|(d,_)| d.incarnation.as_str());
     let has_history = matches!(legacy, Some((_,Some(_))));
+    // Only the offline named-installation reattestation writes these receipts.
+    // They admit inert history, never a binding, live owner or vacant receiver.
+    let cold_history: Option<String> = if legacy.is_none() && private_birth.is_some()
+        && db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema
+            WHERE type='table' AND name='native_installation_cold_sources')", [], |row| row.get::<_, bool>(0))?
+    {
+        Some(db.query_row("SELECT json_group_array(incarnation) FROM native_installation_cold_sources
+            WHERE endpoint=?1", [private], |row| row.get(0))?)
+    } else {
+        None
+    };
     let mismatch: bool = db.query_row(
         "WITH witnesses(endpoint,birth,historical) AS (
             SELECT endpoint,incarnation,0 FROM project_workspace_bindings WHERE endpoint IS NOT NULL
@@ -572,14 +583,19 @@ fn runtime_history(
             UNION ALL SELECT evidence->>'$.identity.endpoint',evidence->>'$.identity.incarnation',1 FROM project_managed_prompt_sources
         ) SELECT EXISTS(SELECT 1 FROM witnesses WHERE NOT (
             (?1 IS NOT NULL AND endpoint IS ?1 AND (birth IS ?2 OR (?5 AND historical)))
-            OR (endpoint IS ?3 AND ?4 IS NOT NULL AND birth IS ?4)))",
-        rusqlite::params![legacy_endpoint, legacy_birth, private, private_birth, has_history], |row| row.get(0),
+            OR (endpoint IS ?3 AND ?4 IS NOT NULL AND
+                (birth IS ?4 OR (historical
+                    AND EXISTS(SELECT 1 FROM json_each(?6) WHERE value IS birth))))))",
+        rusqlite::params![legacy_endpoint, legacy_birth, private, private_birth, has_history, cold_history], |row| row.get(0),
     )?;
     if mismatch {
         return Err(ProjectConflict("Durable source or owner witness differs; refusing a replacement native receiver.".into()));
     }
     // Membership rows with no birth do not authorize reuse of a private endpoint.
     // They need the same project's still-bound durable workspace on this exact birth.
+    // Archived board projections can outlive their original workspace. They
+    // grant no native membership, but only an already-bound receiver birth may
+    // retain them: they must still veto cold creation or receiver replacement.
     let orphan: bool = db.query_row(
         "WITH memberships(project_id,endpoint,durable) AS (
             SELECT project_id,endpoint,workspace_durable_id FROM native_task_sessions
@@ -587,7 +603,11 @@ fn runtime_history(
             UNION ALL SELECT project_id,endpoint,workspace_durable_id FROM native_agent_deletions
             UNION ALL SELECT project_id,endpoint,durable FROM owner_context_documents WHERE endpoint!=''
             UNION ALL SELECT project_id,native_source_json->>'$.endpoint',native_source_json->>'$.workspace_durable_id'
-                FROM tasks WHERE native_source_json IS NOT NULL
+                FROM tasks WHERE native_source_json IS NOT NULL AND NOT (
+                    ?2 IS NOT NULL AND native_source_json->>'$.endpoint' IS ?1
+                    AND native_source_json->>'$.activity' IS 'archived'
+                    AND EXISTS(SELECT 1 FROM project_workspace_bindings
+                        WHERE endpoint=?1 AND incarnation=?2 AND binding->>'$.status'='ready'))
         ) SELECT EXISTS(SELECT 1 FROM memberships m WHERE (?3 IS NULL OR m.endpoint IS NOT ?3) AND
            (m.endpoint IS NOT ?1 OR ?2 IS NULL OR NOT EXISTS(SELECT 1 FROM project_workspace_bindings b
                 WHERE b.project_id=m.project_id AND b.endpoint=m.endpoint AND b.incarnation=?2
@@ -637,13 +657,22 @@ pub(crate) fn check_pair_transition(
 pub(crate) fn check_installation_birth(path: &Path, session: &str, endpoint: &str) -> anyhow::Result<()> {
     let mut db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let tx = db.transaction()?;
-    let version = crate::store::supported_schema_version(&tx)?;
-    anyhow::ensure!(version == 3, "Existing DB is not enrolled with this installation");
-    let saved: String = tx.query_row("SELECT endpoint_roles_sha256 FROM native_source_policy WHERE id=1", [], |r| r.get(0))?;
-    anyhow::ensure!(saved == format!("{:x}", installation_digest(session, endpoint).finalize()),
-        "Database belongs to a different native installation");
-    runtime_history(&tx, None, endpoint, None)?;
+    check_installation_history(&tx, session, endpoint, None)?;
     Ok(())
+}
+
+pub(crate) fn check_installation_history(
+    tx: &rusqlite::Connection, session: &str, endpoint: &str, birth: Option<&str>,
+) -> Result<(), crate::store::StoreError> {
+    use crate::store::StoreError::ProjectConflict;
+    if crate::store::supported_schema_version(tx)? != 3 {
+        return Err(ProjectConflict("Existing DB is not enrolled with this installation".into()));
+    }
+    let saved: String = tx.query_row("SELECT endpoint_roles_sha256 FROM native_source_policy WHERE id=1", [], |r| r.get(0))?;
+    if saved != format!("{:x}", installation_digest(session, endpoint).finalize()) {
+        return Err(ProjectConflict("Database belongs to a different native installation".into()));
+    }
+    runtime_history(tx, None, endpoint, birth)
 }
 
 /// A DB can veto a changed installation policy, never introduce a socket.
@@ -729,6 +758,148 @@ mod tests {
     use rusqlite::Connection;
 
     #[test]
+    fn idle_reboot_accepts_clean_shutdown_not_pending_work_or_same_boot_replacement() {
+        use serde_json::json;
+        use uuid::Uuid;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("board.sqlite3");
+        crate::store::initialize(&path).unwrap();
+        let db = crate::executor::runtime_database(&path).unwrap();
+        let endpoint = "/test/sessions/installed/herdr.sock";
+        let session = "installed";
+        let old = format!("{}:11:22", Uuid::new_v4());
+        let current = crate::process::ProcessIdentity::read(std::process::id()).unwrap().incarnation().unwrap();
+        let durable = Uuid::new_v4();
+        let cwd = directory.path().canonicalize().unwrap();
+        let binding = json!({"status":"ready","revision":1,"endpoint":endpoint,"server_incarnation":old,
+            "workspace_id":"w1","durable_id":durable,"cwd":cwd,"observed_name":"Study","candidates":[]});
+        db.execute_batch("DELETE FROM project_workspace_bindings; DELETE FROM projects;
+            INSERT INTO projects(id,name) VALUES('p','Study');
+            PRAGMA user_version=3;
+            CREATE TABLE native_source_policy(id INTEGER PRIMARY KEY,endpoint_roles_sha256 TEXT);").unwrap();
+        db.execute("INSERT INTO native_source_policy VALUES(1,?1)",
+            [format!("{:x}", installation_digest(session, endpoint).finalize())]).unwrap();
+        db.execute("INSERT INTO project_workspace_bindings VALUES('p',?1,?2,'w1',?3,'[]')",
+            rusqlite::params![endpoint, old, binding.to_string()]).unwrap();
+        let layout = json!({"workspaces":[{"id":"w1","durable_id":durable,"identity_cwd":cwd,"custom_name":"Study"}]});
+        let snapshot = json!({"identity_version":1,"workspaces":[{"workspace_id":"w1","durable_id":durable,
+            "identity_persisted":true,"label":"Study","cwd":cwd}]});
+        let recover = || crate::project_binding::reattest_cold_installation(
+            &path, session, endpoint, &current, &snapshot, Some(&old), Some(&layout));
+        db.execute("UPDATE maintenance SET operation_id=?1", [Uuid::new_v4().to_string()]).unwrap();
+        assert!(recover().is_err());
+        db.execute("UPDATE maintenance SET operation_id=NULL", []).unwrap();
+        // An interrupted native observation stays in Doing but has no queued
+        // dispatch to recover. Never replay or complete it here.
+        db.execute("INSERT INTO tasks(id,project_id,title,status,execution_state)
+                    VALUES('msg','p','OMP Prompt','doing','idle')", []).unwrap();
+        assert!(recover().is_err());
+        let source = json!({"endpoint":endpoint,"workspace_durable_id":durable,"activity":"offline"});
+        for (activity, workspace, state) in [
+            ("working", durable, "idle"),
+            ("offline", Uuid::new_v4(), "idle"),
+            ("offline", durable, "running"),
+        ] {
+            let mut unsafe_source = source.clone();
+            unsafe_source["activity"] = json!(activity);
+            unsafe_source["workspace_durable_id"] = json!(workspace);
+            db.execute("UPDATE tasks SET native_source_json=?1,execution_state=?2 WHERE id='msg'",
+                [unsafe_source.to_string(), state.to_owned()]).unwrap();
+            assert!(recover().is_err());
+        }
+        db.execute("UPDATE tasks SET native_source_json=?1,execution_state='idle' WHERE id='msg'",
+            [source.to_string()]).unwrap();
+        assert_eq!(recover().unwrap(), 1);
+        assert!(db.query_row("SELECT status='doing' AND execution_state='idle' AND native_source_json=?1
+            FROM tasks WHERE id='msg'", [source.to_string()], |r| r.get::<_,bool>(0)).unwrap());
+        assert!(recover().is_err());
+        assert!(crate::project_binding::check_idle_crash(&db, session, endpoint, &current).is_err());
+    }
+
+    #[test]
+    fn cold_named_recovery_keeps_history_but_never_reuses_owner_authority() {
+        use rusqlite::params;
+        use serde_json::json;
+        use uuid::Uuid;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("trackr.sqlite3");
+        crate::store::initialize(&path).unwrap();
+        let db = Connection::open(&path).unwrap();
+        let cwd = directory.path().canonicalize().unwrap();
+        let endpoint = "/test/sessions/installed/herdr.sock";
+        let session = "installed";
+        let old_boot = Uuid::new_v4();
+        let old = format!("{old_boot}:11:22");
+        let current = format!("{}:33:44", Uuid::new_v4());
+        let durable = Uuid::new_v4();
+        let workspace = json!({"workspace_id":"w1","durable_id":durable,"identity_persisted":true,
+            "label":"Study","cwd":cwd});
+        let snapshot = json!({"identity_version":1,"workspaces":[workspace]});
+        let binding = json!({"status":"disconnected","revision":3,"endpoint":endpoint,"server_incarnation":old,
+            "workspace_id":"w1","durable_id":durable,"cwd":cwd,"observed_name":"Study","error":"Disconnected","candidates":[]});
+        db.execute_batch("DELETE FROM project_workspace_bindings; DELETE FROM projects;
+            INSERT INTO projects(id,name) VALUES('p','Study');
+            INSERT INTO managed_agents(id,project_id,name,model,color) VALUES('owner','p','Owner','model','#abcdef');
+            PRAGMA user_version=3;
+            CREATE TABLE native_source_policy(id INTEGER PRIMARY KEY,endpoint_roles_sha256 TEXT);
+            CREATE TABLE IF NOT EXISTS project_managed_sessions(project_id TEXT,slot_key TEXT,evidence TEXT);").unwrap();
+        db.execute("INSERT INTO native_source_policy VALUES(1,?1)",
+            [format!("{:x}", installation_digest(session, endpoint).finalize())]).unwrap();
+        db.execute("INSERT INTO project_workspace_bindings VALUES('p',?1,?2,'w1',?3,'[]')",
+            params![endpoint, old, binding.to_string()]).unwrap();
+        let evidence = json!({"phase":"running","cwd":cwd,"identity":{"id":"runtime","project":"p",
+            "slot":"agent:owner","endpoint":endpoint,"boot":old_boot,"incarnation":old,"workspace_durable_id":durable}});
+        db.execute("INSERT INTO project_managed_sessions VALUES('p','agent:owner',?1)", [evidence.to_string()]).unwrap();
+        db.execute("INSERT INTO project_managed_runtimes VALUES('p','agent:owner','runtime',?1,'[]')",
+            [evidence.to_string()]).unwrap();
+        let recover = |snapshot: &serde_json::Value| crate::project_binding::reattest_cold_installation(
+            &path, session, endpoint, &current, snapshot, None, None,
+        );
+        let mut wrong = snapshot.clone();
+        wrong["workspaces"][0]["durable_id"] = json!(Uuid::new_v4());
+        assert!(recover(&wrong).is_err());
+        db.execute("UPDATE project_managed_runtimes SET evidence=json_set(evidence,'$.phase','stopping')", []).unwrap();
+        assert!(recover(&snapshot).is_err());
+        assert_eq!(db.query_row("SELECT binding FROM project_workspace_bindings", [], |r| r.get::<_, String>(0)).unwrap(),
+            binding.to_string());
+        db.execute("UPDATE project_managed_runtimes SET evidence=?1", [evidence.to_string()]).unwrap();
+        assert_eq!(recover(&snapshot).unwrap(), 1);
+        let (shape, archived, saved, paused, leases): (String, String, String, bool, i64) = db.query_row(
+            "SELECT b.binding,r.evidence,s.evidence,a.paused,(SELECT count(*) FROM project_managed_runtimes)
+             FROM project_workspace_bindings b JOIN native_installation_cold_runtimes r USING(project_id)
+             JOIN project_managed_sessions s USING(project_id,slot_key) JOIN managed_agents a USING(project_id)",
+            [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
+        ).unwrap();
+        let rebound: serde_json::Value = serde_json::from_str(&shape).unwrap();
+        assert_eq!(rebound["server_incarnation"], current);
+        assert_eq!(rebound["durable_id"], json!(durable));
+        assert_eq!(rebound["status"], "ready");
+        assert_eq!(archived, evidence.to_string());
+        assert_eq!(saved, archived);
+        assert!(paused);
+        assert_eq!(leases, 0);
+        check_installation_history(&db, session, endpoint, Some(&current)).unwrap();
+        assert!(check_installation_birth(&path, session, endpoint).is_err());
+        assert!(recover(&snapshot).is_err());
+        db.execute("INSERT INTO project_managed_runtimes VALUES('p','agent:owner','runtime',?1,'[]')",
+            [evidence.to_string()]).unwrap();
+        assert!(check_installation_history(&db, session, endpoint, Some(&current)).is_err());
+        db.execute("DELETE FROM project_managed_runtimes", []).unwrap();
+        let rotation = format!("{}:34:55", current.split_once(':').unwrap().0);
+        let rotate = |retired| crate::project_binding::reattest_cold_installation(
+            &path, session, endpoint, &rotation, &snapshot, retired, None,
+        );
+        assert!(rotate(None).is_err());
+        assert!(rotate(Some(&old)).is_err());
+        let live = crate::process::ProcessIdentity::read(std::process::id()).unwrap().incarnation().unwrap();
+        assert!(crate::executor::require_retired_receiver(&live).is_err());
+        assert_eq!(rotate(Some(&current)).unwrap(), 1);
+        check_installation_history(&db, session, endpoint, Some(&rotation)).unwrap();
+        assert!(check_installation_birth(&path, session, endpoint).is_err());
+    }
+
+    #[test]
     fn named_enrollment_is_not_an_unnamed_receiver_or_a_replacement_birth() {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
@@ -810,6 +981,47 @@ mod tests {
             [], |r| r.get::<_,String>(0)).unwrap(), "original{\"durable_id\":\"keep\"}");
         assert_eq!(db.query_row("SELECT session_id FROM native_task_sessions WHERE project_id='p'",
             [], |r| r.get::<_,String>(0)).unwrap(), "session");
+    }
+
+    #[test]
+    fn archived_board_history_preserves_restart_without_authorizing_a_new_receiver() {
+        use rusqlite::params;
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.db");
+        crate::store::initialize(&path).unwrap();
+        let db = Connection::open(&path).unwrap();
+        let legacy = SourceDescriptor { endpoint: "/legacy".into(), incarnation: "original".into(),
+            sha256: "0".repeat(64), herdr: "/legacy-herdr".into() };
+        db.execute_batch("PRAGMA user_version=3; CREATE TABLE native_source_policy(id INTEGER PRIMARY KEY,endpoint_roles_sha256 TEXT);
+            INSERT INTO projects(id,name) VALUES('p','Private')").unwrap();
+        db.execute("INSERT INTO native_source_policy VALUES(1,?1)",
+            [format!("{:x}", endpoint_roles_digest("/legacy", "/private").finalize())]).unwrap();
+        let binding = json!({"status":"ready","endpoint":"/private","server_incarnation":"old",
+            "workspace_id":"w1","durable_id":"current"});
+        db.execute("INSERT INTO project_workspace_bindings VALUES('p','/private','old','w1',?1,'[]')",
+            [binding.to_string()]).unwrap();
+        let source = json!({"endpoint":"/private","workspace_durable_id":"previous","activity":"archived"}).to_string();
+        db.execute("INSERT INTO tasks(id,title,project_id,status,execution_state,native_source_json)
+            VALUES('history','Preserved prompt','p','doing','running',?1)", [&source]).unwrap();
+        let check = |birth| check_pair_transition(&path, &legacy, "/private", birth, true, None);
+        check(Some("old")).unwrap();
+        assert!(check(None).is_err());
+        assert!(check(Some("replacement")).is_err());
+        assert_eq!(db.query_row("SELECT native_source_json FROM tasks WHERE id='history'", [],
+            |r| r.get::<_,String>(0)).unwrap(), source);
+        for activity in ["working", "blocked", "idle", "offline", "unknown"] {
+            db.execute("UPDATE tasks SET native_source_json=json_set(?1,'$.activity',?2)", params![source,activity]).unwrap();
+            assert!(check(Some("old")).is_err(), "{activity}");
+        }
+        db.execute("UPDATE tasks SET native_source_json=json_set(?1,'$.endpoint','/foreign')", [&source]).unwrap();
+        assert!(check(Some("old")).is_err());
+        db.execute("UPDATE tasks SET native_source_json=?1", [&source]).unwrap();
+        db.execute("INSERT INTO native_task_sessions VALUES('p','/private','previous','session')", []).unwrap();
+        assert!(check(Some("old")).is_err());
+        db.execute("DELETE FROM native_task_sessions", []).unwrap();
+        db.execute("DELETE FROM project_workspace_bindings", []).unwrap();
+        assert!(check(Some("old")).is_err());
     }
 
     #[test]

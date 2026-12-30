@@ -38,7 +38,7 @@ use crate::types::{
 pub fn import_task_image_paths(paths: &[String]) -> Result<Vec<TaskImage>, ValidationError> {
     if paths.is_empty() || paths.len() > MAX_TASK_IMAGES {
         return Err(ValidationError::new(
-            "paths must contain 1..=20 image files",
+            "Select between 1 and 20 image files.",
         ));
     }
     let mut images = Vec::with_capacity(paths.len());
@@ -80,7 +80,7 @@ pub fn read_local_image(input: &str, per_file: usize, remaining: usize) -> Resul
     if bytes.len() > per_file { return Err(file_limit()); }
     if bytes.len() > remaining { return Err(ValidationError::new("Cannot add image. 32 MiB max memory for image attachments.")); }
     let mime = image_mime(&bytes).ok_or_else(|| ValidationError::new(format!(
-        "Image {path:?} is empty or has unsupported image magic; expected PNG, JPEG, GIF or WebP"
+        "Image {path:?} is empty or isn't a recognized PNG, JPEG, GIF or WebP file."
     )))?;
     Ok((bytes, mime))
 }
@@ -282,7 +282,7 @@ pub fn parse_image_paths(text: &str) -> Result<Option<Vec<String>>, ValidationEr
     {
         if segments.len() > MAX_TASK_IMAGES {
             return Err(ValidationError::new(
-                "paths must contain 1..=20 image files",
+                "Select between 1 and 20 image files.",
             ));
         }
         for path in &segments {
@@ -302,7 +302,7 @@ pub fn parse_image_paths(text: &str) -> Result<Option<Vec<String>>, ValidationEr
     if image_extension(text.trim_end_matches(['\'', '"'])) {
         if text.contains(['\r', '\n']) || segments.iter().skip(1).any(|path| explicit_path(path)) {
             return Err(ValidationError::new(
-                "Ambiguous image paths; quote or shell-escape each complete image path",
+                "Trackr can't tell where each image path ends. Quote or shell-escape each full path.",
             ));
         }
         if !text.starts_with(['\'', '"']) && explicit_path(text) {

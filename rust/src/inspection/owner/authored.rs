@@ -94,6 +94,7 @@ pub enum Change {
     },
     EditEntry { id: Uuid, text: String, effect: Effect },
     Delete { id: Uuid },
+    DeleteSubtree { id: Uuid },
     Import { document: Authored },
 }
 
@@ -147,17 +148,27 @@ impl Authored {
         self.entries.iter().filter(|e| e.effect == Effect::NextRequest).map(|e| (e.id, e.text.as_str()))
     }
 
-    /// Whether a successful change would alter the ordered (id, text) notes.
-    /// This predicts the projection only; `apply` still decides validity.
-    pub(crate) fn changes_policy(&self, change: &Change) -> bool {
-        match change {
-            Change::CreateCategory { .. } | Change::Rename { .. } | Change::Move { .. } => false,
-            Change::CreateEntry { effect, .. } => *effect == Effect::NextRequest,
-            Change::EditEntry { id, text, effect } => self.entries.iter().find(|e| e.id == *id)
-                .is_some_and(|e| e.effect != *effect || (*effect == Effect::NextRequest && e.text != *text)),
-            Change::Delete { id } => self.entries.iter().any(|e| e.id == *id && e.effect == Effect::NextRequest),
-            Change::Import { document } => document.future_notes().next().is_some(),
+    /// Category IDs in a validated subtree. Stored children can precede their
+    /// parents, so each pass discovers at least one more level until complete.
+    pub(super) fn subtree_ids(&self, root: Uuid) -> Option<HashSet<Uuid>> {
+        if !self.categories.iter().any(|c| c.id == root) { return None; }
+        let mut selected = HashSet::from([root]);
+        loop {
+            let before = selected.len();
+            for c in &self.categories {
+                if c.parent_id.is_some_and(|p| selected.contains(&p)) { selected.insert(c.id); }
+            }
+            if before == selected.len() { return Some(selected); }
         }
+    }
+
+    /// Compare validated owner snapshots, accepting only the requested removal
+    /// with every surviving node unchanged and in its original order.
+    pub fn confirms_subtree_removal(&self, id: Uuid, after: &Authored) -> bool {
+        let Some(removed) = self.subtree_ids(id) else { return false; };
+        self.version == after.version
+            && self.categories.iter().filter(|c| !removed.contains(&c.id)).eq(&after.categories)
+            && self.entries.iter().filter(|e| !e.parent_id.is_some_and(|p| removed.contains(&p))).eq(&after.entries)
     }
 
     fn fresh_id(&self) -> Uuid {
@@ -171,8 +182,10 @@ impl Authored {
         parent_id.is_none_or(|id| self.categories.iter().any(|c| c.id == id))
     }
 
-    /// Apply one change to a validated owner row. Refusals leave it untouched.
-    pub(crate) fn apply(&mut self, change: Change) -> Result<(), Error> {
+    /// Apply one change to a validated owner row, reporting whether the ordered
+    /// (id, text) policy notes changed. Refusals leave the row untouched.
+    pub(super) fn apply(&mut self, change: Change) -> Result<bool, Error> {
+        let mut policy_changed = false;
         match change {
             Change::CreateCategory { parent_id, name } => {
                 if self.len() >= MAX_NODES || !valid_name(&name) { return Err(Error::Invalid); }
@@ -185,6 +198,7 @@ impl Authored {
                     return Err(Error::Invalid);
                 }
                 self.entries.push(Entry { id: self.fresh_id(), parent_id, name, text, effect });
+                policy_changed = effect == Effect::NextRequest;
             }
             Change::Rename { id, name } => {
                 if !valid_name(&name) { return Err(Error::Invalid); }
@@ -207,6 +221,7 @@ impl Authored {
             Change::EditEntry { id, text, effect } => {
                 if !super::valid_text(&text) { return Err(Error::Invalid); }
                 let entry = self.entries.iter_mut().find(|e| e.id == id).ok_or(Error::Invalid)?;
+                policy_changed = entry.effect != effect || (effect == Effect::NextRequest && entry.text != text);
                 entry.text = text;
                 entry.effect = effect;
             }
@@ -218,17 +233,27 @@ impl Authored {
                     self.categories.remove(i);
                 } else {
                     let i = self.entries.iter().position(|e| e.id == id).ok_or(Error::Invalid)?;
-                    self.entries.remove(i);
+                    policy_changed = self.entries.remove(i).effect == Effect::NextRequest;
                 }
+            }
+            Change::DeleteSubtree { id } => {
+                let removed = self.subtree_ids(id).ok_or(Error::Invalid)?;
+                self.categories.retain(|c| !removed.contains(&c.id));
+                self.entries.retain(|e| {
+                    let remove = e.parent_id.is_some_and(|p| removed.contains(&p));
+                    policy_changed |= remove && e.effect == Effect::NextRequest;
+                    !remove
+                });
             }
             Change::Import { document } => {
                 if self.len() + document.len() > MAX_NODES { return Err(Error::Invalid); }
                 let mut imported = document.remap_avoiding(self.ids())?;
+                policy_changed = imported.future_notes().next().is_some();
                 self.categories.append(&mut imported.categories);
                 self.entries.append(&mut imported.entries);
             }
         }
-        Ok(())
+        Ok(policy_changed)
     }
 
     /// Full-preset loads have no surviving destination hierarchy.
@@ -292,6 +317,8 @@ mod tests {
             json!({"action":"edit_entry", "id":id, "text":"b", "effect":"future"}),
             json!({"action":"edit_entry", "id":id, "text":"b", "effect":{"reference":null}}),
             json!({"action":"delete", "id":id, "recursive":true}),
+            json!({"action":"delete_subtree"}),
+            json!({"action":"delete_subtree", "id":id, "recursive":true}),
         ] { assert!(serde_json::from_value::<Change>(change).is_err()); }
         assert!(serde_json::from_value::<Change>(json!({"action":"move", "id":id, "parent_id":null})).is_ok());
         for value in [
@@ -324,6 +351,44 @@ mod tests {
     }
 
     #[test]
+    fn subtree_delete_requires_a_category_and_preserves_unrelated_nodes_in_order() {
+        let mut doc = Authored::default();
+        let root = category(&mut doc, None);
+        let sibling = category(&mut doc, Some(root));
+        let target = category(&mut doc, Some(root));
+        let child = category(&mut doc, Some(target));
+        let leaf = category(&mut doc, Some(child));
+        doc.categories.reverse();
+        let first = entry(&mut doc, Some(sibling), Effect::NextRequest);
+        entry(&mut doc, Some(target), Effect::Reference);
+        let nested = entry(&mut doc, Some(leaf), Effect::NextRequest);
+        let last = entry(&mut doc, None, Effect::NextRequest);
+        for id in [nested, Uuid::nil(), Uuid::new_v4()] {
+            refused(&mut doc, Change::DeleteSubtree { id });
+        }
+        refused(&mut doc, Change::Delete { id: target });
+        let change = serde_json::from_value(json!({"action":"delete_subtree","id":target})).unwrap();
+        let before = doc.clone();
+        assert!(doc.apply(change).unwrap());
+        assert!(before.confirms_subtree_removal(target, &doc));
+        assert!(!before.confirms_subtree_removal(target, &before));
+        assert!(!doc.confirms_subtree_removal(target, &doc));
+        assert!(doc.valid());
+        assert!(doc.categories.iter().map(|c| (c.id, c.parent_id)).eq([(sibling, Some(root)), (root, None)]));
+        assert!(doc.entries.iter().map(|e| (e.id, e.parent_id)).eq([(first, Some(sibling)), (last, None)]));
+        assert!(doc.future_notes().eq([(first, "body"), (last, "body")]));
+        refused(&mut doc, Change::DeleteSubtree { id: target });
+        doc.entries.reverse();
+        assert!(!before.confirms_subtree_removal(target, &doc));
+        doc.entries.reverse();
+        doc.entries[0].text.push(' ');
+        assert!(!before.confirms_subtree_removal(target, &doc));
+        doc.entries[0].text.pop();
+        doc.categories[0].name.push(' ');
+        assert!(!before.confirms_subtree_removal(target, &doc));
+    }
+
+    #[test]
     fn policy_change_depends_only_on_contributing_identity_and_bytes() {
         let mut doc = Authored::default();
         let folder = category(&mut doc, None);
@@ -331,24 +396,25 @@ mod tests {
         let first = entry(&mut doc, None, Effect::NextRequest);
         let create = |effect| Change::CreateEntry { parent_id: None, name: "same".into(), text: "body".into(), effect };
         let edit = |id, text: &str, effect| Change::EditEntry { id, text: text.into(), effect };
-        assert!(!doc.changes_policy(&Change::CreateCategory { parent_id: None, name: "f".into() }));
-        assert!(!doc.changes_policy(&create(Effect::Reference)));
-        assert!(doc.changes_policy(&create(Effect::NextRequest)));
-        assert!(!doc.changes_policy(&Change::Move { id: first, parent_id: Some(folder) }));
-        assert!(!doc.changes_policy(&Change::Rename { id: first, name: "new".into() }));
-        assert!(!doc.changes_policy(&edit(reference, "different", Effect::Reference)));
-        assert!(!doc.changes_policy(&edit(first, "body", Effect::NextRequest)));
-        assert!(doc.changes_policy(&edit(first, "body ", Effect::NextRequest)));
-        assert!(doc.changes_policy(&edit(reference, "body", Effect::NextRequest)));
-        assert!(doc.changes_policy(&edit(first, "body", Effect::Reference)));
-        assert!(!doc.changes_policy(&Change::Delete { id: folder }));
-        assert!(!doc.changes_policy(&Change::Delete { id: reference }));
-        assert!(doc.changes_policy(&Change::Delete { id: first }));
+        let changes_policy = |change| doc.clone().apply(change).unwrap();
+        assert!(!changes_policy(Change::CreateCategory { parent_id: None, name: "f".into() }));
+        assert!(!changes_policy(create(Effect::Reference)));
+        assert!(changes_policy(create(Effect::NextRequest)));
+        assert!(!changes_policy(Change::Move { id: first, parent_id: Some(folder) }));
+        assert!(!changes_policy(Change::Rename { id: first, name: "new".into() }));
+        assert!(!changes_policy(edit(reference, "different", Effect::Reference)));
+        assert!(!changes_policy(edit(first, "body", Effect::NextRequest)));
+        assert!(changes_policy(edit(first, "body ", Effect::NextRequest)));
+        assert!(changes_policy(edit(reference, "body", Effect::NextRequest)));
+        assert!(changes_policy(edit(first, "body", Effect::Reference)));
+        assert!(!changes_policy(Change::Delete { id: folder }));
+        assert!(!changes_policy(Change::Delete { id: reference }));
+        assert!(changes_policy(Change::Delete { id: first }));
         let mut imported = Authored::default();
         entry(&mut imported, None, Effect::Reference);
-        assert!(!doc.changes_policy(&Change::Import { document: imported.clone() }));
+        assert!(!changes_policy(Change::Import { document: imported.clone() }));
         entry(&mut imported, None, Effect::NextRequest);
-        assert!(doc.changes_policy(&Change::Import { document: imported }));
+        assert!(changes_policy(Change::Import { document: imported }));
     }
 
     #[test]

@@ -30,6 +30,26 @@ fn decode<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
     serde_json::from_str(text)
         .map_err(|e| conflict(format!("Invalid persisted project binding: {e}")))
 }
+
+fn unowned_task_blocks_cold_recovery(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE native_source_json IS NULL AND status!='done'
+            AND (task_kind!='standard' OR (agent_id IS NULL
+                AND NOT(status='todo' AND execution_state='idle'))))",
+        [], |row| row.get(0),
+    )?)
+}
+fn cold_installation_task_blocks_reattest(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE native_source_json IS NULL AND
+            (execution_state='running' OR task_kind='ask_user' OR
+                (status!='done' AND agent_id IS NULL AND execution_state!='failed'
+                    AND task_kind!='prompt_user_to_complete_task'
+                    AND NOT(task_kind='standard' AND status='todo' AND execution_state='idle'))))",
+        [], |row| row.get(0),
+    )?)
+}
+
 fn encode(value: &impl serde::Serialize) -> Result<String> {
     serde_json::to_string(value).map_err(|e| conflict(e.to_string()))
 }
@@ -123,7 +143,7 @@ fn native_workspace(value: &Value) -> Result<NativeWorkspace> {
 fn require_workspace_cwd(cwd: &str) -> Result<()> {
     validate_project_cwd(cwd).map_err(|_| {
         conflict(format!(
-            "Workspace directory {cwd:?} is unavailable. Restore this exact directory, then reconcile the project before execution."
+            "Workspace directory {cwd:?} is unavailable. Restore it at the same path, then sync the project before running tasks."
         ))
     })
 }
@@ -132,7 +152,115 @@ fn require_workspace_cwd(cwd: &str) -> Result<()> {
 /// strict offline path is not normal discovery: missing/extra/ambiguous workspaces
 /// must abort the entire operation rather than importing, renaming or retiring one.
 pub(crate) fn reattest_cold(path: &Path, endpoint: &str, incarnation: &str, snapshot: &Value) -> Result<usize> {
-    let denied = || conflict("Cold re-attestation requires a complete matching prior-boot workspace set and quiescent legacy authority; no bindings changed.");
+    reattest_cold_source(path, endpoint, incarnation, snapshot, None, None, None)
+}
+
+pub(crate) fn reattest_cold_installation(
+    path: &Path, session: &str, endpoint: &str, incarnation: &str, snapshot: &Value, retired: Option<&str>, saved: Option<&Value>,
+) -> Result<usize> {
+    reattest_cold_source(path, endpoint, incarnation, snapshot, Some(session), retired, saved)
+}
+
+// An interrupted idle installation can have Play armed but no live execution.
+// Require exact, dead leases for every owner and no outstanding delivery. The
+// rebind transaction pauses the owners, not the project or its scoped answers.
+pub(crate) fn check_idle_crash(db: &Connection, session: &str, endpoint: &str, old: &str) -> Result<()> {
+    crate::executor::require_retired_receiver(old).map_err(conflict)?;
+    crate::native_sources::check_installation_history(db,session,endpoint,Some(old))?;
+    crate::executor::verify_retired_leases(db,endpoint,old,true).map_err(conflict)?;
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(|e| conflict(e.to_string()))?;
+    let reboot = old.split_once(':').is_some_and(|(previous,_)| previous != boot.trim());
+    // An already paused owner may have survived an earlier cold recovery.
+    // Require the exact archived session, not merely a familiar slot name.
+    if reboot && db.query_row("SELECT EXISTS(SELECT 1 FROM managed_agents a
+        WHERE NOT deleted AND paused AND NOT EXISTS(SELECT 1 FROM project_managed_runtimes r
+            WHERE r.project_id=a.project_id AND r.slot_key='agent:'||a.id))", [], |r| r.get::<_,bool>(0))? {
+        let missing: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM managed_agents a
+            WHERE NOT deleted AND paused AND NOT EXISTS(SELECT 1 FROM project_managed_runtimes r
+                WHERE r.project_id=a.project_id AND r.slot_key='agent:'||a.id)
+            AND NOT EXISTS(SELECT 1 FROM project_managed_sessions s
+                JOIN native_installation_cold_runtimes h USING(project_id,slot_key)
+                JOIN native_installation_cold_sources c ON c.incarnation=h.evidence->>'$.identity.incarnation'
+                WHERE s.project_id=a.project_id AND s.slot_key='agent:'||a.id
+                AND s.evidence=h.evidence AND c.endpoint=?1 AND c.incarnation!=?2))",
+            params![endpoint,old], |r| r.get(0))?;
+        if missing { return Err(conflict("Paused owner lacks an archived session receipt.")); }
+    }
+    // Shutdown marks observed OMP prompts offline and idle without changing
+    // their board column. They are not queue dispatches. Only accept these
+    // observations across boots, on the retired installation's own workspace.
+    let unsafe_state: bool = db.query_row("SELECT
+        NOT EXISTS(SELECT 1 FROM project_workspace_bindings)
+        OR EXISTS(SELECT 1 FROM project_workspace_bindings WHERE incarnation IS NOT ?1
+            OR (binding->>'$.status' IS NOT 'disconnected' AND NOT (?3 AND binding->>'$.status' IS 'ready')))
+        OR EXISTS(SELECT 1 FROM maintenance WHERE operation_id IS NOT NULL)
+        OR EXISTS(SELECT 1 FROM project_workspace_operations WHERE state!='completed')
+        OR EXISTS(SELECT 1 FROM pending_native_exits)
+        OR EXISTS(SELECT 1 FROM managed_model_changes)
+        OR EXISTS(SELECT 1 FROM managed_agents a WHERE NOT deleted AND (provision_pending OR
+            NOT (?3 AND a.paused AND NOT EXISTS(SELECT 1 FROM project_managed_runtimes r
+                WHERE r.project_id=a.project_id AND r.slot_key='agent:'||a.id)) AND NOT EXISTS(
+            SELECT 1 FROM project_managed_runtimes r JOIN project_managed_sessions s USING(project_id,slot_key)
+            WHERE r.project_id=a.project_id AND r.slot_key='agent:'||a.id AND r.evidence->>'$.phase'='running'
+              AND r.evidence->>'$.model'=a.model AND r.evidence->>'$.identity.occupancy_id' IS NOT NULL
+              AND (r.evidence=s.evidence OR (json_set(s.evidence,'$.model',a.model)=r.evidence AND EXISTS(
+                SELECT 1 FROM managed_model_observations m WHERE m.runtime_id=r.runtime_id
+                AND m.sequence=(SELECT max(sequence) FROM managed_model_observations WHERE runtime_id=r.runtime_id)
+                AND m.receipt->>'$.model'=a.model AND m.receipt->>'$.previousModel'=s.evidence->>'$.model'
+                AND m.receipt->>'$.sessionId'=r.evidence->>'$.session' AND m.receipt->>'$.sessionFile'=r.evidence->>'$.session_file'
+                AND m.receipt->>'$.pid'=r.evidence->>'$.root.pid' AND m.receipt->>'$.contextPreserved'=1))))))
+        OR EXISTS(SELECT 1 FROM tasks t WHERE execution_state='running'
+                  OR (status='doing' AND NOT (?3 AND execution_state='idle'
+                      AND native_source_json->>'$.activity' IS 'offline'
+                      AND native_source_json->>'$.endpoint' IS ?2
+                      AND EXISTS(SELECT 1 FROM project_workspace_bindings b WHERE b.project_id=t.project_id
+                          AND b.binding->>'$.durable_id'=t.native_source_json->>'$.workspace_durable_id'))))
+        OR EXISTS(SELECT 1 FROM tasks t JOIN project_playback_intent i USING(project_id)
+            WHERE i.playing AND t.native_source_json IS NULL AND t.status!='done' AND t.execution_state!='failed'
+              AND NOT (?3 AND t.status='todo' AND t.execution_state='idle' AND EXISTS(
+                SELECT 1 FROM managed_agents a WHERE a.id=t.agent_id AND a.project_id=t.project_id AND NOT a.deleted))
+              AND NOT EXISTS(SELECT 1 FROM json_each(t.prerequisite_ids_json) d WHERE NOT EXISTS(
+                SELECT 1 FROM satisfied_prerequisites s WHERE s.id=d.value AND s.project_id=t.project_id)))
+        OR EXISTS(SELECT 1 FROM connection_task_attempts WHERE worker_result IS NULL)
+        OR EXISTS(SELECT 1 FROM connection_task_admissions)
+        OR EXISTS(SELECT 1 FROM connection_decisions WHERE status NOT IN ('resolved','failed','cancelled'))
+        OR EXISTS(SELECT 1 FROM task_goal_attempts WHERE replay_pending)
+        OR EXISTS(SELECT 1 FROM workspace_supervision_reviews WHERE outcome IN ('planning','custody'))
+        OR EXISTS(SELECT 1 FROM recovery_owner_turns WHERE state IN ('reserved','active'))
+        OR EXISTS(SELECT 1 FROM shared_questions WHERE status='pending')
+        OR EXISTS(SELECT 1 FROM question_bindings)
+        OR EXISTS(SELECT 1 FROM todo_transitions WHERE outcome IN ('pending','uncertain'))
+        OR EXISTS(SELECT 1 FROM todo_bindings b WHERE active AND (b.snapshot->>'$.capability' IS NOT 'observe'
+            OR b.snapshot->>'$.workspace.server_incarnation' IS NOT ?1 OR b.snapshot->>'$.workspace.endpoint' IS NOT ?2))
+        OR EXISTS(SELECT 1 FROM project_session_provenance p WHERE active AND NOT EXISTS(
+            SELECT 1 FROM project_managed_runtimes r
+            WHERE (EXISTS(SELECT 1 FROM tasks t WHERE t.id=p.task_id AND t.project_id=r.project_id
+                       AND r.slot_key='agent:'||t.agent_id)
+                   OR (?3 AND r.evidence->>'$.phase'='stopping'
+                       AND r.slot_key=json_array(r.evidence->>'$.model',p.task_id))
+                   OR (?3 AND r.evidence->>'$.phase'='running'
+                       AND EXISTS(SELECT 1 FROM tasks t JOIN project_workspace_bindings b USING(project_id)
+                           WHERE t.id=p.task_id AND t.project_id=r.project_id AND t.native_source_json IS NULL
+                             AND t.status='todo' AND t.execution_state='idle' AND t.task_kind='standard'
+                             AND t.agent_id IS NULL
+                             AND r.runtime_id=r.evidence->>'$.identity.id'
+                             AND r.evidence->>'$.identity.incarnation'=?1
+                             AND r.evidence->>'$.identity.workspace_durable_id'=b.binding->>'$.durable_id')))
+                AND r.project_id=p.project_id AND r.slot_key=p.slot_key
+                AND p.workspace_id=r.evidence->>'$.workspace' AND p.incarnation=?1 AND p.endpoint=?2
+                AND (p.session_id IS NULL OR p.session_id=r.evidence->>'$.session')))",
+        params![old,endpoint,reboot], |r|r.get(0))?;
+    if unsafe_state || unowned_task_blocks_cold_recovery(db)? {
+        return Err(conflict("Recovery requires idle workspaces, a retired receiver and exact named owners."));
+    }
+    Ok(())
+}
+
+fn reattest_cold_source(
+    path: &Path, endpoint: &str, incarnation: &str, snapshot: &Value, installation: Option<&str>, retired: Option<&str>, saved: Option<&Value>,
+) -> Result<usize> {
+    let crash = saved.is_some();
+    let denied = || conflict("Cold re-attestation requires a complete matching workspace set from a retired receiver and quiescent authority; no bindings changed.");
     let parse_boot = |value: &str| -> Option<Uuid> {
         let mut parts = value.split(':');
         let boot = Uuid::parse_str(parts.next()?).ok()?;
@@ -141,6 +269,13 @@ pub(crate) fn reattest_cold(path: &Path, endpoint: &str, incarnation: &str, snap
         Some(boot)
     };
     let boot = parse_boot(incarnation).ok_or_else(denied)?;
+    if let Some(previous) = retired {
+        let previous_boot = parse_boot(previous).ok_or_else(denied)?;
+        if installation.is_none() || previous == incarnation || (!crash && previous_boot != boot) {
+            return Err(denied());
+        }
+        crate::executor::require_retired_receiver(previous).map_err(conflict)?;
+    }
     if snapshot["identity_version"] != 1 { return Err(denied()); }
     let mut native = BTreeMap::new();
     let mut handles = BTreeSet::new();
@@ -153,31 +288,63 @@ pub(crate) fn reattest_cold(path: &Path, endpoint: &str, incarnation: &str, snap
             || native.insert(w.durable_id, w).is_some() { return Err(denied()); }
     }
     let count = native.len();
+    if let Some(saved) = saved {
+        let old = saved["workspaces"].as_array().ok_or_else(denied)?;
+        let mut seen = BTreeSet::new();
+        if old.len()!=count || old.iter().any(|row| {
+            let Some(key) = row["durable_id"].as_str().and_then(|s|Uuid::parse_str(s).ok()) else {return true};
+            let Some(w) = native.get(&key) else {return true};
+            !seen.insert(key) || row["id"]!=w.workspace_id || row["identity_cwd"]!=w.cwd
+                || row["custom_name"]!=w.label || row["creation_operation_id"]!=json!(w.creation_operation_id)
+        }) { return Err(conflict("Restored installation differs from the pre-restart workspace witnesses.")); }
+    }
     let mut db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if crate::store::supported_schema_version(&tx)? != 2 { return Err(denied()); }
-    let compatible: bool = tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='native_source_policy')
+    let enrolled = installation.is_some();
+    if crate::store::supported_schema_version(&tx)? != if enrolled { 3 } else { 2 } { return Err(denied()); }
+    if crash {
+        check_idle_crash(&tx, installation.ok_or_else(denied)?, endpoint, retired.ok_or_else(denied)?)?;
+        // The check above attested any model-only difference against the last
+        // context-preserving OMP receipt. Keep the retained journal and archived
+        // lease byte-identical so automatic restore can verify this seat too.
+        tx.execute("UPDATE project_managed_sessions AS s SET evidence=r.evidence
+            FROM project_managed_runtimes r JOIN managed_agents a
+                ON a.project_id=r.project_id AND r.slot_key='agent:'||a.id
+            WHERE NOT a.deleted AND s.project_id=r.project_id AND s.slot_key=r.slot_key
+                AND s.evidence!=r.evidence AND json_set(s.evidence,'$.model',a.model)=r.evidence", [])?;
+        tx.execute("INSERT INTO project_managed_prompt_sources(project_id,task_id,runtime_id,evidence)
+            SELECT p.project_id,p.task_id,r.runtime_id,r.evidence FROM project_session_provenance p
+            JOIN project_managed_runtimes r USING(project_id,slot_key) WHERE p.active AND p.session_id IS NOT NULL", [])?;
+        tx.execute("UPDATE project_session_provenance SET active=0 WHERE active=1", [])?;
+        let projects = tx.prepare("SELECT DISTINCT project_id FROM todo_bindings WHERE active=1")?
+            .query_map([], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in projects {
+            crate::todos::revoke_project_db(&tx, Uuid::parse_str(&id).map_err(|_|denied())?)
+                .map_err(|e|conflict(e.to_string()))?;
+        }
+    }
+    let compatible: bool = tx.query_row("SELECT
+        (?2 OR NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='native_source_policy'))
         AND (SELECT count(*) FROM projects)=?1 AND (SELECT count(*) FROM project_workspace_bindings)=?1
         AND NOT EXISTS(SELECT 1 FROM maintenance WHERE operation_id IS NOT NULL)
         AND NOT EXISTS(SELECT 1 FROM project_workspace_operations WHERE state!='completed')
-        AND NOT EXISTS(SELECT 1 FROM project_managed_runtimes)
+        AND (?2 OR NOT EXISTS(SELECT 1 FROM project_managed_runtimes))
         AND NOT EXISTS(SELECT 1 FROM project_session_provenance WHERE active=1)
         AND NOT EXISTS(SELECT 1 FROM pending_native_exits)
-        AND NOT EXISTS(SELECT 1 FROM managed_agents WHERE deleted=0 AND (paused=0 OR provision_pending!=0))
-        AND NOT EXISTS(SELECT 1 FROM tasks WHERE native_source_json IS NULL AND
-            (execution_state='running' OR task_kind='ask_user' OR
-                (status!='done' AND agent_id IS NULL AND execution_state!='failed' AND task_kind!='prompt_user_to_complete_task')))
+        AND NOT EXISTS(SELECT 1 FROM managed_agents WHERE deleted=0 AND ((NOT ?2 AND paused=0) OR provision_pending!=0))
         AND NOT EXISTS(SELECT 1 FROM user_presence WHERE mode!='active')
         AND NOT EXISTS(SELECT 1 FROM todo_bindings WHERE active=1)
         AND NOT EXISTS(SELECT 1 FROM todo_transitions WHERE outcome IN ('pending','uncertain'))
         AND NOT EXISTS(SELECT 1 FROM shared_questions WHERE status='pending')
         AND NOT EXISTS(SELECT 1 FROM question_bindings)
         AND NOT EXISTS(SELECT 1 FROM connection_decisions WHERE status NOT IN ('resolved','failed','cancelled'))
-        AND NOT EXISTS(SELECT 1 FROM connection_task_admissions)", [count as i64], |r| r.get(0))?;
-    if count == 0 || !compatible { return Err(denied()); }
+        AND NOT EXISTS(SELECT 1 FROM connection_task_admissions)", params![count as i64, enrolled], |r| r.get(0))?;
+    if count == 0 || !compatible || cold_installation_task_blocks_reattest(&tx)? {
+        return Err(denied());
+    }
     let has = |table: &str| tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
         [table], |r| r.get::<_, bool>(0));
-    if has("project_playback_intent")? && tx.query_row(
+    if !crash && has("project_playback_intent")? && tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM project_playback_intent WHERE playing!=0)", [], |r| r.get::<_, bool>(0))? {
         return Err(denied());
     }
@@ -197,8 +364,11 @@ pub(crate) fn reattest_cold(path: &Path, endpoint: &str, incarnation: &str, snap
                 AND json_extract(s.evidence,'$.phase') IN ('running','closing_pane')
                 AND length(json_extract(s.evidence,'$.identity.boot'))=36
                 AND substr(json_extract(s.evidence,'$.identity.incarnation'),1,37)=json_extract(s.evidence,'$.identity.boot')||':'
-                AND json_extract(s.evidence,'$.identity.boot')!=?1))",
-        [boot.to_string()], |r| r.get::<_, bool>(0))?) { return Err(denied()); }
+                AND (json_extract(s.evidence,'$.identity.boot')!=?1 OR s.evidence->>'$.identity.incarnation'=?2))
+            AND NOT (?2 IS NOT NULL AND EXISTS(SELECT 1 FROM project_managed_runtimes r
+                WHERE r.project_id=a.project_id AND r.slot_key='agent:'||a.id
+                    AND r.evidence->>'$.identity.incarnation'=?2)))",
+        params![boot.to_string(), retired], |r| r.get::<_, bool>(0))?) { return Err(denied()); }
     let mut prior = None;
     let mut query = tx.prepare("SELECT p.id,p.name,b.binding,b.endpoint,b.incarnation,b.workspace_id
         FROM projects p JOIN project_workspace_bindings b ON b.project_id=p.id")?;
@@ -209,13 +379,19 @@ pub(crate) fn reattest_cold(path: &Path, endpoint: &str, incarnation: &str, snap
         let mut binding: WorkspaceBinding = decode(&row.get::<_, String>(2)?)?;
         let old: String = row.get(4)?;
         let old_boot = parse_boot(&old).ok_or_else(denied)?;
-        if old_boot == boot || prior.as_ref().is_some_and(|v| v != &old) { return Err(denied()); }
+        if (old_boot == boot && retired.is_none())
+            || retired.is_some_and(|r| r != old)
+            || prior.as_ref().is_some_and(|v| v != &old) { return Err(denied()); }
+        if let Some(session) = installation.filter(|_| prior.is_none()) {
+            crate::native_sources::check_installation_history(&tx, session, endpoint, Some(&old))?;
+        }
         let w = native.remove(&binding.durable_id.ok_or_else(denied)?).ok_or_else(denied)?;
-        if binding.status != Status::Ready || binding.endpoint.as_deref() != Some(endpoint)
+        if (binding.status != Status::Ready && !(enrolled && binding.status == Status::Disconnected))
+            || binding.endpoint.as_deref() != Some(endpoint)
             || row.get::<_, String>(3)? != endpoint || binding.server_incarnation.as_ref() != Some(&old)
             || binding.workspace_id.as_ref() != Some(&w.workspace_id) || row.get::<_, String>(5)? != w.workspace_id
             || binding.observed_name.as_ref() != Some(&w.label) || name != w.label || binding.cwd.as_ref() != Some(&w.cwd)
-            || binding.error.is_some() || !binding.candidates.is_empty()
+            || (binding.status == Status::Ready && binding.error.is_some()) || !binding.candidates.is_empty()
             || binding.operation.as_ref().is_some_and(|op| op.state != "completed") {
             return Err(denied());
         }
@@ -228,11 +404,20 @@ pub(crate) fn reattest_cold(path: &Path, endpoint: &str, incarnation: &str, snap
                 && r.get::<_, String>(1)? == w.durable_id.to_string()
                 && !tx.query_row("SELECT EXISTS(SELECT 1 FROM retired_workspace_operations WHERE operation_id=?1)",
                     [op.to_string()], |r| r.get::<_, bool>(0))? => (),
+            // A discovered workspace can predate this board. For that case only,
+            // require the matching native creation ID from the archived layout
+            // above and verify that no Trackr operation ever claimed it.
+            (None, Some(op)) if crash && binding.operation.is_none() && !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM project_workspace_operations WHERE operation_id=?1 OR project_id=?2)
+                    OR EXISTS(SELECT 1 FROM retired_workspace_operations WHERE operation_id=?1)",
+                params![op.to_string(),project], |r| r.get::<_,bool>(0))? => (),
             (None, None) => (),
             _ => return Err(denied()),
         }
         if receipts.next()?.is_some() { return Err(denied()); }
         prior = Some(old);
+        binding.status = Status::Ready;
+        binding.error = None;
         binding.server_incarnation = Some(incarnation.into());
         binding.revision = binding.revision.checked_add(1).ok_or_else(denied)?;
         tx.execute("UPDATE project_workspace_bindings SET incarnation=?2,binding=?3 WHERE project_id=?1",
@@ -241,8 +426,67 @@ pub(crate) fn reattest_cold(path: &Path, endpoint: &str, incarnation: &str, snap
     drop(rows);
     drop(query);
     if !native.is_empty() { return Err(denied()); }
+    if let Some(session) = installation {
+        let prior = prior.as_deref().ok_or_else(denied)?;
+        archive_cold_runtimes(&tx, endpoint, prior, parse_boot(prior) == Some(boot), crash)?;
+        crate::native_sources::check_installation_history(&tx, session, endpoint, Some(incarnation))?;
+    }
     tx.commit()?;
     Ok(count)
+}
+
+fn archive_cold_runtimes(db: &Connection, endpoint: &str, prior: &str, same_boot: bool, crash: bool) -> Result<()> {
+    // Keep the original evidence and process identities, not a live lease.
+    if same_boot {
+        crate::executor::verify_retired_leases(db, endpoint, prior, crash).map_err(conflict)?;
+    }
+    let prior_boot = prior.split_once(':').ok_or_else(|| conflict("Invalid prior receiver."))?.0;
+    let unmatched: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM project_managed_runtimes r WHERE NOT
+            (?4 AND r.evidence->>'$.phase' IS 'stopping' AND (r.slot_key='recovery-owner' OR
+                (NOT ?3 AND EXISTS(SELECT 1 FROM project_managed_prompt_sources p
+                    JOIN project_workspace_bindings b USING(project_id)
+                    WHERE p.project_id=r.project_id AND p.runtime_id=r.runtime_id AND p.evidence=r.evidence
+                    AND r.runtime_id=r.evidence->>'$.identity.id'
+                    AND r.evidence->>'$.identity.workspace_durable_id'=b.binding->>'$.durable_id'
+                    AND r.slot_key=json_array(r.evidence->>'$.model',p.task_id))))) AND NOT EXISTS(
+            SELECT 1 FROM managed_agents a
+            JOIN project_workspace_bindings b USING(project_id)
+            LEFT JOIN project_managed_sessions s ON s.project_id=a.project_id AND s.slot_key='agent:'||a.id
+            WHERE a.project_id=r.project_id AND a.deleted=0 AND r.slot_key='agent:'||a.id
+                AND r.runtime_id=r.evidence->>'$.identity.id'
+                AND r.evidence->>'$.identity.boot'=?1 AND r.evidence->>'$.identity.incarnation'=?2
+                AND r.evidence->>'$.identity.workspace_durable_id'=b.binding->>'$.durable_id'
+                AND (((r.evidence=s.evidence OR (?4 AND json_set(s.evidence,'$.model',a.model)=r.evidence)) AND r.evidence->>'$.phase'='running')
+                    OR (?3 AND s.evidence IS NULL AND r.evidence->>'$.phase' IN ('creating_tab','tab_created','starting_agent'))))
+            AND NOT EXISTS(SELECT 1 FROM project_session_provenance p JOIN tasks t
+                ON t.project_id=p.project_id AND t.id=p.task_id
+                JOIN project_workspace_bindings pb ON pb.project_id=r.project_id
+                WHERE p.active=0 AND p.project_id=r.project_id AND p.slot_key=r.slot_key
+                  AND p.incarnation=?2 AND p.endpoint=?5 AND p.workspace_id=r.evidence->>'$.workspace'
+                  AND (p.session_id IS NULL OR p.session_id=r.evidence->>'$.session')
+                  AND t.native_source_json IS NULL AND t.status='todo' AND t.execution_state='idle'
+                  AND t.task_kind='standard' AND t.agent_id IS NULL
+                  AND r.evidence->>'$.phase'='running'
+                  AND r.runtime_id=r.evidence->>'$.identity.id'
+                  AND r.evidence->>'$.identity.incarnation'=?2
+                  AND r.evidence->>'$.identity.workspace_durable_id'=pb.binding->>'$.durable_id'))",
+        params![prior_boot, prior, same_boot, crash, endpoint], |row| row.get(0),
+    )?;
+    if unmatched {
+        return Err(conflict("An old owner lease lacks exact session or abandoned-launch evidence; no bindings changed."));
+    }
+    db.execute_batch("CREATE TABLE IF NOT EXISTS native_installation_cold_sources (
+        endpoint TEXT NOT NULL, incarnation TEXT NOT NULL, PRIMARY KEY(endpoint,incarnation));
+        CREATE TABLE IF NOT EXISTS native_installation_cold_runtimes (
+        project_id TEXT NOT NULL, slot_key TEXT NOT NULL, runtime_id TEXT PRIMARY KEY NOT NULL,
+        evidence TEXT NOT NULL, processes TEXT NOT NULL);")?;
+    db.execute("INSERT INTO native_installation_cold_sources VALUES(?1,?2)", params![endpoint, prior])?;
+    db.execute("INSERT INTO native_installation_cold_runtimes
+        SELECT project_id,slot_key,runtime_id,evidence,processes FROM project_managed_runtimes", [])?;
+    db.execute("DELETE FROM project_managed_runtimes", [])?;
+    db.execute("UPDATE managed_agents SET paused=1 WHERE deleted=0 AND paused=0", [])?;
+    Ok(())
 }
 
 fn discover_snapshot(
@@ -306,7 +550,7 @@ fn discover_workspaces(
          (incarnation IS NOT ?2 OR (workspace_id IS NOT NULL AND json_extract(binding,'$.durable_id') IS NULL)))",
         params![endpoint, incarnation], |row| row.get::<_, bool>(0),
     )? {
-        return Err(conflict("This source has a different or unwitnessed enrollment. Its existing workspaces were not rebound or retired."));
+        return Err(conflict("Trackr couldn't verify this source against its registration. No existing workspaces were reassigned or removed."));
     }
     let mut discovered = Vec::new();
     let mut live_projects = BTreeSet::new();
@@ -660,8 +904,8 @@ pub(crate) fn initialize(db: &Connection) -> Result<()> {
         let ambiguous = candidates.len() > 1 || candidates.iter().any(|c| owners[c].len() > 1);
         let binding = WorkspaceBinding { status: if ambiguous { Status::Conflict } else { Status::Unbound },
             candidates: candidates.into_iter().collect(),
-            error: Some(if ambiguous { "Legacy workspace references conflict; history retained, explicit binding required." }
-                else { "No verified workspace authority; explicitly bind a workspace and absolute cwd." }.into()),
+            error: Some(if ambiguous { "Legacy workspace references conflict. Trackr kept the history. Link the project to the correct workspace." }
+                else { "Trackr couldn't verify the workspace. Link the project to a workspace and specify an absolute working directory." }.into()),
             ..Default::default() };
         db.execute("INSERT OR IGNORE INTO imported_dialog_bindings(project_id,task_id) SELECT project_id,id FROM tasks WHERE project_id=?1 AND task_kind='ask_user'",[&id])?;
         db.execute(
@@ -682,7 +926,7 @@ pub(crate) fn initialize(db: &Connection) -> Result<()> {
         {
             project.workspace_binding.status = Status::Uncertain;
             project.workspace_binding.error = Some(
-                "Operation interrupted; waiting for authoritative workspace reconciliation. No automatic retry."
+                "The operation was interrupted. Trackr is checking the workspace status and won't retry automatically."
                     .into(),
             );
             if let Some(op) = &mut project.workspace_binding.operation {
@@ -693,7 +937,7 @@ pub(crate) fn initialize(db: &Connection) -> Result<()> {
         } else if project.workspace_binding.status == Status::Ready {
             project.workspace_binding.status = Status::Disconnected;
             project.workspace_binding.error =
-                Some("Revalidating the pinned Herdr incarnation after backend restart.".into());
+                Some("The backend restarted. Trackr is checking that it's connected to the same Herdr server.".into());
             save_db(db, &project)?;
         }
     }
@@ -762,7 +1006,7 @@ pub(crate) fn quarantine_import_db(
     id: Uuid,
     source: &WorkspaceBinding,
 ) -> Result<WorkspaceBinding> {
-    let binding = WorkspaceBinding { error: Some("Imported history has no external execution authority; explicitly bind a workspace. Imported conversations require separate rebinding.".into()), ..Default::default() };
+    let binding = WorkspaceBinding { error: Some("Imported history doesn't grant permission to run tasks. Link a workspace first, then reconnect each imported conversation separately.".into()), ..Default::default() };
     db.execute(
         "INSERT INTO project_workspace_bindings(project_id,binding,audit) VALUES(?1,?2,?3)",
         params![
@@ -806,7 +1050,7 @@ pub(crate) fn require_ready_db(db: &Connection, id: Uuid) -> Result<Project> {
         != Some(witness)
     {
         return Err(conflict(
-            "Herdr restarted or disconnected; workspace synchronization must recover before execution.",
+            "Herdr restarted or disconnected. Wait for the workspace to sync before running tasks.",
         ));
     }
     Ok(project)
@@ -883,7 +1127,7 @@ fn intent(
         .is_some_and(|op| op.state == "pending" || op.state == "uncertain")
     {
         return Err(conflict(
-            "Resolve the outstanding workspace operation before starting another mutation.",
+            "Resolve the pending workspace operation before making another change.",
         ));
     }
     db.execute("INSERT INTO project_workspace_operations(operation_id,project_id,kind,request,state) VALUES(?1,?2,?3,?4,'pending')",
@@ -891,7 +1135,7 @@ fn intent(
     let b = &mut project.workspace_binding;
     b.revision += 1;
     b.status = Status::Uncertain;
-    b.error = Some("External operation pending; no automatic retries.".into());
+    b.error = Some("Waiting for the external operation to finish. Trackr won't retry automatically.".into());
     b.operation = Some(WorkspaceOperation {
         operation_id,
         kind: kind.into(),
@@ -909,7 +1153,6 @@ pub async fn create(path: &Path, herdr: &Herdr, input: CreateProject) -> Result<
     if let Some(project) = replay(&connect(path)?, input.operation_id, &request, None, herdr.configured_endpoint())? {
         return Ok(project);
     }
-    herdr.require_visible_creation().await.map_err(|error| conflict(error.to_string()))?;
     // Confirm native identity support before recording a creation intent.
     let mut source = herdr
         .binding_connection()
@@ -1014,7 +1257,7 @@ pub(crate) async fn provision(path: &Path, herdr: &Herdr, id: Uuid) -> Result<Pr
         return Ok(before);
     }
     if !herdr.accepts_new_workspaces() {
-        return Err(conflict("This source is not configured to provision a new workspace."));
+        return Err(conflict("This source isn't configured to create workspaces."));
     }
     herdr.require_visible_creation().await.map_err(|error| conflict(error.to_string()))?;
     let mut source = herdr
@@ -1132,7 +1375,7 @@ pub(crate) async fn close(path: &Path, herdr: &Herdr, id: Uuid) -> Result<()> {
         )?;
         if retained {
             return Err(conflict(
-                "Owned execution cleanup must finish before closing this workspace.",
+                "Wait for Trackr to finish cleaning up active runs before closing this workspace.",
             ));
         }
         let request = encode(
@@ -1252,7 +1495,7 @@ pub async fn rename(path: &Path, herdr: &Herdr, id: Uuid, input: UpdateProject) 
         }
         if current["label"].as_str() != project.workspace_binding.observed_name.as_deref() {
             return Err(HerdrError::BindingConflict(
-                "Workspace name changed externally; reconcile and refresh before renaming.".into(),
+                "The workspace name changed outside Trackr. Sync and refresh before renaming it.".into(),
             ));
         }
         let mut connection = pinned.binding_connection().await?;
@@ -1286,7 +1529,7 @@ fn complete(
         != Some(operation_id)
     {
         return Err(conflict(
-            "Workspace operation was superseded; its external result is retained as uncertain.",
+            "A newer operation replaced this workspace request. Trackr kept the previous result but couldn't verify it.",
         ));
     }
     let expected = project.workspace_binding.workspace_id.clone();
@@ -1339,7 +1582,7 @@ fn complete(
                 }
             } else {
                 project.workspace_binding.status = Status::Uncertain;
-                project.workspace_binding.error = Some("Herdr acknowledgement did not contain the exact workspace identity; receipt retained, creation will not be retried.".into());
+                project.workspace_binding.error = Some("Herdr didn't confirm the workspace identity. Trackr kept the receipt and won't try to create the workspace again.".into());
             }
         }
         Err(error) => {
@@ -2056,6 +2299,29 @@ pub(crate) mod tests {
             workspace["workspace_id"] = json!(to);
             assert!(state.workspaces.insert(to.into(), workspace).is_none());
         }
+    }
+
+    #[test]
+    fn cold_recovery_keeps_unassigned_idle_todos_but_rejects_other_unowned_work() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE tasks(
+            native_source_json TEXT, status TEXT, task_kind TEXT, agent_id TEXT, execution_state TEXT
+        );").unwrap();
+        db.execute(
+            "INSERT INTO tasks VALUES(NULL,'todo','standard',NULL,'idle')", [],
+        ).unwrap();
+        assert!(!unowned_task_blocks_cold_recovery(&db).unwrap());
+        assert!(!cold_installation_task_blocks_reattest(&db).unwrap());
+
+        db.execute("UPDATE tasks SET status='doing'", []).unwrap();
+        assert!(unowned_task_blocks_cold_recovery(&db).unwrap());
+        assert!(cold_installation_task_blocks_reattest(&db).unwrap());
+        db.execute("UPDATE tasks SET status='todo',execution_state='running'", []).unwrap();
+        assert!(unowned_task_blocks_cold_recovery(&db).unwrap());
+        assert!(cold_installation_task_blocks_reattest(&db).unwrap());
+        db.execute("UPDATE tasks SET execution_state='idle',task_kind='prompt_user_to_complete_task'", []).unwrap();
+        assert!(unowned_task_blocks_cold_recovery(&db).unwrap());
+        assert!(!cold_installation_task_blocks_reattest(&db).unwrap());
     }
 
     #[tokio::test]

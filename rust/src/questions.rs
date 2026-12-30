@@ -578,8 +578,8 @@ fn pending(
 pub(crate) fn recovery_permission(db:&Connection,project:Uuid,source:QuestionSource,task:Uuid,title:&str,request:&str,retry:bool,follow:bool)->Result<Uuid>{
     let mut choices=vec!["Leave held".into(),"Close as failed".into()];
     if retry {choices.push("Authorize one retry".into())}
-    let explanation=if follow {" To authorize a separate goal in a fresh conversation under the same owner, enter “Follow up: ” followed by the new task. It cannot satisfy the original."}else{""};
-    let question=format!("The native attempt ended without achieving {title}. {request} No automatic attempt remains. Which disposition do you authorize?{explanation}");
+    let explanation=if follow {" To start a separate goal with the same owner in a new conversation, enter “Follow up: ” followed by the new task. It won't count toward the original goal."}else{""};
+    let question=format!("The last attempt didn't meet the goal for “{title}”. {request} No automatic attempts remain. What should Trackr do?{explanation}");
     Ok(insert(db,pending(project,source,format!("Recovery permission: {title}"),vec![display_question("decision",question,choices,follow)]),None,Some(task))?.id)
 }
 pub(crate) fn claim_human_db(db: &Connection, task: &Task) -> Result<()> {
@@ -791,7 +791,7 @@ impl QuestionAnswer {
             (QuestionSource::Omp { .. } | QuestionSource::Recovery { .. }, Self::Submit { results }) => {
                 if matches!(q.source,QuestionSource::Recovery{..}) && (results.len()!=1 || results[0].timed_out==Some(true) || results[0].note.is_some() ||
                     results[0].custom_input.as_ref().is_some_and(|text| !text.strip_prefix("Follow up: ").is_some_and(|s|!s.trim().is_empty() && s.len()<=1000))) {
-                    return Err(invalid("Recovery requires one explicit offered decision or an offered Follow up: goal (1–1000 bytes); no note or timeout."));
+                    return Err(invalid("Choose one of the listed actions or, if offered, enter “Follow up: ” and a new goal (1–1000 bytes). Notes and timeouts aren't accepted."));
                 }
                 if results.len() != q.questions.len() {
                     return Err(invalid(
@@ -878,12 +878,12 @@ pub(crate) fn reserve(path: &Path, id: Uuid, answer: &QuestionAnswer) -> Result<
     answer.validate(&q)?;
     if q.status == QuestionStatus::Answered {
         if q.answer.as_ref() != Some(answer) {
-            return Err(conflict("A different answer already won"));
+            return Err(conflict("Trackr already accepted a different answer."));
         }
         return Ok(q);
     }
     if q.status != QuestionStatus::Pending {
-        return Err(conflict("Question is cancelled or stale"));
+        return Err(conflict("This question was cancelled or is no longer current."));
     }
     let previous: Option<String> = tx.query_row(
         "SELECT proposal_json FROM shared_questions WHERE id=?1",
@@ -893,7 +893,7 @@ pub(crate) fn reserve(path: &Path, id: Uuid, answer: &QuestionAnswer) -> Result<
     if let Some(previous) = previous {
         if serde_json::from_str::<QuestionAnswer>(&previous)? != *answer {
             return Err(conflict(
-                "Another answer owns the durable source transition",
+                "Trackr is already processing a different answer to this question.",
             ));
         }
     }
@@ -982,7 +982,7 @@ pub(crate) fn finish_human_db(db: &Connection, task_id: Uuid) -> Result<()> {
         } else {
             q.status = QuestionStatus::Cancelled;
             q.error = Some(
-                "Prompt user to complete task activation ended without a question answer".into(),
+                "The request to complete this task ended without an answer.".into(),
             );
             persist(db, &q)?;
         }
@@ -1053,7 +1053,7 @@ fn bind_session_db(db: &Connection, session: &QuestionSession, task: &Task) -> R
         .map_err(|_| conflict("OMP session cwd cannot be verified"))?;
     if actual != configured {
         return Err(conflict(
-            "OMP session cwd differs from the configured project cwd; no task was attached",
+            "The OMP session and project use different working directories. Trackr didn't attach the task.",
         ));
     }
     let previous: Option<String> = db

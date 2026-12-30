@@ -176,7 +176,7 @@ pub fn band_height(width: u16, count: usize) -> u16 {
 }
 
 const REJECT_HINT: &str = "Orchestration does not accept image attachments.";
-const POSITIONS_NOTICE: &str = "Save records positions for the appended existing image tokens. Cancel leaves the saved task unchanged.";
+const POSITIONS_NOTICE: &str = "Existing images were added at the end. Save keeps their positions. Cancel leaves the task unchanged.";
 
 fn text_height(text: &str, width: u16) -> u16 {
     Paragraph::new(text)
@@ -338,7 +338,7 @@ pub fn import_paths(
     });
     if description.expanded_len() > maximum {
         return Err(format!(
-            "Cannot add images: Description exceeds {maximum} characters including image markers."
+            "Images not added. The description would exceed {maximum} characters, including image markers."
         ));
     }
     let mut proposed = Vec::with_capacity(original_count + imported.len());

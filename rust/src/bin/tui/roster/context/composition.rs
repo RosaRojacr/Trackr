@@ -82,7 +82,7 @@ impl Inspector {
         let title = if self.captured_only() {
             let total = self.captured.total;
             let kind = if self.grouping.local() { "Working text" } else { "Captured text" };
-            let full = format!("{kind} composition · {total} estimated tokens · Window utilization unavailable");
+            let full = format!("{kind} · about {total} tokens · window usage unknown");
             if full.chars().count() <= usize::from(heading.width) { full }
             else {
                 format!("{kind} · ~{total} tokens · window unknown")
@@ -122,12 +122,12 @@ impl Inspector {
         self.legend_scroll = 0;
         let w = self.usage.reported.as_ref();
         let msg = match (w.and_then(|w| w.used), self.usage.capacity()) {
-            (Some(n), Some(cap)) => format!("Aggregate only: ~{n} / {cap} tokens · {}", percentage(n, cap)),
-            (Some(n), None) => format!("Aggregate only: ~{n} tokens · capacity unavailable"),
+            (Some(n), Some(cap)) => format!("Total only: ~{n} / {cap} tokens · {}", percentage(n, cap)),
+            (Some(n), None) => format!("Total only: ~{n} tokens · capacity unknown"),
             _ => "Window usage unavailable".into(),
         };
         menu_text(f, scene, bar, &msg, LINE_NUMBER, PAPER);
-        text(f, legend, "No complete window partition reported", LINE_NUMBER, BG);
+        text(f, legend, "No full breakdown of window usage", LINE_NUMBER, BG);
     }
 }
 

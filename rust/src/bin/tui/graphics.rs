@@ -518,6 +518,8 @@ pub(super) struct Scene {
     /// Pinned menu region whose captions use the terminal's own typeface.
     /// Unlike `native_text` (the editable viewport), blank cells retain pixel chrome.
     pub native_captions: Rect,
+    /// An independently scrolling, opaque list in a fixed native-caption page.
+    pub scroll_region: Rect,
 }
 impl Scene {
     /// Empty scenes have no bounds; Rect::union would include the origin.
@@ -543,6 +545,7 @@ impl Scene {
         self.tab_exclusion = Rect::default();
         self.native_text = Rect::default();
         self.native_captions = Rect::default();
+        self.scroll_region = Rect::default();
         if let Some(buffer) = &mut self.graph_buffer {
             // Keep the allocation, not the previous scope's drawable contents.
             buffer.resize(Rect::default());
@@ -574,6 +577,38 @@ impl Scene {
                 / 4) as u8
         });
         Color::Rgb(r, g, b)
+    }
+
+    pub(super) fn fade_tooltip(&mut self, buffer: &mut Buffer, rect: Rect, progress: f32) {
+        let Some(palette) = self.palette.as_ref() else {
+            // Without terminal color replies only ANSI dim is theme-independent.
+            self.dim_backdrop(buffer, rect);
+            return;
+        };
+        let fade = |color| {
+            let ink = rgb(color, palette);
+            let [r, g, b] = std::array::from_fn(|i| {
+                let start = f32::from(ink[i]);
+                (start + (f32::from(palette[DEFAULT_BACKGROUND][i]) - start) * progress).round() as u8
+            });
+            Color::Rgb(r, g, b)
+        };
+        let text = fade(Color::Reset);
+        let border = fade(Color::DarkGray);
+        if let Some(button) = self.buttons.last_mut().filter(|b| b.rect == rect) {
+            button.border = border;
+        }
+        let area = if self.enabled { rect.inner(ratatui::layout::Margin::new(1, 1)) } else { rect };
+        for y in area.y..area.bottom() {
+            for x in area.x..area.right() {
+                let cell = &mut buffer[(x, y)];
+                if cell.modifier.contains(Modifier::REVERSED) {
+                    cell.bg = border;
+                } else {
+                    cell.fg = if cell.fg == Color::DarkGray { border } else { text };
+                }
+            }
+        }
     }
 
     /// Preserve each layer's original text before a later tab overwrites cells.
@@ -1140,6 +1175,10 @@ impl Renderer {
         self.palette
     }
 
+    pub(super) fn cell_metrics(&self) -> Option<Metrics> {
+        self.metrics
+    }
+
     pub fn refresh_metrics(&mut self) -> bool {
         (self.metrics, self.screen_cells) = Metrics::measured().unzip();
         if self.sixel && self.palette.is_some() {
@@ -1172,7 +1211,7 @@ impl Renderer {
         self.graph.present_lane_drag(output, offset)
     }
 
-    pub fn retains_editor(&self, scene: &Scene) -> bool {
+    pub fn retains_editor(&mut self, scene: &Scene) -> bool {
         self.painted && self.metrics.zip(self.palette.as_ref())
             .is_some_and(|(m,p)| self.graph.retains_editor(scene,m,p))
     }
@@ -1185,7 +1224,9 @@ impl Renderer {
         Ok(full)
     }
     pub fn finish(&mut self, output: &mut impl Write, scenes: &[&Scene], retained: bool) -> io::Result<()> {
-        let result = if retained { Ok(()) } else { self.paint(output, scenes) };
+        // A regional repaint also keeps Ratatui from clearing the rest of
+        // the screen, but still has a cursor-addressed image to send.
+        let result = if retained && !self.graph.scroll_pending() { Ok(()) } else { self.paint(output, scenes) };
         if self.palette.is_some() || self.painted {
             output.write_all(b"\x1b[?2026l")?;
         }

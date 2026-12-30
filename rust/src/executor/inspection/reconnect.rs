@@ -99,9 +99,37 @@ fn scope(path: &KeyPath, agent: &SpaceAgent, instance: Uuid, inputs: bool, publi
     Ok(hash.finalize().into())
 }
 
+// A bridge reload can publish a new receipt without replacing OMP or its
+// journal. Recover the original enrollment only if it still opens the full
+// launch commitment; matching question registrations alone confer no authority.
+fn original_enrollment(
+    path: &KeyPath, agent: &SpaceAgent, receipt: Uuid, inputs: bool, public_key: &[u8], commitment: [u8; 32],
+) -> Sample<Uuid> {
+    if scope(path, agent, receipt, inputs, public_key)? == commitment { return Ok(receipt); }
+    let session = agent.session.as_deref().ok_or(STALE)?;
+    let journal = agent.session_file.as_deref().and_then(Path::to_str).ok_or(STALE)?;
+    let db = Connection::open_with_flags(&path.database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|_| UNAVAILABLE)?;
+    let mut query = db.prepare(
+        "SELECT original.instance_id FROM question_sessions original
+         JOIN question_sessions reported ON reported.instance_id=?1 AND reported.session_id=original.session_id
+         WHERE original.session_id=?2 AND original.active=0 AND original.instance_id!=reported.instance_id
+         AND json_extract(original.snapshot,'$.session_file')=?3
+         AND json_extract(reported.snapshot,'$.session_file')=?3",
+    ).map_err(|_| UNAVAILABLE)?;
+    let mut buffer = Uuid::encode_buffer();
+    let receipt: &str = receipt.hyphenated().encode_lower(&mut buffer);
+    let mut rows = query.query(params![receipt, session, journal]).map_err(|_| UNAVAILABLE)?;
+    while let Some(row) = rows.next().map_err(|_| UNAVAILABLE)? {
+        let Ok(instance) = Uuid::parse_str(row.get_ref(0).map_err(|_| UNAVAILABLE)?.as_str().map_err(|_| UNAVAILABLE)?) else { continue };
+        if scope(path, agent, instance, inputs, public_key)? == commitment { return Ok(instance); }
+    }
+    Err(STALE)
+}
+
 pub(super) struct Lease {
     path: KeyPath, file: File, pair: Ed25519KeyPair, commitment: [u8; 32], header_hash: [u8;32],
-    root: ProcessIdentity, session: String, pub(super) enrollment: Uuid,
+    root: ProcessIdentity, session: String, enrollment: Uuid, pub(super) receipt_enrollment: Uuid,
 }
 impl Lease {
     pub(super) fn open(database: &Path, agent: &SpaceAgent, instance: Uuid, inputs: bool, launch: Option<(&LaunchKey,(u64,u64))>) -> Sample<Self> {
@@ -123,12 +151,14 @@ impl Lease {
             }
             let pair = Ed25519KeyPair::from_seed_unchecked(&record[..SEED]).map_err(|_| UNAVAILABLE)?;
             let commitment: [u8;32] = record[SEED..HEADER].try_into().unwrap();
-            if launch.is_none() && commitment != scope(&path, agent, instance, inputs, pair.public_key().as_ref())? { return Err(STALE); }
-            Ok((pair, commitment, Sha256::digest(&record[..HEADER]).into()))
+            let enrollment = if launch.is_some() { instance } else {
+                original_enrollment(&path, agent, instance, inputs, pair.public_key().as_ref(), commitment)?
+            };
+            Ok((pair, commitment, Sha256::digest(&record[..HEADER]).into(), enrollment))
         })();
         if launch.is_some() && result.is_err() { path.remove(&file); }
-        let (pair, commitment, header_hash) = result?;
-        Ok(Self { pair, commitment, header_hash, path, file, root, session, enrollment:instance })
+        let (pair, commitment, header_hash, enrollment) = result?;
+        Ok(Self { pair, commitment, header_hash, path, file, root, session, enrollment, receipt_enrollment: instance })
     }
     pub(super) fn current(&self) -> bool {
         let mut header = [0;HEADER];

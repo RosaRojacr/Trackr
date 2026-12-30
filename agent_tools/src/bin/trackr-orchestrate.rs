@@ -9,8 +9,8 @@ use trackr_agent_tools::{ApiClient, print_json, read_json};
 #[derive(Debug, Parser)]
 #[command(
     name = "trackr-orchestrate",
-    about = "Generate a normalized Trackr task list",
-    after_help = "Use the exact credential-available model selector from trackr-models. Default (standard) is always available with an optional native checklist or explicitly authored OMP subagent plan; only Agentic Loop, Prompt User to Complete Task, and Ask User have preference flags. Generated agent-backed tasks immediately provision or reuse managed Herdr/OMP agents for their selected workspace/model; playback stays paused. Human-only tasks create no agent. Deleting a generated task releases its reference; Shared model agents close only after their last task reference. Named roster base runtimes remain owned and idle until roster deletion; task-local context runtimes still close with their task."
+    about = "Generate a Trackr task list",
+    after_help = "Copy an available model selector from trackr-models exactly. Default (standard) is always available and can include a native checklist or an OMP subagent plan you specify. Only Agentic Loop, Prompt User to Complete Task and Ask User have preference flags.\n\nGenerated tasks that need an agent immediately create or reuse a managed Herdr/OMP agent for the selected workspace and model. Playback stays paused. Human-only tasks don't create agents.\n\nDeleting a task releases its agent reference. Shared model agents close only when their last task is gone. Named agents stay idle until you remove them from the roster. Context runtimes specific to a task close with that task."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -30,11 +30,11 @@ enum Command {
 
 #[derive(Debug, Args)]
 struct CreateArgs {
-    /// Workspace goals verbatim (up to 10000 Unicode scalar values); pass '' for graph-informed Auto-fill.
+    /// Workspace goals, saved verbatim (up to 10,000 Unicode scalar values). Pass '' to Auto-fill from the graph.
     /// For a project enrolled in a completion check, supply its unchanged goals at the bound revision.
     #[arg(long)]
     goals: String,
-    /// Revision observed for this workspace with trackr-project get-goals. A stale revision conflicts.
+    /// Use the revision from trackr-project get-goals. A stale revision causes a conflict.
     #[arg(long)]
     expected_goals_revision: u64,
     /// Exact canonical provider/model-id for the orchestrator.

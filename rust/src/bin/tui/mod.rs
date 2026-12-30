@@ -67,7 +67,7 @@ const DAG_ZOOM_WHEEL_THRESHOLD: u16 = 100;
 const DAG_ZOOM_WHEEL_INITIAL_CREDIT: u16 = DAG_ZOOM_WHEEL_THRESHOLD - DAG_ZOOM_WHEEL_UNITS;
 const INPUT_BATCH_LIMIT: usize = 64;
 
-const NATIVE_READ_ONLY: &str = "Herdr observed · non-executable. Duplicate creates a managed To-do copy of the saved prompt; Connect creates explicit replay copies. Editing, status and reordering cannot control the native agent. Delete removes only the Trackr observation.";
+const NATIVE_READ_ONLY: &str = "Trackr observes this Herdr task but cannot run it. Edits, status changes and reordering do not control the native agent. Duplicate creates a managed task in To do from the saved prompt. Connect creates copies for replay. Delete removes only the Trackr observation.";
 
 fn failed_terminal_task(task: &Task) -> bool {
     task.status == Status::Done && task.execution_state == ExecutionState::Failed
@@ -739,6 +739,8 @@ pub struct App {
     project_tabs_scene: graphics::Scene,
     project_tab_scroll: ProjectTabScroll,
     header_scene: graphics::Scene,
+    kanban_control_scene: graphics::Scene,
+    cell_metrics: Option<graphics::Metrics>,
     form_scene: graphics::Scene,
     popup_scene: graphics::Scene,
     suppress_task_release: bool,
@@ -799,6 +801,7 @@ pub struct App {
     project_activity_pending: bool,
     project_membership_pending: bool,
     project_watch_revision: Option<uuid::Uuid>,
+    project_watch_selection: Option<uuid::Uuid>,
     project_watch_error: Option<String>,
     busy: bool,
     cleanup_pending: Option<(uuid::Uuid, u64)>,
@@ -835,10 +838,10 @@ impl App {
         let local = self.screenshot_fallback(action);
         let reserve = matches!(local, network::LocalScreenshot::Ready(_));
         if self.work.send(Work::Screenshot(action, local, self.forward_screenshot)).is_err() {
-            self.message = "Screenshot routing unavailable: the API worker stopped.".into();
+            self.message = "Could not send the screenshot action. The API worker stopped. Restart the dashboard.".into();
         } else if reserve {
             self.screenshot_busy = true;
-            self.message = "Routing screenshot action…".into();
+            self.message = "Sending screenshot action…".into();
         }
     }
 
@@ -858,7 +861,7 @@ impl App {
             return Ready(None);
         }
         let Some(project_id) = self.project_id.filter(|_| self.confirmed_project_selected()) else {
-            return Unavailable("Select a ready project and header agent before prompting with screenshots.");
+            return Unavailable("Select a ready project and choose an agent in the header before sending screenshots.");
         };
         let owner = match self.kanban_agent.as_ref() {
             Some(KanbanAgent::Managed(id)) => ScreenshotOwner::Managed { id: *id },
@@ -867,7 +870,7 @@ impl App {
                     agent.pane_id == *pane_id
                         && Some(agent.workspace_id.as_str()) == self.live_workspace_id()
                 }) else {
-                    return Unavailable("Header-selected agent is unavailable; screenshots remain Armed.");
+                    return Unavailable("The agent selected in the header is unavailable. Screenshots remain Armed.");
                 };
                 ScreenshotOwner::Native {
                     pane_id: agent.pane_id.clone(),
@@ -876,7 +879,7 @@ impl App {
                     expected_name: agent.name.clone(),
                 }
             }
-            _ => return Unavailable("Select an agent in the main header before prompting with screenshots."),
+            _ => return Unavailable("Choose an agent in the main header before sending screenshots."),
         };
         Ready(Some(ScreenshotPrompt { project_id, owner }))
     }
@@ -915,6 +918,8 @@ impl App {
             project_tabs_scene: graphics::Scene::default(),
             project_tab_scroll: ProjectTabScroll::default(),
             header_scene: graphics::Scene::default(),
+            kanban_control_scene: graphics::Scene::default(),
+            cell_metrics: None,
             form_scene: graphics::Scene::default(),
             popup_scene: graphics::Scene::default(),
             suppress_task_release: false,
@@ -975,6 +980,7 @@ impl App {
             project_activity_pending: false,
             project_membership_pending: false,
             project_watch_revision: None,
+            project_watch_selection: None,
             project_watch_error: None,
             busy: true,
             cleanup_pending: None,
@@ -1151,7 +1157,7 @@ impl App {
         }
         let choices = view::kanban_agent_choices(self);
         if choices.is_empty() {
-            self.message = "Add an agent in Agents.".into();
+            self.message = "Open Agents to add an agent.".into();
             return;
         }
         let current = choices
@@ -1253,7 +1259,7 @@ impl App {
                     .as_ref()
                     .is_some_and(|prompt| !prompt.questions.is_empty()) =>
             {
-                Some("Complete the pending Ask User before pressing Play.")
+                Some("Answer the pending Ask User questions before pressing Play.")
             }
             _ => None,
         }
@@ -1392,7 +1398,7 @@ impl App {
         if selected < effective_offset {
             effective_offset = selected;
         }
-        let task_area = view::kanban_task_area(self.geometry.columns[column], status == Status::Done);
+        let task_area = self.geometry.kanban_tasks[column];
         let visible = usize::from(task_area.height);
         if visible == 0 {
             return None;
@@ -1565,7 +1571,7 @@ impl App {
         };
         self.busy = true;
         self.set_menu_hover(None);
-        self.message = "Cleaning up Done tasks across all project owners…".into();
+        self.message = "Deleting Done tasks for all owners in this project…".into();
         self.send(Work::CleanCompleted(project, self.project_request));
         if self.busy {
             self.cleanup_pending = Some((project, self.project_request));
@@ -1590,9 +1596,9 @@ impl App {
             },
         );
         self.message = if self.dag_horizontal {
-            "Graph direction: Left to right · Rotate or G switches to Top to bottom."
+            "Graph: left to right · Select Rotate or press G for top to bottom."
         } else {
-            "Graph direction: Top to bottom · Rotate or G switches to Left to right."
+            "Graph: top to bottom · Select Rotate or press G for left to right."
         }
         .into();
     }
@@ -1771,7 +1777,7 @@ impl App {
         self.send(Work::RefreshProjects);
     }
 
-    fn receive_project_membership(&mut self, mut listing: ProjectList) {
+    fn receive_project_membership(&mut self, mut listing: ProjectList, follow_selection: bool) {
         if let Some(creation) = &self.project_creation {
             let operation_id = creation.request.operation_id;
             if let Some(project) = listing
@@ -1806,10 +1812,12 @@ impl App {
             });
             listing.projects.push(provisional.clone());
         }
-        let selected = self
-            .project_id
-            .filter(|id| listing.projects.iter().any(|project| project.id == *id))
-            .or(listing.selected_project_id);
+        let local = self.project_id.filter(|id| listing.projects.iter().any(|project| project.id == *id));
+        let selected = if follow_selection {
+            listing.selected_project_id.or(local)
+        } else {
+            local.or(listing.selected_project_id)
+        };
         let changed_space = self.project_id != selected;
         let rebound = !changed_space && selected.is_some_and(|id| {
             self.projects.iter().find(|p| p.id == id).zip(listing.projects.iter().find(|p| p.id == id))
@@ -1840,6 +1848,7 @@ impl App {
         } else if rebound && self.confirmed_project_selected() {
             self.project_source = None;
             self.models.clear();
+            self.roster.set_model_catalog(Default::default(), &self.models);
             self.hierarchy = HerdrHierarchy::default();
             self.hierarchy_unavailable();
             self.connections.catalog(&self.models, &self.hierarchy);
@@ -1871,14 +1880,22 @@ impl App {
                     // A source failure is not evidence that workspaces vanished.
                     self.message = format!("Workspace source unavailable: {error}");
                 } else {
-                    self.receive_project_membership(changes.listing);
+                    // A new persisted selection can originate in another Herdr pane.
+                    // Never replace an open editor or a pending project operation.
+                    let selection = changes.listing.selected_project_id;
+                    let follow = !initial && selection != self.project_watch_selection
+                        && self.form.is_none() && !self.roster.active && !self.connections.modal()
+                        && self.project_creation.is_none() && self.project_action.is_none()
+                        && self.task_drag.is_none() && !self.todos.active && !self.project_files.history_open();
+                    self.project_watch_selection = selection;
+                    self.receive_project_membership(changes.listing, follow);
                     if initial || recovering {
                         self.message = self
                             .projects
                             .iter()
                             .find(|project| Some(project.id) == self.project_id)
                             .map_or_else(
-                                || "No live workspaces. Press + to create a workspace.".into(),
+                                || "No live workspaces. Press + to create one.".into(),
                                 Self::project_summary,
                             );
                     }
@@ -1961,7 +1978,7 @@ impl App {
             Some(Ok(info)) => info,
             Some(Err(error)) => return format!("Native source unavailable: {error}"),
             None => return if self.confirmed_project_selected() {
-                "Native source: awaiting server information."
+                "Native source: waiting for the server…"
             } else {
                 "No confirmed workspace selected."
             }.into(),
@@ -2022,7 +2039,7 @@ impl App {
         let request = creation.request.clone();
         let operation_id = request.operation_id;
         self.message = if creation.uncertain {
-            "Retrying the same workspace creation…".into()
+            "Retrying the same workspace request…".into()
         } else {
             "Creating workspace…".into()
         };
@@ -2090,7 +2107,7 @@ impl App {
                         uncertain: false,
                     },
                     _ => network::Failure {
-                        message: "Herdr has not confirmed this workspace operation.".into(),
+                        message: "Herdr has not confirmed the new workspace.".into(),
                         uncertain: true,
                     },
                 }
@@ -2113,7 +2130,7 @@ impl App {
                 project.name = "Workspace creation unresolved".into();
                 project.workspace_binding.error = Some(failure.message.clone());
             }
-            "The workspace may already exist. Select + or use Alt+N to retry the exact same request."
+            "The workspace may already exist. Select + or press Alt+N to retry the same request."
         } else {
             self.projects.retain(|project| project.id != operation_id);
             if selected_provisional {
@@ -2130,14 +2147,14 @@ impl App {
                 }
             }
             self.project_creation = None;
-            "Select + or use Alt+N to start a new request."
+            "Select + or press Alt+N to start a new request."
         };
         self.message = format!(
             "{} {} {outcome}",
             if failure.uncertain {
                 "Workspace creation was not confirmed."
             } else {
-                "Workspace could not be created."
+                "Could not create the workspace."
             },
             failure.message
         );
@@ -2224,7 +2241,7 @@ impl App {
                     }
                     self.inherit_project_context();
                 } else {
-                    self.message = "Rename outcome unknown. Reopen this project's rename and Save to retry the same request.".into();
+                    self.message = "Rename not confirmed. Reopen Rename Workspace and select Save to retry the same request.".into();
                 }
             }
             Err(failure) => {
@@ -2232,7 +2249,7 @@ impl App {
                 draft.uncertain |= failure.uncertain;
                 self.message = if draft.uncertain {
                     format!(
-                        "{} Outcome unknown. Reopen this project's rename and Save to retry the same request.",
+                        "{} Rename not confirmed. Reopen Rename Workspace and select Save to retry the same request.",
                         failure.message
                     )
                 } else {
@@ -2277,7 +2294,7 @@ impl App {
             WorkspaceBindingStatus::Missing => "missing",
             WorkspaceBindingStatus::Conflict => "conflict",
             WorkspaceBindingStatus::Uncertain => "uncertain",
-            WorkspaceBindingStatus::ReconnectRequired => "reconnect_required",
+            WorkspaceBindingStatus::ReconnectRequired => "reconnection required",
         }
     }
 
@@ -2350,7 +2367,7 @@ impl App {
         }
         if self.project_creation.is_some() {
             self.message =
-                "Wait for workspace creation to be resolved before deleting a workspace.".into();
+                "Wait for the workspace creation request to finish before deleting a workspace.".into();
             return;
         }
         if self.projects.iter().any(|project| project.id == id) {
@@ -2366,7 +2383,7 @@ impl App {
         }
         let name = self.project_draft.name.text.trim().to_owned();
         if name.is_empty() {
-            self.message = "Project name is required.".into();
+            self.message = "Enter a workspace name.".into();
             return;
         }
         if self.project_draft.submitted.is_none()
@@ -2380,7 +2397,7 @@ impl App {
             return;
         }
         self.busy = true;
-        self.message = format!("Renaming project to {name}…");
+        self.message = format!("Renaming workspace to {name}…");
         let body = if let Some(body) = &self.project_draft.submitted {
             body.clone()
         } else {
@@ -2418,7 +2435,7 @@ impl App {
             return;
         };
         self.busy = true;
-        self.message = format!("Deleting {name} and its workspace; history will be preserved…");
+        self.message = format!("Deleting {name} and its workspace… History will be kept.");
         self.send(Work::DeleteProject(id));
     }
 
@@ -2509,7 +2526,7 @@ impl App {
         {
             self.busy = false;
             self.drag_snapshot_stale = false;
-            self.message = "Connection-only entry requires a resolved, selected Connection. Goal recovery does not create a new selection; FIFO and manual Doing cannot start it.".into();
+            self.message = "Connection-only entry requires a resolved, selected Connection. Neither FIFO nor a move to Doing can start this task. Goal recovery does not select a new Connection.".into();
             return;
         }
         // Recheck identities at dispatch, including stale drafts and drag snapshots.
@@ -2642,7 +2659,7 @@ impl App {
                 Update::ProjectSelected(id, request, result) => {
                     if self.project_id == Some(id) && self.project_request == request {
                         if let Err(error) = result {
-                            self.message = format!("Could not remember selected project: {error}");
+                            self.message = format!("Could not remember the selected project: {error}");
                             changed = true;
                         }
                     }
@@ -2738,7 +2755,7 @@ impl App {
                     self.busy = false;
                     self.message = match result {
                         Ok(saved) => format!("Saved {} as {}", saved.project_name, saved.filename),
-                        Err(error) => format!("Save failed: {error}"),
+                        Err(error) => format!("Project save not confirmed: {error} Check Load before saving again."),
                     };
                     self.project_files.feedback = Some((self.message.clone(), Instant::now()));
                 }
@@ -2878,7 +2895,7 @@ impl App {
                                     || "Project deleted.".into(),
                                     |project| {
                                         format!(
-                                            "Project deleted. Selected project: {}",
+                                            "Project deleted. Now showing {}.",
                                             project.name
                                         )
                                     },
@@ -2906,7 +2923,7 @@ impl App {
                         }
                         Err(error) => {
                             changed = true;
-                            self.message = format!("Shared question refresh failed: {error}")
+                            self.message = format!("Could not refresh Shared Questions: {error}")
                         }
                     }
                     match activity.snapshots {
@@ -2934,7 +2951,7 @@ impl App {
                         }
                         Err(error) => {
                             changed = true;
-                            self.message = format!("Project status refresh failed: {error}")
+                            self.message = format!("Could not refresh project status: {error}")
                         }
                     }
                 }
@@ -2946,11 +2963,11 @@ impl App {
                     changed |= result.is_err() || !self.native_todos.loaded || self.native_todos.error.is_some();
                     if let Err(error) = &result {
                         self.message =
-                            format!("Native Todo read failed; cached state is stale: {error}");
+                            format!("Native Todo read failed; the displayed list may be out of date: {error}");
                     } else if self.native_todos.error.is_some()
                         && self.message.starts_with("Native Todo read failed;")
                     {
-                        self.message = "Native Todo state refreshed.".into();
+                        self.message = "Native Todos refreshed.".into();
                     }
                     let previous_revision = self.native_todos.revision;
                     self.native_todos.receive(result);
@@ -3089,7 +3106,7 @@ impl App {
                                     })
                             }) {
                                 self.cancel_task_drag();
-                                self.message = "Task order changed; drag cancelled.".into();
+                                self.message = "Drag cancelled because the task order changed.".into();
                             }
                             self.ordering_version = list.ordering_version;
                             self.default_model = list.default_model;
@@ -3274,10 +3291,10 @@ impl App {
                         }
                         Err(error) => {
                             self.message = if self.playback_ready {
-                                format!("Playback change failed: {error}")
+                                format!("Playback change not confirmed: {error}")
                             } else {
                                 format!(
-                                    "Startup pause failed: {error} Press R to retry before playing."
+                                    "Startup pause not confirmed: {error} Press R to retry before playing."
                                 )
                             }
                         }
@@ -3297,14 +3314,14 @@ impl App {
                             }
                             self.queue.user_presence = presence;
                             self.message = match mode {
-                                UserMode::Afk => "User AFK: human-dependent work is deferred.",
+                                UserMode::Afk => "AFK in all projects. Trackr deletes active and newly started Ask User and Prompt User to Complete Task entries. Human checkpoints wait.",
                                 UserMode::Active => {
-                                    "User Active: normal human interaction restored."
+                                    "Active: you can receive questions and tasks again."
                                 }
                             }
                             .into();
                         }
-                        Err(error) => self.message = format!("User mode change failed: {error}"),
+                        Err(error) => self.message = format!("User mode: {error}"),
                     }
                     self.refresh();
                     self.refresh_project_activity();
@@ -3351,7 +3368,7 @@ impl App {
                             self.reconcile_task_interaction(None);
                             self.message = match &task.agent_binding {
                                 Some(binding) => format!(
-                                    "Task saved. Agent {} is ready; Play starts work.",
+                                    "Task saved and assigned to {}. Press Play to start the queue.",
                                     herdr_trackr::model_catalog::agent_display_label(&binding.name, &binding.model)
                                 ),
                                 None => "Task saved. No new agent was created.".into(),
@@ -3368,9 +3385,6 @@ impl App {
                                 form.model = self.default_model.clone().or_else(|| {
                                     self.models.first().map(|model| model.selector.clone())
                                 });
-                            }
-                            if form.notice.is_empty() {
-                                form.notice = self.model_error.clone();
                             }
                             form.follow_focus = true;
                             self.form = Some(*form);
@@ -3423,9 +3437,6 @@ impl App {
                                     self.models.first().map(|model| model.selector.clone())
                                 });
                             }
-                            if form.notice.is_empty() {
-                                form.notice = self.model_error.clone();
-                            }
                             form.follow_focus = true;
                             self.form = Some(*form);
                         }
@@ -3473,7 +3484,7 @@ impl App {
                             self.drag_snapshot_stale = self.drop_selection.is_some();
                             self.busy = self.drag_snapshot_stale;
                             self.message = if error.uncertain {
-                                format!("Task move outcome unknown: {} Refreshing; no retry was made.", error.message)
+                                format!("Task move outcome unknown: {} Refreshing the board without retrying.", error.message)
                             } else {
                                 format!("Task move rejected: {}", error.message)
                             };
@@ -3490,10 +3501,10 @@ impl App {
                             self.drop_selection = None;
                             self.busy = false;
                             self.accept_afk_deletions(vec![deleted]);
-                            "Task deleted due to User being AFK!".into()
+                            "Task deleted because AFK mode was on.".into()
                         }
                         Ok(herdr_trackr::types::TaskStatusResult::Task(_)) => {
-                            "Task status saved; refreshing task order and queue…".into()
+                            "Task status saved. Refreshing task order and queue…".into()
                         }
                         Err(error) => error,
                     };
@@ -3505,7 +3516,7 @@ impl App {
                     let feedback = response.result.as_ref().err().map(|failure| {
                         if failure.uncertain {
                             format!(
-                                "{} Outcome unknown; inspect persisted state before retrying.",
+                                "{} Response not confirmed. Refresh and check the question before trying again.",
                                 failure.message
                             )
                         } else {
@@ -3514,7 +3525,7 @@ impl App {
                     });
                     if self.interventions.receive(response) {
                         self.message = feedback.unwrap_or_else(|| {
-                            "Question resolved; refreshing current state.".into()
+                            "Refreshing question status…".into()
                         });
                         self.project_activity_pending = false;
                         self.refresh_pending = false;
@@ -3525,10 +3536,15 @@ impl App {
                     if self.interventions.receive_postponed(&response) {
                         self.message = match response.result {
                             Ok(queue) => {
+                                let message = if queue.playing {
+                                    "The queue is still playing. You can keep editing your draft."
+                                } else {
+                                    "Queue paused. Your draft is still here."
+                                };
                                 if self.project_id == Some(response.project_id) {
                                     self.queue = queue;
                                 }
-                                "Execution paused; unfinished input preserved.".into()
+                                message.into()
                             }
                             Err(failure) => failure.message,
                         };
@@ -3559,7 +3575,7 @@ impl App {
                                 self.geometry = Geometry::default();
                                 self.connections.arrow_hits.clear();
                             }
-                            self.message = format!("Clean-up: removed {count} Done tasks. Herdr history is unchanged.");
+                            self.message = format!("Clean-up complete. Done tasks removed: {count}. Herdr history is unchanged.");
                             self.project_loading = true;
                             self.refresh();
                         }
@@ -3567,7 +3583,7 @@ impl App {
                             self.message = if failure.uncertain {
                                 self.project_loading = true;
                                 self.refresh();
-                                format!("Clean-up outcome unknown: {} Refresh and inspect the board. No retry was made.", failure.message)
+                                format!("Clean-up not confirmed: {} Trackr did not retry. Refresh and check the board.", failure.message)
                             } else {
                                 format!("Clean-up rejected: {}", failure.message)
                             };
@@ -3611,16 +3627,19 @@ impl App {
                 Update::ProjectNativeSource(_, _, result) => self.project_source = Some(result),
                 Update::Models(_, _, result) => {
                     self.models_loading = false;
-                    let previous_error = std::mem::take(&mut self.model_error);
+                    if !self.model_error.is_empty() && self.message == self.model_error {
+                        self.message.clear();
+                    }
                     match result {
-                        Ok(models) => {
+                        Ok(models::Catalog { models, roster_order }) => {
                             self.model_error = if models.is_empty() {
-                                "No credential-available models were found by omp models --json."
+                                "No models available. Check your OMP sign-in and refresh the board."
                                     .into()
                             } else {
                                 String::new()
                             };
                             self.models = models;
+                            self.roster.set_model_catalog(roster_order, &self.models);
                             self.connections.catalog(&self.models, &self.hierarchy);
                             if let Some(form) = self.form.as_mut() {
                                 if form.model.is_none() {
@@ -3638,11 +3657,6 @@ impl App {
                         }
                         Err(error) => self.model_error = error,
                     }
-                    if let Some(form) = self.form.as_mut() {
-                        if form.notice.is_empty() || form.notice == previous_error {
-                            form.notice = self.model_error.clone();
-                        }
-                    }
                     if !self.model_error.is_empty() {
                         self.message = self.model_error.clone();
                     }
@@ -3659,7 +3673,7 @@ impl App {
         if let Some(id) = self.connections.intervention_requested.take() {
             self.cancel_task_drag();
             if !self.interventions.open_decision(&id, self.project_id) {
-                self.message = "This decision is not in the pending snapshot. Refreshing; reopen Decisions to review current requests.".into();
+                self.message = "This decision is not on the pending list. Refreshing… Reopen Decisions to see current requests.".into();
                 self.refresh_project_activity();
             }
             changed = true;
@@ -3680,6 +3694,10 @@ impl App {
         });
         self.roster.sync_project(project);
         self.roster.sync_native(project, &self.hierarchy, &self.tasks);
+        if let Some(project) = project && matches!(&self.project_source, Some(Ok(source))
+            if source.source == ProjectSourceKind::Legacy && source.editor == ProjectEditorCapability::NotInstrumented) {
+            self.roster.show_legacy_context(project.id);
+        }
     }
 
     fn hierarchy_unavailable(&mut self) {
@@ -3998,7 +4016,7 @@ impl App {
         }
         if !edit && self.project_loading {
             self.message =
-                "Loading workspace model defaults; refresh before creating a task.".into();
+                "Loading the workspace’s default models. Refresh before creating a task.".into();
             return;
         }
         if !edit
@@ -4007,7 +4025,7 @@ impl App {
             && !self.managed_agents.iter().any(|agent| agent.id == id)
         {
             self.message =
-                "Selected agent is unavailable. Select an available agent before creating a task."
+                "The selected agent is unavailable. Choose another agent before creating a task."
                     .into();
             return;
         }
@@ -4017,7 +4035,7 @@ impl App {
         }
         if task.is_some_and(|task| task.execution_state == ExecutionState::Running) {
             self.message =
-                "Running tasks cannot be edited. Wait for completion or delete the task.".into();
+                "You cannot edit a running task. Wait for it to finish or delete it.".into();
             return;
         }
         let mut form = Form::new(
@@ -4039,9 +4057,6 @@ impl App {
                 .iter()
                 .find(|project| Some(project.id) == self.project_id),
         );
-        if !self.model_error.is_empty() {
-            form.notice = self.model_error.clone();
-        }
         self.form = Some(form);
         self.hovered_task_id = None;
         self.set_menu_hover(None);
@@ -4053,7 +4068,7 @@ impl App {
             return;
         }
         if self.project_loading {
-            self.message = "Loading workspace model defaults; refresh before orchestrating.".into();
+            self.message = "Loading the workspace’s default models. Refresh before using Orchestrate.".into();
             return;
         }
         let id = self.project_id.expect("confirmed workspace");
@@ -4072,12 +4087,9 @@ impl App {
                 .iter()
                 .find(|project| Some(project.id) == self.project_id),
         );
-        if !self.model_error.is_empty() {
-            form.notice = self.model_error.clone();
-        }
         if self.work.send(Work::ReadOrchestrateGoals(id, session)).is_err() {
             form.goals.as_mut().unwrap().base = GoalsBase::Reopen;
-            form.error = "Could not load workspace goals: the API worker stopped.".into();
+            form.error = "Could not load workspace goals. The API worker stopped. Restart the dashboard.".into();
         }
         self.form = Some(form);
         self.hovered_task_id = None;
@@ -4092,7 +4104,7 @@ impl App {
         if self.project_loading {
             if let Some(form) = &mut self.form {
                 form.error =
-                    "Wait for this project's tasks and agents to load. Your draft is retained."
+                    "Wait for this project's tasks and agents to load. Your draft is still here."
                         .into();
             }
             return;
@@ -4116,9 +4128,9 @@ impl App {
         form.sync_images();
         if form.uncertain {
             form.error = if form.is_list_maker() {
-                "A previous list request has an unknown outcome. Cancel and refresh before creating another list."
+                "The list may already exist. Cancel and refresh before creating another."
             } else {
-                "A previous save has an unknown outcome. Cancel and refresh before saving again."
+                "The last save was not confirmed. Cancel and refresh before saving again."
             }
             .into();
             return;
@@ -4133,7 +4145,7 @@ impl App {
                     .any(|task| task.id == id && task.execution_state == ExecutionState::Running)
             })
         {
-            form.error = "This task started running after the draft opened. Its definition cannot be changed; your draft is retained.".into();
+            form.error = "The task started while you were editing. You cannot save changes while it runs. Your draft is still here.".into();
             return;
         }
         if let Some(error) = form.validation() {
@@ -4152,7 +4164,8 @@ impl App {
                 "An Orchestrator model is required." => Field::Model,
                 "An end condition is required." => Field::EndCondition,
                 "An owning OMP model is required." => Field::Model,
-                "The selected tab is unavailable in this workspace. Choose another tab." => {
+                "Select an existing tab for Ask User."
+                | "The selected tab is unavailable in this workspace. Choose another tab." => {
                     Field::Tab
                 }
                 "Select an existing OMP agent for Ask User." => Field::Agent,
@@ -4168,10 +4181,7 @@ impl App {
             return;
         }
         form.error.clear();
-        let mut snapshot = Box::new(form.clone());
-        if snapshot.notice == self.model_error {
-            snapshot.notice.clear();
-        }
+        let snapshot = Box::new(form.clone());
         let list_maker = snapshot.is_list_maker();
         self.busy = true;
         self.set_menu_hover(None);
@@ -4185,7 +4195,7 @@ impl App {
 
     fn project_playback_restriction(&self) -> Option<&'static str> {
         if self.busy {
-            Some("A change is pending. Wait for its result before changing playback.")
+            Some("Wait for the current change to finish before changing playback.")
         } else if self.project_loading || !self.confirmed_project_selected() {
             Some("Wait for the selected project's queue to load before changing playback.")
         } else if !self.playback_ready {
@@ -5490,11 +5500,11 @@ impl App {
             return None;
         }
         let KanbanAgent::Managed(agent_id) = lane else {
-            return Some(Err("Drop on a named managed agent to change ownership."));
+            return Some(Err("Drop on a named managed agent to reassign the task."));
         };
         if !self.geometry.dag_heading_at(x, y) {
             if !view::contains(view::rounded().inner(self.geometry.dag), x, y) {
-                return Some(Err("Drop inside the destination agent lane."));
+                return Some(Err("Drop inside the new agent’s lane."));
             }
             if self.connections.route_hit_at(x, y) {
                 return Some(Err("Drop on the agent lane, not a saved connection."));
@@ -5524,7 +5534,7 @@ impl App {
             agent.id == *agent_id && agent.project_id == task.project_id
                 && Some(agent.project_id) == self.project_id
         }).filter(|_| self.confirmed_project_selected() && !self.project_loading && self.project_watch_error.is_none());
-        Some(agent.ok_or("The destination agent is unavailable; refresh before moving.")
+        Some(agent.ok_or("That agent is unavailable. Refresh before moving the task.")
             .and_then(|agent| {
                 self.task_graph.lane_slot(&self.geometry, &self.tasks, agent, x, y)
                     .map(|slot| (agent, slot))
@@ -5611,7 +5621,7 @@ impl App {
                                     agent_id: agent.id, model: agent.model.clone(),
                                 }),
                             }));
-                            format!("Moving task into {}…", agent.name)
+                            format!("Assigning task to {}…", agent.name)
                         }
                         Ok((agent, slot)) => {
                             let position = slot.map_or_else(|| "empty lane".into(), |(index, before)| {
@@ -5675,22 +5685,22 @@ impl App {
                         self.hovered_task_id = drag.target;
                         self.message = if let Some(status) = drag.destination_status {
                             match status {
-                                Status::Doing if self.tasks.iter().any(|task| task.id == drag.source && !task.trigger_mode.fifo_entry()) => "Connection-only entry: selected Connection required; manual Doing/start is unavailable · Esc cancels".into(),
-                                Status::Doing => "Doing: start dropped; cancel active → To do, next in line · Esc cancels".into(),
-                                Status::Todo => "Drop in To do: change status (active work is cancelled) · Esc cancels".into(),
-                                Status::Done => "Drop in Done: change status (active work is cancelled) · Esc cancels".into(),
+                                Status::Doing if self.tasks.iter().any(|task| task.id == drag.source && !task.trigger_mode.fifo_entry()) => "Only a selected Connection can start this task. You cannot move it to Doing · Esc cancels".into(),
+                                Status::Doing => "Doing: start this task and cancel any conflicting task, placing it next in To do · Esc cancels".into(),
+                                Status::Todo => "Drop in To do to change status and cancel active work on this task · Esc cancels".into(),
+                                Status::Done => "Drop in Done to change status and cancel active work on this task · Esc cancels".into(),
                             }
                         } else {
                             match drag.target.and_then(|id| {
                                 self.tasks.iter().position(|task| task.id == id)
                             }) {
                             Some(index) => format!(
-                                "Insert {} task {} · native positions fixed · release to insert · Esc cancels",
+                                "Release to insert {} task {} · native tasks stay in place · Esc cancels",
                                 if drag.before_target { "before" } else { "after" },
                                 self.task_number(index)
                             ),
-                            None if self.dashboard_view == DashboardView::Kanban => "Drop on a managed task to reorder or another column to change status · native positions fixed · Esc cancels".into(),
-                            None => "Drop in another managed agent lane to reassign, or on a same-lane task or FIFO arrow to reorder · Esc cancels".into(),
+                            None if self.dashboard_view == DashboardView::Kanban => "Drop on a managed task to reorder or in another column to change status · native tasks stay in place · Esc cancels".into(),
+                            None => "Drop in another managed agent’s lane to reassign, or on a task or FIFO arrow in this lane to reorder · Esc cancels".into(),
                         }
                         };
                     }
@@ -6463,7 +6473,8 @@ impl App {
                         }
                     }
                     Target::Save if !self.busy => {
-                        if let Some(form) = &mut self.form && form.enabled(Field::Save) {
+                        if let Some(form) = &mut self.form && !form.uncertain {
+                            // A click and Ctrl+S both reveal the first unmet requirement.
                             form.enter_field(Field::Save);
                             self.save();
                         }
@@ -6646,7 +6657,7 @@ fn screenshot_hotkey_notice(message: &str) {
     let recorded = std::os::unix::net::UnixDatagram::unbound()
         .and_then(|socket| socket.send_to(entry.as_bytes(), "/run/systemd/journal/socket"));
     if let Err(error) = recorded {
-        eprintln!("Could not journal global shortcut registration: {error}");
+        eprintln!("Could not log global shortcut registration: {error}");
     }
 }
 
@@ -6683,7 +6694,7 @@ pub fn run(api: String, reduced_motion: bool) -> anyhow::Result<()> {
                         "Hyprland global screenshot shortcuts registered and verified.",
                     );
                     app.message =
-                        "Hyprland global screenshot shortcuts active while Trackr is open.".into();
+                        "Hyprland global screenshot shortcuts are active while Trackr is open.".into();
                     screenshot_hotkeys = Some(hotkeys);
                 }
                 Ok(None) => {}
@@ -6736,12 +6747,14 @@ pub fn run(api: String, reduced_motion: bool) -> anyhow::Result<()> {
         ) {
             let frame_started = Instant::now();
             app.connections.scene.enabled = graphics.refresh_metrics();
+            app.cell_metrics = graphics.cell_metrics();
             for scene in [
                 &mut app.connections.scene,
                 &mut app.dag_labels_scene,
                 &mut app.task_drag_scene,
                 &mut app.project_tabs_scene,
                 &mut app.header_scene,
+                &mut app.kanban_control_scene,
                 &mut app.form_scene,
                 &mut app.inspector.scene,
                 &mut app.usage_display.scene,
@@ -6787,6 +6800,7 @@ pub fn run(api: String, reduced_motion: bool) -> anyhow::Result<()> {
                     &app.connections.scene,
                     &app.task_drag_scene,
                     &app.dag_labels_scene,
+                    &app.kanban_control_scene,
                     &app.project_tabs_scene,
                     &app.header_scene,
                     &app.form_scene,
@@ -7358,6 +7372,8 @@ mod tests {
                 project_tabs_scene: graphics::Scene::default(),
                 project_tab_scroll: ProjectTabScroll::default(),
                 header_scene: graphics::Scene::default(),
+                kanban_control_scene: graphics::Scene::default(),
+                cell_metrics: None,
                 form_scene: graphics::Scene::default(),
                 popup_scene: graphics::Scene::default(),
                 suppress_task_release: false,
@@ -7417,6 +7433,7 @@ mod tests {
                 project_activity_pending: false,
                 project_membership_pending: false,
                 project_watch_revision: None,
+                project_watch_selection: None,
                 project_watch_error: None,
                 busy: false,
                 cleanup_pending: None,
@@ -8730,6 +8747,12 @@ mod tests {
             .rect;
         move_mouse(&mut app, save.x, save.y);
         assert_eq!(app.menu_hovered, None);
+        assert!(app.form.as_ref().unwrap().error.is_empty());
+        click(&mut app, save.x, save.y);
+        let form = app.form.as_ref().unwrap();
+        assert_eq!(form.error, form.validation().unwrap());
+        assert_ne!(form.focus, Field::Save);
+        assert!(requests.try_recv().is_err());
 
         let cancel = app
             .geometry
@@ -10588,7 +10611,7 @@ mod tests {
         app.model_error = "Discovery failed".into();
         let form = app.form.as_mut().unwrap();
         form.model = None;
-        form.notice = app.model_error.clone();
+        app.message = app.model_error.clone();
         app.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
         app.paste("Draft");
         app.save();
@@ -10596,18 +10619,18 @@ mod tests {
             panic!("save expected")
         };
         app.update_sender
-            .send(Update::Models(app.project_id.unwrap(), app.catalog_request, Ok(vec![Model {
-                selector: "new/model".into(),
-                name: "New model".into(),
-            }])))
+            .send(Update::Models(app.project_id.unwrap(), app.catalog_request, Ok(models::Catalog {
+                models: vec![Model { selector: "new/model".into(), name: "New model".into() }],
+                roster_order: Default::default(),
+            })))
             .unwrap();
         app.receive();
-        assert_eq!(app.form.as_ref().unwrap().notice, "");
+        assert!(app.message.is_empty());
         app.update_sender
             .send(Update::Saved(snapshot, Err("Rejected".into())))
             .unwrap();
         app.receive();
-        assert_eq!(app.form.as_ref().unwrap().notice, "");
+        assert!(app.model_error.is_empty());
         assert_eq!(
             app.form.as_ref().unwrap().model.as_deref(),
             Some("new/model")
@@ -11921,8 +11944,7 @@ mod tests {
                 } else {
                     let column = app.geometry.columns[2];
                     let play = app.geometry.hits.iter().find(|h| matches!(h.target, Target::Play)).unwrap().rect;
-                    assert!(rect.y >= play.bottom());
-                    assert_eq!(rect.y, column.y + 1);
+                    assert_eq!(rect.bottom(), column.bottom() - 1);
                     assert!((rect.x..rect.right()).contains(&(play.x + play.width / 2)));
                     let rule = rect.y + rect.height / 2;
                     assert_eq!(ansi.backend().buffer()[(column.x, column.y)].symbol(), "╭");
@@ -11932,7 +11954,6 @@ mod tests {
                         let ink: String = (rect.x..rect.right()).map(|x| sixel.backend().buffer()[(x, rule)].symbol()).collect();
                         assert!(ink.contains("Clean-up"), "Kanban uses terminal-native toolbar text even with SIXEL enabled");
                     }
-                    assert!(view::kanban_task_area(column, true).y >= rect.bottom());
                 }
                 // Even pinned lane chrome and route hits must not steal any part of this control.
                 app.geometry.dag_headings.push((rect, KanbanAgent::Unassigned));
@@ -12926,6 +12947,22 @@ mod tests {
     }
 
     #[test]
+    fn launcher_project_selection_switches_an_open_dashboard() {
+        let (mut app, _, first, second) = project_tabs_app();
+        let changes = |app: &App, revision, project| ProjectChanges {
+            revision: uuid::Uuid::from_u128(revision),
+            listing: ProjectList { projects: app.projects.clone(), selected_project_id: Some(project) },
+            error: None,
+        };
+        let initial = changes(&app, 101, first);
+        app.receive_project_changes(Ok(initial));
+        assert_eq!(app.project_id, Some(first));
+        let selected = changes(&app, 102, second);
+        app.receive_project_changes(Ok(selected));
+        assert_eq!(app.project_id, Some(second));
+    }
+
+    #[test]
     fn membership_refresh_keeps_the_locally_selected_project() {
         let (mut app, _) = app(false);
         let local = uuid::Uuid::from_u128(41);
@@ -13507,9 +13544,10 @@ mod tests {
         for (id, serial) in [(first, current), (second, old)] {
             app.update_sender.send(Update::ProjectNativeSource(id, serial, descriptor(
                 ProjectSourceKind::PrivateEditor, ProjectEditorCapability::RequiresLiveAttestation))).unwrap();
-            app.update_sender.send(Update::Models(id, serial, Ok(vec![Model {
-                name: "Foreign".into(), selector: "wrong/model".into(),
-            }]))).unwrap();
+            app.update_sender.send(Update::Models(id, serial, Ok(models::Catalog {
+                models: vec![Model { name: "Foreign".into(), selector: "wrong/model".into() }],
+                roster_order: Default::default(),
+            }))).unwrap();
         }
         app.receive();
         assert!(app.project_source.is_none() && app.models.is_empty() && app.models_loading);
@@ -13685,7 +13723,7 @@ mod tests {
         app.receive_project_membership(ProjectList {
             projects: existing.clone(),
             selected_project_id: Some(first),
-        });
+        }, false);
         assert_eq!(app.project_id, Some(operation_id));
         assert_eq!(app.projects.len(), existing.len() + 1);
         app.open_kind(false, TaskKind::Standard);
@@ -13715,7 +13753,7 @@ mod tests {
         app.receive_project_membership(ProjectList {
             projects,
             selected_project_id: Some(first),
-        });
+        }, false);
         assert_eq!(app.project_id, Some(created.id));
         assert!(
             !app.projects

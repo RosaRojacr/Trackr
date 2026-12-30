@@ -13,8 +13,8 @@ pub(super) use document::Document;
 mod paper;
 pub(super) use paper::Paper;
 
-pub(super) const DOCUMENT_TABS: [[&str; 3]; 3] = [
-    ["Formatted", "Fmt", "F"], ["Raw Text", "Raw", "R"], ["Metadata", "Meta", "M"],
+pub(super) const DOCUMENT_TABS: [[&str; 3]; 2] = [
+    ["Raw Text", "Raw", "R"], ["Metadata", "Meta", "M"],
 ];
 
 pub(super) const TOOL_FOCUS: usize = 25;
@@ -86,17 +86,18 @@ impl Inspector {
         let node = *self.rows.get(self.row)?;
         let Node::Entry(i) = node else { return None };
         let owner::Target::Entry(id) = self.owner_tree.target(node)? else { return None };
+        if self.draft_text(i).is_some() { return None; }
         self.owner_panel.as_ref()?.document()?.authored.entries.iter()
             .any(|e| e.id == *id && e.effect == Effect::Reference).then_some((i, *id))
     }
     pub(super) fn toggle_reference_docs(&mut self) {
         let Some((i, id)) = self.selected_reference() else {
-            self.notice = "Tool view is available only for a selected private authored reference.".into(); return;
+            self.notice = "Select a private reference to open the tool view.".into(); return;
         };
         if self.reference_view.take().is_none() {
             let tool = ToolView::default();
             if tool.details(&self.entries[i].text).doc.is_none() {
-                self.notice = "Not a supported tool descriptor. Reference unchanged.".into(); return;
+                self.notice = "This reference isn’t a supported tool definition. Nothing changed.".into(); return;
             }
             self.reference_view = Some((id, tool));
             self.notice = if self.owner_panel.as_ref().is_some_and(|p| p.editable_reference(id, &self.entries[i].text)) {
@@ -168,16 +169,16 @@ impl Inspector {
         if !formatted && self.observation_index() { return Cow::Borrowed(""); }
         if formatted {
             return if self.tab == 0 && self.document.key == Some(self.document_key()) && self.document.first_tool.is_none()
-                && self.working.paper_version() == (self.document.revision, None) {
+                && !self.document.supplemental && self.document.version.1.is_none() && self.working.paper_version() == self.document.version {
                 Cow::Borrowed(&self.document.text)
             } else { Cow::Owned(Document::formatted_copy(self).text) };
         }
         // The stored bytes, not displayed lines or the gutter, are the clipboard authority.
         if let Node::Entry(i) = node {
             let e = &self.entries[i];
-            return Cow::Borrowed(if e.available { self.working.paper_text(i, &e.text) } else { "" });
+            return Cow::Borrowed(if e.available { self.reader_text(i) } else { "" });
         }
-        let mut items=self.entries.iter().enumerate().filter(|(i,e)|e.available && node.contains(*i,e,&self.grouping)).map(|(i,e)|self.working.paper_text(i,&e.text));
+        let mut items=self.entries.iter().enumerate().filter(|(i,e)|e.available && node.contains(*i,e,&self.grouping)).map(|(i,_)|self.reader_text(i));
         let Some(first)=items.next() else{return Cow::Borrowed("");};
         let Some(second)=items.next() else{return Cow::Borrowed(first);};
         let mut result=String::with_capacity(first.len()+second.len()+2);
@@ -192,12 +193,12 @@ impl Inspector {
 
     fn prepare_document(&mut self) {
         let key = self.document_key();
-        let revision=self.working.paper_version().0;
-        if self.document.key != Some(key) || self.document.revision!=revision {
+        let version = self.working.paper_version();
+        if self.document.key != Some(key) || self.document.version != version {
             if self.document.key.is_some_and(|(node,_,_)| node != key.0) { self.horizontal = 0; }
             self.document = Document::build(self, self.tab);
             self.document.key = Some(key);
-            self.document.revision=revision;
+            self.document.version = version;
         }
     }
 
@@ -233,22 +234,33 @@ impl Inspector {
     fn tabs(&mut self, f: &mut Frame, scene: &mut Scene, area: Rect) {
         let binary = self.page == Page::Live && self.rows.get(self.row).and_then(|&n| self.owner_tree.target(n)).is_some_and(|t|
             matches!(t,owner::Target::Request(_,id) if self.owner_panel.as_ref().and_then(|p| p.request_row(id)).is_some_and(|r| r.media.is_some())));
-        let tabs = std::array::from_fn(|i| view::FooterTab {
-            labels: if binary { [["Preview","View","P"],["Bytes","Hex","B"],DOCUMENT_TABS[2]][i] } else { DOCUMENT_TABS[i] }, available: true,
+        let tab = |i, labels| view::FooterTab {
+            labels, available: true,
             state: ButtonState::new(self.reader_focus(1) && self.focused_tab == i, self.tab == i),
-        });
-        let slots: [Rect; 3] = view::joined_footer_tabs(f, scene, scene.elapsed_ms, area, tabs, |_, r| {
-            self.pointer.is_some_and(|(x, y)| view::contains(r, x, y))
-        });
-        self.hits.extend(slots.into_iter().enumerate().filter(|(_, r)| !r.is_empty())
-            .map(|(i, r)| (r, Hit::Tab(i))));
+        };
+        let hover = |_: usize, r| self.pointer.is_some_and(|(x,y)| view::contains(r,x,y));
+        if binary {
+            let tabs = [tab(0, ["Preview","View","P"]), tab(1, ["Bytes","Hex","B"]), tab(2, DOCUMENT_TABS[1])];
+            let slots = view::joined_footer_tabs(f, scene, scene.elapsed_ms, area, tabs, hover);
+            self.hits.extend(slots.into_iter().enumerate().filter(|(_, r)| !r.is_empty())
+                .map(|(i, r)| (r, Hit::Tab(i))));
+        } else {
+            let tabs = [tab(1, DOCUMENT_TABS[0]), tab(2, DOCUMENT_TABS[1])];
+            let slots = view::joined_footer_tabs(f, scene, scene.elapsed_ms, area, tabs, hover);
+            self.hits.extend(slots.into_iter().enumerate().filter(|(_, r)| !r.is_empty())
+                .map(|(i, r)| (r, Hit::Tab(i + 1))));
+        }
     }
 
     fn viewer_toolbar(&mut self, f: &mut Frame, scene: &mut Scene, area: Rect) {
-        let wrap_width = if area.width >= 44 { 15 } else { (area.width / 4).min(10) };
-        let offer_reference = self.selected_reference().is_some();
-        let docs_width = if offer_reference { (area.width / 4).min(16) } else { 0 };
-        let [tabs, docs, wrap] = Layout::horizontal([Constraint::Min(0), Constraint::Length(docs_width), Constraint::Length(wrap_width)]).areas(area);
+        let save_width = if self.page == Page::Live || self.working.inline() { (area.width / 5).min(11) } else { 0 };
+        let discard_width = if save_width == 0 { 0 } else { (area.width / 3).min(19) };
+        let remaining = area.width - save_width - discard_width;
+        let wrap_width = if remaining >= 44 { 15 } else { (remaining / 4).min(10) };
+        let offer_reference = self.selected_reference().is_some() && !self.owner_panel.as_ref().is_some_and(owner::Panel::inline);
+        let docs_width = if offer_reference { (remaining / 4).min(16) } else { 0 };
+        let [tabs, docs, wrap, discard, save] = Layout::horizontal([Constraint::Min(0), Constraint::Length(docs_width),
+            Constraint::Length(wrap_width), Constraint::Length(discard_width), Constraint::Length(save_width)]).areas(area);
         self.tabs(f, scene, tabs);
         if offer_reference {
             let label = if docs.width >= 11 { "Tool docs" } else { "Docs" };
@@ -260,6 +272,8 @@ impl Inspector {
         if wrap_button(f, scene, wrap, !self.working.nowrap, self.reader_focus(14), self.pointer) {
             self.hits.push((wrap, Hit::Wrap));
         }
+        if !discard.is_empty() { self.draw_action(f,scene,discard,InspectorAction::DiscardText,"Discard Edits"); }
+        if !save.is_empty() { self.draw_action(f,scene,save,InspectorAction::SaveText,"Save"); }
     }
 
     // A one-line reader has no spare cells for a box. Keep the text intact
@@ -285,8 +299,27 @@ impl Inspector {
         let inner = if frame { edged_panel(f, scene, paper, PAPER, border, [0;4]) }
             else { f.render_widget(Block::default().style(Style::default().bg(PAPER)), paper); paper };
         self.hits.push((paper, Hit::Body));
-        self.draw_reader(f, scene, inner);
+        self.draw_reader_or_editor(f, scene, inner);
         if !frame && focused { Self::compact_paper_focus(f, paper); }
+    }
+
+    fn draw_reader_or_editor(&mut self, f: &mut Frame, scene: &mut Scene, area: Rect) {
+        let focused = self.reader_focus(2);
+        if self.tab < 2 && let Some(panel) = self.owner_panel.as_mut().filter(|p| p.inline()) {
+            let mut body = area;
+            // Keep the first formatted line and leading gutter aligned with the
+            // paper. The heading is presentation, never part of the saved text.
+            if self.tab == 0 {
+                if self.scroll == 0 && body.height > 1 && let Some(Node::Entry(i)) = self.rows.get(self.row) {
+                    text(f,Rect::new(area.x+1,area.y,area.width.saturating_sub(1),1),&self.entries[*i].label,LILAC,PAPER);
+                    body.y += 1;
+                    body.height -= 1;
+                }
+                body.x += u16::from(body.width > 0);
+                body.width = body.width.saturating_sub(1);
+            }
+            panel.draw_inline(f,scene,body,!self.working.nowrap,focused);
+        } else { self.draw_reader(f,scene,area); }
     }
 
     fn draw_reader(&mut self, f: &mut Frame, scene: &mut Scene, inner: Rect) {
@@ -301,12 +334,14 @@ impl Inspector {
         // A projected page already indexes the actual editor buffer, so do not
         // also materialize an independently wrapped copy just to size its gutter.
         let target = self.rows.get(self.row).and_then(|&n| self.owner_tree.target(n));
-        let owner_text = self.page == Page::Live && target.is_some_and(|t| matches!(t, owner::Target::Live(_) | owner::Target::Entry(_) | owner::Target::Note(_) | owner::Target::Request(..)));
+        let owner_text = self.page == Page::Live && (target.is_some_and(|t| matches!(t, owner::Target::Live(_) | owner::Target::Entry(_)
+            | owner::Target::Note(_) | owner::Target::Request(..) | owner::Target::RequestGroup | owner::Target::RequestRoot | owner::Target::Category(_)))
+            || self.rows.get(self.row).is_some_and(|&n| self.owner_tree.contains_live_binding(n,&self.entries,&self.grouping)));
         let request_help = self.page == Page::Live && self.tab < 2 && matches!(target, Some(owner::Target::Request(_, id))
             if self.owner_panel.as_ref().and_then(|p| p.request_row(id)).and_then(|r| document::request_help(r, self.tab)).is_some());
         let projected = self.tab < 2 && !request_help && !self.observation_index() && !(self.tab == 0 && self.reference_view.is_some())
             && (self.task_id.is_some() && self.runtime.basis.is_none() || self.tab == 1 && self.runtime.basis.is_some() || owner_text)
-            && self.items().next().is_some() && self.items().all(|e| e.available && !e.truncated);
+            && self.selection_projectable() && self.rows.get(self.row).is_some_and(|&n| self.related_inputs(n).is_empty());
         if !projected { self.prepare_document(); }
         let numbered = if projected { self.tab == 1 } else { self.document.numbered };
         let split = |lines| gutter(inner, numbered.then_some(lines));
@@ -333,13 +368,17 @@ impl Inspector {
             self.paint_rows(f, viewport.text, numbered.then_some(gutter), usize::from(viewport.text.height));
         }
         self.paper.rails.draw(f, viewport, self.max_horizontal, self.max_scroll, self.horizontal, self.scroll);
+        // This whole rectangle is cell paint, including line numbers and moving
+        // thumbs. Retain the surrounding SIXEL chrome on a paper-only scroll.
+        scene.native_text = inner;
     }
 
     pub(super) fn draw_expanded(&mut self, f: &mut Frame, scene: &mut Scene, area: Rect) {
         use Constraint::{Length as L, Min as M};
         let inside = panel(f, scene, area, PAPER, if self.reader_focus(2) { view::MENU_SELECTED_BORDER } else { EDGE });
         let keys_width = inside.width.saturating_sub(8);
-        let hint = if self.find.is_some() { "Enter: next · Shift+Enter: previous · Esc: close Find" }
+        let hint = if let Some(panel) = self.owner_panel.as_ref().filter(|p| p.inline()) { panel.hint() }
+            else if self.find.is_some() { "Enter: next · Shift+Enter: previous · Esc: close Find" }
             else if keys_width >= 76 { "PgUp/PgDn: scroll · F8: wrap · Ctrl+F: find · G: line · Esc: return" }
             else if keys_width >= 24 { "F8: wrap · Esc: return" } else { "Esc: return" };
         let hint_rows = crate::tui::keycaps::hint_rows(hint, keys_width).max(1);
@@ -349,7 +388,7 @@ impl Inspector {
         if self.find.is_some() { self.draw_find(f, scene, body); }
         else {
             self.hits.push((body, Hit::Body));
-            self.draw_reader(f, scene, body);
+            self.draw_reader_or_editor(f, scene, body);
         }
         let [close, keys] = Layout::horizontal([L(8), M(1)]).areas(footer);
         self.draw_action(f, scene, close, InspectorAction::Close, "Close");
@@ -389,15 +428,14 @@ impl Inspector {
                 line_number(f, g, area.y + y as u16, logical);
             }
             // SIXEL and native selectable characters share the same clipped and styled row.
-            let mut run = |rect: Rect, value: &str, color| {
-                if rect.width == 0 || value.is_empty() { return; }
-                f.buffer_mut().set_stringn(rect.x, area.y + y as u16, value, usize::from(rect.width),
-                    Style::default().fg(if bg == PAPER { color } else { view::MENU_SELECTED_BORDER }).bg(bg));
-            };
             let mut x = area.x + gap as u16;
             self.document.paint(logical, bytes, |value, ink| {
-                run(Rect::new(x, area.y, area.right().saturating_sub(x), area.height), value, ink);
-                x += value.width() as u16;
+                let color = if bg == PAPER { ink } else { view::MENU_SELECTED_BORDER };
+                let remaining = usize::from(area.right().saturating_sub(x));
+                if remaining != 0 && !value.is_empty() {
+                    (x, _) = f.buffer_mut().set_stringn(x, area.y + y as u16, value, remaining,
+                        Style::default().fg(color).bg(bg));
+                }
             });
         }
     }
@@ -477,7 +515,7 @@ mod control_tests {
                     terminal.draw(|f| v.viewer_toolbar(f, &mut scene, Rect::new(0, 0, 64, height))).unwrap();
                     let raw = v.hits.iter().find(|(_, h)| *h == Hit::Tab(1)).unwrap().0;
                     let wrap = v.hits.iter().find(|(_, h)| *h == Hit::Wrap).unwrap().0;
-                    assert_eq!(v.hits.len(), 4, "three document tabs and Wrap");
+                    assert_eq!(v.hits.len(), 3, "Raw Text, Metadata and Wrap");
                     assert_eq!(wrap.right(), 64);
                     let b = terminal.backend().buffer();
                     let y = height / 2;
@@ -531,24 +569,24 @@ mod control_tests {
         };
         let mouse = |kind, x, y| MouseEvent { kind, column: x, row: y, modifiers: KeyModifiers::NONE };
         render(&mut v, None);
-        let formatted = v.hits.iter().find(|(_, h)| *h == Hit::Tab(0)).unwrap().0;
+        let raw = v.hits.iter().find(|(_, h)| *h == Hit::Tab(1)).unwrap().0;
         let copy = v.hits.iter().find(|(_, h)| *h == Hit::Action(InspectorAction::CopyRaw)).unwrap().0;
-        for (label, rect) in [("Formatted", formatted), ("Copy Raw", copy)] {
+        for (label, rect) in [("Raw Text", raw), ("Copy Raw", copy)] {
             v.mouse(mouse(MouseEventKind::Moved, rect.x, rect.y), &mut clipboard);
             assert!(v.animation_active());
             render(&mut v, Some((label, rect)));
             assert_eq!((v.focus, v.tab), (0, 1));
         }
-        v.mouse(mouse(MouseEventKind::Moved, formatted.right(), formatted.y), &mut clipboard);
+        v.mouse(mouse(MouseEventKind::Moved, raw.right(), raw.y), &mut clipboard);
         assert!(v.animation_active());
-        v.mouse(mouse(MouseEventKind::Down(MouseButton::Left), formatted.right(), formatted.y), &mut clipboard);
-        assert_eq!((v.focus, v.focused_tab, v.tab), (1, 1, 1), "the shared seam belongs to Raw Text");
-        v.mouse(mouse(MouseEventKind::Down(MouseButton::Left), formatted.x, formatted.y), &mut clipboard);
-        assert_eq!((v.focus, v.focused_tab, v.tab), (1, 0, 0));
+        v.mouse(mouse(MouseEventKind::Down(MouseButton::Left), raw.right(), raw.y), &mut clipboard);
+        assert_eq!((v.focus, v.focused_tab, v.tab), (1, 2, 2), "the shared seam belongs to Metadata");
+        v.mouse(mouse(MouseEventKind::Down(MouseButton::Left), raw.x, raw.y), &mut clipboard);
+        assert_eq!((v.focus, v.focused_tab, v.tab), (1, 1, 1));
         v.key(KeyEvent::from(KeyCode::Right), &mut clipboard);
-        assert_eq!((v.focused_tab, v.tab), (1, 0));
+        assert_eq!((v.focused_tab, v.tab), (2, 1));
         v.key(KeyEvent::from(KeyCode::Enter), &mut clipboard);
-        assert_eq!(v.tab, 1);
+        assert_eq!(v.tab, 2);
         v.mouse(mouse(MouseEventKind::Down(MouseButton::Left), copy.x, copy.y), &mut clipboard);
         assert_eq!((v.focus, v.pressed_action), (5, Some(InspectorAction::CopyRaw)));
         v.clear_button_press();

@@ -73,8 +73,13 @@ LICENSE_FILES = (
 OPTIONAL_FILES = (
     README_FILES
     + LICENSE_FILES
-    + ("NOTICE", "agent_tools/README.md")
+    + ("NOTICE", "TRACKR-TECHNICAL-GUIDE.md", "agent_tools/README.md", "assets/screenshots/trackr-context.png")
 )
+# Older public parents lack this README image. Only the reviewed bytes may
+# enter the source inventory; never walk a directory of local captures.
+README_IMAGE_SHA256 = {
+    "assets/screenshots/trackr-context.png": "334a25171dafe44dd5503a09d930e617d80fce7c5a7907f2f9854bed04af9a69",
+}
 # Root license texts for the pinned native upstreams, not Trackr license terms.
 COMPANION_LICENSE_SHA256 = {
     "native/LICENSE-Herdr": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
@@ -88,6 +93,8 @@ PUBLIC_EXCLUDED_FILES = frozenset({
     "native/omp-context-18.22.1.patch",
     # The workstation updater is not part of the portable application.
     "agent_tools/src/bin/trackr-promote.rs",
+    "agent_tools/src/goal_loop.py",
+    "rust/src/bin/trackr-retry.rs",
     "agent_tools/src/promotion.py",
     "agent_tools/src/promotion_public.py",
     "agent_tools/src/promotion_git.py",
@@ -325,7 +332,12 @@ def audit(root: Path) -> dict:
                 )
             else:
                 os.close(descriptor)
-                inspect(relative)
+                if relative in README_IMAGE_SHA256:
+                    if (inspect(relative, scan=False) is not None
+                            and inventory[relative]["sha256"] != README_IMAGE_SHA256[relative]):
+                        findings.append({"code": "readme-image-mismatch", "path": relative})
+                else:
+                    inspect(relative)
         if not any(
             path in inventory and inventory[path]["bytes"] for path in README_FILES
         ):
@@ -441,7 +453,7 @@ def audit(root: Path) -> dict:
     findings.sort(key=lambda item: (item["path"], item.get("line", 0), item["code"]))
     classified_paths.sort(key=lambda item: (item["path"], item["line"], item["code"]))
     return {
-        "policy_version": 6,
+        "policy_version": 8,
         "scope": "Static public-source membership and findings only; does not establish buildability, exhaustive secret detection or release approval",
         "audit_passed": not findings,
         "release_approved": False,

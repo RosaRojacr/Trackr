@@ -24,6 +24,29 @@ pub(crate) struct Launch {
     pub editor: Arc<LocalEditorSocket>,
 }
 
+impl Launch {
+    // A workspace switch while the catalog or shell starts is not a new
+    // destination. Only wait on reads; Herdr still checks each mutation.
+    pub(crate) async fn wait_for_focus(&self, source: &Herdr) -> Result<(), String> {
+        let binding = &self.project.workspace_binding;
+        let workspace = binding.workspace_id.as_deref().ok_or("Missing launch workspace")?;
+        let durable = binding.durable_id.ok_or("Missing persistent launch workspace")?;
+        let wait = async {
+            loop {
+                let rows = source.workspaces().await.map_err(|e| e.to_string())?;
+                let row = rows.iter().find(|w| w["workspace_id"] == workspace)
+                    .filter(|w| w["identity_persisted"] == true
+                        && w["durable_id"].as_str().and_then(|s| s.parse::<Uuid>().ok()) == Some(durable))
+                    .ok_or("The original OMP workspace changed. No other workspace was selected.")?;
+                if row["focused"] == true { return Ok(()); }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), wait).await
+            .map_err(|_| "Return to the original Herdr workspace and keep it active until OMP opens.")?
+    }
+}
+
 fn executable(source: &Herdr) -> Result<PathBuf> {
     let key = if source.is_private_editor() { "TRACKR_PRIVATE_OMP_BIN" } else { "TRACKR_OMP_BIN" };
     let path = PathBuf::from(std::env::var_os(key).with_context(|| format!("Missing {key}"))?);

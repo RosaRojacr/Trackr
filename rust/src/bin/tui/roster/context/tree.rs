@@ -47,10 +47,57 @@ impl Node {
     }
 }
 
+// Rebuild these alongside the disclosure index. Scroll, hover and focus changes
+// never change membership, so they need neither a transcript scan nor its bytes.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Stats {
+    pub(super) count: usize,
+    first: usize,
+    measured: usize,
+    sum: u128,
+    peak: usize,
+    incomplete: bool,
+}
+
+impl Stats {
+    fn add(&mut self, index: usize, entry: &Entry) {
+        if self.count == 0 { self.first = index; }
+        self.count += 1;
+        self.incomplete |= !entry.available || entry.truncated;
+        if let Some(tokens) = entry.estimate {
+            self.measured += 1;
+            self.sum += tokens as u128;
+            self.peak = self.peak.max(tokens);
+        }
+    }
+
+    fn subtotal(self) -> Option<usize> {
+        if self.measured == 0 { return None; }
+        self.sum.try_into().ok()
+    }
+
+    pub(super) fn average(self) -> Option<usize> {
+        if self.measured != self.count { return None; }
+        self.subtotal()?.checked_div(self.count)
+    }
+
+    pub(super) fn largest(self) -> Option<usize> {
+        (self.measured == self.count && self.count != 0).then_some(self.peak)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Branch {
+    stats: Stats,
+    // First row outside this subtree, even when the subtree is collapsed.
+    end: usize,
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct CategoryRow {
     pub(super) visible: bool,
     branch: bool,
+    subtree: Branch,
 }
 
 impl Inspector {
@@ -63,18 +110,47 @@ impl Inspector {
         Some(Row(node.group(&self.entries), if let Node::Entry(i) = node { Some(i) } else { None }))
     }
 
-    fn node_items(&self, node: Node) -> impl Iterator<Item = &Entry> {
+    pub(super) fn indexed_items(&self, node: Node) -> impl Iterator<Item = (usize, &Entry)> {
         // A leaf is already indexed. Do not rescan the entire transcript for
         // each visible chronological row or each repaint of a selected entry.
         let (start, entries) = match node {
             Node::Entry(i) => (i, &self.entries[i..=i]),
             _ => (0, self.entries.as_slice()),
         };
-        entries.iter().enumerate().filter_map(move |(i, e)| node.contains(start+i, e, &self.grouping).then_some(e))
+        entries.iter().enumerate().filter_map(move |(i, e)| {
+            let index = start + i;
+            node.contains(index, e, &self.grouping).then_some((index, e))
+        })
     }
 
     pub(super) fn items(&self) -> impl Iterator<Item = &Entry> {
-        self.selected_node().into_iter().flat_map(|node| self.node_items(node))
+        self.selected_node().into_iter().flat_map(|node| self.indexed_items(node)).map(|(_, e)| e)
+    }
+
+    fn stats(&self, node: Node) -> Stats {
+        let branch = match node {
+            Node::Category(g) => self.category_rows.get(g).map(|row| &row.subtree),
+            Node::Tool(g, tool) => self.tool_rows.get(&(g, tool)),
+            Node::Entry(_) => None,
+        };
+        if let Some(branch) = branch { return branch.stats; }
+        let mut stats = Stats::default();
+        for (i, e) in self.indexed_items(node) { stats.add(i, e); }
+        stats
+    }
+
+    pub(super) fn selected_stats(&self) -> Stats {
+        self.selected_node().map_or_else(Stats::default, |node| self.stats(node))
+    }
+
+    pub(super) fn sole_entry(&self, node: Node) -> Option<usize> {
+        let stats = self.stats(node);
+        (stats.count == 1).then_some(stats.first)
+    }
+
+    pub(super) fn selection_projectable(&self) -> bool {
+        let stats = self.selected_stats();
+        stats.count > 0 && !stats.incomplete
     }
 
     #[cfg(test)]
@@ -86,8 +162,8 @@ impl Inspector {
         let Some(node) = self.selected_node() else { return String::new() };
         let mut category = String::new();
         self.grouping.path(node.group(&self.entries), &mut category);
-        let mut items = self.items();
-        if let Some(e) = items.next().filter(|e| items.next().is_none() && e.group == node.group(&self.entries)) {
+        if let Some(i) = self.sole_entry(node) && self.entries[i].group == node.group(&self.entries) {
+            let e = &self.entries[i];
             return match e.tool {
                 Some(tool) => format!("{category} / {} / {}", self.tools[tool], e.label),
                 None => format!("{category} / {}", e.label),
@@ -109,25 +185,48 @@ impl Inspector {
         self.rows.clear();
         self.category_rows.clear();
         self.category_rows.resize(self.expanded.len(), CategoryRow::default());
+        self.tool_rows.clear();
         let mut children = std::collections::HashMap::new();
+        if self.chronological {
+            // Future inputs are not journal events. Pin them separately above
+            // the unchanged chronological projection, in producer order.
+            self.rows.extend(self.owner_tree.timeline_inputs.iter().copied().map(Node::Entry));
+        }
         for (i, entry) in self.entries.iter().enumerate() {
-            self.category_rows[entry.group] = CategoryRow { visible: true, branch: true };
+            let category = &mut self.category_rows[entry.group];
+            category.visible = true;
+            category.branch = true;
             if self.chronological {
                 if !self.owner_tree.is_private(Some(Node::Entry(i))) { self.rows.push(Node::Entry(i)); }
-            } else if self.expanded[entry.group] && let Some(tool) = entry.tool {
+                continue;
+            }
+            // Match Node::contains: a reference file is selectable on its own
+            // but is not part of a category's text, estimate or coverage.
+            if entry.local_source().is_none() {
+                for g in self.grouping.ancestors(entry.group) {
+                    self.category_rows[g].subtree.stats.add(i, entry);
+                }
+            }
+            if self.expanded[entry.group] && let Some(tool) = entry.tool {
                 let branch = (entry.group, tool);
-                let indices = children.entry(branch).or_insert_with(Vec::new);
-                if !self.collapsed_tools.contains(&branch) { indices.push(i); }
+                let row = self.tool_rows.entry(branch).or_default();
+                if entry.local_source().is_none() { row.stats.add(i, entry); }
+                let indices = children.entry(branch).or_insert_with(|| {
+                    (!self.collapsed_tools.contains(&branch)).then(Vec::new)
+                });
+                if let Some(indices) = indices { indices.push(i); }
             }
         }
         // Keep evidence independent of disclosure arrows and chronological order:
         // Find must see collapsed custom children, not every category definition.
         for g in 0..self.category_rows.len() {
             self.category_rows[g].visible |= if self.grouping.local() || g >= GROUPS.len() { self.grouping.user_created(g) }
-                else { self.runtime.live_categories[g] || self.usage.category(g).or(self.runtime.estimates[g]).is_some_and(|n| n > 0) };
+                else { self.history_replies && g == 6 || self.runtime.live_categories[g]
+                    || self.usage.category(g).or(self.runtime.estimates[g]).is_some_and(|n| n > 0) };
             if self.category_rows[g].visible {
                 for parent in self.grouping.ancestors(g).skip(1) {
-                    self.category_rows[parent] = CategoryRow { visible: true, branch: true };
+                    self.category_rows[parent].visible = true;
+                    self.category_rows[parent].branch = true;
                 }
             }
         }
@@ -156,9 +255,12 @@ impl Inspector {
         self.tree_offset = self.tree_offset.min(self.rows.len().saturating_sub(self.tree_slots));
     }
 
-    fn append_branch(&mut self, g: usize, tools: &mut std::collections::HashMap<(usize,usize), Vec<usize>>) {
+    fn append_branch(&mut self, g: usize, tools: &mut std::collections::HashMap<(usize,usize), Option<Vec<usize>>>) {
         self.rows.push(Node::Category(g));
-        if !self.expanded[g] { return; }
+        if !self.expanded[g] {
+            self.category_rows[g].subtree.end = self.rows.len();
+            return;
+        }
         if self.grouping.local() || g >= GROUPS.len() {
             for child in 0..self.expanded.len() {
                 if self.category_rows[child].visible && self.grouping.parent(child) == Some(g) { self.append_branch(child, tools); }
@@ -168,10 +270,12 @@ impl Inspector {
             if let Some(tool) = entry.tool {
                 if let Some(indices) = tools.remove(&(g,tool)) {
                     self.rows.push(Node::Tool(g,tool));
-                    self.rows.extend(indices.into_iter().map(Node::Entry));
+                    if let Some(indices) = indices { self.rows.extend(indices.into_iter().map(Node::Entry)); }
+                    self.tool_rows.get_mut(&(g, tool)).unwrap().end = self.rows.len();
                 }
             } else { self.rows.push(Node::Entry(i)); }
         }
+        self.category_rows[g].subtree.end = self.rows.len();
     }
 
     pub(super) fn is_branch(&self, node: Node) -> bool {
@@ -228,6 +332,10 @@ impl Inspector {
     pub(super) fn select_tree_row(&mut self, i: usize) {
         let i = i.min(self.rows.len().saturating_sub(1));
         if self.row != i { self.reference_view = None; self.row = i; self.scroll = 0; }
+        if !self.working.active && self.working.has_snapshot() && let Some(&node) = self.rows.get(i)
+            && let Some(index) = self.sole_entry(node) {
+            self.working.resume_snapshot(index, self.tab);
+        }
         self.reveal_tree_selection();
     }
 
@@ -248,6 +356,10 @@ impl Inspector {
 
     pub(super) fn set_tree_view(&mut self, chronological: bool) {
         if self.chronological == chronological { return; }
+        if !chronological && let Some(Node::Entry(i)) = self.selected_node()
+            && matches!(self.owner_tree.target(Node::Entry(i)), Some(owner::Target::Request(..))) {
+            for g in self.grouping.ancestors(self.entries[i].group) { self.expanded[g] = true; }
+        }
         self.chronological = chronological;
         self.rebuild();
         self.reveal_tree_selection();
@@ -263,8 +375,12 @@ impl Inspector {
         }
     }
 
-    fn next_sibling(&self, i: usize, depth: u16) -> bool {
-        self.rows[i+1..].iter().map(|&n| self.depth(n)).find(|&d| d <= depth) == Some(depth)
+    fn subtree_end(&self, i: usize, node: Node) -> usize {
+        match node {
+            Node::Entry(_) => i + 1,
+            Node::Category(g) => self.category_rows[g].subtree.end,
+            Node::Tool(g, t) => self.tool_rows[&(g, t)].end,
+        }
     }
 
     pub(super) fn selected_amounts(&self) -> (Cow<'static, str>, Cow<'static, str>) {
@@ -279,20 +395,9 @@ impl Inspector {
             let percent = usize::try_from(tokens).ok().and_then(|t| self.usage.percent(t));
             return (Cow::Owned(format!("~{tokens}")), percent.map_or(Cow::Borrowed("—"), |p| Cow::Owned(format!("~{p}"))));
         }
-        let mut measured = None::<usize>;
-        let mut partial = false;
-        for entry in self.node_items(node) {
-            if let Some(tokens) = entry.estimate {
-                let Some(sum) = measured.unwrap_or(0).checked_add(tokens) else {
-                    return (Cow::Borrowed("—"), Cow::Borrowed("—"));
-                };
-                measured = Some(sum);
-            } else {
-                partial = true;
-            }
-        }
-        let Some(tokens) = measured else { return (Cow::Borrowed("—"), Cow::Borrowed("—")) };
-        let suffix = if partial { "+" } else { "" };
+        let stats = self.stats(node);
+        let Some(tokens) = stats.subtotal() else { return (Cow::Borrowed("—"), Cow::Borrowed("—")) };
+        let suffix = if stats.measured != stats.count { "+" } else { "" };
         (Cow::Owned(format!("~{tokens}{suffix}")), self.usage.percent(tokens)
             .map_or(Cow::Borrowed("—"), |p| Cow::Owned(format!("~{p}{suffix}"))))
     }
@@ -327,14 +432,19 @@ impl Inspector {
         // Two lines per root category when all roots can fit; scroll deeper rows independently.
         let pitch = if usize::from(list.height) >= 2 * GROUPS.len() { 2 } else { 1 };
         let slots = usize::from(list.height / pitch);
+        // Only the rows move. Titles, controls and the paper stay in the
+        // retained frame when the raster sees no changes outside this list.
+        if scene.enabled { scene.scroll_region = list; }
         if self.tree_slots != slots {
             self.tree_slots = slots;
             self.tree_offset = self.tree_offset.min(self.rows.len().saturating_sub(slots));
             self.reveal_tree_selection();
         }
         if self.rows.is_empty() {
-            menu_text(f, scene, inset(Rect { height: list.height.min(1), ..list }, 1),
-                if self.runtime.basis == Some(UNKNOWN) { "Context unavailable" } else if self.chronological { "No disclosed entries" }
+            let gap = u16::from(list.height > 1);
+            let message = Rect::new(list.x, list.y + gap, list.width, list.height.min(1));
+            menu_text(f, scene, inset(message, 1),
+                if self.runtime.basis == Some(UNKNOWN) { "Context unavailable" } else if self.chronological { "No entries to show" }
                 else { "No context categories" }, LINE_NUMBER, BG);
         }
         let cell = scene.enabled.then(crate::tui::graphics::Metrics::current).flatten();
@@ -363,14 +473,16 @@ impl Inspector {
             let depth = self.depth(node);
             let step = 2;
             let lead = depth * step;
-            for level in 1..=depth {
+            let mut branch = node;
+            for level in (1..=depth).rev() {
                 let arm = slot(name, (level - 1) * step, step);
+                let parent = branch.parent(&self.entries, &self.grouping).unwrap();
+                let more = self.rows.get(self.subtree_end(i, branch))
+                    .is_some_and(|n| n.parent(&self.entries, &self.grouping) == Some(parent));
                 if level == depth {
-                    let more = self.next_sibling(i, level);
                     connector(f, scene, arm, if more { "├─" } else { "└─" }, bg);
-                } else if self.next_sibling(i, level) {
-                    connector(f, scene, arm, "│", bg);
-                }
+                } else if more { connector(f, scene, arm, "│", bg); }
+                branch = parent;
             }
             let g = node.group(&self.entries);
             if self.is_branch(node) {
@@ -397,6 +509,14 @@ impl Inspector {
                 heading_icon(f, scene, icon, kind, symbol, self.grouping.ink(g), bg);
             }
             let mut label = inset(name, icon_start + icon_width + u16::from(icon_width != 0));
+            if self.chronological && matches!(self.owner_tree.target(node), Some(owner::Target::Request(..))) {
+                menu_text(f, scene, slot(label, 0, 5), "Next ", LILAC, bg);
+                label = inset(label, 5);
+            }
+            if let Node::Entry(index) = node && self.draft_text(index).is_some() {
+                menu_text(f, scene, slot(label, 0, 1), "*", LILAC, bg);
+                label = inset(label, 1);
+            }
             label.width = label.width.saturating_sub(u16::from(!count.is_empty()));
             let value = node.label(self);
             let value = if tree.width < 31 && matches!(node, Node::Entry(_)) {
@@ -510,6 +630,22 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_context_leaves_space_below_column_divider() {
+        for (height, expected) in [(12, 3), (38, 5)] {
+            for enabled in [false, true] {
+                let mut v = Inspector::new(Owner::Managed(Uuid::nil(), Uuid::nil()), "owner".into());
+                v.runtime.basis = Some(UNKNOWN);
+                let mut scene = Scene::default();
+                scene.enabled = enabled;
+                let mut term = Terminal::new(TestBackend::new(72, height)).unwrap();
+                term.draw(|f| v.draw_tree(f, &mut scene, f.area())).unwrap();
+                let y = locate(term.backend().buffer(), "Context unavailable").unwrap().1;
+                assert_eq!(y, expected);
+            }
+        }
+    }
+
+    #[test]
     fn empty_reader_has_no_selection_or_category_target() {
         let mut v = Inspector::new(Owner::Managed(Uuid::nil(), Uuid::nil()), "owner".into());
         v.task_id = Some(Uuid::nil());
@@ -571,9 +707,51 @@ mod tests {
     }
 
     #[test]
+    fn collapsed_tool_and_session_totals_exclude_files_and_follow_replaced_content() {
+        let mut v = inspector();
+        let session = v.grouping.add_owner("session".into(), "Agent context".into(), None);
+        v.grouping.session = Some(session);
+        v.expanded.push(true);
+        v.entries[1].estimate = Some(8);
+        v.entries.push(Entry {
+            group: 9, tool: None, label: "Help".into(), text: "separate file".into(),
+            formatted: Some(Presentation::LocalSource { kind: LocalSourceKind::CurrentFile, id: "help".into() }),
+            estimate: None, available: true, truncated: false, timestamp_ms: None,
+        });
+        v.rebuild_at(Some(Node::Category(session)), None);
+        assert_eq!(v.selected_amounts().0, "~12");
+        assert_eq!(v.selected_stats().average(), Some(6));
+        assert_eq!(v.selected_stats().largest(), Some(8));
+        let frame = render(&mut v, 16);
+        let (_, y) = locate(&frame, "Published checklist").unwrap();
+        // The file is a sibling of the tool, not one of the tool's children.
+        assert_eq!(frame[(2, y)].symbol(), "│");
+        assert_eq!(frame[(4, y)].symbol(), "└");
+        let tool = v.rows.iter().position(|r| *r == Node::Tool(9, 0)).unwrap();
+        v.select_tree_row(tool);
+        v.toggle_branch(tool);
+        assert_eq!(v.selected_amounts().0, "~8");
+        assert_eq!(v.selection_path(), "Agent context / Tool Output / todo / Published checklist");
+        assert!(v.selection_projectable());
+        v.entries.push(Entry {
+            group: 9, tool: Some(0), label: "Hidden".into(), text: String::new(),
+            formatted: None, estimate: None, available: false, truncated: false, timestamp_ms: None,
+        });
+        v.rebuild();
+        assert_eq!(v.selected_amounts().0, "~8+");
+        assert!(!v.selection_projectable());
+        v.rebuild_at(Some(Node::Category(session)), None);
+        assert_eq!(v.selected_amounts().0, "~12+");
+        assert_eq!(v.selected_stats().average(), None);
+        assert_eq!(v.selected_stats().largest(), None);
+        assert!(!v.selection_projectable());
+    }
+
+    #[test]
     fn missing_metrics_align_with_the_centers_of_their_headings() {
         let mut inspector = inspector();
         inspector.entries[0].estimate = None;
+        inspector.rebuild();
         let frame = render(&mut inspector, 38);
         let (tokens, _) = locate(&frame, "TOKENS").unwrap();
         let (capacity, _) = locate(&frame, "% OF CAPACITY").unwrap();

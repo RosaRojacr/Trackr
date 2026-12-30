@@ -2,11 +2,11 @@
   "protocol_version": 1,
   "base_version": "0.8.0",
   "base_source": "https://codeload.github.com/herdrdev/herdr/tar.gz/refs/tags/v0.8.0",
-  "base_archive": "Downloaded public archive; verify base_archive_bytes and base_archive_sha256 before extracting.",
+  "base_archive": "Verify base_archive_bytes and base_archive_sha256 before extracting with tar -xzpf in a new private directory. Preserve executable bits for tree verification.",
   "base_archive_sha256": "47bdb0753beb8a6b157cf2fec26fbe6b787f85ffea0dde579b0001d6cd663572",
   "base_archive_bytes": 9817970,
   "base_archive_root": "herdr-0.8.0",
-  "patched_source": "Freshly extracted public archive, workspace base patch, then the required native guard overlay. Preserved workstation trees are historical comparison inputs only.",
+  "patched_source": "Freshly extracted public archive, workspace base patch, then the required native guard overlay.",
   "patch": "native/herdr-workspace.patch",
   "patch_sha256": "9a96c7b5f891b0e080d89cd73dfe760173ee455811ccc25b1c508a6593ab0ee0",
   "patch_bytes": 174224,
@@ -19,7 +19,22 @@
     "apply_after": "native/herdr-workspace.patch",
     "apply_command": "patch --batch --forward --fuzz=0 -p1 -i /absolute/path/to/native/herdr-native-guards.patch",
     "canonical_guarded_tree_sha256": "9b6eeb83980c0702f73009e561c86e22f91d33168e159c2b7c233b99e44ff5da",
+    "canonical_guarded_tree_format": "Before building, sort the 2381 file and symlink paths lexicographically relative to the extracted root, with / separators. Hash the concatenated UTF-8 JSON lines (Python json.dumps(row, separators=(',', ':')) followed by LF). Regular rows: [path, 'regular', st_mode & 0o111, lowercase file SHA-256 hex]; symlinks: [path, 'symlink', 0, link target]. Do not follow links or include directories.",
     "guarded_api_schema_sha256": "8a03048eec680031a2491394011c05a3b1d1943b73cff401d8f51e57e6a16006",
+    "guarded_release_build": {
+      "scope": "Linux x64 public archive plus both patches. This digest identifies one release build, not a bitwise reproducibility guarantee or an installed runtime.",
+      "rustc": "1.96.1 (31fca3adb 2026-06-26)",
+      "cargo": "1.96.1 (356927216 2026-06-26)",
+      "zig": "0.15.2",
+      "cargo_build_jobs": 2,
+      "cargo_lock_sha256": "c2af94359a3e092ab6f28ec400cde51ce88efa6c383277e5a13e6da75f7460e6",
+      "binary": {
+        "version": "herdr 0.8.0",
+        "bytes": 22249344,
+        "sha256": "0657e0b0f46790787782763bf2723267d4453ec9bfbd315dfd14f970e4cd1915",
+        "schema_check": "The relocated executable's herdr api schema --json output matched guarded_api_schema_sha256 and advertised both guarded methods."
+      }
+    },
     "provenance": "Overlay on the 48-path workspace base. Guarded focus and rename now hold the shell across the final occupancy comparison and action, as close does. The tree hash covers file contents, links and executable modes. This is a source input, not an installed-binary attestation."
   },
   "patch_files": {
@@ -257,11 +272,11 @@
     "host": "Fresh verification covered x86_64-unknown-linux-gnu on Linux with GCC/G++ 16.1.1; this is not an older-glibc or other-platform compatibility guarantee."
   },
   "build": "cargo +1.96.1 build --locked --release --manifest-path Cargo.toml",
-  "build_working_directory": "Extracted archive root after applying the patch",
+  "build_working_directory": "Extracted archive root after applying both patches in order",
   "apply_command": "patch --batch --fuzz=0 -p1 -i /absolute/path/to/native/herdr-workspace.patch",
   "apply_working_directory": "Pristine herdr-0.8.0 extracted from the exact base_archive_sha256 archive",
   "public_input_verification": {
-    "scope": "Fresh public-input Linux x64 companion build, selected native regressions and CPU-only headless API/CLI persistence smoke. Not installation, provider-backed execution, live handoff, full Trackr integration, cross-platform certification, bitwise reproducibility or redistribution approval.",
+    "scope": "Historical workspace-only Linux x64 build, selected native regressions and CPU-only headless API/CLI persistence smoke. This binary does not include the required guard overlay. Not installation, full Trackr integration, cross-platform certification, bitwise reproducibility or redistribution approval.",
     "source": {
       "public_archive_downloaded_and_verified": true,
       "archive_bytes": 9817970,
@@ -312,8 +327,7 @@
       "native_cli_commands": 16,
       "cleanup": "All disposable workspaces closed, named session stopped/deleted through native CLI, server exit 0 observed and no process held the private working directories before removal. Private source, binaries, toolchains and caches removed; installed/frozen runtimes and shared tools preserved."
     },
-    "recipe_failure_reproduced": "Invoking Cargo from Trackr, even with an external --manifest-path and populated private cache, adopted Trackr's .cargo vendor replacement and failed on missing bincode. Run from the external extracted Herdr root instead.",
-    "private_evidence": "verification/github-release-iteration-005/results.json; excluded from publication inputs."
+    "build_location": "Run Cargo from the external extracted Herdr root, not from Trackr: ancestor Cargo configuration can override the registry even with an external --manifest-path."
   },
   "capabilities": {
     "workspace_identity_version": 1,
@@ -343,16 +357,10 @@
     "subscription_overflow": "A lifecycle cursor behind retained history receives events_lost with the subscription request id and the stream closes; reconnect, subscribe, await acknowledgement, and refresh. No historical replay from zero or durable cross-connection replay cursor."
   },
   "source_difference_notes": [
-    "No new or deleted upstream source files, symbolic-link changes, executable-bit changes, binary diffs, missing final newlines, or standalone whitespace-only edit blocks were found in the packaging comparison.",
+    "The workspace base patch makes no additions, deletions, symbolic-link changes or executable-bit changes. The required guard overlay adds src/app/occupancy.rs.",
     "The patch intentionally includes broad event_hub.events_after callers/tests because the overflow-aware API now returns Result. Associated assertion reflow is retained, including worktree, plugin, layout, pane, input, terminal-title, and headless tests; it is not silently dropped as formatting.",
     "Cargo.toml adds uuid with v4; Cargo.lock adds uuid to the existing herdr dependency list without replacing the lockfile dependency versions.",
     "src/workspace.rs removes a generated-handle length test and src/app/input/navigate.rs removes the custom_name-is-None assertion; both current-source deletions are preserved in the patch."
   ],
-  "installed_runtime_modified": true,
-  "default_session_upgrade_performed": true,
-  "deployment_status": "Historical pre-release-preparation deployment: requested task-agent lifecycle update installed in ~/.local/bin/herdr with a live default-session handoff. Existing workspace identities, both pane shell PIDs and the foreground OMP PID were preserved. Trackr workspace integration on port 18182 was updated; the separate app18002 binaries/data and frozen releases were not modified. See verification/task-agent-lifecycle/receipt.json for rollback and scope. Fresh public-input verification above changed no installed runtime or user session.",
-  "acceptance_status": "Historical creation-time selected-model agents, readable naming, same-model reuse, model-aware menus and last-reference deletion passed isolated real-service acceptance. This does not complete the broader Todo, roster or concurrency milestones; fresh headless verification above is a separate component scope.",
-  "binary_hash_status": "Historical installed native release SHA256 6b924118dbffff882b792d6ff4336f8180680bdac431d5103ce8d61f73e39b57, built with Rust 1.96.1. The fresh disposable public-input binary has its own hash above; bitwise equality was not asserted.",
-  "patch_round_trip": "Public-input verification reapplied patch --batch --fuzz=0 -p1 to the exact freshly downloaded v0.8.0 archive and matched all 48 recorded before/after SHA256 witnesses.",
-  "verification": "Fresh public-input source/build, 28 selected regressions and relocated headless persistence/receipt/CLI proof are above. Historical native all-target/schema/name/start/rename/target-boundary and forward/reverse handoff evidence remain scoped to their earlier runs. Prior 3191-test full-suite evidence belongs to the workspace-correction baseline, not this release-preparation run."
+  "patch_round_trip": "Applied the 48-path workspace patch and then the 21-path guard overlay with zero fuzz. Matched every workspace before/after SHA-256 witness, the guarded API schema and the complete guarded source tree."
 }

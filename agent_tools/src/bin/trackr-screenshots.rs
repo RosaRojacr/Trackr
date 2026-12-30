@@ -5,7 +5,7 @@ use serde_json::json;
 use trackr_agent_tools::{ApiClient, print_json, read_json};
 
 #[derive(Parser)]
-#[command(about = "Capture, prompt with, or archive Trackr Screenshots", after_help = "Uses TASK_TRACKER_API_URL (intentional default http://127.0.0.1:8000). TASK_TRACKER_PROJECT_ID is ignored: storage is backend-workdir/Screenshots/{Armed,Archived}. take captures the entire Wayland output layout at native default resolution using grim, without crop/resize. prompt FILE|- reads exactly {project_id,owner}; owner is {kind:\"managed\",id:UUID} or {kind:\"native\",pane_id,workspace_id,tab_id,expected_name}. It pastes all Armed images as an image-only native prompt to that exact existing agent, then archives the accepted batch. Requires this Screenshots connector in the selected root, an image-capable model and empty composer. No task, owner fallback, model or playback change. Prompt supports at most 20 PNGs, 10 MiB each / 32 MiB total; originals are never resized. clear archives without deleting/sending. No automatic retries: show and inspect the native agent after any unconfirmed outcome. TUI/browser keys: Alt+Shift+Z take, Alt+Shift+X prompt header-selected agent, Alt+Shift+C clear; plain F10 retains checklist disclosure. Desktop bindings are not installed.")]
+#[command(about = "Capture Trackr Screenshots, send them to an agent or archive them", after_help = "Uses TASK_TRACKER_API_URL (default http://127.0.0.1:8000) and ignores TASK_TRACKER_PROJECT_ID. Screenshots are stored in backend-workdir/Screenshots/{Armed,Archived}.\n\ntake uses grim to capture the entire Wayland desktop at its native default resolution, without cropping or resizing.\n\nprompt FILE|- expects exactly {project_id,owner}. Use {kind:\"managed\",id:UUID} or {kind:\"native\",pane_id,workspace_id,tab_id,expected_name} for owner. The command pastes all Armed images into that existing agent as an image-only native prompt, then archives the accepted batch. The selected root must have this Screenshots connector, an image-capable model and an empty composer. It won't create a task, switch agents or change the model or playback. Limits: 20 PNGs, 10 MiB each, 32 MiB total. Originals are never resized.\n\nclear archives images without deleting or sending them. There's no automatic retry. If the result is unclear, run show and inspect the native agent.\n\nTUI and browser shortcuts: Alt+Shift+Z captures, Alt+Shift+X sends to the agent selected in the header, and Alt+Shift+C archives. F10 still toggles the checklist. No desktop shortcuts are installed.")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -16,7 +16,7 @@ enum Command {
     Show,
     /// Capture the full desktop output layout into Armed; never asks for a region.
     Take,
-    /// Paste one explicit project/owner JSON target's Armed images, then archive.
+    /// Send the Armed images to the project and agent specified in JSON, then archive the accepted batch.
     Prompt { file: String },
     /// Move Armed PNGs to Archived; never delete or send them.
     Clear,

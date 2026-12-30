@@ -86,7 +86,7 @@ pub enum HerdrError {
     #[error("Could not access the task working directory.")]
     InvalidWorkdir,
     #[error(
-        "Herdr server changed while the request was in flight; workspace state will reconcile automatically."
+        "The Herdr server changed during this request. Trackr will sync the workspace automatically."
     )]
     IncarnationChanged,
     #[error("{0}")]
@@ -182,7 +182,7 @@ impl Herdr {
         }).await;
         if matches!(visible, Ok(Ok(true))) { Ok(()) } else {
             Err(HerdrError::BindingConflict(
-                "Editable creation requires the normal Herdr workspace viewer with both sources connected. Open the configured viewer and refresh; no legacy fallback.".into()))
+                "To create an Editable workspace, open the configured Herdr workspace viewer with both sources connected, then refresh. Trackr won't use the legacy source instead.".into()))
         }
     }
 
@@ -685,7 +685,7 @@ impl Herdr {
                         continue;
                     }
                     return Err(HerdrError::NativeAgentConflict(
-                        "The selected native pane still exists but its agent identity is not confirmed; no close was sent.".into(),
+                        "The selected pane is still open, but Trackr couldn't verify its agent. No close request was sent.".into(),
                     ));
                 }
             }
@@ -775,7 +775,7 @@ impl Herdr {
             ])
             .await;
         let observed = read().await.map_err(|error| HerdrError::OperationUncertain(format!(
-            "Could not confirm the workspace-preserving empty tab; no close was sent. Read back before another attempt: {error}"
+            "Trackr couldn't verify the empty tab needed to keep the workspace open. No close request was sent. Check the workspace before trying again: {error}"
         )))?;
         let (observed_durable, observed_physical, peer) = current(&observed)?;
         if durable != observed_durable || physical != observed_physical {
@@ -785,7 +785,7 @@ impl Herdr {
         }
         if !peer {
             return Err(creation.err().unwrap_or_else(|| HerdrError::OperationUncertain(
-                "The workspace-preserving empty tab was not confirmed; no close was sent. Read back before another attempt.".into(),
+                "Trackr couldn't verify the empty tab needed to keep the workspace open. No close request was sent. Check the workspace before trying again.".into(),
             )));
         }
         Ok(())
@@ -800,7 +800,7 @@ impl Herdr {
         cwd: &Path,
     ) -> Result<HerdrHierarchy, HerdrError> {
         let occupancy = witness.occupancy_id.ok_or_else(|| HerdrError::NativeAgentConflict(
-            "This Herdr did not supply a guarded native occupancy identity; no rename or close was sent.".into(),
+            "Herdr didn't identify the session using this pane. Trackr sent no rename or close request.".into(),
         ))?;
         let mut connection = self.binding_connection().await?;
         let current = connection
@@ -819,11 +819,11 @@ impl Herdr {
                 snapshot = self.binding_connection().await?
                     .request("session.snapshot", serde_json::json!({})).await
                     .map_err(|error| HerdrError::OperationUncertain(format!(
-                        "Could not confirm the workspace-preserving empty tab; no close was sent. Read back before another attempt: {error}"
+                        "Trackr couldn't verify the empty tab needed to keep the workspace open. No close request was sent. Check the workspace before trying again: {error}"
                     )))?;
                 if !witness.has_close_peer(&snapshot)? {
                     return Err(HerdrError::OperationUncertain(
-                        "The workspace-preserving empty tab is no longer present; no close was sent.".into(),
+                        "The empty tab needed to keep the workspace open is gone. No close request was sent.".into(),
                     ));
                 }
             }
@@ -844,7 +844,7 @@ impl Herdr {
         // Even an error can follow a live mutation. Read back, never resend it.
         let (observed, snapshot) = self.hierarchy_snapshot().await.map_err(|error| {
             HerdrError::OperationUncertain(format!(
-                "Native mutation requires readback before another attempt: {error}"
+                "Check the native agent's current state before trying again: {error}"
             ))
         })?;
         let confirmed = match name {
@@ -890,7 +890,7 @@ impl Herdr {
             match mutation {
                 Err(error) => Err(error),
                 Ok(_) => Err(HerdrError::OperationUncertain(
-                    "Native agent mutation was not confirmed; read back before another attempt."
+                    "Trackr couldn't confirm the change. Check the native agent's current state before trying again."
                         .into(),
                 )),
             }
@@ -1298,7 +1298,7 @@ impl NativeAgentWitness {
             || agent["launch_pending"] == true
         {
             return Err(HerdrError::NativeAgentConflict(
-                "The native agent changed; refresh its exact live identity before editing.".into(),
+                "The native agent changed. Refresh and check the selected agent before editing.".into(),
             ));
         }
         Ok(())
@@ -1446,7 +1446,7 @@ impl WorkspaceEvents {
             serde_json::from_slice(&line).map_err(|_| HerdrError::InvalidResponse)?;
         if message.get("error").is_some() {
             return Err(HerdrError::BindingConflict(
-                "Workspace events interrupted; rebuilding the authoritative snapshot.".into(),
+                "Workspace updates stopped. Trackr is refreshing the workspace state.".into(),
             ));
         }
         if message.get("event").and_then(Value::as_str).is_none() {
@@ -1534,6 +1534,19 @@ impl BindingConnection {
                     return Err(HerdrError::NativeAgentConflict(format!(
                         "Herdr refused guarded mutation: {code}: {message}"
                     )));
+                }
+                // These guards run before tab allocation / PTY submission. Never
+                // infer non-delivery from an uncorrelated or contradictory reply.
+                if response.get("result").is_some() {
+                    return Err(HerdrError::InvalidResponse);
+                }
+                if matches!(code, "trackr_workspace_changed" | "trackr_native_app_required" | "trackr_launch_refused") {
+                    if method == "tab.create" && params["trackr_launch_pending"] == true {
+                        return Err(HerdrError::Rejected);
+                    }
+                    if method == "agent.start" && params["executable"].is_string() {
+                        return Err(HerdrError::AgentStartRejected(format!("{code}: {message}")));
+                    }
                 }
                 if method == "agent.start"
                     && matches!(
@@ -1771,7 +1784,7 @@ fn path(value: &Path) -> Result<&str, HerdrError> {
 pub fn validate_name(name: String) -> Result<String, ValidationError> {
     let name = name.trim().to_owned();
     if name.is_empty() || name.chars().count() > 100 {
-        Err(ValidationError::new("name must contain 1..=100 characters"))
+        Err(ValidationError::new("Enter a name between 1 and 100 characters long."))
     } else {
         Ok(name)
     }
@@ -1932,6 +1945,43 @@ mod tests {
         assert_eq!(result["agent"]["agent"], "omp");
         assert_eq!(result["agent"]["interactive_ready"], true);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_tab_focus_loss_is_definitive_only_before_mutation() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        for (code, wrong_id, definitive) in [
+            ("trackr_workspace_changed", false, true),
+            ("trackr_native_app_required", false, true),
+            ("trackr_workspace_changed", true, false),
+            ("internal_error", false, false),
+            ("lost_reply", false, false),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let endpoint = directory.path().join("herdr.sock");
+            let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+            let server = tokio::spawn(async move {
+                for _ in 0..2 {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    if code == "lost_reply" { continue; }
+                    let id = if wrong_id { serde_json::json!("unrelated") } else { request["id"].clone() };
+                    let response = serde_json::json!({"id":id,"error":{"code":code,"message":"focus changed"}});
+                    stream.get_mut().write_all(format!("{response}\n").as_bytes()).await.unwrap();
+                }
+            });
+            let birth = crate::process::ProcessIdentity::read(std::process::id()).unwrap().incarnation().unwrap();
+            let herdr = super::Herdr::new(directory.path().into()).pinned(endpoint.to_str().unwrap().into(), birth);
+            let tab = herdr.create_pending_tab(&["tab","create","--workspace","w1"], uuid::Uuid::new_v4()).await;
+            assert_eq!(matches!(tab, Err(super::HerdrError::Rejected)), definitive, "{tab:?}");
+            let start = herdr.command_with_launch_wait(&["agent","start","test","--pane","p1"],
+                None, Some(std::path::Path::new("/bin/omp"))).await;
+            assert_eq!(matches!(start, Err(super::HerdrError::AgentStartRejected(_))), definitive, "{start:?}");
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]

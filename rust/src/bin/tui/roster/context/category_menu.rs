@@ -2,10 +2,51 @@ use super::*;
 use herdr_trackr::inspection::draft::UNCATEGORIZED;
 use std::time::Instant;
 
+const COMMANDS: [working::Command; 3] = [
+    working::Command::NewSubcategory, working::Command::Edit, working::Command::Delete,
+];
+
+pub(super) fn rename_title(child: bool) -> &'static str {
+    if child { "Rename Subcategory" } else { "Rename Category" }
+}
+
+pub(super) fn delete_title(child: bool) -> &'static str {
+    if child { "Delete Subcategory?" } else { "Delete Category?" }
+}
+
+// Keep the workspace field's horizontal scroll and hit projection together.
+pub(super) fn rename_dialog(
+    f: &mut Frame, scene: &mut Scene, hits: &mut Vec<view::Hit>, title: &str,
+    name: &crate::tui::input::Input, status: &str, focus: &mut usize,
+    busy: bool, pointer: Option<(u16, u16)>,
+) {
+    hits.clear();
+    let elapsed = scene.elapsed_ms;
+    let panel = view::name_dialog(f, scene, hits, title, IconKind::Edit, "Name", name, status,
+        focus, !busy, busy, |_, r| pointer.is_some_and(|(x,y)| view::contains(r,x,y)), elapsed);
+    scene.native_overlay = true;
+    scene.native_captions = panel.inner(Margin::new(1, 1));
+    if let Some(hit) = hits.iter().find(|h| matches!(h.target, view::Target::ProjectNameInput { .. })) {
+        scene.native_text = hit.content;
+    }
+}
+
+pub(super) fn point_name(hits: &[view::Hit], input: &mut crate::tui::input::Input, m: MouseEvent) -> bool {
+    for hit in hits {
+        if let view::Target::ProjectNameInput { lines, left, content } = &hit.target
+            && view::contains(hit.rect, m.column, m.row) {
+            input.place_cursor(lines, 0, *left + usize::from(m.column.saturating_sub(content.x)));
+            return true;
+        }
+    }
+    false
+}
+
 pub(super) struct Menu {
     id: String,
     draft: bool,
     child: bool,
+    enabled: [bool; 3],
     anchor: Rect,
     panel: Rect,
     rows: [Rect; 3],
@@ -16,16 +57,16 @@ pub(super) struct Menu {
 
 impl Menu {
     fn new(id: &str, draft: bool, child: bool, x: u16, y: u16) -> Self {
-        Self { id: id.into(), draft, child, anchor: Rect::new(x, y, 0, 0), panel: Rect::default(),
-            rows: [Rect::default(); 3], selected: 0, hovered: None, opened: Instant::now() }
+        Self { id: id.into(), draft, child, enabled: [true, true, id != UNCATEGORIZED],
+            anchor: Rect::new(x, y, 0, 0), panel: Rect::default(), rows: [Rect::default(); 3],
+            selected: 0, hovered: None, opened: Instant::now() }
     }
-    fn can_delete(&self) -> bool { self.id != UNCATEGORIZED }
 
     pub(super) fn draw(&mut self, f: &mut Frame, scene: &mut Scene) -> Rect {
         let actions = [
-            ("New Subcategory", true, view::FOCUS),
-            (if self.child { "Edit Subcategory" } else { "Edit Category" }, true, view::FOCUS),
-            (if self.child { "Delete Subcategory" } else { "Delete Category" }, self.can_delete(), view::RED),
+            ("New Subcategory", self.enabled[0], view::FOCUS),
+            (rename_title(self.child), self.enabled[1], view::FOCUS),
+            (if self.child { "Delete Subcategory" } else { "Delete Category" }, self.enabled[2], view::RED),
         ];
         (self.panel, self.rows) = view::context_action_rows(f, scene, self.anchor, self.selected, self.hovered,
             self.opened.elapsed().as_millis(), actions);
@@ -35,21 +76,24 @@ impl Menu {
 
 impl Inspector {
     fn root_menu(&self, row: usize, x: u16, y: u16) -> Option<Menu> {
+        if self.page == Page::LegacyHistory { return None; }
         let Node::Category(group) = *self.rows.get(row)? else { return None };
+        let parent = self.grouping.parent(group);
         if self.page == Page::Live {
-            if !matches!(self.owner_tree.target(Node::Category(group)), Some(owner::Target::Category(_))) { return None; }
-        } else if self.task_id.is_none() { return None; }
-        Some(Menu::new(self.grouping.id(group), false, self.grouping.parent(group).is_some(), x, y))
+            let enabled = COMMANDS.map(|command| self.owner_command_allowed_at(Node::Category(group), command));
+            let selected = enabled.iter().position(|&allowed| allowed)?;
+            // Session and Authored context are projection roots, not user categories.
+            let child = parent.is_some_and(|p| matches!(self.owner_tree.target(Node::Category(p)), Some(owner::Target::Category(_))));
+            return Some(Menu { enabled, selected, ..Menu::new(self.grouping.id(group), false, child, x, y) });
+        }
+        self.task_id?;
+        Some(Menu::new(self.grouping.id(group), false, parent.is_some(), x, y))
     }
 
     fn choose_category_action(&mut self, index: usize) {
-        let Some(menu) = self.category_menu.take() else { return };
-        let command = match index {
-            0 => working::Command::NewSubcategory,
-            1 => working::Command::Edit,
-            2 if menu.can_delete() => working::Command::Delete,
-            _ => return,
-        };
+        if !self.category_menu.as_ref().is_some_and(|menu| menu.enabled[index]) { return; }
+        let menu = self.category_menu.take().unwrap();
+        let command = COMMANDS[index];
         if menu.draft {
             self.working.category_command(command, &menu.id);
         } else {
@@ -66,19 +110,18 @@ impl Inspector {
 
     pub(super) fn category_menu_key(&mut self, k: KeyEvent) -> bool {
         if let Some(menu) = &mut self.category_menu {
-            let count = if menu.can_delete() { 3 } else { 2 };
             match k.code {
                 KeyCode::Esc => self.category_menu = None,
-                KeyCode::Home => menu.selected = 0,
-                KeyCode::End => menu.selected = count - 1,
+                KeyCode::Home => menu.selected = menu.enabled.iter().position(|&b| b).unwrap(),
+                KeyCode::End => menu.selected = menu.enabled.iter().rposition(|&b| b).unwrap(),
                 _ if focus::motion(k) => {
-                    let slots = menu.rows[..count].iter().copied().enumerate().filter(|(_, r)| !r.is_empty()).map(|(i,r)| (r,i));
+                    let slots = menu.rows.iter().copied().enumerate().filter(|(i,r)| menu.enabled[*i] && !r.is_empty()).map(|(i,r)| (r,i));
                     if let Some(i) = focus::destination(slots, Some(menu.selected), k) { menu.selected = i; }
                 }
                 KeyCode::Enter if !menu.rows[menu.selected].is_empty() => { let index = menu.selected; self.choose_category_action(index); }
                 KeyCode::Char('n' | 'N') => self.choose_category_action(0),
                 KeyCode::Char('e' | 'E') => self.choose_category_action(1),
-                KeyCode::Delete | KeyCode::Char('d' | 'D') if menu.can_delete() => self.choose_category_action(2),
+                KeyCode::Delete | KeyCode::Char('d' | 'D') => self.choose_category_action(2),
                 _ => {}
             }
             return true;
@@ -100,7 +143,7 @@ impl Inspector {
     pub(super) fn category_menu_mouse(&mut self, m: MouseEvent) -> bool {
         let (x, y) = (m.column, m.row);
         if let Some(menu) = &mut self.category_menu {
-            let hit = menu.rows.iter().position(|r| view::contains(*r, x, y)).filter(|&i| i != 2 || menu.can_delete());
+            let hit = menu.rows.iter().position(|r| view::contains(*r, x, y)).filter(|&i| menu.enabled[i]);
             match m.kind {
                 MouseEventKind::Moved => menu.hovered = hit,
                 MouseEventKind::Down(MouseButton::Left) if hit.is_some() => self.choose_category_action(hit.unwrap()),
@@ -137,8 +180,8 @@ mod tests {
     fn menu_displays_three_hit_rows_named_for_the_clicked_level() {
         let mut tty = Terminal::new(TestBackend::new(40, 12)).unwrap();
         for (child, labels) in [
-            (false, ["New Subcategory", "Edit Category", "Delete Category"]),
-            (true, ["New Subcategory", "Edit Subcategory", "Delete Subcategory"]),
+            (false, ["New Subcategory", "Rename Category", "Delete Category"]),
+            (true, ["New Subcategory", "Rename Subcategory", "Delete Subcategory"]),
         ] {
             let mut menu = Menu::new("target", false, child, 39, 11);
             tty.draw(|f| { menu.draw(f, &mut Scene::default()); }).unwrap();
@@ -186,14 +229,14 @@ mod tests {
             tty.draw(|f| inspector.draw_dialog(f, &mut Scene::default())).unwrap();
             let form: String = tty.backend().buffer().content.iter().map(|cell| cell.symbol()).collect();
             if id == UNCATEGORIZED {
-                assert!(form.contains("Edit Category") && form.contains("Uncategorized"));
+                assert!(form.contains("Rename Category") && form.contains("Uncategorized"));
             } else {
                 assert!(form.contains("Delete Category?") && form.contains("Delete “Skills”?"));
             }
             let mut scene = Scene::default();
             scene.enabled = true;
             tty.draw(|f| inspector.draw_dialog(f, &mut scene)).unwrap();
-            let expected = if id == UNCATEGORIZED { "Edit Category" } else { "Delete Category?" };
+            let expected = if id == UNCATEGORIZED { "Rename Category" } else { "Delete Category?" };
             let heading = scene.menu_labels.iter().find(|label| &*label.text == expected).unwrap();
             assert_eq!((heading.scale_percent, heading.compact_heading), (168, false));
             assert_eq!(heading.rect.intersection(scene.clip), heading.rect);

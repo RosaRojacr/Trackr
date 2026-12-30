@@ -10,7 +10,7 @@ use uuid::Uuid;
 #[derive(Debug, Parser)]
 #[command(
     name = "trackr-task",
-    about = "Script Trackr task CRUD, duplication, ordering, status and goal history"
+    about = "Create, edit, duplicate, reorder and delete tasks, change status and inspect goal history"
 )]
 struct Arguments {
     #[command(subcommand)]
@@ -19,44 +19,49 @@ struct Arguments {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// List persisted mixed chronological order of managed tasks and read-only native observations.
-    /// New ordinary prompts follow completed/history observations and precede unfinished managed work,
-    /// preserving older observed prompt order. Steering follows its observed or corroborated managed
-    /// parent and earlier steering for that parent, never becoming managed queued work.
+    /// List managed tasks and read-only native observations in their saved order.
+    ///
+    /// New prompts appear after completed and historical observations but before unfinished managed work.
+    /// Older prompts keep their order. Steering messages follow their observed or verified managed
+    /// parent and any earlier steering for that parent. They never enter the managed queue.
     /// Task JSON is emitted unchanged, including required nullable native_source.
     /// For live-agent Context, native_source.occupancy_id must be non-null and match
     /// the selected hierarchy occupancy as well as the scoped workspace, tab and pane.
     /// Kanban and Graph display 1-based numbers within each resolved agent's FIFO order,
     /// across statuses, including native observations and connection-only tasks. Numbers
     /// repeat across agents; IDs and this complete persisted order remain authoritative.
-    /// A filtered subset is never a valid reorder payload. Graph includes every live workspace agent and idle roster lane,
-    /// even with zero tasks; hierarchy is read separately from this canonical task list.
+    /// Never submit a filtered list to reorder tasks. Graph also reads the hierarchy separately
+    /// so it can show live workspace agents and idle roster lanes even when they have no tasks.
     /// A native prompt/steering inside a named owner's exact live runtime shares that
     /// owner's display name/color/lane; native_source retains the runtime label and
     /// remains read-only with agent_id/assigned_agent null. Labels alone never merge owners.
-    /// Task.elapsed_ms is read-only wall time of the latest non-loop admission,
-    /// including waits, frozen on exit; a native observation instead measures
-    /// prompt to latest observed assistant entry. No evidence means null, not zero.
+    ///
+    /// For non-loop tasks, Task.elapsed_ms shows wall time for the latest run, including waits.
+    /// It stops when the run ends. For native observations, it measures the time from the prompt
+    /// to the latest observed assistant entry. This field is read-only. Missing data gives null, not zero.
     /// Agentic Loops use loop_progress.iteration, elapsed_ms (total), and
     /// iteration_elapsed_ms (since this iteration's admission; null in legacy
     /// evidence). Both use the loop deadline clock, excluding quota waits.
-    /// Terminal/restart evidence freezes; duplicates and new attempts reset it.
-    /// Read-only nullable execution_activity is running, paused or waiting for an
-    /// exact owned managed attempt. running is actual in-flight model/tool work,
-    /// even after Pause; paused is held at a boundary with no in-flight work;
-    /// waiting is active with no current model/tool and no hold. null (or an older
-    /// backend omitting the field) means unavailable live evidence, never Idle or
-    /// Armed by inference. Retained Doing/Running is not proof of actual execution.
-    /// This field is not authoring authority and is never persisted/revived by import.
+    /// Timers stop when execution ends or the backend restarts. Duplicates and new attempts reset them.
+    ///
+    /// The read-only execution_activity field describes the current managed attempt.
+    /// running means a model or tool call is in progress, even after Pause.
+    /// paused means the attempt is on hold between calls. waiting means it's active
+    /// but there's no call in progress and no hold. A null or missing field means
+    /// live activity is unknown, not Idle or Armed. A saved Doing/Running status
+    /// doesn't prove the task is running. This field grants no editing rights.
+    /// Trackr doesn't save it or restore it on import.
     /// Every non-null source emits steering:boolean and parent_prompt_id:string|null.
     /// Legacy snapshots missing these fields load as false/null (classification not captured).
-    /// Steering is only a persisted user-attributed message explicitly marked steering:true.
+    /// Only a saved message attributed to the user and marked steering:true counts as steering.
     /// Its parent is the nearest preceding non-steering native prompt entry ID on the
     /// same branch, including managed prompts, not a Trackr Task UUID; null if absent.
     /// Ordinary prompts have parent_prompt_id:null. Each steering has its own read-only Task,
     /// exact description/images and prompt-group evidence, not a new kind or executable work.
     /// Observations never execute or own agents; default_model considers only managed tasks.
-    /// Active observations go straight to Doing, outside the queue. Confirmed terminal native errors/aborts/length limits move to Done with execution_state failed, never succeeded. Native titles use
+    /// Active observations go straight to Doing, outside the queue. If a native run ends in a confirmed
+    /// error, abort or length limit, it moves to Done with execution_state failed, not succeeded.
+    /// Native titles use
     /// OMP Prompt - Nov 4, 14:32 or OMP Steering - Nov 4, 14:32 (ASCII hyphen), from persisted
     /// native message creation time in the backend local timezone at projection:
     /// English short month, unpadded day, 24-hour HH:MM. Missing/invalid timestamps use
@@ -76,46 +81,48 @@ enum Command {
         #[arg(value_parser = parse_id)]
         id: String,
     },
-    /// Read goal reports and attempt-scoped recovery-owner handoffs, oldest first.
-    /// report:null means no structured outcome, not permission to replay. Follow
-    /// parent_attempt_id, checkpoint and diagnostic_readback in the same pinned
-    /// project. diagnostic_scheduled permits a fresh read-only check, not a
-    /// second mutation. retry_scheduled and repair_scheduled do not prove
-    /// dispatch. For prerequisite_wait, recheck each wait_prerequisite_ids task.
-    /// For waiting/escalated inspect the incident's next_readback and any bound
-    /// decision. Neither reading nor pressing Play grants new authority.
+    /// Read goal reports and recovery handoffs for each attempt, oldest first.
+    ///
+    /// report:null means there's no structured outcome. It doesn't authorize a retry.
+    /// In the same pinned project, check parent_attempt_id, checkpoint and diagnostic_readback.
+    /// diagnostic_scheduled allows another read-only check, not a second change.
+    /// retry_scheduled and repair_scheduled don't mean the work has started.
+    /// For prerequisite_wait, check each task in wait_prerequisite_ids.
+    /// For waiting or escalated, check the incident's next_readback and any linked decision.
+    /// Reading the report or pressing Play doesn't grant new permissions.
     GoalAttempts {
         #[arg(value_parser = parse_id)]
         id: String,
     },
     /// Create a task from a JSON object, optionally appending image files.
     /// Workspace and cwd are inherited from the project; omit workspace fields.
-    /// JSON agent_id or --agent-id selects a durable named roster identity, not a native agent.
-    /// Omitted/null agent_id uses Shared model agent mode. Named selection inherits its model
-    /// when model is omitted/null; an explicit conflicting model rejects. Same-model named
-    /// identities have independent conversations. Human-only/Ask User tasks cannot be assigned.
-    /// Agent-backed tasks provision or reuse a real OMP agent immediately, before Play.
+    /// To assign a named agent, pass its managed roster UUID in JSON agent_id or --agent-id.
+    /// Don't use a native pane ID. Omit agent_id or use null for Shared model agent mode.
+    /// For a named agent, omit model or use null to inherit its model. A different model is an error.
+    /// Named agents keep separate conversations even with the same model. You can't assign human-only
+    /// or Ask User tasks. Tasks that need an OMP agent create or reuse one immediately, before Play.
     /// In Shared model agent mode, omitted/null model inherits list.default_model from the
     /// latest managed agent-backed workspace task, mapping only
     /// openai-codex gpt-5.6-luna -> gpt-6-luna,
     /// gpt-5.6-sol/gpt-6-sol -> gpt-6.1-sol, and
     /// gpt-5.6-terra/gpt-6-terra -> gpt-6.1-terra; other selectors stay exact.
-    /// The first shared-model agent task needs an explicit model. Unavailable defaults fail visibly.
+    /// Specify a model for the first shared-model task. If a later default is unavailable, creation fails.
     /// The returned agent_binding identifies the owned agent; human-only tasks create none.
     /// Default uses task_kind "standard": task_config null runs an ordinary agent task.
     /// Optional task_config {"type":"todo_list","phases":[...]} adds a native checklist.
     /// The config tag identifies the checklist format, not a separate task kind.
     /// Public task_kind "todo_list" is rejected. Authored phases/items use stable UUIDs.
-    /// On execution, every item runs sequentially in phase/item order: null/omitted execution
-    /// means root-agent work; an explicit assignment dispatches its exact specialist/model child.
-    /// All actual native items must complete before success. phases:[] is zero-work native init.
+    /// Items run one at a time in phase and item order. Omit execution or set it to null for the root
+    /// agent. An explicit assignment runs a child with the specified specialist and model.
+    /// Every item must finish for the task to succeed. phases:[] initializes an empty native checklist.
     /// Alternatively use {"type":"subagents","agents":[{"name":"Review","agent":"reviewer","task":"Inspect the diff"}]}.
     /// Standard tasks accept 1..16 distinct child names, exact OMP roles and nonblank assignments.
     /// Creation does not dispatch children; inspect read-only subagents on list/get for native outcomes.
-    /// prerequisite_ids or repeated --prerequisite UUID authors ordinary-task dependencies.
-    /// Prerequisites require nonfailed Done and, if reported, an achieved goal. Native observations cannot participate.
+    /// Set ordinary task dependencies with prerequisite_ids or repeat --prerequisite UUID.
+    /// Each prerequisite must reach Done without failing and, if a goal was reported, achieve it.
+    /// Native observations can't be prerequisites or depend on other tasks.
     /// trigger_mode defaults to fifo; entry and exit can independently require Connections.
-    /// Connection-only entry requires a selected traversal; manual Doing cannot bypass it.
+    /// With connection-only entry, a Connection must select the task. Choosing Doing can't bypass this.
     Create {
         /// JSON file, or - to read from stdin.
         json_source: String,
@@ -134,20 +141,20 @@ enum Command {
     },
     /// Update a task from a JSON object, optionally replacing or clearing images.
     /// Title is required; omitted or null description clears it.
-    /// Workspace authority cannot be changed through a task update.
-    /// Native Herdr observations are read-only and reject with HTTP 409.
-    /// Omitted task_config preserves the plan; null clears it on Standard tasks.
+    /// You can't change the workspace through a task update.
+    /// Native Herdr observations are read-only. Updating one returns HTTP 409.
+    /// Omit task_config to keep the plan. Set it to null to clear a Standard task's plan.
     /// Replace a Subagents plan as a whole; subagents is read-only execution evidence.
-    /// Omitted model preserves the saved selector; explicit models stay exact, without upgrades.
-    /// Omitted images preserves attachments; [] clears them; null is invalid.
-    /// Optional JSON expected_content_sha256 checks the original description and images together before saving; stale content returns 409.
-    /// Omitted agent_id preserves assignment; JSON null or --shared-model-agent returns to
-    /// Shared model agent mode. --agent-id selects a named identity; model conflicts reject.
+    /// Omit model to keep the saved selector. Trackr uses explicit models as given, without upgrades.
+    /// Omit images to keep attachments or use [] to clear them. null is invalid.
+    /// To check the original description and images together before saving, send expected_content_sha256.
+    /// Stale content returns 409. Omit agent_id to keep the assignment. JSON null or --shared-model-agent
+    /// switches to Shared model agent mode. --agent-id selects a named agent. A model mismatch is an error.
     /// To match a cross-agent Graph drop, retain title/description and set the
     /// destination's exact model together with --agent-id; leave images omitted.
-    /// Busy retargeting rejects rather than changing an in-flight conversation.
-    /// Omitted prerequisite_ids preserves dependencies; [] clears; null is invalid.
-    /// Omitted trigger_mode preserves mode; null rejects; active mode changes reject.
+    /// You can't switch agents during an active conversation.
+    /// Omit prerequisite_ids to keep dependencies or use [] to clear them. null is invalid.
+    /// Omit trigger_mode to keep the current mode. You can't set it to null or change it during a run.
     Update {
         #[arg(value_parser = parse_id)]
         id: String,
@@ -175,13 +182,13 @@ enum Command {
         #[arg(long, value_enum)]
         trigger_mode: Option<TaskTriggerArgument>,
     },
-    /// Duplicate a task's configuration as a fresh To-do task, without changing its source.
-    /// Provision or reuse its assigned roster identity or shared-model agent immediately; wait for Play.
-    /// Preserve the exact source selector, including legacy models; never apply new-task defaults.
-    /// Preserves trigger_mode, but never copies a Connection admission grant.
-    /// Native observations (including offline/archived prompts) create independent managed
-    /// Standard tasks from exact persisted prompt text/model, without native_source,
-    /// checklist/session state or authority over the original native agent.
+    /// Copy a task's configuration into a new To-do task without changing the original.
+    /// Trackr sets up or reuses the assigned named or shared-model agent immediately, then waits for Play.
+    /// The copy keeps the original model selector, even for legacy models. New-task defaults don't apply.
+    /// It keeps trigger_mode but doesn't inherit permission to run from a Connection.
+    /// Duplicating a native observation, including an offline or archived prompt, creates an independent
+    /// managed Standard task with the original prompt text and model. It doesn't copy native_source,
+    /// the checklist or session state, or give you control of the original native agent.
     Duplicate {
         #[arg(value_parser = parse_id)]
         id: String,
@@ -195,17 +202,18 @@ enum Command {
     },
     /// Change status; Doing starts the task, preempts current work, and enables playback.
     ///
-    /// Unmet prerequisites reject with HTTP 409 before preemption, cleanup or reordering.
-    /// A held goal cannot be manually marked Done. After waiting or escalation, only explicit
-    /// Doing can start a fresh cycle, subject to all entry and ownership checks.
-    /// Connection-only entry rejects manual Doing. Goal recovery cannot create a new selection.
-    /// Waits for cancellation and cleanup before starting. The interrupted task returns to
-    /// Todo/Idle next in line; remaining tasks retain their relative order. Ask User and
-    /// Prompt User to Complete Task pause when Active; when AFK, eligible tasks are deleted
-    /// after safe cleanup and return a deleted receipt instead of a Task. Already-active
-    /// Doing is a no-op. Refresh task list and queue state; never automatically retry an
-    /// uncertain status mutation.
-    /// Native Herdr observations reject with HTTP 409 before cancelling any work.
+    /// If prerequisites aren't met, the request returns HTTP 409 before interrupting work, cleanup or reordering.
+    /// You can't mark a held goal Done manually. After a wait or escalation, only choosing Doing
+    /// can start a new cycle, and all entry and ownership checks still apply.
+    /// Connection-only tasks can't start through manual Doing. Goal recovery can't select them.
+    ///
+    /// Trackr waits for cancellation and cleanup before starting the task. The interrupted task
+    /// goes next as Todo/Idle. Other tasks keep their order. In Active mode, Ask User and
+    /// Prompt User to Complete Task pause. In AFK mode, Trackr deletes eligible tasks after
+    /// safe cleanup and returns a deleted receipt instead of a Task. Choosing Doing for a task
+    /// that's already active has no effect. If the result is unclear, refresh the task list and
+    /// queue state. Never retry automatically. Native Herdr observations return HTTP 409
+    /// before any work is cancelled.
     /// Explicit Todo/Doing requeue may replace a deleted shared worker; project Play cannot.
     /// Tasks assigned to deleted named owners still require explicit reassignment.
     Status {
@@ -213,20 +221,23 @@ enum Command {
         id: String,
         status: StatusArgument,
     },
-    /// Delete a task and release its reference; named roster base runtimes remain idle and owned.
+    /// Delete a task and release its agent reference. Named agents stay on the roster.
     ///
     /// Sends a bodyless DELETE; HTTP success is 204 (CLI prints null).
-    /// Deleting a satisfied Done prerequisite detaches its links without deleting dependents. Referenced unfinished, failed or unachieved prerequisites reject with HTTP 409.
-    /// Cancels unresolved routing decisions referencing the task as source or destination
-    /// without answering, choosing a route or traversing; decision history is retained.
-    /// Waits for matching owned routing cleanup. Cancelling related routing pauses ordinary
-    /// playback until explicit Play. Incomplete or uncertain cleanup retains ownership and
-    /// rejects deletion.
-    /// Active shared-agent tasks reject before cancellation: finish or explicitly stop that
-    /// run first. A last-reference active task is cancelled safely. Shared model agents close
-    /// only after their last task reference; named base runtimes remain until roster deletion.
-    /// If active cancellation closes a named root, restore its idle runtime before success;
-    /// no prompt or Play is required, and failed restoration is reported as an error.
+    /// Deleting a satisfied Done prerequisite removes its links, not the tasks that depend on it.
+    /// If other tasks depend on an unfinished or failed task or one with an unachieved goal,
+    /// deleting it returns HTTP 409.
+    ///
+    /// Trackr cancels pending routing decisions that use this task as a source or destination.
+    /// It keeps the history without answering or following a route. Cancellation pauses ordinary
+    /// playback until you press Play. Deletion waits for routing cleanup. If cleanup is incomplete
+    /// or unconfirmed, ownership stays in place and deletion fails.
+    ///
+    /// If an active task shares its agent with other tasks, finish or stop the run before deleting it.
+    /// Trackr won't cancel it for you. If it's the last task using the agent, Trackr cancels it safely.
+    /// Shared model agents close only after the last task reference is gone. Named agents stay
+    /// until removed from the roster. If cancellation closes a named root, Trackr restores it to idle
+    /// without a prompt or Play. If it can't restore the root, deletion reports an error.
     /// Task-local context runtimes still close with their task. Deleting pending/completed
     /// tasks preserves other shared references and unrelated active work.
     /// Native observations are removed only from Trackr, including Running/Doing tasks.

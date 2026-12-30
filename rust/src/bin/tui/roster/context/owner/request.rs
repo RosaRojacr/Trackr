@@ -7,12 +7,19 @@ use std::fmt::Write as _;
 pub(super) struct RequestDraft {
     pub(super) scope: LiveScope,
     pub(super) stamp: String,
-    revision: String,
+    pub(super) revision: String,
     pub(super) id: String,
     pub(super) label: String,
     pub(super) action: RequestAction,
     pub(super) image: bool,
     pub(super) expired: bool,
+    pub(super) group: Option<Removal>,
+}
+#[derive(PartialEq)]
+pub(super) struct Removal {
+    category: String,
+    remaining: Vec<String>,
+    pub(super) removed: usize,
 }
 impl RequestDraft {
     pub(super) fn current(&self, doc: &OwnerDocument) -> bool {
@@ -25,7 +32,7 @@ pub(in super::super) fn kind_label(kind: RequestKind) -> &'static str {
     match kind { RequestKind::Text => "text", RequestKind::Json => "json", RequestKind::Image => "image", RequestKind::Invariant => "invariant" }
 }
 impl Panel {
-    /// Read-only presentation. Mutation paths below deliberately require the idle sample.
+    /// Display can use an in-flight receipt. Edits require a writable live projection.
     pub(in super::super) fn request_inputs(&self) -> Option<&herdr_trackr::inspection::owner::RequestInputs> {
         let doc = self.document()?;
         if let Some(observation) = &doc.request_observation { return Some(&observation.request_inputs); }
@@ -37,22 +44,80 @@ impl Panel {
     }
     pub(super) fn can_request(&self, target: &Target, action: RequestAction) -> bool {
         let Target::Request(epoch,id) = target else { return false };
-        self.preset_sample().is_some_and(|(_,_,current,live)| *epoch == current && live.request_inputs.as_ref().and_then(|i| i.row(id)).is_some_and(|r| r.permits(action)))
+        self.can_leave() && !self.draft_blocked && self.writable_sample().is_some_and(|(_,_,current,live)|
+            *epoch == current && live.request_inputs.as_ref().and_then(|i| i.row(id)).is_some_and(|r| r.permits(action)))
+    }
+    pub(in super::super) fn can_remove_group(&self, category: &str) -> bool {
+        if !self.can_leave() || self.draft_blocked || self.edited_request_category(category) { return false; }
+        let Some(inputs) = self.editable_inputs() else { return false };
+        let mut any = false;
+        for row in inputs.rows.iter().filter(|r| r.category == category && r.effect != RequestEffect::Excluded) {
+            if !row.permits(RequestAction::Exclude) { return false; }
+            any = true;
+        }
+        any
+    }
+
+    pub(in super::super) fn remove_group(&mut self, category: &str, label: &str) {
+        if !self.can_remove_group(category) {
+            self.message = "You can’t edit this whole category. Select an editable input instead.".into();
+            return;
+        }
+        let Some((_,_,epoch,live)) = self.writable_sample() else { return };
+        // Capture the entire selection before confirmation. Withdraw tool schemas last:
+        // removing a schema can also withdraw the descriptions nested under it.
+        let mut rows: Vec<_> = live.request_inputs.iter().flat_map(|i| &i.rows)
+            .filter(|r| r.category == category && r.permits(RequestAction::Exclude)).collect();
+        rows.sort_by_key(|row| row.kind != RequestKind::Json);
+        let mut remaining: Vec<_> = rows.into_iter().map(|row| row.id.clone()).collect();
+        let Some(first) = remaining.pop() else { return };
+        self.begin_request(&Target::Request(epoch,first),RequestAction::Exclude);
+        if let Mode::Request(d) = &mut self.mode {
+            d.group = Some(Removal { category: category.into(), remaining, removed: 0 });
+            d.label = label.into();
+        }
+    }
+
+    // OMP accepts one input per compare-and-swap. Advance only on complete,
+    // positively verified readback, never on a new poll, retry or guessed identity.
+    pub(super) fn advance_removal(&mut self, after: &OwnerDocument) -> Result<bool,OwnerFailure> {
+        let Mode::Request(d) = &mut self.mode else { return Ok(false) };
+        let Some(group) = &mut d.group else { return Ok(false) };
+        let live = after.live.as_ref().ok_or(OwnerFailure::Unknown)?;
+        let new = live.request_inputs.as_ref().ok_or(OwnerFailure::Unknown)?;
+        if !new.row(&d.id).is_some_and(|row| row.category == group.category && row.effect == RequestEffect::Excluded) {
+            return Err(OwnerFailure::Unknown);
+        }
+        let old = self.doc.as_ref().and_then(|doc| doc.live.as_ref()?.request_inputs.as_ref()).ok_or(OwnerFailure::Unknown)?;
+        if after.connected != Some(true) || after.live_scope.as_ref() != Some(&d.scope)
+            || !old.rows.iter().filter(|r| r.id != d.id).eq(new.rows.iter().filter(|r| r.id != d.id)) {
+            return Err(OwnerFailure::Unknown);
+        }
+        group.removed += 1;
+        let Some(next) = group.remaining.pop() else { return Ok(false) };
+        if !new.row(&next).is_some_and(|r| r.category == group.category && r.permits(RequestAction::Exclude)) {
+            return Err(OwnerFailure::Unknown);
+        }
+        d.id = next;
+        d.revision.clone_from(&new.revision);
+        d.stamp.clone_from(&live.stamp);
+        Ok(true)
     }
     pub(in super::super) fn restore_request(&mut self, target: &Target) { self.begin_request(target,RequestAction::Restore); }
     pub(super) fn begin_request(&mut self, target: &Target, action: RequestAction) {
         let Target::Request(_,id) = target else { return };
         if self.observing() { self.message = OBSERVED_READ_ONLY.into(); return; }
-        if !self.can_request(target,action) { self.message = "No current grant for this request action.".into(); return; }
+        if !self.can_request(target,action) { self.message = "This action is no longer allowed for this input.".into(); return; }
         let Some((live,scope)) = self.doc.as_ref().and_then(|d| d.live.as_ref().zip(d.live_scope.as_ref())) else { return };
         let Some(inputs) = &live.request_inputs else { return };
         let Some(row) = inputs.row(id) else { return };
         let image = row.kind == RequestKind::Image;
         self.mode = Mode::Request(RequestDraft { scope:scope.clone(), stamp:live.stamp.clone(), revision:inputs.revision.clone(),
-            id:id.clone(), label:row.label.clone(), action, image, expired:row.expired });
+            id:id.clone(), label:row.label.clone(), action, image, expired:row.expired, group:None });
         self.editor = (action == RequestAction::Replace).then(|| Editor::new(Uuid::nil(),row.text.as_deref(), if image { 4096 } else { MAX_REQUEST_TEXT }));
         self.form = None;
-        self.formatted = false;
+        if image { self.formatted = false; }
+        self.focus = None;
         self.message.clear(); self.hits.clear(); self.controls.clear();
     }
     pub(super) fn submit_request(&mut self) {
@@ -64,12 +129,12 @@ impl Panel {
                 // Deliberate local import only on explicit Save. Never give the peer a path/URL to open.
                 match read_local_image(input, MAX_REQUEST_MEDIA, MAX_REQUEST_MEDIA) {
                     Ok((bytes,mime)) => edit.media = Some(Media { mime:mime.into(), data:STANDARD.encode(bytes) }),
-                    Err(_) => { self.message = "Choose one supported local image (at most 1 MiB). No change sent.".into(); return; }
+                    Err(_) => { self.message = "Choose a supported local image up to 1 MiB. Nothing was sent.".into(); return; }
                 }
             } else { edit.text = Some(input.clone()); }
         }
         if !self.live().and_then(|l| l.request_inputs.as_ref()).is_some_and(|inputs| edit.allowed(inputs)) {
-            self.message = "Source unchanged or no longer editable. Nothing sent.".into(); return;
+            self.message = "This input is unchanged or no longer editable. Nothing was sent.".into(); return;
         }
         self.request(Operation::EditRequestInput { session_id:draft.scope.session_id.clone(), stamp:draft.stamp.clone(), request_edit:edit });
     }

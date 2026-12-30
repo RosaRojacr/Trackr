@@ -12,7 +12,7 @@ use herdr_trackr::types::{HumanOutcome, Project, QueueState, Task, TaskKind};
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Color, Modifier, Style, Stylize},
     text::Line,
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
@@ -390,7 +390,7 @@ fn collect(question: &Question, snapshots: &[ActivitySnapshot]) -> Entry {
                                             )
                                         })
                                         .unwrap_or_else(|| {
-                                            "Finish the queue; no tasks remain queued".into()
+                                            "Finish the queue · no tasks left".into()
                                         })
                                 }
                                 None => "Continue normally".into(),
@@ -673,7 +673,7 @@ impl State {
         let draft = self.drafts.remove(&key);
         self.draft_key = Some(key.clone());
         self.error = if self.uncertain.contains(&key) {
-            "Outcome unknown. Refresh and inspect persisted state before acknowledging reconciliation; no retry was sent.".into()
+            "Response unconfirmed. Trackr did not retry. Refresh and check the result before choosing Reconciled.".into()
         } else {
             String::new()
         };
@@ -715,10 +715,11 @@ impl State {
             .current()
             .filter(|entry| matches!(entry.kind, Kind::Task))
             .map_or_else(Input::default, |entry| {
-                let mut input = Input::new(format!(
-                    "Title: {}\n\nDescription:\n{}",
-                    entry.title, entry.body
-                ));
+                let mut input = Input::new(if entry.body.is_empty() {
+                    entry.title.clone()
+                } else {
+                    format!("{}\n\n{}", entry.title, entry.body)
+                });
                 input.cursor = 0;
                 input
             });
@@ -1002,7 +1003,7 @@ impl State {
             }))
             .is_err()
         {
-            self.error = "Network worker disconnected; nothing was submitted.".into();
+            self.error = "The network worker stopped. Nothing was sent. Restart the dashboard.".into();
             return;
         }
         self.request = Some((serial, key));
@@ -1023,7 +1024,7 @@ impl State {
             Ok(question) => {
                 if question.id != response.key || question.status == QuestionStatus::Pending {
                     self.uncertain.insert(response.key);
-                    self.error = "The broker did not confirm this question's resolution. Refresh before retrying.".into();
+                    self.error = "Trackr could not confirm that this question was resolved. Refresh and check before choosing Reconciled.".into();
                     return true;
                 }
                 self.entries.retain(|entry| entry.key != response.key);
@@ -1045,7 +1046,7 @@ impl State {
                 {
                     self.error = if failure.uncertain {
                         format!(
-                            "{} Outcome unknown. Refresh and inspect persisted state before acknowledging reconciliation; no retry was sent.",
+                            "{} Response unconfirmed. Trackr did not retry. Refresh and check the result before choosing Reconciled.",
                             failure.message
                         )
                     } else {
@@ -1083,7 +1084,7 @@ impl State {
             }))
             .is_err()
         {
-            self.error = "Network worker disconnected; the queue was not paused.".into();
+            self.error = "The network worker stopped. No pause request was sent. Restart the dashboard.".into();
             return;
         }
         self.postpone = Some((serial, key, project_id));
@@ -1103,7 +1104,7 @@ impl State {
             }
             Ok(_) => {
                 self.error =
-                    "The queue did not confirm that it paused. Your draft is retained.".into()
+                    "The queue is still playing. You can keep editing your draft.".into()
             }
             Err(failure) => self.error.clone_from(&failure.message),
         }
@@ -1842,15 +1843,17 @@ fn control(
         view::MenuTextAnimation::Neutral
     });
     let line = view::menu_control_line(label, foreground, animation, state.scene.elapsed_ms);
-    menu::scene_button(
-        frame,
-        &mut state.scene,
-        line,
-        rect,
-        menu::ButtonState::new(selected, state.pressed.as_ref() == Some(&action)),
-        enabled,
-        rect.height < 3,
-    );
+    let button = menu::ButtonState::new(selected, state.pressed.as_ref() == Some(&action));
+    let compact = rect.height < view::MENU_CONTROL_HEIGHT;
+    if action == Action::Primary && state.editable()
+        && usize::from(rect.width) >= line.width() + 3 + keycaps::hint_width("Ctrl+S")
+    {
+        menu::scene_shortcut_button(
+            frame, &mut state.scene, line, "Ctrl+S", rect, button, enabled, compact,
+        );
+    } else {
+        menu::scene_button(frame, &mut state.scene, line, rect, button, enabled, compact);
+    }
     if enabled {
         state.hits.push((rect, action));
     }
@@ -1862,16 +1865,12 @@ fn close_control(frame: &mut Frame, state: &mut State, rect: Rect) {
     }
     let focused = state.focus == Some(Action::Close);
     let hovered = state.hovered == Some(rect) || focused;
-    if state.scene.enabled {
-        menu::scene_button(
-            frame,
-            &mut state.scene,
-            Line::raw(""),
-            rect,
-            focused,
-            true,
-            false,
-        );
+    if state.scene.enabled || rect.height == 1 {
+        if rect.height > 1 {
+            menu::scene_button(
+                frame, &mut state.scene, Line::raw(""), rect, focused, true, false,
+            );
+        }
         view::window_control_icon(
             frame,
             &mut state.scene,
@@ -1899,7 +1898,7 @@ fn close_control(frame: &mut Frame, state: &mut State, rect: Rect) {
 fn kind_labels(entry: &Entry) -> (&'static str, &'static str) {
     match &entry.kind {
         Kind::WorkspaceGoals { .. } => ("Workspace Goals Decision", "WORKSPACE GOALS DECISION"),
-        Kind::Task => ("Prompt User To Complete Task", "PROMPT USER TO COMPLETE TASK"),
+        Kind::Task => ("Human Task", "PROMPT USER TO COMPLETE TASK"),
         Kind::Dialogue { .. } => ("Ask User", "ASK USER"),
         Kind::Route { options, .. }
             if options.len() == 2
@@ -1916,11 +1915,11 @@ fn kind_labels(entry: &Entry) -> (&'static str, &'static str) {
     }
 }
 
-fn scroll_content(frame: &mut Frame, value: &str, mut area: Rect, scroll: &mut u16) -> u16 {
+fn scroll_content(frame: &mut Frame, value: &str, mut area: Rect, scroll: &mut u16, ink: Style) -> u16 {
     let viewport = area;
     area.width = area.width.saturating_sub(2);
     let paragraph = Paragraph::new(value)
-        .style(style())
+        .style(ink)
         .wrap(Wrap { trim: false });
     let maximum = paragraph
         .line_count(area.width.max(1))
@@ -1943,6 +1942,15 @@ fn scroll_indicator(frame: &mut Frame, area: Rect, maximum: u16, position: u16) 
     }
 }
 
+// Leave a gutter next to each field border. The right gutter doubles as the
+// scroll rail so pointer and caret coordinates never shift when text wraps.
+fn field_text_area(mut inner: Rect) -> Rect {
+    let inset = u16::from(inner.width >= 12);
+    inner.x += inset;
+    inner.width = inner.width.saturating_sub(inset + 1);
+    inner
+}
+
 fn task_information(frame: &mut Frame, state: &mut State, area: Rect) {
     if area.is_empty() {
         return;
@@ -1961,7 +1969,7 @@ fn task_information(frame: &mut Frame, state: &mut State, area: Rect) {
         frame.render_widget(block, area);
     }
     let viewport = inner;
-    inner.width = inner.width.saturating_sub(1);
+    inner = field_text_area(inner);
     state.information_area = inner;
     let lines = state.information.lines(inner.width.max(1) as usize);
     let (row, _) = state.information.cursor_position(&lines);
@@ -1980,17 +1988,27 @@ fn task_information(frame: &mut Frame, state: &mut State, area: Rect) {
     }
     state.scroll = state.scroll.min(maximum);
     state.max_scroll = maximum;
+    let title_end = state.current().map_or(0, |entry| entry.title.chars().count());
     let content = lines
         .iter()
         .skip(usize::from(state.scroll))
         .take(usize::from(inner.height))
         .map(|line| {
-            view::input_line(
+            let mut rendered = view::input_line(
                 &state.information.text,
                 line,
                 state.information.selection(),
                 0,
-            )
+            );
+            if line.start < title_end {
+                for span in &mut rendered.spans {
+                    span.style = span.style.add_modifier(Modifier::BOLD);
+                    if span.style.bg == Some(Color::Reset) {
+                        span.style = span.style.fg(view::task_kind_base(TaskKind::PromptUserToCompleteTask));
+                    }
+                }
+            }
+            rendered
         })
         .collect::<Vec<_>>();
     let text_style = if area.height < 3 && state.focus == Some(Action::Information) {
@@ -2013,61 +2031,27 @@ fn task_information(frame: &mut Frame, state: &mut State, area: Rect) {
     state.hits.push((grip, Action::ResizeInformation));
 }
 
-fn composer(
-    frame: &mut Frame,
-    state: &mut State,
-    entry: &Entry,
-    mut area: Rect,
-    elapsed: u128,
-    note: bool,
-) {
+fn composer(frame: &mut Frame, state: &mut State, entry: &Entry, mut area: Rect, elapsed: u128) {
     if area.is_empty() {
         return;
     }
-    let action = if note { Action::Note } else { Action::Input };
-    let focused = state.editable() && state.focus == Some(action);
-    let active = state.editing_note == note;
-    let (title, requirement) = match entry.kind {
-        Kind::Dialogue { .. } if note => ("Add a note", "Optional"),
-        Kind::Dialogue { .. } => (
-            "Reply to agent",
-            if state.question().is_some_and(|question| {
-                question.allow_custom_input
-                    && state
-                        .answers
-                        .get(state.question_index)
-                        .is_some_and(|draft| draft.selected.contains(&question.options.len()))
-            }) {
-                "Required"
-            } else {
-                "Optional"
-            },
-        ),
-        _ => ("Add a note", "Optional"),
+    let action = if state.editing_note { Action::Note } else { Action::Input };
+    let editable = state.editable();
+    let focused = editable && state.focus == Some(action);
+    let (title, requirement, placeholder) = match entry.kind {
+        Kind::Task => ("Completion note", "Optional", "What did you do?"),
+        _ if state.editing_note => ("Add a note", "Optional", "Add context for the agent…"),
+        _ => ("Reply to agent", "Required", "Type your answer…"),
     };
-    let limit = match entry.kind {
-        Kind::Dialogue { .. } => 64 * 1024,
-        _ => 5_000,
-    };
-    let count = if active {
-        state.response.text.len()
-    } else {
-        state.answers.get(state.question_index).map_or(0, |draft| {
-            let input = if note { &draft.note } else { &draft.custom };
-            input.text.len()
-        })
-    };
-    if !area.is_empty() {
+    if area.height > 1 {
         let label_area = rows(&mut area, 1);
-        let label = view::menu_label(
-            title,
-            Some(requirement),
-            Some((count, limit, "bytes")),
-            label_area.width,
-        );
+        let counter = (label_area.width >= 46).then(|| {
+            (state.response.text.len(), state.input_limit(), "bytes")
+        });
+        let label = view::menu_label(title, Some(requirement), counter, label_area.width);
         frame.render_widget(Paragraph::new(label).style(style().fg(INK)), label_area);
     }
-    let selection = menu::selection_style(focused, active);
+    let selection = menu::selection_style(focused, editable);
     let block = view::rounded()
         .style(style().bg(CARD))
         .border_style(style().fg(selection.fg.unwrap_or(view::MENU_BORDER)));
@@ -2077,21 +2061,14 @@ fn composer(
         frame.render_widget(block, area);
         inner
     } else {
-        rows(&mut area, 1);
         area
     };
     let viewport = input_area;
-    input_area.width = input_area.width.saturating_sub(1);
-    let input = if active {
-        &state.response
-    } else if let Some(draft) = state.answers.get(state.question_index) {
-        if note { &draft.note } else { &draft.custom }
-    } else {
-        return;
-    };
+    input_area = field_text_area(input_area);
+    let input = &state.response;
     let lines = input.lines(input_area.width.max(1) as usize);
     let visible_rows = usize::from(input_area.height);
-    let mut first = if active { state.input_first } else { 0 };
+    let mut first = state.input_first;
     let cursor = menu::input_lines(
         frame.buffer_mut(),
         input,
@@ -2099,20 +2076,20 @@ fn composer(
         input_area,
         focused && state.editing,
         &mut first,
-        active && state.input_follow_cursor,
+        state.input_follow_cursor,
         0,
         style().bg(if focused && control.height < 3 { SELECTED } else { CARD }),
     );
+    if input.text.is_empty() && editable && !state.editing {
+        frame.render_widget(Paragraph::new(placeholder).style(style().fg(view::PLACEHOLDER)), input_area);
+    }
     let maximum = lines.len().saturating_sub(visible_rows);
+    let resize = Action::Resize(state.editing_note);
     let handle = menu::input_affordance(
-        frame.buffer_mut(),
-        input,
-        control,
-        state.editable(),
-        state.focus == Some(Action::Resize(note)),
+        frame.buffer_mut(), input, control, editable, state.focus == Some(resize),
     );
-    if state.editable() {
-        state.hits.push((handle, Action::Resize(note)));
+    if !handle.is_empty() {
+        state.hits.push((handle, resize));
     }
     scroll_indicator(
         frame,
@@ -2120,18 +2097,12 @@ fn composer(
         maximum.min(u16::MAX as usize) as u16,
         first.min(u16::MAX as usize) as u16,
     );
-    if active {
-        state.input_area = input_area;
-        state.input_first = first;
-    }
-    if !input_area.is_empty() {
-        if state.editable() {
-            state.hits.push((input_area, action));
-        }
-        if focused && state.editing && state.editable() && elapsed % 1_000 < 500 {
-            if let Some(cursor) = cursor {
-                frame.set_cursor_position(cursor);
-            }
+    state.input_area = input_area;
+    state.input_first = first;
+    if editable && !input_area.is_empty() {
+        state.hits.push((input_area, action));
+        if let Some(cursor) = cursor && elapsed % 1_000 < 500 {
+            frame.set_cursor_position(cursor);
         }
     }
 }
@@ -2168,19 +2139,17 @@ fn dialogue_blocks<'a>(question: &'a AskQuestion) -> Vec<(Cow<'a, str>, Option<u
     blocks
 }
 
-fn card_height(text: &str, width: u16, option: bool, dialogue: bool) -> (u16, u16) {
+fn card_height(text: &str, width: u16, option: bool, dialogue: bool) -> u16 {
     let inset = if option {
         if dialogue { 6 } else { 2 }
     } else {
         0
     };
-    let natural = (Paragraph::new(text)
+    (Paragraph::new(text)
         .wrap(Wrap { trim: false })
         .line_count(width.saturating_sub(inset).max(1))
         .min(u16::MAX as usize) as u16)
-        .saturating_add(if option { 2 } else { 0 });
-    let height = natural.max(if dialogue && option { 4 } else { 0 });
-    (height, height.saturating_sub(natural) / 2)
+        .saturating_add(if option { 2 } else { 0 })
 }
 
 /// Keep focus in logical option coordinates; only hit rectangles are viewport-relative.
@@ -2199,13 +2168,13 @@ fn cards(
         .current()
         .is_some_and(|entry| matches!(entry.kind, Kind::Dialogue { .. }));
     let gap = u16::from(!dialogue);
-    let heights: Vec<(u16, u16)> = blocks
+    let heights: Vec<u16> = blocks
         .iter()
         .map(|(text, option)| card_height(text, width, option.is_some(), dialogue))
         .collect();
     let total = heights
         .iter()
-        .fold(0u16, |sum, (height, _)| {
+        .fold(0u16, |sum, height| {
             sum.saturating_add(*height).saturating_add(gap)
         })
         .saturating_sub(gap);
@@ -2216,7 +2185,7 @@ fn cards(
     scroll = scroll.min(maximum);
     if state.reveal_focus {
         let mut offset = 0u16;
-        for ((_, option), &(height, _)) in blocks.iter().zip(&heights) {
+        for ((_, option), &height) in blocks.iter().zip(&heights) {
             if option.is_some_and(|index| state.focus == Some(Action::Choice(index))) {
                 // Keep the adjacent card's edge visible when it fits. Plain
                 // arrows can then follow rendered cards through a long list.
@@ -2245,7 +2214,7 @@ fn cards(
             .current()
             .is_some_and(|entry| !state.uncertain.contains(&entry.key));
     let mut offset = 0u16;
-    for ((text, option), &(height, padding)) in blocks.iter().zip(&heights) {
+    for ((text, option), &height) in blocks.iter().zip(&heights) {
         let start = offset.saturating_sub(scroll);
         let hidden = scroll.saturating_sub(offset).min(height);
         let visible = height
@@ -2341,21 +2310,15 @@ fn cards(
             } else {
                 inner
             };
-            let lines: Vec<_> = std::iter::repeat_n(Line::default(), usize::from(padding))
-                .chain(text.lines().enumerate().map(|(index, line)| {
-                    control_line(
-                        state,
-                        line,
-                        if dialogue && index > 0 {
-                            state.scene.secondary_foreground()
-                        } else {
-                            INK
-                        },
-                        background,
-                        hovered,
-                    )
-                }))
-                .collect();
+            let lines: Vec<_> = text.lines().enumerate().map(|(index, line)| {
+                let ink = if dialogue && index > 0 { state.scene.secondary_foreground() } else { INK };
+                let label = control_line(state, line, ink, background, hovered);
+                if dialogue && index == 0 {
+                    label.add_modifier(Modifier::BOLD)
+                } else {
+                    label
+                }
+            }).collect();
             frame.render_widget(
                 Paragraph::new(lines)
                     .style(style().bg(background))
@@ -2492,15 +2455,21 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
         .as_ref()
         .is_some_and(|entry| matches!(entry.kind, Kind::Dialogue { .. }));
     let width = if human {
-        area.width.saturating_mul(92) / 100
+        area.width.saturating_sub(4).clamp(40, 92)
     } else {
         (area.width.saturating_mul(64) / 100).max(64)
     }
     .min(area.width.saturating_sub(2));
-    let mut height = if is_dialogue {
-        area.height.saturating_mul(94) / 100
-    } else if human {
-        (area.height.saturating_mul(88) / 100).max(28)
+    let mut height = if human {
+        if state.response.expanded || state.information.expanded {
+            area.height
+        } else if is_dialogue {
+            // A short list should not turn a one-line note into half a screen.
+            let choices = state.option_count().min(5) as u16;
+            (20 + choices * 4).max(30)
+        } else {
+            30
+        }
     } else {
         (area.height.saturating_mul(88) / 100).max(22)
     }
@@ -2552,19 +2521,15 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
     let inner = view::rounded().inner(panel);
     let padding = if inner.width > 60 { 2 } else { 1 };
     let close_width = 4.min(inner.width.saturating_sub(padding * 2));
-    let close = Rect::new(
-        inner.right().saturating_sub(close_width),
-        if human { panel.y } else { inner.y },
-        close_width,
-        if human {
-            3.min(panel.height)
-        } else if inner.height >= 20 {
-            3
-        } else {
-            1
-        },
-    );
-    let header_width = inner.width.saturating_sub(padding * 2 + close_width + 1);
+    let mut close = if human {
+        view::menu_close_at(panel)
+    } else {
+        Rect::new(
+            inner.right().saturating_sub(close_width), inner.y, close_width,
+            if inner.height >= 20 { 3 } else { 1 },
+        )
+    };
+    let header_width = inner.width.saturating_sub(close_width + 3);
     let heading = entry.as_ref().map_or_else(
         || Cow::Borrowed("Shared Questions"),
         |entry| match &entry.kind {
@@ -2599,6 +2564,9 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
         None,
         if human { 16 } else { 10 },
     );
+    if human && body.y >= inner.y.saturating_add(4) {
+        close.y += 1;
+    }
     geometry.hits.push(Hit::plain(panel, Target::ProjectPopup));
     if body.height < 3 || body.width < 8 {
         state.focus = (!close.is_empty()).then_some(Action::Close);
@@ -2619,12 +2587,16 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
     );
     let shortcut = if selector {
         "Arrows/Tab focus · Enter/Space activate · PageUp/PageDown scroll · Esc close"
+    } else if human && content.width < 60 {
+        if state.editing { "Esc navigate · Tab next" } else { "Tab focus · Enter select · Esc close" }
     } else if state.editing {
-        "Arrows move cursor · Shift+arrows select · Esc navigate · Tab next control · Ctrl+S submit"
+        "Esc navigate · Tab next · Ctrl+E expand · Shift+arrows select"
     } else if multiple_questions {
-        "Arrows/Tab focus · Enter activate/edit · Shift+←/→ or Alt+←/→ step · Alt+N note · Ctrl+S submit · PageUp/PageDown scroll · Esc close"
-    } else if !state.answers.is_empty() {
-        "Arrows/Tab focus · Enter activate/edit · Alt+N note · Ctrl+S submit · PageUp/PageDown scroll · Esc close"
+        "Tab focus · Enter select · Alt+←/→ question · Alt+N note · Esc close"
+    } else if is_dialogue {
+        "Tab focus · Enter select/edit · Alt+N note · Esc close"
+    } else if human {
+        "Tab focus · Enter edit · Ctrl+E expand · Esc close"
     } else {
         "Arrows/Tab focus · Enter activate/edit · Ctrl+S submit · PageUp/PageDown scroll · Esc close"
     };
@@ -2668,7 +2640,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
         frame.render_widget(
             Block::default()
                 .borders(Borders::TOP)
-                .border_style(style().fg(if human { SECONDARY } else { accent })),
+                .border_style(style().fg(if human { view::MENU_DIVIDER } else { accent })),
             footer_layout.divider,
         );
     }
@@ -2786,7 +2758,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
             }
         } else {
             Cow::Borrowed(match &entry.kind {
-                Kind::Task => "Complete the requested task:",
+                Kind::Task => "",
                 Kind::Route { .. } if !entry.body.is_empty() => &entry.body,
                 _ => &entry.title,
             })
@@ -2795,13 +2767,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
         let dialogue_options_height = dialogue_blocks.as_ref().map_or(0, |blocks| {
             blocks.iter().fold(0u16, |height, (text, option)| {
                 height.saturating_add(
-                    card_height(
-                        text,
-                        content.width.saturating_sub(2),
-                        option.is_some(),
-                        true,
-                    )
-                    .0,
+                    card_height(text, content.width.saturating_sub(2), option.is_some(), true),
                 )
             })
         });
@@ -2814,27 +2780,22 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
                 4 + dialogue_options_height.min(content.height / 2)
                     + u16::from(questions.len() > 1),
             )
-        } else if matches!(entry.kind, Kind::Task) {
-            (content.height / 3).min(content.height.saturating_sub(4))
         } else {
             content.height / 3
         };
-        let title_height = (Paragraph::new(title.as_ref())
-            .wrap(Wrap { trim: false })
-            .line_count(content.width.saturating_sub(2).max(1)) as u16)
-            .min(title_limit)
-            .max(u16::from(content.height > 0));
-        let title_area = rows(&mut content, title_height);
-        state.title_area = title_area;
-        if matches!(entry.kind, Kind::Task) {
-            frame.render_widget(
-                Paragraph::new(title.as_ref())
-                    .style(style().fg(accent).add_modifier(Modifier::BOLD)),
-                title_area,
+        if !title.is_empty() {
+            let title_height = (Paragraph::new(title.as_ref())
+                .wrap(Wrap { trim: false })
+                .line_count(content.width.saturating_sub(2).max(1)) as u16)
+                .min(title_limit)
+                .max(1);
+            state.title_area = rows(&mut content, title_height);
+            let ink = if is_dialogue { style().fg(accent).add_modifier(Modifier::BOLD) } else { style() };
+            state.title_max_scroll = scroll_content(
+                frame, title.as_ref(), state.title_area, &mut state.title_scroll, ink,
             );
         } else {
-            state.title_max_scroll =
-                scroll_content(frame, title.as_ref(), title_area, &mut state.title_scroll);
+            state.title_max_scroll = 0;
         }
         if matches!(entry.kind, Kind::Dialogue { .. })
             && content.height
@@ -2857,7 +2818,16 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
             if let Kind::Dialogue { questions, .. } = &entry.kind {
                 if questions.len() > 1 {
                     let tools = rows(&mut content, 1);
-                    let segment = tools.width.saturating_sub(1) / 2;
+                    let segment = (tools.width.saturating_sub(9) / 2).min(12);
+                    let progress = Rect::new(
+                        tools.x, tools.y, tools.width.saturating_sub(2 * segment + 1), tools.height,
+                    );
+                    let position = if progress.width >= 19 {
+                        format!("Question {} of {}", state.question_index + 1, questions.len())
+                    } else {
+                        format!("{}/{}", state.question_index + 1, questions.len())
+                    };
+                    frame.render_widget(Paragraph::new(position).style(style().fg(INK)), progress);
                     for (index, (label, action, enabled)) in [
                         (
                             "Previous",
@@ -2879,7 +2849,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
                             label,
                             action,
                             Rect::new(
-                                tools.x + index as u16 * (segment + 1),
+                                progress.right() + index as u16 * (segment + 1),
                                 tools.y,
                                 segment,
                                 tools.height,
@@ -2889,13 +2859,14 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
                     }
                 }
             }
-            let collapsed_input_height = if matches!(entry.kind, Kind::Dialogue { .. }) {
-                let options_height = dialogue_options_height.min(content.height.saturating_sub(4));
-                ((panel.height.saturating_mul(17) / 100).max(3) + 2)
-                    .min(content.height.saturating_sub(options_height))
+            // Give short questions' unused card rows to the editor. Long lists
+            // scroll independently and never displace the last editable row.
+            let collapsed_input_height = if is_dialogue {
+                content.height.saturating_sub(dialogue_options_height.saturating_add(1)).max(4)
+            } else if state.information.expanded {
+                4
             } else {
-                ((panel.height.saturating_mul(17) / 100).max(3) + 2)
-                    .min(content.height.saturating_sub(1))
+                (content.height / 3).max(4)
             };
             let input_height = state.response.presentation_height(
                 collapsed_input_height.saturating_sub(1),
@@ -2931,14 +2902,13 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
                 primary_label = "Send";
             } else {
                 let info_height = state.information.presentation_height(
-                    (panel.height.saturating_mul(29) / 100 + 1).max(8),
+                    content.height,
                     content.height,
                 );
                 task_information(frame, state, rows(&mut content, info_height));
                 primary_label = "Done";
             }
-            let note = state.editing_note;
-            composer(frame, state, entry, input, elapsed, note);
+            composer(frame, state, entry, input, elapsed);
         }
         primary_enabled = state.primary_enabled();
         if state.request.is_some() {
@@ -2953,7 +2923,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
     }
     let available_width = buttons.width.saturating_sub(1);
     let later_width = 18.min(available_width / 2);
-    let primary_width = 14.min(available_width.saturating_sub(later_width));
+    let primary_width = (if human { 18 } else { 14 }).min(available_width.saturating_sub(later_width));
     let primary = Rect::new(
         buttons.right().saturating_sub(primary_width),
         buttons.y,
@@ -2967,12 +2937,16 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
         buttons.height,
     );
     let status_width = later.x.saturating_sub(buttons.x);
-    if !human && !stacked_status && status_width >= 18 {
+    if !stacked_status && status_width >= 20 {
+        let status = match state.question() {
+            Some(question) if question.options.is_empty() && !question.allow_custom_input => "Note optional",
+            Some(question) if question.multi => "Select any number",
+            Some(_) => "Select one answer",
+            None => entry.as_ref().map_or("Pending questions", |entry| entry.status),
+        };
         copy(
             frame,
-            entry
-                .as_ref()
-                .map_or("Pending questions", |entry| entry.status),
+            status,
             Rect::new(
                 buttons.x,
                 buttons.y + buttons.height.saturating_sub(1) / 2,
@@ -3172,7 +3146,7 @@ mod tests {
             .filter(|(_, action)| matches!(action, Action::Choice(_)))
             .collect();
         assert_eq!(choices.len(), 3);
-        assert!(choices.iter().all(|(rect, _)| rect.height >= 4));
+        assert!(screen.contains("Other (type your own)"));
         assert_eq!(
             app.interventions
                 .hits
@@ -3975,7 +3949,7 @@ mod tests {
         let serial = app.interventions.next_refresh();
         app.interventions.refresh(serial, &[question], &[snapshot]);
         render(&mut app);
-        let expected = "Title: Actual task title\n\nDescription:\nFirst description line\nSecond description line";
+        let expected = "Actual task title\n\nFirst description line\nSecond description line";
         app.interventions.action(Action::Information, &app.work);
         app.interventions.key(
             KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),

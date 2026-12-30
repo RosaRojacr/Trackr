@@ -399,7 +399,7 @@ impl TodoItemExecution {
     pub(crate) fn validate(&self) -> Result<(), ValidationError> {
         if self.instructions.trim().is_empty() || self.instructions.chars().nth(5000).is_some() {
             return Err(ValidationError::new(
-                "execution instructions must contain 1..=5000 characters",
+                "Enter 1–5000 characters for the execution instructions.",
             ));
         }
         validate_model(&self.model)
@@ -460,7 +460,7 @@ fn normalize_todo_phases(
         item_count = item_count.saturating_add(phase.items.len());
         if phase.items.is_empty() || item_count > MAX_TODO_ITEMS {
             return Err(ValidationError::new(
-                "Each authored phase needs at least one item, with at most 4096 items total; use phases:[] for an empty plan",
+                "Each phase needs at least one item. The full plan can have up to 4096 items. For an empty plan, use phases:[]",
             ));
         }
         phase.title = todo_label(
@@ -620,28 +620,28 @@ impl AgenticLoopPattern {
     pub const fn description(self) -> &'static str {
         match self {
             Self::Autonomous => {
-                "Observe the current state, take the next useful action, and adapt until the end condition is met. Best for open-ended work where the agent can judge progress without a separate gate."
+                "The agent chooses what to do next based on the results so far. It checks its own progress until it meets the end condition."
             }
             Self::EvaluatorOptimizer => {
-                "Improve the work in repeated passes, with an independent Reviewer critiquing each iteration. Best when output quality benefits from explicit feedback before completion."
+                "An independent Reviewer critiques the work on each iteration. The agent uses that feedback to improve the next draft."
             }
             Self::RetryRecovery => {
-                "Attempt the work, diagnose failures, and change strategy before trying again. Best for fallible operations where recovery should stay within one loop."
+                "If an attempt fails, the agent looks for the cause and tries a different approach. Retries stay in the same loop."
             }
             Self::Monitor => {
-                "Observe external state and respond when action is needed, waiting the configured interval between checks. Best for tasks driven by changes outside the agent."
+                "The agent checks for changes at the interval you set. It responds when something needs attention."
             }
             Self::PlanExecuteReplan => {
-                "Create a plan, execute its next step, and revise the plan as new information appears. Best for multi-step work whose route may change while the goal stays fixed."
+                "The agent makes a plan and carries out the next step. It revises the plan as it learns more, keeping the same goal."
             }
             Self::VerifyRepair => {
-                "Run the configured verification command after each attempt and repair any reported failure. Completion requires the verifier to succeed, making this pattern suitable for objectively checkable work."
+                "Trackr runs your verification command after each attempt. The agent works on any failures, and the loop can only finish successfully if the command passes."
             }
             Self::HumanCheckpoint => {
-                "Pause at meaningful decision points so a person can review progress or provide direction. Use this pattern when consequential choices should not be made autonomously."
+                "The agent pauses each iteration to ask for your input. Review its progress and decide how to proceed."
             }
             Self::EscalationFallback => {
-                "After the configured iteration threshold is reached, dispatch exactly one fallback child on the next iteration using the fallback agent and model. The root remains responsible for the loop afterward, without repeated escalation or silently switching its own identity."
+                "On the first iteration after the threshold you set, the main agent calls the fallback agent once using the fallback model. The main agent keeps its own role and stays in charge of the loop."
             }
         }
     }
@@ -677,7 +677,7 @@ impl SubagentDefinition {
         if !(1..=64).contains(&agent.len())
             || !agent.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
         {
-            return Err("subagent agent must be an exact 1-64 character native role (ASCII letters, digits, underscore or hyphen)");
+            return Err("Use the exact native role for the subagent: 1–64 ASCII letters, digits, underscores or hyphens.");
         }
         let task = task.trim();
         if task.is_empty() || task.chars().nth(5000).is_some() {
@@ -758,12 +758,12 @@ impl TaskConfig {
                     }
                     (AgenticLoopPattern::Monitor, _) => {
                         return Err(ValidationError::new(
-                            "monitor loops require poll_interval_seconds between 5 and 3600",
+                            "For Monitor & Respond, set poll_interval_seconds to a value from 5 to 3600.",
                         ));
                     }
                     (_, Some(_)) => {
                         return Err(ValidationError::new(
-                            "poll_interval_seconds is only valid for monitor loops",
+                            "Only Monitor & Respond supports poll_interval_seconds.",
                         ));
                     }
                     (_, None) => None,
@@ -783,12 +783,12 @@ impl TaskConfig {
                     }
                     (AgenticLoopPattern::VerifyRepair, _, _) => {
                         return Err(ValidationError::new(
-                            "verify_repair loops require a nonempty verification_command of at most 2000 characters and verification_timeout_seconds between 5 and 300",
+                            "For Verify & Repair, enter a verification_command of 1–2000 characters and set verification_timeout_seconds to a value from 5 to 300.",
                         ));
                     }
                     (_, Some(_), _) | (_, _, Some(_)) => {
                         return Err(ValidationError::new(
-                            "verification fields are only valid for verify_repair loops",
+                            "Only Verify & Repair supports verification fields.",
                         ));
                     }
                     (_, None, None) => (None, None),
@@ -809,12 +809,12 @@ impl TaskConfig {
                     }
                     (AgenticLoopPattern::EscalationFallback, _, _, _) => {
                         return Err(ValidationError::new(
-                            "escalation_fallback loops require fallback_agent, fallback_model, and escalate_after_iterations between 1 and max_iterations - 1",
+                            "For Escalation & Fallback, choose a fallback_agent and fallback_model. Set escalate_after_iterations to at least 1 and less than max_iterations.",
                         ));
                     }
                     (_, Some(_), _, _) | (_, _, Some(_), _) | (_, _, _, Some(_)) => {
                         return Err(ValidationError::new(
-                            "fallback fields are only valid for escalation_fallback loops",
+                            "Only Escalation & Fallback supports fallback fields.",
                         ));
                     }
                     (_, None, None, None) => (None, None, None),
@@ -843,7 +843,7 @@ impl TaskConfig {
             }),
             Self::Subagents { mut agents } => {
                 if !(1..=MAX_SUBAGENTS).contains(&agents.len()) {
-                    return Err(ValidationError::new("subagents requires 1-16 assignments"));
+                    return Err(ValidationError::new("Assign between 1 and 16 subagents."));
                 }
                 let mut names = HashSet::with_capacity(agents.len());
                 for child in &mut agents {
@@ -964,7 +964,7 @@ pub struct TaskImageImportResponse {
 pub fn validate_task_images(images: &[TaskImage]) -> Result<(), ValidationError> {
     if images.len() > MAX_TASK_IMAGES {
         return Err(ValidationError::new(
-            "images must contain at most 20 images",
+            "A task can have up to 20 images.",
         ));
     }
     let mut total = 0;
@@ -1310,6 +1310,8 @@ pub struct ManagedAgent {
     pub id: Uuid,
     pub project_id: Uuid,
     pub name: String,
+    /// Current exact selected model, synchronized with the owned Herdr/OMP
+    /// session in both directions. Native /model changes appear on roster polling.
     pub model: String,
     pub color: String,
     /// Named-agent intent only; project playback and quota gates still apply.
@@ -1343,7 +1345,8 @@ pub struct CreateManagedAgent {
 pub struct UpdateManagedAgent {
     /// Trimmed nonblank name, at most 100 characters, without control characters.
     pub name: String,
-    /// Exact credential-available selector; a live session changes only after native confirmation.
+    /// Exact credential-available selector; live changes require native confirmation.
+    /// Herdr /model changes also update this policy without replacing the conversation.
     pub model: String,
     /// Exact lowercase #rrggbb.
     pub color: String,
@@ -1888,7 +1891,7 @@ impl CreateTaskList {
             .transpose()?;
         if self.task_type_preferences.ask_user != 1 && self.ask_user_target.is_none() {
             return Err(ValidationError::new(
-                "ask_user_target is required unless Ask User is disabled",
+                "Select an Ask User target or disable Ask User.",
             ));
         }
         if self.task_type_preferences.ask_user == 1 {
@@ -2156,7 +2159,7 @@ pub struct UpdateProjectGoals {
 
 pub fn validate_project_goals(goals: &str) -> Result<(), ValidationError> {
     if goals.chars().nth(MAX_PROJECT_GOALS_CHARS).is_some() {
-        return Err(ValidationError::new("Workspace goals must be at most 10000 Unicode scalar values."));
+        return Err(ValidationError::new("Workspace goals can contain up to 10000 characters."));
     }
     Ok(())
 }
@@ -2532,7 +2535,7 @@ fn normalized_required(
     let value = trimmed(value);
     if value.is_empty() || value.chars().nth(maximum).is_some() {
         return Err(ValidationError::new(format!(
-            "{field} must contain 1..={maximum} characters"
+            "{field} must contain between 1 and {maximum} characters"
         )));
     }
     Ok(value)

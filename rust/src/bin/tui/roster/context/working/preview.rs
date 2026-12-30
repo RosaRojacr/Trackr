@@ -26,10 +26,7 @@ impl Working {
                         let Some(index) = doc.categories.iter().position(|c| c.id == entry.category_id) else { continue };
                         group = index;
                     }
-                    let bytes = match &self.editor {
-                        Some(ed) if ed.entry == entry.id && (!ed.input.text.is_empty() || entry.markdown.is_some()) => Some(ed.input.text.len()),
-                        _ => entry.markdown.as_ref().map(String::len),
-                    };
+                    let bytes = self.find_draft_text(entry).filter(|text| !text.is_empty() || entry.markdown.is_some()).map(str::len);
                     if let Some(bytes) = bytes {
                         authored = true;
                         counts[group] += bytes.div_ceil(4) as u64;
@@ -39,22 +36,22 @@ impl Working {
         }
         let sum: u64 = counts.iter().sum();
         if doc.source.is_none() {
-            menu_text(f, scene, heading, "Working text composition · not window usage", LILAC, BG);
-            if sum == 0 { menu_text(f, scene, bar, "No working text to estimate", LINE_NUMBER, PAPER); return; }
+            menu_text(f, scene, heading, "Working copy · not live context usage", LILAC, BG);
+            if sum == 0 { menu_text(f, scene, bar, "No text to estimate yet", LINE_NUMBER, PAPER); return; }
             let parts = doc.categories.iter().zip(counts).map(|(c,n)| (c.presentation.name.as_str(), c.presentation.color.parse().unwrap_or(LILAC), n));
             let cell = scene.enabled.then(crate::tui::graphics::Metrics::current).flatten();
             self.legend_end = composition::paint_segments(f, scene, bar, legend, cell, sum, parts, &mut self.legend_row);
             return;
         }
-        let title = if authored { format!("Working preview · ~{sum} tokens · authored text only") }
-            else { "Working preview · authored text only".into() };
+        let title = if authored { format!("Draft preview · ~{sum} tokens · your text only") }
+            else { "Draft preview · your text only".into() };
         menu_text(f, scene, heading, &title, LILAC, BG);
         let same_source = doc.source.as_ref().is_some_and(|s| runtime.session_id.as_deref() == Some(s.session_id.as_str()) && runtime.attempt == s.attempt);
         let cap = same_source.then(|| usage.capacity()).flatten();
         let unavailable = match (authored, cap) {
-            (false, _) => Some("No authored text to estimate"),
-            (_, None) => Some("No matching window capacity; percentages unavailable"),
-            (_, Some(n)) if sum > n => Some("Draft estimate exceeds window capacity; no proportional fit"),
+            (false, _) => Some("No draft text to estimate yet"),
+            (_, None) => Some("Window size unknown · percentages unavailable"),
+            (_, Some(n)) if sum > n => Some("The draft estimate exceeds the context window. Percentages aren’t shown."),
             _ => None,
         };
         if let Some(reason) = unavailable {

@@ -169,7 +169,7 @@ pub(crate) fn save(
         && super::completion_checks::configured(&tx, project)?
     {
         return Err(StoreError::ProjectConflict(
-            "Operator-enrolled completion criteria bind this exact goals revision; the goals cannot be edited.".into(),
+            "An operator set completion criteria for this version of the goals, so the goals can't be edited.".into(),
         ));
     }
     if let Some(reason) = &current.reason {

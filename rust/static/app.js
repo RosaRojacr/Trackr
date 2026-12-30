@@ -72,7 +72,6 @@
   };
   const interventionNoteLabel = () => {
     const input = $("intervention-response"), label = $("intervention-response-label");
-    label.classList.add("menu-label-row");
     label.textContent = menuLabel(label.dataset.title || "Add a note", label.dataset.requirement || "Optional", input.hasAttribute("maxlength") ? [[...input.value].length, input.maxLength] : null);
   };
   const multilineEditors = new WeakMap();
@@ -86,13 +85,16 @@
     const chrome = ["paddingTop", "paddingBottom", "borderTopWidth", "borderBottomWidth"].reduce((total, key) => total + (parseFloat(style[key]) || 0), 0);
     const body = input.closest('.editor-body, .intervention-body, [role="tabpanel"]'), dialog = input.closest("dialog");
     const viewport = window.visualViewport?.height || innerHeight;
-    let available = body?.clientHeight || Math.min(viewport * .65, dialog?.clientHeight || viewport);
+    // The question dialog grows with its contents. Measure against its cap,
+    // not its current height, leaving three rows for the prompt and choices.
+    const reply = input.id === "intervention-response";
+    let available = reply ? parseFloat(getComputedStyle(dialog).maxHeight) - 3 * row
+      : body?.clientHeight || Math.min(viewport * .65, dialog?.clientHeight || viewport);
     if (!body && dialog) {
-      for (const fixed of dialog.querySelectorAll(".menu-header, .intervention-header, .intervention-content-heading, .intervention-footer, .dialog-actions, .editor-keyboard-help")) available -= fixed.offsetHeight;
+      for (const fixed of dialog.querySelectorAll(".menu-header, #intervention-workspace-goals, .intervention-content-heading, .dialog-actions, .editor-keyboard-help")) available -= fixed.offsetHeight;
     }
-    // The scrollable body keeps the title/dividers/actions out of the field's
-    // maximum. Very short windows may render below three rows, not over a footer.
-    const maximum = Math.max(1, Math.min(viewport - 80, available - 80));
+    // In short windows the question and editor scroll together above actions.
+    const maximum = reply ? Math.max(6 * row + chrome, available - 80) : Math.max(1, Math.min(viewport - 80, available - 80));
     return { row, minimum: Math.min(maximum, row * 3 + chrome), maximum };
   };
   const multilineOwner = (input) => [
@@ -665,7 +667,7 @@
   const connectionOnly = (task) => task?.trigger_mode === "connection_only";
   const requiresConnectionEntry = (task) => ["connection_only", "connection_only_entry_fifo_exit"].includes(task?.trigger_mode);
   const taskTriggerLabelText = (task) => task?.trigger_mode === "connection_only" ? "connection_only · Connection only" : !task?.trigger_mode || task.trigger_mode === "fifo" ? "fifo · Queue admission" : TASK_TRIGGER_MODES.find((mode) => mode.value === task.trigger_mode)?.label || task.trigger_mode;
-  const connectionOnlyHelp = "Connection-only entry requires a resolved, selected Connection. Goal recovery does not create a new selection; FIFO and manual Doing cannot start it.";
+  const connectionOnlyHelp = "Only a resolved Connection that selects this task can start it. FIFO and manual Doing can’t start it, and goal recovery won’t create a new selection.";
   const isSteeringTask = (task) => isNativeTask(task) && task.native_source.steering === true;
   const steeringCardTitle = (task) => `Steering · ${task.description?.trim() ? task.description : task.images?.length ? "Image attachment" : "Empty message"}`;
   const failedTerminalTask = (task) => task?.status === "done" && task.execution_state === "failed";
@@ -677,7 +679,7 @@
     const activity = task.native_source.activity;
     return activity === "offline" && !failedTerminalTask(task) ? "offline · outcome unknown" : activity === "archived" ? "archived · non-executable" : activity;
   };
-  const nativeReadOnlyMessage = "Herdr observed · non-executable in Trackr. Editing and execution controls are unavailable. Duplicate creates a fresh managed Standard To-do from this saved prompt; Connect explicitly creates managed replay copies. Neither controls the original session. Delete removes only this observation from Trackr; Herdr work and history are unaffected, and this prompt will not reappear on sync or restart.";
+  const nativeReadOnlyMessage = "Observed in Herdr · non-executable in Trackr. You can’t edit or run the original session here. Duplicate creates a managed Standard To-do from the saved prompt. Connect creates managed copies for replay. Delete removes only this observation from Trackr. Herdr work and history stay intact, and this prompt won’t reappear after a sync or restart.";
   const requireManagedTask = (task) => { if (isNativeTask(task)) throw new Error(nativeReadOnlyMessage); };
   const loopCardProgress = (item) => {
     const task = item.task, config = task?.task_config;
@@ -791,7 +793,7 @@
   const screenshotAction = async (action) => {
     if (action === "prompt" && screenshotReadRequired) throw new Error(screenshotReadWarning);
     const target = action === "prompt" ? screenshotTarget() : {};
-    if (!target) throw new Error("Select a live agent in the main header; screenshots remain Armed.");
+    if (!target) throw new Error("Select a live agent in the main header. Your screenshots are still Armed.");
     await mutate(`/api/screenshots/${action}`, "POST", target, (value) => {
       acceptScreenshots(value, false);
       // An acknowledged action supersedes every screenshot read started before its reply.
@@ -801,11 +803,11 @@
       screenshotReadRequired = true;
       message(screenshotWarning(screenshotSnapshot), true, "screenshots-status");
     });
-    message(action === "take" ? "Full-screen screenshot captured at native resolution and Armed." : action === "prompt" ? "Screenshots pasted as an image-only native prompt to the header-selected agent; that batch is Archived." : "Armed screenshots moved to Archived; no images were deleted or sent.");
+    message(action === "take" ? "Captured the full screen at native resolution. The screenshot is Armed." : action === "prompt" ? "Pasted the screenshots as an image-only native prompt for the agent selected in the header. This batch is now Archived." : "Moved Armed screenshots to Archived. No images were deleted or sent.");
   };
   const graphLayoutKey = () => S.view === "dag" ? `${S.view}:${S.graphDirection}` : S.view;
-  setTooltip($("presence-afk"), "Deletes Ask User and Prompt User to Complete Task tasks when they reach execution.");
-  setTooltip($("presence-active"), "Allows Ask prompts and task-completion requests.");
+  setTooltip($("presence-afk"), "Deletes tasks of type Ask User or Prompt User to Complete Task when they’re ready to run.");
+  setTooltip($("presence-active"), "Allows Ask User prompts and task completion requests.");
   const acceptPresence = (presence) => {
     if (!presence || !["active", "afk"].includes(presence.mode)) throw new Error("Invalid user presence response.");
     const changed = presence.mode !== S.userPresence?.mode;
@@ -827,17 +829,17 @@
   const bindingReady = () => projectBinding()?.status === "ready" && !projectDrafts.projects[S.selectedProjectId]?.pending;
   const requireProjectBinding = () => {
     const binding = projectBinding();
-    if (!bindingReady() || !binding.workspace_id || !binding.cwd) throw new Error(`Project workspace is ${projectDrafts.projects[S.selectedProjectId]?.pending ? "awaiting an operation result" : binding?.status || "unavailable"}. Refresh project status or retry the retained operation before submitting work.`);
+    if (!bindingReady() || !binding.workspace_id || !binding.cwd) throw new Error(`Project workspace is ${projectDrafts.projects[S.selectedProjectId]?.pending ? "awaiting an operation result" : binding?.status || "unavailable"}. Refresh project status or retry the original request before submitting work.`);
     return binding;
   };
   const bindingSummary = (project = selectedProject()) => {
-    if (project && isProvisionalProject(project.id) && projectCreationPending()) return "Creating workspace… Herdr has not confirmed its identity yet.";
+    if (project && isProvisionalProject(project.id) && projectCreationPending()) return "Creating workspace… Waiting for Herdr to confirm the workspace ID.";
     const binding = project?.workspace_binding;
-    return project ? `${project.name} · workspace ${binding?.status || "unavailable"} · ${binding?.workspace_id || "not yet available"}${binding?.cwd ? ` · cwd ${binding.cwd}` : " · execution directory unavailable"}${binding?.error ? ` · ${binding.error}` : ""}. Project membership does not authorize execution.` : "Select or create a project. Tasks and routing belong to its workspace; execution has separate requirements.";
+    return project ? `${project.name} · workspace ${binding?.status || "unavailable"} · ${binding?.workspace_id || "ID pending"}${binding?.cwd ? ` · ${binding.cwd}` : " · working directory unavailable"}${binding?.error ? ` · ${binding.error}` : ""}. You need separate permission to run tasks.` : "Select or create a project to see its tasks and connections. You need separate permission to run tasks.";
   };
   let suppressDragClick = false;
-  const checklistHelp = "Expand checklist / Collapse checklist changes only this local display, shared by Kanban and Graph. Unfinished lists start expanded, including empty phases. The checklist collapses once when all items complete, execution succeeds, or the task moves to Done, even with subagent details attached. A failed native observation in Done keeps unfinished items visible. Reopen to inspect the checklist and children; this survives polls and view changes. Disclosure resets when completion or generation changes. Scroll long text to read every item. Disclosure is unavailable during a drag or connection pick; it never changes execution or checklist status.";
-  const boardHelp = () => `B/Shift+B selects the previous/next owner. Selecting a live agent here or in Agents focuses its Herdr pane; selecting it in Herdr updates Trackr. ${S.view === "dag" ? "Wheel zooms (50–160%); Shift+wheel pans; G rotates agent lanes." : "Drag managed cards within a column to reorder, or across columns to change status."} ${S.view === "dag" ? "Grab a managed task or an attached checklist node to drag them together. Drop an inactive agent task into another named lane to adopt its owner and model at the indicated queue position. " : ""}Native observations remain read-only. ${checklistHelp}`;
+  const checklistHelp = "Expanding or collapsing a checklist changes only your view. Unfinished lists start open, even if a phase is empty. Lists close when all items finish, the task succeeds or it moves to Done. Failed Herdr tasks in Done still show unfinished items. Reopen a list to see its items and child agents. Scroll for more text. Trackr remembers your choice until the completion status changes or the checklist is replaced. Finish dragging or choosing a connection before opening or closing a list.";
+  const boardHelp = () => `Press B for the next owner or Shift+B for the previous one. Selecting a live agent on the board or in Agents focuses its Herdr pane. Selecting the pane in Herdr updates Trackr. ${S.view === "dag" ? "Scroll to zoom (50–160%). Shift+scroll to pan. Press G to rotate lanes. Drag a task or its checklist to move both. Drop an inactive task in another named lane to assign that agent and model at the indicated queue position." : "Drag Trackr tasks within a column to reorder them or across columns to change their status."} Tasks observed in Herdr are read-only. ${checklistHelp}`;
   const afkGhosts = new Map(), seenAfkDeletions = new Map();
   const visibleAfkGhosts = () => [...afkGhosts.values()].filter((ghost) => ghost.projectId === S.selectedProjectId);
   const acceptTaskList = (snapshot) => {
@@ -887,7 +889,7 @@
   const number = (id, min, max) => { const value = Number($(id).value); if (!Number.isSafeInteger(value) || value < min || value > max) throw new Error(`${$(id).closest("label")?.textContent.trim() || id} must be an integer from ${min} to ${max}.`); return value; };
   const scopedPath = (path, projectId = S.selectedProjectId) => {
     const bare = path.split("?")[0];
-    if (bare === "/api/tasks/completed" && !projectId) throw new Error("Clean-up requires an explicit project.");
+    if (bare === "/api/tasks/completed" && !projectId) throw new Error("Select a project before using Clean-up.");
     const scoped = bare === "/api/queue" || bare === "/api/tasks" || bare === "/api/task-lists" || bare.startsWith("/api/tasks/")
       || bare === "/api/managed-agents" || bare.startsWith("/api/managed-agents/")
       || bare === "/api/hierarchy" || bare === "/api/models" || bare === "/api/spaces"
@@ -1109,7 +1111,7 @@
       S.projectActivity.set(entry.value.id, entry.value.activity); interventions.snapshots.set(entry.value.id, entry.value.snapshot);
     }
     const failures = result.filter((entry) => entry.status === "rejected");
-    if (failures.length) message(`Some project attention states could not be refreshed: ${failures.map((entry) => entry.reason.message).join("; ")}. Last snapshots retained.`, true, "project-message");
+    if (failures.length) message(`Couldn’t refresh alerts for some projects: ${failures.map((entry) => entry.reason.message).join("; ")}. Showing the last known status.`, true, "project-message");
     renderProjects(); renderInterventions(); controls();
   };
   const refreshNativeSource = async () => {
@@ -1164,11 +1166,11 @@
     }
     if (changedSelection) activateProject(selected);
     else { S.selectedProjectId = selected?.id ?? null; renderProjects(); controls(); }
-    if (!selected && authoritative && (changedSelection || $("message").textContent === "Loading workspace…")) message("No active workspaces. Create a project to begin. Local drafts are retained.");
+    if (!selected && authoritative && (changedSelection || $("message").textContent === "Loading workspace…")) message("No active workspaces. Create a project to begin. Your local drafts are still available.");
     return changedSelection;
   };
   const projectSourceMessage = (error) => {
-    const text = error ? `Workspace source unavailable: ${error}. Known workspaces and drafts are retained; membership may be stale. Retrying read-only membership updates automatically; workspace recovery requires Reconnect.` : "";
+    const text = error ? `Can’t refresh workspaces. ${String(error).trimEnd().replace(/\.$/u, "")}. Your drafts are safe. The workspace list may be out of date. Trackr will keep checking without making changes. Use Reconnect to restore the connection.` : "";
     if ($("project-source-message").textContent !== text) message(text, Boolean(error), "project-source-message");
     $("project-source-message").hidden = !error;
   };
@@ -1250,7 +1252,7 @@
           // owns membership; browsing changes locally before this request starts.
           await request("/api/projects/selected", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ project_id: id }), signal: controller.signal }, "");
         } catch (error) {
-          if (!projectChanges.stopped && id === S.selectedProjectId && epoch === S.projectEpoch) message(`Selected locally; the saved selection could not be confirmed: ${error.message}.`, true, "project-message");
+          if (!projectChanges.stopped && id === S.selectedProjectId && epoch === S.projectEpoch) message(`Selected in this browser, but Trackr couldn’t confirm the saved selection: ${error.message}.`, true, "project-message");
         } finally { clearTimeout(timeout); projectSelection.controller = null; }
       }
     } finally { projectSelection.running = false; }
@@ -1292,17 +1294,17 @@
     const legacy = sessionStorage.getItem("trackr.project-binding-drafts.v1");
     if (legacy) {
       const previous = JSON.parse(legacy);
-      if (previous.create?.pending || Object.values(previous.projects || {}).some((draft) => draft.pending)) throw new Error("An operation from the previous project controls is unresolved. Its original request remains in session storage; reconcile it before using the new controls.");
+      if (previous.create?.pending || Object.values(previous.projects || {}).some((draft) => draft.pending)) throw new Error("A previous project change is still unresolved. Check its outcome before using the new controls. This browser session still has the original request.");
       sessionStorage.removeItem("trackr.project-binding-drafts.v1");
     }
     const stored = sessionStorage.getItem(projectStorageKey);
     if (stored) projectDrafts = restoreProjectDrafts(stored);
-  } catch (error) { projectStorageError = `Project operation recovery failed: ${error.message}. Mutations are disabled so an unknown operation cannot be repeated under a new UUID.`; }
+  } catch (error) { projectStorageError = `Couldn’t recover the previous project request: ${error.message}. Project changes are disabled to avoid repeating the request under a new UUID.`; }
   S.projectOpen = Boolean(projectStorageError || projectDrafts.create.pending || Object.values(projectDrafts.projects).some((draft) => draft.pending));
   const persistProjectDrafts = () => {
     if (projectStorageError) throw new Error(projectStorageError);
     try { sessionStorage.setItem(projectStorageKey, JSON.stringify(projectDrafts)); }
-    catch (error) { projectStorageError = `Cannot retain operation UUIDs in this browser session: ${error.message}. No new project operation will be sent.`; throw new Error(projectStorageError); }
+    catch (error) { projectStorageError = `This browser session can’t store operation UUIDs: ${error.message}. No new project operation will be sent.`; throw new Error(projectStorageError); }
   };
   const projectDraft = (project = selectedProject()) => {
     if (!project || isProvisionalProject(project.id)) return null;
@@ -1337,7 +1339,7 @@
     for (const node of document.querySelectorAll("[data-native-source-status]")) if (node.textContent !== capability) node.textContent = capability;
     for (const id of ["project-create", "project-add"]) {
       $(id).disabled = locked || projectCreationRunning;
-      setTooltip($(id), creation.pending ? "Retry the retained workspace operation on its original source."
+      setTooltip($(id), creation.pending ? "Retry the original workspace request on the same source."
         : "Create a workspace with Herdr’s default Workspace N name.");
     }
     $("project-create-replay").hidden = !creation.pending; $("project-create-replay").disabled = locked || projectCreationRunning;
@@ -1345,7 +1347,7 @@
     for (const control of $("workspace-rename-form").querySelectorAll("input, button")) control.disabled = S.busy;
     message(projectStorageError || creation.message, Boolean(projectStorageError || creation.error), "project-create-message");
   };
-  const workspaceCreationError = (detail, uncertain) => `${uncertain ? "Workspace creation was not confirmed." : "Workspace could not be created."} ${detail} ${uncertain ? "The workspace may already exist. " : ""}Check that Herdr is running and connected to Trackr, then press ${uncertain ? "+ or Retry to retry the same request" : "+ to try again"}.`;
+  const workspaceCreationError = (detail, uncertain) => `${uncertain ? "Workspace creation was not confirmed." : "Workspace could not be created."} ${detail} ${uncertain ? "The workspace may already exist. " : ""}Check that Herdr is running and connected to Trackr, then press ${uncertain ? "+ or Retry to send the same request again" : "+ to try again"}.`;
   const settleProvisionalProject = (pending, project = null) => {
     const id = `pending:${pending.body.operation_id}`, selected = S.selectedProjectId === id;
     S.projects = S.projects.filter((entry) => entry.id !== id);
@@ -1361,7 +1363,7 @@
     }
   };
   const acceptProjectOperation = (draft, project, creating) => {
-    if (!project?.workspace_binding || !project.id) throw new Error("Unrecognizable project response; the exact request and operation UUID are retained.");
+    if (!project?.workspace_binding || !project.id) throw new Error("Trackr couldn’t read the project response. The original request and operation UUID are still available.");
     const pending = draft.pending;
     if (!pending) return false;
     const operation = project.workspace_binding.operation;
@@ -1369,7 +1371,7 @@
     const completed = terminal && operation.state === "completed";
     draft.message = creating && !completed
       ? workspaceCreationError(operation?.error || project.workspace_binding.error || "Herdr has not confirmed this workspace operation.", !terminal)
-      : `${project.name}${operation ? ` · ${operation.state}` : ""}${terminal ? completed ? " · Updated in Trackr and Herdr." : ` · ${operation.error || project.workspace_binding.error || "Operation failed."}` : " · Outcome remains unresolved. Retry sends the same operation UUID and exact request, never a second creation."}`;
+      : `${project.name}${operation ? ` · ${operation.state}` : ""}${terminal ? completed ? " · Updated in Trackr and Herdr." : ` · ${operation.error || project.workspace_binding.error || "Operation failed."}` : " · The result is still unknown. Retry resends the same request and UUID, so it won’t create another workspace."}`;
     draft.error = !completed;
     if (terminal) draft.pending = null;
     if (creating) {
@@ -1406,10 +1408,10 @@
     } catch (error) {
       const rejected = error.rejected && !replay;
       if (rejected) draft.pending = null;
-      draft.message = !draft.pending && !rejected ? `Workspace outcome confirmed, but local operation recovery storage failed: ${error.message}. Do not repeat creation.`
+      draft.message = !draft.pending && !rejected ? `Workspace result confirmed, but this browser couldn’t save the recovery details: ${error.message}. Don’t create the workspace again.`
         : creating && replay && error.rejected ? `Retry rejected: ${error.message}. The original creation is still unresolved. Refresh project status to check for its receipt; no new request will replace it.`
         : creating ? workspaceCreationError(error.message, !rejected)
-        : rejected ? `Project operation rejected: ${error.message}. Refresh project status before trying again.` : `Project operation outcome unknown: ${error.message}. Retained operation ${pending.body.operation_id}; retry sends this exact request, never a new UUID.`;
+        : rejected ? `Project operation rejected: ${error.message}. Refresh project status before trying again.` : `Project operation outcome unknown: ${error.message}. Retry resends the original request with the same UUID: ${pending.body.operation_id}.`;
       draft.error = true;
       if (creating) {
         if (rejected) settleProvisionalProject(pending);
@@ -1447,12 +1449,12 @@
       if (!Array.isArray(listing?.projects) || listing.projects.some((entry) => entry.id === project.id)) throw new Error("Project deletion was not confirmed.");
       delete projectDrafts.projects[project.id]; persistProjectDrafts();
       acceptProjectListing(listing);
-      message(`Deleted ${project.name} from Trackr and Herdr. Owned history is retained separately.`, false, "project-message");
+      message(`Deleted ${project.name} from Trackr and Herdr. Its history is kept separately.`, false, "project-message");
       finishMembershipChange();
       if (S.selectedProjectId) await refresh(true, true);
     } catch (error) {
       if (!error.rejected) S.uncertain = true;
-      message(error.rejected ? `Deletion rejected: ${error.message}` : `Deletion outcome unknown: ${error.message}. Refresh project status before any further mutation. No replacement workspace or project was created.`, true, "project-message");
+      message(error.rejected ? `Deletion rejected: ${error.message}` : `Deletion outcome unknown: ${error.message}. Refresh project status before making another change. No replacement workspace or project was created.`, true, "project-message");
     } finally { finishMembershipChange(); S.busy = false; controls(); renderProjects(); }
   };
   const reconnectProject = async () => {
@@ -1461,22 +1463,22 @@
     const projectId = project.id, epoch = S.projectEpoch, label = `${project.name} [${projectId}]`;
     const finishMembershipChange = beginProjectMembershipChange();
     S.busy = true; S.reading = false; ++S.readEpoch;
-    draft.message = `Reconnecting ${label} to its exact persisted workspace…`; draft.error = false;
+    draft.message = `Reconnecting ${label} to its saved workspace…`; draft.error = false;
     controls(); renderProjects();
     try {
       const result = await send(`/api/projects/${projectId}/reconcile`, "POST", {}, "");
-      if (result?.id !== projectId || typeof result.workspace_binding?.status !== "string") throw new Error("Reconnect did not confirm this exact project's workspace status.");
+      if (result?.id !== projectId || typeof result.workspace_binding?.status !== "string") throw new Error("Couldn’t confirm the workspace status for this project after reconnecting.");
       upsert(S.projects, result);
       draft.error = result.workspace_binding.status !== "ready";
-      draft.message = `Reconnect result for ${label}: ${bindingSummary(result)} No workspace creation or Play requested.`;
-      if (!draft.error) draft.message += " Ready readback wakes an existing queue to reconcile its attempts; the wake is not watchdog evidence and does not release holds or change Play/Pause intent.";
+      draft.message = `Reconnect result for ${label}: ${bindingSummary(result)} Trackr didn’t request a new workspace or start playback.`;
+      if (!draft.error) draft.message += " A ready workspace prompts its existing queue to check pending attempts. This doesn’t count as watchdog activity, lift holds or change Play/Pause.";
     } catch (error) {
       if (!error.rejected) {
         if (projectId === S.selectedProjectId && epoch === S.projectEpoch) S.uncertain = true;
         else { const state = S.projectStates.get(projectId); if (state) state.uncertain = true; }
       }
       draft.error = true;
-      draft.message = `Reconnect ${error.rejected ? "rejected" : "outcome unknown"} for ${label}: ${error.message}. ${error.rejected ? "Restore the exact configured directory if missing, then explicitly Reconnect." : "Explicitly Refresh project status and review persisted state before another mutation."} No retry was made.`;
+      draft.message = `Reconnect ${error.rejected ? "rejected" : "outcome unknown"} for ${label}: ${error.message}. ${error.rejected ? "If the configured directory is missing, restore it and choose Reconnect." : "Select Refresh project status and check the result before making another change."} No retry was made.`;
     } finally {
       finishMembershipChange();
       const [membershipAvailable, snapshotAvailable] = await Promise.all([
@@ -1509,7 +1511,7 @@
         const details = el("details"), summary = el("summary", `Archive ${index + 1} · source snapshot`);
         details.append(summary, el("pre", json(archive))); return details;
       }));
-      message(result.archives.length ? `${result.archives.length} imported archive(s) for ${S.projects.find((project) => project.id === projectId)?.name || "this project"}.` : "This project has no imported archives.", false, "project-history-message");
+      message(result.archives.length ? `Imported archives: ${result.archives.length} for ${S.projects.find((project) => project.id === projectId)?.name || "this project"}.` : "This project has no imported archives.", false, "project-history-message");
     } catch (error) {
       if (epoch === projectHistoryEpoch && projectId === S.selectedProjectId) message(`Could not read archives: ${error.message}. Use Refresh archives to retry.`, true, "project-history-message");
     } finally {
@@ -1522,7 +1524,7 @@
     S.busy = true; S.reading = false; ++S.readEpoch; controls(); renderProjects(); message(`Saving ${name}…`);
     try {
       const result = await send("/api/project-saves", "POST", {}, projectId);
-      if (projectId === S.selectedProjectId && epoch === S.projectEpoch) message(`Saved ${name} as ${result.filename} (${result.task_count} tasks). Load lists files in the server-managed saves directory.`);
+      if (projectId === S.selectedProjectId && epoch === S.projectEpoch) message(`Saved ${name} as ${result.filename} (${result.task_count} tasks). Use Load to see saved projects on the server.`);
     } catch (error) {
       if (projectId === S.selectedProjectId && epoch === S.projectEpoch) {
         if (!error.rejected) S.uncertain = true;
@@ -1562,7 +1564,7 @@
         row.addEventListener("click", (event) => { if (!radio.disabled && !event.target.closest("label, input")) { radio.checked = true; radio.focus(); choose(); } });
         return row;
       }));
-      message(listing.saves.length ? `${listing.saves.length} saved project(s). Select a file, then Open as new project.${S.uncertain ? " Refresh persisted state before importing; a prior operation has an unknown outcome." : ""}` : "No saved projects in this directory. Cancel and Save an active project first.", false, "project-load-message");
+      message(listing.saves.length ? `Saved projects: ${listing.saves.length}. Select a file, then choose Open as new project.${S.uncertain ? " Refresh before importing to check the result of the previous operation." : ""}` : "No saved projects in this directory. Choose Cancel, then save an active project.", false, "project-load-message");
     } catch (error) {
       if (epoch === projectFiles.epoch && $("project-load-dialog").open) { $("project-save-directory").textContent = "Unavailable"; message(`Could not list saves: ${error.message}. Use Refresh files to retry.`, true, "project-load-message"); }
     } finally {
@@ -1587,12 +1589,12 @@
       const loadedEpoch = S.projectEpoch;
       const refreshed = await refresh(true, true);
       if (result.project.id !== S.selectedProjectId || loadedEpoch !== S.projectEpoch) return;
-      const receipt = `Import committed: ${result.project.name} (${result.project.id}).`;
+      const receipt = `Imported ${result.project.name} (${result.project.id}).`;
       const warnings = result.warnings.length ? ` ${result.warnings.join("; ")}` : "";
       if (result.project.workspace_binding.status !== "ready") {
         message(`${receipt} Workspace: ${result.project.workspace_binding.status}. Refresh Projects to check this ID; do not repeat Load.${warnings}`, true);
       } else if (refreshed) {
-        message(`${receipt} Paused; Play starts imported Doing work from scratch, never archived attempts.${warnings}`, result.warnings.length > 0);
+        message(`${receipt} Playback is paused. Play starts imported tasks in Doing from scratch. It won’t resume archived attempts.${warnings}`, result.warnings.length > 0);
       } else message(`${receipt} Refresh before continuing.${warnings}`, true);
       $("board").focus({ preventScroll: true }); void refreshProjectActivity(S.projects, S.projectEpoch);
     } catch (error) {
@@ -1605,7 +1607,7 @@
   const attempt = (fn, id = "message") => async (event) => { event?.preventDefault(); try { await fn(event); } catch (error) { message(error.message, true, id); } };
   const upsert = (list, value) => { const index = list.findIndex((item) => item.id === value.id); if (index < 0) list.push(value); else list[index] = value; };
   const mutate = async (path, method, body, accept, statusId = "message", onUncertain) => {
-    if (S.busy || S.uncertain || S.pick || S.drag) throw new Error(S.uncertain ? "Outcome unknown. Explicitly Refresh and review persisted state before another mutation." : "Finish the current operation first.");
+    if (S.busy || S.uncertain || S.pick || S.drag) throw new Error(S.uncertain ? "Outcome unknown. Select Refresh and check the result before making another change." : "Finish the current operation first.");
     const cleaning = method === "DELETE" && path === "/api/tasks/completed";
     if (cleaning && (!S.selectedProjectId || isProvisionalProject(S.selectedProjectId) || !S.projectLoaded)) throw new Error("Select and load an ordinary project board before Clean-up.");
     const taskPath = !cleaning && path.match(/^\/api\/tasks\/([^/?]+)(?:\/|$)/);
@@ -1650,12 +1652,12 @@
           acceptTaskList(snapshot);
           if (changesStatus) S.queue = queue;
           if (routes) S.connections = routes.connections;
-        } catch (error) { orderError = `Operation confirmed, but task${changesStatus ? " and queue" : cleaning ? " and connection" : ""} snapshot refresh failed: ${error.message}. Refresh before dragging. Do not repeat the confirmed operation.`; }
+        } catch (error) { orderError = `Change confirmed, but the task${changesStatus ? " and queue" : cleaning ? " and connection" : ""} refresh failed: ${error.message}. Refresh before dragging. Don’t repeat the change.`; }
       }
       if (owned && (projectId !== S.selectedProjectId || projectEpoch !== S.projectEpoch)) return value;
       const revealed = (changesTaskDefinition || changesMembership) && value?.id && S.tasks.some((task) => task.id === value.id) ? revealTaskResult(value.id) : false;
-      const agentMessage = cleaning ? `Clean-up: removed ${value.deleted_ids.length} Done tasks. Herdr history is unchanged.` : deletesObservation ? "Observation deleted from Trackr only. Herdr work and history are unaffected; this prompt will not reappear on sync or restart." : value?.agent_binding ? `Task saved. Agent ${value.agent_binding.name} is ready with ${value.agent_binding.model}; Play starts work.` : changesMembership ? "Task membership updated. Named agents retain their base runtime after their last task is deleted; task-local context runtimes are released. Task execution still follows playback." : "Operation confirmed. No execution is implied by authoring; nothing is automatically retried.";
-      const feedback = orderError || (changesStatus ? value.deleted ? "Task deleted due to User being AFK!" : "Task status saved; task order and queue refreshed. No retry was made." : agentMessage);
+      const agentMessage = cleaning ? `Clean-up: removed ${value.deleted_ids.length} Done tasks. Herdr history is unchanged.` : deletesObservation ? "Observation deleted from Trackr only. Herdr work and history are unaffected; this prompt will not reappear on sync or restart." : value?.agent_binding ? `Task saved. Agent ${value.agent_binding.name} is ready with ${value.agent_binding.model}; Play starts work.` : changesMembership ? "Task list updated. Deleting the last task keeps the named agent’s base runtime but releases any runtimes for task-specific context. Playback still controls when tasks run." : "Change confirmed. Editing doesn’t start work or trigger an automatic retry.";
+      const feedback = orderError || (changesStatus ? value.deleted ? "Task deleted because you were AFK." : "Task status saved; task order and queue refreshed. No retry was made." : agentMessage);
       if (!projectParallelism) message(`${feedback}${revealed ? " Selected the saved task and its owner." : ""}`, Boolean(orderError), statusId);
       if (revealed && statusId !== "message") message("Selected the saved task and its owner; assignment is unchanged.");
       render();
@@ -1668,7 +1670,7 @@
         if (owned && (projectId !== S.selectedProjectId || projectEpoch !== S.projectEpoch)) {
           const state = S.projectStates.get(projectId); if (state) state.uncertain = true;
         } else {
-          S.uncertain = true; message(`Outcome unknown: ${error.message}. Explicit Refresh is required before any further mutation. No retry was made.`, true);
+          S.uncertain = true; message(`Outcome unknown: ${error.message}. Select Refresh before making another change. No retry was made.`, true);
         }
       }
       throw error;
@@ -1694,15 +1696,15 @@
       interventions.snapshots.set(projectId, { queue, tasks: tasks.tasks, decisions: decisions.decisions });
       if (S.selectedEdge && !S.connections.some((c) => c.id === S.selectedEdge)) clearSelection();
       if (explicit && membershipAvailable) S.uncertain = false;
-      $("snapshot").textContent = `Read ${new Date().toLocaleTimeString()} · drafts retained`;
-      if (explicit || $("message").textContent === "Loading workspace…") message(explicit ? "Persisted state refreshed. Review it before repeating any uncertain operation." : "Kanban and Graph share all actions. Connections execute only after the source completes.");
+      $("snapshot").textContent = `Updated ${new Date().toLocaleTimeString()} · drafts kept`;
+      if (explicit || $("message").textContent === "Loading workspace…") message(explicit ? "Refreshed. If a change wasn’t confirmed, check the result before trying again." : "Kanban and Graph share all actions. Connections execute only after the source completes.");
       render(); renderProjects();
       if (firstSnapshot || explicit) void refreshGoalsReview();
       if (firstSnapshot) restoreProjectScroll(projectId, projectEpoch);
       if (!$("inspector-todos").hidden) void refreshTodos();
       followHierarchyFocus();
       return true;
-    } catch (error) { if (epoch === S.readEpoch && projectId === S.selectedProjectId && projectEpoch === S.projectEpoch) message(`Refresh failed: ${error.message}. Previous snapshot and drafts retained; displayed state may be stale.`, true); }
+    } catch (error) { if (epoch === S.readEpoch && projectId === S.selectedProjectId && projectEpoch === S.projectEpoch) message(`Refresh failed: ${error.message}. Your drafts are safe. The information shown may be out of date.`, true); }
     finally {
       if (epoch === S.readEpoch && projectId === S.selectedProjectId) {
         S.reading = false; void maybeShowGoalsReview();
@@ -1791,10 +1793,10 @@
         try {
           const live = ownerFocusPane(key);
           if (!live || live.id !== id || live.workspace_id !== target.workspace_id || live.tab_id !== target.tab_id
-            || live.name !== target.expected_name || live.occupancy_id !== target.expected_occupancy_id) throw new Error("Selected occupancy changed before send");
+            || live.name !== target.expected_name || live.occupancy_id !== target.expected_occupancy_id) throw new Error("The selected Herdr pane changed before Trackr could focus it.");
           const hierarchy = await send(`/api/hierarchy/agents/${encodeURIComponent(id)}/focus`, "POST", target, projectId);
           const pane = focusedPane(hierarchy), project = pane && focusProject(hierarchy, pane);
-          if (project?.id !== projectId || pane.name !== target.expected_name || focusStamp(project, pane) !== intent.stamp) throw new Error("Herdr did not confirm the originally selected occupancy.");
+          if (project?.id !== projectId || pane.name !== target.expected_name || focusStamp(project, pane) !== intent.stamp) throw new Error("Herdr couldn’t confirm the original session in the selected pane.");
           // Even an obsolete acknowledgement is our own movement, not a new
           // external selection. Never install its inventory in a newer scope.
           agentFocus.observed = intent.stamp;
@@ -1821,7 +1823,7 @@
       id: pane.id, key, projectId: project.id, scope: focusScope(), revision, stamp: focusStamp(project, pane),
       target: { workspace_id: pane.workspace_id, tab_id: pane.tab_id, expected_name: pane.name, expected_occupancy_id: pane.occupancy_id },
     } : null;
-    if (pane && !pane.occupancy_id) message("Selected in Trackr only: Herdr supplied no verified occupancy; no focus was sent.", true, $("roster-dialog").open ? "roster-message" : "message");
+    if (pane && !pane.occupancy_id) message("Selected in Trackr only. Trackr couldn’t verify the session in this Herdr pane, so it didn’t switch focus.", true, $("roster-dialog").open ? "roster-message" : "message");
     if (agentFocus.pending && !agentFocus.sending) void drainAgentFocus();
   };
   const refreshHierarchyControls = () => {
@@ -1861,16 +1863,42 @@
     if (projectId !== S.selectedProjectId || epoch !== S.projectEpoch) return;
     if (results[0].status === "fulfilled") S.models = results[0].value.models;
     S.discoveryError = results.filter((r) => r.status === "rejected").map((r) => r.reason.message).join("; ");
-    message(S.discoveryError || `${S.models.length} credential-available models. Ask User targets are existing tabs and agents in the project's exact workspace.`, Boolean(S.discoveryError), "discovery-message");
-    message(S.discoveryError || `${S.models.length} credential-available models. Workspace and cwd are inherited from the project.`, Boolean(S.discoveryError), "connection-discovery");
+    message(S.discoveryError || `Models with credentials: ${S.models.length}. Ask User can reach existing tabs and agents in this project’s workspace.`, Boolean(S.discoveryError), "discovery-message");
+    message(S.discoveryError || `Models with credentials: ${S.models.length}. This connection uses the project’s workspace and working directory.`, Boolean(S.discoveryError), "connection-discovery");
     for (const id of ["task-model", "loop-model", "roster-model", ...CONNECTION_SECTIONS.map((kind) => `connection-${kind}-model`)]) modelOptions($(id), $(id).value);
     for (const select of document.querySelectorAll('#todo-definition-phases [data-field="model"]')) modelOptions(select, select.value);
-    message(S.discoveryError || `${S.models.length} credential-available models. Creating a named agent provisions an idle Herdr agent in this workspace without starting tasks or playback.`, Boolean(S.discoveryError), "roster-message");
+    message(S.discoveryError || `Models with credentials: ${S.models.length}. A new named agent starts idle in this Herdr workspace. Creating one won’t start tasks or playback.`, Boolean(S.discoveryError), "roster-message");
     taskAssignmentControls(); rosterControls();
     hierarchyOptions(); connectionControls(); renderProjectControls();
   };
-  const modelOptions = (select, value) => { options(select, S.models.map((m) => [m.selector, m.selector]), value, "No model selected"); if (value && !S.models.some((m) => m.selector === value)) { select.add(new Option(`${value} — unavailable; choose a credential model`, value)); select.value = value; } if (select.dataset.modelLocked === "true" && select.selectedOptions[0]) select.selectedOptions[0].textContent += " (locked)"; };
-  const requireModel = (value) => { if (!S.models.some((m) => m.selector === value)) throw new Error("Choose an available credential-backed model. Refresh discovery if needed."); return value; };
+  const rosterModels = (models) => {
+    const ranked = [], other = [];
+    for (const model of models) {
+      const release = /^openai-codex\/gpt-(\d+(?:\.\d+)*)(?:-[^/]+)?$/.exec(model.selector);
+      if (!release) { other.push(model); continue; }
+      const costs = ["input", "output", "cacheRead", "cacheWrite"].map(key => model.cost?.[key]).filter(cost => Number.isFinite(cost) && cost >= 0);
+      ranked.push({ model, version: release[1].split(".").map(BigInt), cost: costs.length ? costs.reduce((a, b) => a + b) : Infinity });
+    }
+    ranked.sort((a, b) => {
+      for (let i = 0; i < Math.max(a.version.length, b.version.length); i++) {
+        const left = a.version[i] ?? 0n, right = b.version[i] ?? 0n;
+        if (left !== right) return left > right ? -1 : 1;
+      }
+      if (a.cost !== b.cost) return a.cost - b.cost;
+      return a.model.selector < b.model.selector ? -1 : a.model.selector > b.model.selector ? 1 : 0;
+    });
+    return ranked.map(entry => entry.model).concat(other);
+  };
+  const modelOptions = (select, value) => {
+    const roster = select.id === "roster-model", models = roster ? rosterModels(S.models) : S.models;
+    const choices = models.map(m => new Option(m.selector, m.selector));
+    if (!roster || !choices.length) choices.unshift(new Option("No model selected", ""));
+    if (value && !models.some(m => m.selector === value)) choices.push(new Option(`${value} — unavailable; choose a model with credentials`, value));
+    select.replaceChildren(...choices);
+    select.value = value || (roster && !S.rosterDraft?.id ? models[0]?.selector ?? "" : "");
+    if (select.dataset.modelLocked === "true" && select.selectedOptions[0]) select.selectedOptions[0].textContent += " (locked)";
+  };
+  const requireModel = (value) => { if (!S.models.some((m) => m.selector === value)) throw new Error("Choose an available model with credentials. Refresh the model list if needed."); return value; };
   const activeTaskIds = () => S.queue.active_task_ids || [];
   const projectParallelismLimit = () => {
     const limit = selectedProject()?.max_parallel_tasks;
@@ -1892,20 +1920,20 @@
     if (S.userPresence?.mode === "afk") return "";
     const task = S.tasks.find((item) => activeTaskIds().includes(item.id) && ["prompt_user_to_complete_task", "ask_user"].includes(item.task_kind));
     if (!task || isNativeTask(task) || task.status === "done") return "";
-    if (task.task_kind === "prompt_user_to_complete_task") return "Complete the active Prompt User to Complete Task request using Done before playing the queue.";
+    if (task.task_kind === "prompt_user_to_complete_task") return "Select Done on the active Prompt User to Complete Task request before starting playback.";
     if (task.task_kind === "ask_user" && S.queue.ask_user_prompt?.questions?.length) return "Answer the active Ask User request before playing the queue.";
     return "";
   };
   const projectPlaybackUnavailable = () => {
-    if (S.busy || S.uncertain || S.pick || S.drag) return S.uncertain ? "Outcome unknown. Refresh persisted state before another mutation." : "Finish the current operation first.";
-    if (!S.selectedProjectId || isProvisionalProject(S.selectedProjectId) || !S.projectLoaded || typeof S.queue.playing !== "boolean") return "Select and refresh a persisted project before changing playback.";
-    return !S.queue.playing ? queueInputWait() || (!bindingReady() ? "Project workspace is unavailable. Refresh its binding before playing." : "") : "";
+    if (S.busy || S.uncertain || S.pick || S.drag) return S.uncertain ? "Outcome unknown. Refresh before making another change." : "Finish the current operation first.";
+    if (!S.selectedProjectId || isProvisionalProject(S.selectedProjectId) || !S.projectLoaded || typeof S.queue.playing !== "boolean") return "Select a saved project and refresh it before changing playback.";
+    return !S.queue.playing ? queueInputWait() || (!bindingReady() ? "This project’s workspace is unavailable. Refresh project status before starting playback." : "") : "";
   };
   const controlProjectPlayback = async (control, statusId = "message") => {
     const projectId = S.selectedProjectId, epoch = S.projectEpoch;
     const rosterDialog = control === $("roster-project-playback") ? $("roster-dialog") : null;
     const restoreRosterFocus = Boolean(rosterDialog?.open && document.activeElement === control);
-    if (control?.dataset.projectId !== projectId || control?.dataset.projectEpoch !== String(epoch)) throw new Error("Project playback control is stale. Refresh and activate the current project control.");
+    if (control?.dataset.projectId !== projectId || control?.dataset.projectEpoch !== String(epoch)) throw new Error("The playback control is out of date. Refresh, then use the control for the current project.");
     const reason = projectPlaybackUnavailable();
     if (reason) throw new Error(reason);
     const playing = !S.queue.playing;
@@ -1943,10 +1971,10 @@
     $("play").dataset.playbackTone = S.queue.playing ? "pause" : "play";
     $("play").dataset.projectId = S.selectedProjectId; $("play").dataset.projectEpoch = String(S.projectEpoch);
     const playWait = !S.queue.playing && queueInputWait();
-    const maintenanceHelp = S.queue.maintenance.operation_id ? `Admission-only maintenance (${S.queue.maintenance.operation_id}): current work can finish; queued work waits. Play records desired intent and cannot bypass the hold. Pause still pauses active turns at model/tool boundaries.` : "";
-    const playHelp = playWait || (S.queue.usage?.paused ? S.queue.playing ? "Pause also holds managed root and child agents at model/tool boundaries and disables automatic resumption. In-flight work may finish." : "Play arms automatic continuation of the same step once all quota blockers clear." : "");
-    const inhibitionHelp = "Linux: while any workspace has queue playback or unpaused orchestration/routing work, the backend requests idle-lock/sleep inhibition, including AFK, quota holds and closed dashboards. Pausing/stopping the last active scope or backend exit releases it. D-Bus failures are logged; playback continues. System timeouts and explicit locking are unchanged.";
-    setTooltip($("play"), [playHelp, maintenanceHelp, "Play permits eligible work. It does not change the owner, answer a decision or authorize replay of uncertain effects.", inhibitionHelp].filter(Boolean).join(" "));
+    const maintenanceHelp = S.queue.maintenance.operation_id ? `Maintenance (${S.queue.maintenance.operation_id}): current work can finish, but queued work must wait. Play saves your choice without bypassing the hold. Pause still takes effect after the current model or tool call.` : "";
+    const playHelp = playWait || (S.queue.usage?.paused ? S.queue.playing ? "Pause stops managed root and child agents between model or tool calls and prevents automatic restarts. Calls already in progress may finish." : "Select Play to resume the same step automatically once all quota holds clear." : "");
+    const inhibitionHelp = "On Linux, Trackr asks the system to prevent idle locking and sleep while any workspace is playing or has unpaused orchestration or routing work. This includes AFK, quota holds and closed dashboards. The request ends when the last active work stops or pauses, or when the server exits. Trackr logs D-Bus failures and keeps playing. System timeouts and manual locking don’t change.";
+    setTooltip($("play"), [playHelp, maintenanceHelp, "Play lets eligible work run. It won’t change the owner, make a decision or repeat an action whose outcome is unknown.", inhibitionHelp].filter(Boolean).join(" "));
     $("play").disabled = Boolean(projectPlaybackUnavailable());
     setTooltip($("play-help"), $("play").dataset.tooltip); $("play-help").tabIndex = playWait || maintenanceHelp ? 0 : -1;
     $("play-help").setAttribute("aria-label", playWait || maintenanceHelp || "Queue playback");
@@ -2009,7 +2037,7 @@
     const usage = S.queue.usage, maintenance = S.queue.maintenance.operation_id, root = $("usage-status");
     root.classList.toggle("held", Boolean(usage?.paused || maintenance)); root.classList.toggle("disabled", usage?.policy.enabled === false && !maintenance);
     $("usage-heading").textContent = maintenance ? usage?.paused ? "Maintenance + usage held" : "Admission-only maintenance" : !usage ? "Checking usage…" : !usage.policy.enabled ? "Usage guard off" : usage.paused ? "Usage held" : "Usage";
-    const intent = S.queue.playing ? maintenance ? "Queue Play intent retained; new work waits for maintenance release and any other blockers." : usage?.paused ? "Queue armed: continues the same step automatically when all quota blockers clear; no Play or confirmation needed. Pause disarms automatic resumption." : "Queue playback enabled. Startup restores recorded Play intent; explicit Pause stays paused." : "Queue paused: releasing maintenance or quota holds will not restart it. Play records desired intent and cannot bypass either hold.";
+    const intent = S.queue.playing ? maintenance ? "Playback is on. New work waits for maintenance to end and all other holds to clear." : usage?.paused ? "The queue will resume this step automatically when all quota holds clear. No confirmation needed. Select Pause to prevent this." : "Playback is on. Trackr remembers your Play or Pause setting across restarts." : "The queue is paused and won’t restart when holds clear. Play saves your choice without bypassing maintenance or quota holds.";
     $("usage-intent").textContent = `${usage ? intent : "Waiting for the backend snapshot."}${maintenance ? ` Maintenance owner: ${maintenance}. Current work can finish; queued work waits. Maintenance never pauses active agent turns. Only the owning operation may release it.` : ""}${usage?.paused ? " Quota hold: managed root and child agents wait at their next model/tool boundary. In-flight calls/tools may finish; human prompts and other pauses still apply." : ""}`;
     const timing = [];
     if (usage?.policy.enabled) {
@@ -2025,6 +2053,11 @@
     setTooltip(root, `${$("usage-intent").textContent}\n${timing.join("\n")}`);
     const groups = new Map();
     for (const window of usage?.windows || []) {
+      // usage.rs CODEX_SCOPES: public primary/secondary slot fingerprints, not
+      // account IDs. Never suppress independent model, tier or extra quotas.
+      if (window.window === "other" && window.provider === "openai-codex" && window.duration_ms === 30 * 86_400_000 &&
+          (window.scope === "0ebae7986b31e02b612db6e4f6de3e87ae302555c19d24cdec31e89657cfc4ab" ||
+           window.scope === "a55f30c53c1d267733a4a834284b6e71a89b8337df005e22eb4e161f9ce88093")) continue;
       const key = ["five_hour", "weekly"].includes(window.window) ? window.window : window;
       const group = groups.get(key);
       if (group) { group.windows.push(window); if (window.used_percent > group.window.used_percent) group.window = window; }
@@ -2052,7 +2085,7 @@
       return row;
     }));
     if (focusedWindow) [...$("usage-windows").children].find(row => row.dataset.usageKey === focusedWindow)?.focus({preventScroll:true});
-    if (usage && !usage.windows.length) $("usage-windows").append(el("li", !usage.policy.enabled ? "No quota observations." : usage.paused ? "Waiting for quota data." : "No supported windows reported.", "muted"));
+    if (usage && !groups.size) $("usage-windows").append(el("li", !usage.policy.enabled ? "No quota observations." : usage.paused ? "Waiting for quota data." : "No supported windows reported.", "muted"));
     $("usage-error").hidden = !usage?.error; $("usage-error").textContent = usage?.error ? `Usage lookup: ${usage.error}` : "";
   };
   const render = () => {
@@ -2076,7 +2109,7 @@
     return degrees;
   };
   const degreeErrors = (degrees) => [...degrees.values()].flatMap(({ ref, incoming, outgoing }) => [["incoming", incoming], ["outgoing", outgoing]].filter(([, count]) => count > MAX_CONNECTIONS_PER_SIDE).map(([side, count]) => `${ref.task_id}: ${count}/${MAX_CONNECTIONS_PER_SIDE} ${side} authored arrows`));
-  const assertDegrees = (degrees) => { const errors = degreeErrors(degrees); if (errors.length) throw new Error(`${errors.join("; ")}. Every task allows five incoming and five outgoing authored arrows. Explicitly remove or retarget destinations; FIFO links do not count. Nothing is discarded automatically.`); };
+  const assertDegrees = (degrees) => { const errors = degreeErrors(degrees); if (errors.length) throw new Error(`${errors.join("; ")}. A task can have up to five incoming and five outgoing arrows, not counting FIFO links. Remove or change destinations to stay within the limit. Nothing is removed automatically.`); };
   const savedConnectionDegrees = () => connectionDegrees(S.connections, S.connectionDraft?.id);
   const boardEdges = (graphOwners = null) => {
     const result = [];
@@ -2328,7 +2361,7 @@
   const syncGraphZoom = () => {
     const percent = `${Math.round(S.zoom * 100)}%`;
     $("board").style.setProperty("--graph-scale", S.zoom);
-    // At the smallest Kanban zoom, only the broom fits in the gutter next to the first card.
+    // At the smallest Kanban zoom, keep only the broom.
     $("board").classList.toggle("compact-cleanup", S.view === "kanban" && S.zoom < .5);
     $("zoom-reset").textContent = percent;
     $("graph-zoom-value").textContent = percent;
@@ -2415,7 +2448,7 @@
       if (!phase.items.length) section.append(el("p", "Empty phase", "muted"));
       group.append(section);
     }
-    if (!projection.childrenOnly && !projection.phases.length) group.append(el("p", projection.native && !projection.native.present ? "Native checklist generation is absent." : "This checklist has no phases.", "muted"));
+    if (!projection.childrenOnly && !projection.phases.length) group.append(el("p", projection.native && !projection.native.present ? "There’s no native checklist for this generation." : "This checklist has no phases.", "muted"));
     if (projection.children) group.append(subagentGraphSection(item, projection.children));
     return group;
   };
@@ -2967,7 +3000,7 @@
     syncGraphZoom();
     const nativeState = todoState(), nativeStatus = $("board-native-status");
     nativeStatus.hidden = !S.selectedProjectId;
-    nativeStatus.textContent = nativeState?.listError || (nativeState?.listReadAt ? `Native lists observed ${new Date(nativeState.listReadAt).toLocaleTimeString()}${todoListFreshRead(nativeState) ? "" : " · stale snapshot; refresh to reconcile"}. Preview, pending and historical work are labeled separately.` : "Native list observations pending. Authored plans are previews, not execution receipts.");
+    nativeStatus.textContent = nativeState?.listError || (nativeState?.listReadAt ? `Native lists checked at ${new Date(nativeState.listReadAt).toLocaleTimeString()}${todoListFreshRead(nativeState) ? "" : " · out of date; refresh to check for changes"}. Preview, pending and historical work are labeled separately.` : "Waiting for native lists. Plan previews don’t confirm that work has run.");
     nativeStatus.classList.toggle("warning", Boolean(nativeState && !todoListFreshRead(nativeState)));
     if (S.drag && (S.view !== S.drag.view || S.selectedProjectId !== S.drag.projectId || S.projectEpoch !== S.drag.projectEpoch)) cancelTaskDrag();
     const canonical = items(), indices = new Map(canonical.map((item, index) => [refKey(item.ref), index]));
@@ -3055,7 +3088,7 @@
         panel.dataset.status = states[0];
         panel.style.left = `${10 + col * columnWidth}px`; panel.style.width = `${columnWidth - 20}px`;
         panel.append(el("h3", `${name} · ${groups[col].filter((item) => item.ref).length}`)); canvas.prepend(panel);
-        if (states[0] === "done") panel.prepend(cleanupButton("kanban"));
+        if (states[0] === "done") panel.append(cleanupButton("kanban"));
         let y = top;
         groups[col].forEach((item, row) => {
           const p = { x: cardInset + col * columnWidth, y, width: 230, height: (loopCardProgress(item) ? 172 : 124) + (item.task?.blocked_by?.length ? 24 : 0) + (item.task && !isNativeTask(item.task) ? 24 : 0), col, row, left: 10 + col * columnWidth, right: (col + 1) * columnWidth - 10 };
@@ -3188,8 +3221,8 @@
         const dragHelp = S.view === "dag"
           ? `Drag this task or an attached checklist node onto a managed task or FIFO arrow in this lane to reorder.${taskCanReassign(item.task) ? " Drop in a different named lane to adopt its owner and model at the indicated queue position; status stays unchanged." : ""}`
           : connectionOnly(item.task)
-            ? "Drag within this column to reorder, or move to To do/Done. Doing is unavailable: only a selected Connection may admit this task."
-            : "Drag within this column to reorder managed tasks without moving native observations, or into another column to change status. When quota is available, Doing starts this task under project capacity and owner/preemption guards. A usage hold rejects before cancellation.";
+            ? "Drag within this column to reorder, or move the task to To do or Done. Only a Connection that selects this task can move it to Doing."
+            : "Drag within the column to reorder managed tasks without moving native observations. Drag to another column to change status. Doing starts work if quota, capacity and ownership rules allow. A usage hold blocks the move before any work is cancelled.";
         setTooltip(card, `${titleLabel}\n${projection ? `${projection.label}\n` : ""}${dragHelp}`);
       }
       if (isNativeTask(item.task)) { card.dataset.nativeObserved = "true"; setTooltip(card, `${titleLabel}\n${item.task.description ?? ""}`); }
@@ -3262,10 +3295,10 @@
       const card = el("div", undefined, "afk-deletion-ghost"); card.inert = true; card.dataset.ghostKey = ghost.key;
       card.style.left = `${position.x}px`; card.style.top = `${position.y}px`; card.style.animationDelay = `${-Math.max(0, performance.now() - ghost.started)}ms`;
       if (S.view === "dag" && position.height) card.style.height = `${position.height}px`;
-      card.append(el("strong", "Task deleted due to User being AFK!")); canvas.append(card);
+      card.append(el("strong", "Task deleted because you were AFK.")); canvas.append(card);
     }
     if (!layout.length) {
-      const empty = el("p", "No tasks yet. Create a task or orchestrate a real task list.", "empty-state");
+      const empty = el("p", "No tasks yet. Choose New Task or use Orchestrate to generate a task list.", "empty-state");
       Object.assign(empty.style, { position: "absolute", left: `${cardInset}px`, top: "75px", width: "272px", margin: "0", padding: "0" }); canvas.append(empty);
     }
     wrap.append(canvas); $("board").replaceChildren(wrap);
@@ -3427,7 +3460,7 @@
     if (!card || event.button !== 0 || !event.isPrimary || S.pick || S.busy || S.uncertain || S.drag || S.inspectorResize || document.querySelector("dialog[open]")) return;
     if (S.view === "dag" && (event.buttons !== 1 || modifiedGesture(event) || laneInteractionBlocked())) return;
     if (nativeRef({ kind: "task", task_id: card.dataset.taskId })) return;
-    if (!Number.isSafeInteger(S.orderingVersion)) { message("Refresh the ordered task snapshot before dragging.", true); return; }
+    if (!Number.isSafeInteger(S.orderingVersion)) { message("Refresh the task order before dragging.", true); return; }
     // Freeze the exact snapshot throughout this gesture, including in-flight polling.
     ++S.readEpoch; S.reading = false;
     const rect = card.getBoundingClientRect();
@@ -3476,7 +3509,7 @@
     } else if (drop?.kind === "status") {
       drop.column.classList.add("drop-status");
       $("board-help").textContent = drop.status === "doing"
-        ? "Release in Doing to start when quota is available. A usage hold rejects before cancellation; otherwise active ordinary work returns to To do, next in line. Escape cancels."
+        ? "Drop in Doing to start this task. A usage hold blocks the move without cancelling work. Otherwise, active ordinary work moves to the front of To do. Press Escape to cancel."
         : `Release in ${drop.status === "todo" ? "To do" : "Done"} to change task status. If this task is active, its work is cancelled. Escape cancels.`;
     } else if (drop?.kind === "card") {
       drop.card.classList.add(drop.placement === "after" ? "drop-after" : "drop-before");
@@ -3497,7 +3530,7 @@
     const graphChanged = drag.view === "dag" && (source !== drag.sourceTask || (source?.agent_id ?? null) !== drag.sourceOwner || taskAgentKey(source) !== drag.sourceLaneKey);
     if (S.view !== drag.view || S.selectedProjectId !== drag.projectId || S.projectEpoch !== drag.projectEpoch || S.orderingVersion !== drag.version
         || S.tasks.length !== drag.taskIds.length || S.tasks.some((task, index) => task.id !== drag.taskIds[index]) || source?.status !== drag.sourceStatus || graphChanged) {
-      message("The board changed during the drag. Refresh and choose the move again; nothing was written.", true); return;
+      message("The board changed while you were dragging. Nothing was saved. Refresh and try the move again.", true); return;
     }
     if (drop.kind === "status") {
       try {
@@ -3517,7 +3550,7 @@
       const rendered = drop.lane.items.filter((item) => item.ref);
       const current = currentGraphLanes().get(drop.lane.key)?.items.filter((item) => item.ref);
       if (!current || rendered.length !== current.length || rendered.some((item, index) => item.id !== current[index].id)) {
-        message("The destination lane changed during the drag. Refresh and choose the move again; nothing was written.", true); return;
+        message("The destination lane changed while you were dragging. Nothing was saved. Refresh and try the move again.", true); return;
       }
     }
     const taskIds = moving && !drop.targetTaskId ? drag.taskIds : taskInsertionOrder(S.tasks, drag.taskId, drop.targetTaskId, drop.placement, moving);
@@ -4105,7 +4138,7 @@
       if (!S.pick.source) {
         S.pick.source = item.ref; S.selected = refKey(item.ref);
         if (item.task) S.agentFilter = taskAgentKey(item.task);
-        $("board-help").textContent = "Choose a destination; Escape cancels without writes.";
+        $("board-help").textContent = "Choose a destination. Press Escape to cancel without saving.";
         renderAgentFilter(); captureProjectNavigation(); syncPick();
       } else if (!sameRef(S.pick.source, item.ref)) {
         const source = S.pick.source; cancelPick(); openConnection(source, item.ref);
@@ -4154,7 +4187,7 @@
       state.latestTaskLists.clear();
       for (const list of result.lists) if (list.task_id) state.latestTaskLists.set(list.task_id, list);
     } catch (error) {
-      if (epoch === state.listEpoch) state.listError = `Native list read failed: ${error.message}. Retained observations are stale.`;
+      if (epoch === state.listEpoch) state.listError = `Couldn’t load native lists: ${error.message}. The lists shown are out of date.`;
     }
   };
   const todoUnresolved = (draft) => Boolean(draft?.pending && !draft.terminal);
@@ -4166,38 +4199,38 @@
   const todoBindingReason = (state, draft) => {
     const source = todoSource(state), binding = todoSourceBinding(state), workspace = state?.workspace;
     if (!todoFreshRead(state)) return "Refresh sources and project status before accepting a binding.";
-    if (!source) return "Select an exact published source.";
+    if (!source) return "Select a published source.";
     if (source.connection_state !== "live") return `Source was ${source.connection_state} at the last read; binding is unavailable.`;
-    if (workspace?.status !== "ready" || projectDrafts.projects[state.projectId]?.pending) return "The project workspace must be ready with no unresolved workspace operation.";
-    if (source.cwd !== workspace.cwd) return "Source cwd does not exactly match the configured project cwd.";
+    if (workspace?.status !== "ready" || projectDrafts.projects[state.projectId]?.pending) return "Wait until the project workspace is ready and all workspace changes are confirmed.";
+    if (source.cwd !== workspace.cwd) return "The source working directory must exactly match the project’s configured working directory.";
     if (source.project_id && source.project_id !== state.projectId) return "This source is associated with a different project.";
     if (!draft?.guards || draft.guards.expected_source_sequence !== source.sequence
       || draft.guards.expected_workspace_revision !== workspace.revision
-      || draft.guards.expected_revision !== (binding?.revision ?? null) || draft.bindingId !== (binding?.id ?? null)) return "Observed guards changed. Review the latest source, workspace and binding before using latest binding guards.";
+      || draft.guards.expected_revision !== (binding?.revision ?? null) || draft.bindingId !== (binding?.id ?? null)) return "The binding checks have changed. Review the source, workspace and binding, then select Use latest binding guards.";
     return "";
   };
   const todoEditReason = (state, list) => {
-    if (!list) return "Select an exact list.";
-    if (!todoFreshRead(state) || !todoListFreshRead(state)) return "Refresh the latest list, source and workspace snapshot before editing.";
-    if (list.synchronization === "pending") return "Pending native acknowledgement: read-only until a committed snapshot is observed.";
-    if (!list.current) return "Historical list: read-only. Select a current list explicitly.";
-    if (list.identity_ambiguous) return "Ambiguous native identities: read-only; labels are never guessed.";
-    if (list.synchronization !== "live") return `List synchronization is ${list.synchronization}; no native edit is available.`;
+    if (!list) return "Select a list.";
+    if (!todoFreshRead(state) || !todoListFreshRead(state)) return "Refresh the list, source and workspace before editing.";
+    if (list.synchronization === "pending") return "This list is read-only until OMP confirms the saved snapshot.";
+    if (!list.current) return "Historical lists are read-only. Select a current list to edit.";
+    if (list.identity_ambiguous) return "This list is read-only because the native labels don’t uniquely identify the items.";
+    if (list.synchronization !== "live") return `List synchronization is ${list.synchronization}. Native editing is unavailable.`;
     const source = state.sources.find((entry) => entry.id === list.source_id), snapshot = source?.snapshot;
-    if (!source || source.connection_state !== "live" || snapshot.durability !== "committed" || snapshot.error !== null) return "A live, committed, error-free native source snapshot is required.";
+    if (!source || source.connection_state !== "live" || snapshot.durability !== "committed" || snapshot.error !== null) return "Editing requires a saved snapshot from a live native source with no errors.";
     if (source.project_id !== state.projectId || snapshot.sourceInstanceId !== list.source_instance_id
       || snapshot.sessionId !== list.session_id || snapshot.branchId !== list.branch_id
-      || snapshot.generationId !== list.generation_id || snapshot.revision !== list.native_revision || snapshot.present !== list.present) return "Source and projection identities or revisions differ. Refresh; no operation may be retargeted.";
+      || snapshot.generationId !== list.generation_id || snapshot.revision !== list.native_revision || snapshot.present !== list.present) return "The source and the displayed list have different IDs or revisions. Refresh to continue. You can’t redirect this request to another list.";
     const binding = state.bindings.find((entry) => entry.id === list.binding_id), workspace = state.workspace;
-    if (!binding?.active || binding.capability !== "edit" || binding.source_id !== source.id) return "This list requires an explicit active edit binding. Observe capability is read-only.";
+    if (!binding?.active || binding.capability !== "edit" || binding.source_id !== source.id) return "This list needs an active edit binding. An observe binding is read-only.";
     if (workspace?.status !== "ready" || projectDrafts.projects[state.projectId]?.pending
-      || source.cwd !== workspace.cwd || ["endpoint", "server_incarnation", "workspace_id", "cwd"].some((key) => binding.workspace[key] !== workspace[key])) return "Ready workspace and the exact accepted endpoint, incarnation, ID and cwd are required.";
-    if (todoUnresolved(state.bindingDrafts.get(source.id))) return "Reconcile the exact binding request before sending a native operation.";
+      || source.cwd !== workspace.cwd || ["endpoint", "server_incarnation", "workspace_id", "cwd"].some((key) => binding.workspace[key] !== workspace[key])) return "The workspace must be ready. Its endpoint, server incarnation, ID and working directory must match the accepted binding.";
+    if (todoUnresolved(state.bindingDrafts.get(source.id))) return "Confirm the outcome of the original binding request before sending a native operation.";
     for (const related of state.lists.filter((entry) => entry.source_id === source.id)) {
-      if (!state.transitions.has(related.id) || state.transitionErrors.has(related.id)) return "Read the transition evidence for this source before editing.";
-      if (state.transitions.get(related.id).some((entry) => ["pending", "uncertain"].includes(entry.outcome))) return "This source has a pending or uncertain transition. Refresh and inspect its durable evidence; no second intent is sent.";
+      if (!state.transitions.has(related.id) || state.transitionErrors.has(related.id)) return "Review this source’s transition history before editing.";
+      if (state.transitions.get(related.id).some((entry) => ["pending", "uncertain"].includes(entry.outcome))) return "A change to this source is pending or unconfirmed. Refresh and check the transition history. Trackr won’t send another change.";
     }
-    if ([...state.drafts.values()].some((draft) => draft.sourceId === source.id && todoUnresolved(draft))) return "A request for this source is unresolved. Refresh or replay its exact operation UUID.";
+    if ([...state.drafts.values()].some((draft) => draft.sourceId === source.id && todoUnresolved(draft))) return "A request for this source is unresolved. Refresh or replay the same request with its original UUID.";
     return "";
   };
   const todoOutcome = (transition) => {
@@ -4215,7 +4248,7 @@
     if (draft?.pending?.body.operation_id === transition.operation_id) {
       draft.result = transition; draft.terminal = ["applied", "replayed", "rejected"].includes(transition.outcome);
       draft.error = ["rejected", "uncertain"].includes(transition.outcome);
-      draft.message = `${todoOutcome(transition)}${transition.reason ? ` · ${transition.reason}` : ""}. Operation ${transition.operation_id}. Draft retained; no task or item status was changed locally.`;
+      draft.message = `${todoOutcome(transition)}${transition.reason ? ` · ${transition.reason}` : ""}. Operation ${transition.operation_id}. Your draft is still available. No task or item status changed locally.`;
     }
   };
   const refreshTodos = async (force = false, state = todoState()) => {
@@ -4242,7 +4275,7 @@
         } catch (error) { if (epoch === state.epoch) state.transitionErrors.set(id, error.message); }
       }));
     } catch (error) {
-      if (epoch === state.epoch) state.error = `Todo refresh failed: ${error.message}. Previous observations and all drafts retained; editing is disabled.`;
+      if (epoch === state.epoch) state.error = `Todo refresh failed: ${error.message}. Showing the previous lists. Your drafts are safe, but editing is disabled.`;
     } finally {
       if (epoch === state.epoch) state.reading = false;
       if (state.projectId === S.selectedProjectId) { renderTodos(); renderBoard(); renderSelectedTodo(); renderInspectorAccent(); }
@@ -4251,39 +4284,39 @@
   const reviewTodoBinding = (state) => {
     const source = todoSource(state), binding = todoSourceBinding(state), draft = todoBindingDraft(state);
     if (!draft || (!source && !binding)) throw new Error("Select a source or retained binding first.");
-    if (todoUnresolved(draft)) throw new Error("Replay the exact unresolved binding operation first; its UUID and payload cannot be replaced.");
+    if (todoUnresolved(draft)) throw new Error("Replay the unresolved binding request first. Its UUID and contents must stay the same.");
     if (!todoFreshRead(state)) throw new Error("Refresh sources and project status before accepting new binding guards.");
     draft.guards = { expected_source_sequence: source?.sequence ?? null, expected_workspace_revision: state.workspace?.revision ?? null, expected_revision: binding?.revision ?? null };
     draft.bindingId = binding?.id ?? null; draft.pending = null; draft.terminal = false;
-    draft.message = "Binding guards captured from the displayed snapshot. Review capability and identity, then submit explicitly."; draft.error = false;
+    draft.message = "Using the binding guards shown here. Check the source and requested capability before submitting."; draft.error = false;
   };
   const reviewTodoList = (state) => {
     const list = todoList(state), draft = todoListDraft(state);
-    if (!list || !draft) throw new Error("Select an exact list first.");
-    if (todoUnresolved(draft)) throw new Error("This transition remains unresolved. Refresh or replay the same UUID; never replace it with another request.");
+    if (!list || !draft) throw new Error("Select a list first.");
+    if (todoUnresolved(draft)) throw new Error("This change is still unconfirmed. Refresh or replay it with the same UUID. Don’t send a replacement request.");
     const reason = todoEditReason(state, list); if (reason) throw new Error(reason);
     draft.guards = todoListGuards(list); draft.pending = null; draft.result = null; draft.terminal = false; draft.error = false;
-    draft.message = "Latest displayed list guards captured. JSON draft retained. Submitting is a separate explicit action.";
+    draft.message = "Using the list guards shown here. Your JSON draft is unchanged and hasn’t been submitted.";
   };
   const performTodoRequest = async (state, draft, pending, kind) => {
-    if (S.busy || S.uncertain || S.pick || S.drag) throw new Error("Finish or reconcile the current workspace action first.");
+    if (S.busy || S.uncertain || S.pick || S.drag) throw new Error("Finish the workspace action or check its outcome first.");
     if (!draft.pending) draft.pending = pending;
     const intent = draft.pending;
-    if (!intent) throw new Error("No exact request is retained.");
+    if (!intent) throw new Error("There’s no saved request to replay.");
     ++state.epoch; state.reading = false; S.busy = true; draft.busy = true; controls(); renderTodos();
     try {
       const result = await send(intent.path, intent.method, intent.body, state.projectId);
       if (kind === "transition") {
-        if (result?.operation_id !== intent.body.operation_id || result.list_id !== intent.listId || result.source_id !== draft.sourceId) throw new Error("Unrecognized transition response. The exact request is retained for reconciliation.");
+        if (result?.operation_id !== intent.body.operation_id || result.list_id !== intent.listId || result.source_id !== draft.sourceId) throw new Error("Trackr couldn’t read the transition result. The original request is still available to check.");
         acceptTodoTransition(state, result);
       } else {
-        if (!result?.id || result.project_id !== state.projectId || result.source_id !== intent.sourceId) throw new Error("Unrecognized binding response. The exact request is retained for replay.");
+        if (!result?.id || result.project_id !== state.projectId || result.source_id !== intent.sourceId) throw new Error("Trackr couldn’t read the binding result. You can replay the original request.");
         upsert(state.bindings, result); draft.terminal = true; draft.error = false;
-        draft.message = `Binding ${result.id} · revision ${result.revision} · ${result.active ? result.capability : "removed; history retained"}. Operation ${intent.body.operation_id} confirmed. This is not a native mutation receipt.`;
+        draft.message = `Binding ${result.id} · revision ${result.revision} · ${result.active ? result.capability : "removed; history retained"}. Operation ${intent.body.operation_id} confirmed. This confirms the binding, not a change to the native list.`;
       }
     } catch (error) {
       draft.terminal = Boolean(error.rejected); draft.error = true;
-      draft.message = `${error.rejected ? "Request rejected" : "Request outcome unknown"}: ${error.message}. Draft and operation ${intent.body.operation_id} retained.${error.rejected ? " Review the refreshed state before using new guards." : " Refresh evidence or replay this exact request; a new UUID is disabled."}`;
+      draft.message = `${error.rejected ? "Request rejected" : "Request outcome unknown"}: ${error.message}. Your draft and operation ${intent.body.operation_id} are still available.${error.rejected ? " Review the refreshed state before using new guards." : " Refresh the history or replay this request. You can’t use a new UUID."}`;
     } finally {
       draft.busy = false; S.busy = false; controls();
       await refreshTodos(true, state);
@@ -4291,11 +4324,11 @@
   };
   const submitTodoBinding = async (remove = false) => {
     const state = todoState(), draft = todoBindingDraft(state), binding = todoSourceBinding(state);
-    if (!draft) throw new Error("Select a source explicitly.");
-    if (draft.pending) throw new Error("Use latest binding guards after reviewing the previous result, or replay the exact unresolved request.");
+    if (!draft) throw new Error("Select a source.");
+    if (draft.pending) throw new Error("Review the previous result, then select Use latest binding guards. If the result is unknown, replay the original request.");
     let body, path, method;
     if (remove) {
-      if (!todoFreshRead(state) || !binding?.active || draft.bindingId !== binding.id || draft.guards?.expected_revision !== binding.revision) throw new Error("Review the current active binding and its exact revision before removal.");
+      if (!todoFreshRead(state) || !binding?.active || draft.bindingId !== binding.id || draft.guards?.expected_revision !== binding.revision) throw new Error("Check the active binding and its current revision before removing it.");
       body = { expected_revision: draft.guards.expected_revision, operation_id: crypto.randomUUID() };
       path = todoPath(state, `todo-bindings/${encodeURIComponent(binding.id)}`); method = "DELETE";
     } else {
@@ -4307,12 +4340,12 @@
   };
   const submitTodoOperation = async () => {
     const state = todoState(), list = todoList(state), draft = todoListDraft(state);
-    if (!draft || draft.pending) throw new Error("Review the exact list and use latest list guards before starting another request.");
+    if (!draft || draft.pending) throw new Error("Review the selected list, then select Use latest list guards before starting a new request.");
     const reason = todoEditReason(state, list); if (reason) throw new Error(reason);
-    if (json(draft.guards) !== json(todoListGuards(list))) throw new Error("The native revision changed. Draft retained; review the snapshot and explicitly use latest list guards.");
+    if (json(draft.guards) !== json(todoListGuards(list))) throw new Error("The native revision changed. Review the snapshot, then select Use latest list guards. Your draft is unchanged.");
     const operation = parse("todo-operation", "Native operation");
-    if (!operation || Array.isArray(operation) || !["init", "append", "start", "done", "drop", "block", "unblock", "rm"].includes(operation.op)) throw new Error("Provide a native operation object with a supported op; no draft was sent.");
-    if (!list.present && operation.op !== "init") throw new Error("The native todo is absent. Only init can create it.");
+    if (!operation || Array.isArray(operation) || !["init", "append", "start", "done", "drop", "block", "unblock", "rm"].includes(operation.op)) throw new Error("Enter a JSON object with a supported op. Nothing was sent.");
+    if (!list.present && operation.op !== "init") throw new Error("This native list doesn’t exist yet. Use init to create it.");
     await performTodoRequest(state, draft, {
       path: todoListPath(state, list.id, "transitions"), method: "POST", listId: list.id,
       body: { operation_id: crypto.randomUUID(), ...draft.guards, operation },
@@ -4328,7 +4361,7 @@
       const result = await request(`${todoListPath(state, list.id, "history")}?limit=50${more ? `&cursor=${encodeURIComponent(history.next)}` : ""}`);
       history.events = more ? history.events.concat(result.events) : result.events;
       history.next = result.next_cursor; history.loaded = true; history.error = "";
-    } catch (error) { history.error = `History read failed: ${error.message}. Previously read evidence retained.`; }
+    } catch (error) { history.error = `Couldn’t load history: ${error.message}. Showing previously loaded history.`; }
     finally { history.reading = false; if (state.projectId === S.selectedProjectId) renderTodos(); }
   };
   const todoOptions = (select, entries, value, empty) => {
@@ -4365,29 +4398,29 @@
         if (item.blocker !== null) row.append(el("p", `Blocker: ${item.blocker}`, "todo-blocker warning"));
         if (item.execution) {
           const execution = el("details"), assignment = item.execution.assignment;
-          execution.append(el("summary", `Configured execution · ${assignment.agent} · ${assignment.model}`), el("p", `Authored item ID ${item.execution.definition_item_id}`, "todo-item-identity"), el("pre", assignment.instructions), el("p", "Assignment evidence only. Checklist status is native; an assignment is not a successful execution receipt.", "muted"));
+          execution.append(el("summary", `Configured execution · ${assignment.agent} · ${assignment.model}`), el("p", `Authored item ID ${item.execution.definition_item_id}`, "todo-item-identity"), el("pre", assignment.instructions), el("p", "This assignment describes who should run the item. OMP tracks checklist status. The assignment alone doesn’t show that the item succeeded.", "muted"));
           row.append(execution);
-        } else row.append(el("p", "No specialist assignment; authored items execute in the owning root agent. Native status is evidence, not a dispatch receipt.", "muted"));
+        } else row.append(el("p", "No specialist assigned. The root agent runs this item. The native status doesn’t confirm that the item was dispatched.", "muted"));
         items.append(row);
       }
       section.append(items);
       if (!phase.items.length) section.append(el("p", "Empty native phase (retained).", "muted"));
       root.append(section);
     }
-    if (!list.phases.length) root.append(el("p", list.present ? "Native todo is present with no phases." : "Native todo is absent. This projection is only an init target, not an existing native list.", "muted"));
+    if (!list.phases.length) root.append(el("p", list.present ? "This native list has no phases." : "This native list doesn’t exist yet. You can only use init to create it.", "muted"));
     root.dataset.todoKey = key;
   };
   const renderTodos = () => {
     const state = todoState(), list = todoList(state), source = todoSource(state), binding = todoSourceBinding(state), bindingDraft = todoBindingDraft(state), draft = todoListDraft(state);
     $("todo-project").textContent = state ? `Project ${state.projectId}\n${bindingSummary()}` : "Select a project to read native todos.";
-    $("todo-read-status").textContent = state?.error || state?.listError || (state?.reading ? "Reading public snapshots and durable transitions; no mutations are sent." : state?.readAt ? `Observed ${new Date(state.readAt).toLocaleString()}${todoFreshRead(state) ? "" : " · snapshot is old; refresh before editing"}. Sources report freshness at that read; drafts and request UUIDs are retained.` : "Open Todos or Refresh todos to read sources and project lists.");
+    $("todo-read-status").textContent = state?.error || state?.listError || (state?.reading ? "Loading public snapshots and saved transitions without making changes." : state?.readAt ? `Observed ${new Date(state.readAt).toLocaleString()}${todoFreshRead(state) ? "" : " · snapshot is old; refresh before editing"}. Source status is as of that time. Your drafts and request UUIDs are unchanged.` : "Open Todos or Refresh todos to read sources and project lists.");
     $("todo-read-status").classList.toggle("failure", Boolean(state?.error || state?.listError));
     const sources = new Map((state?.sources || []).map((entry) => [entry.id, `${entry.title} · ${entry.connection_state} · ${entry.id} · ${entry.project_id ? `project ${entry.project_id}` : "unbound"}`]));
     for (const entry of state?.bindings || []) if (!sources.has(entry.source_id)) sources.set(entry.source_id, `Retained binding source unavailable · ${entry.source_id}`);
     if (state?.sourceId && !sources.has(state.sourceId)) sources.set(state.sourceId, `Selected source unavailable · ${state.sourceId}`);
-    todoOptions($("todo-source"), [...sources], state?.sourceId, "Select a source explicitly");
+    todoOptions($("todo-source"), [...sources], state?.sourceId, "Select a source");
     $("todo-capability").value = bindingDraft?.capability || "observe";
-    $("todo-bind-reason").textContent = todoBindingReason(state, bindingDraft) || (todoUnresolved(bindingDraft) ? "Binding request unresolved. Replay uses its exact UUID and frozen payload; no new request is allowed." : bindingDraft?.pending ? "Binding result retained. Use latest binding guards to make another explicit change." : "Ready to accept this exact source with the selected capability. This does not start work or create a managed task association.");
+    $("todo-bind-reason").textContent = todoBindingReason(state, bindingDraft) || (todoUnresolved(bindingDraft) ? "The binding request is still unconfirmed. Replay resends it with the same UUID and contents. You can’t send a new request yet." : bindingDraft?.pending ? "Binding result saved. Select Use latest binding guards before making another change." : "Ready to bind this source with the selected capability. This won’t start work or link a managed task.");
     $("todo-source-identity").textContent = source ? [
       `Source ${source.id} · ${source.title}`, `Connection ${source.connection_state} at last read · sequence ${source.sequence}`,
       `Instance ${source.snapshot.sourceInstanceId} · session ${source.snapshot.sessionId}`, `Session file ${source.snapshot.sessionFile ?? "none"}`,
@@ -4397,7 +4430,7 @@
       source.snapshot.error ? `Native error: ${source.snapshot.error}` : "",
     ].filter(Boolean).join("\n") : binding ? `Source unavailable. Binding ${binding.id} · revision ${binding.revision} · ${binding.active ? binding.capability : "inactive"}` : "No source selected.";
     $("todo-source-snapshot").textContent = source ? json(source.snapshot) : "No public source snapshot available.";
-    $("todo-bind-guards").textContent = bindingDraft?.guards ? json({ project_id: state.projectId, source_id: state.sourceId, binding_id: bindingDraft.bindingId, ...bindingDraft.guards, capability: bindingDraft.capability, ...(bindingDraft.pending ? { retained_request: bindingDraft.pending } : {}) }) : "Select a source, then review its exact binding guards.";
+    $("todo-bind-guards").textContent = bindingDraft?.guards ? json({ project_id: state.projectId, source_id: state.sourceId, binding_id: bindingDraft.bindingId, ...bindingDraft.guards, capability: bindingDraft.capability, ...(bindingDraft.pending ? { retained_request: bindingDraft.pending } : {}) }) : "Select a source and review its binding guards.";
     message(bindingDraft?.message || "", Boolean(bindingDraft?.error), "todo-bind-message");
     todoRecords($("todo-bindings"), (state?.bindings || []).map((entry) => [entry.id, `${entry.active ? entry.capability : "removed"} · source ${entry.source_id} · revision ${entry.revision}`, entry]), "No explicit bindings for this project.");
     $("todo-list-scope").value = state?.scope || "project";
@@ -4406,7 +4439,7 @@
     const entries = lists.map((entry) => [entry.id, `${entry.synchronization === "pending" ? "PENDING ACKNOWLEDGEMENT" : entry.current ? "CURRENT" : "HISTORICAL"} · ${entry.present ? "present" : "ABSENT / init target"} · ${entry.synchronization} · ${entry.task_id ? S.tasks.find((task) => task.id === entry.task_id)?.title || entry.task_id : "observed project source"} · ${entry.id}`]);
     if (state?.listId && !list) entries.unshift([state.listId, `Retained draft · list unavailable ${state.listId}`]);
     todoOptions($("todo-list"), entries, state?.listId, "Select a list to inspect");
-    $("todo-list-help").textContent = `${state?.scope === "task" ? task ? `Filtering by task ${task.id}. ` : "Select an ordinary task on the board; no task is assumed. " : "All current and historical project lists, including sources without a task. "}${list && state.scope === "task" && list.task_id !== task?.id ? "Retained selected list is outside this filter; selection was not retargeted. " : ""}${!lists.length ? "No matching projections. Bind an observed source explicitly above; absent committed sources provide an init target." : "Select a UUID explicitly; refresh never selects a newer generation."}`;
+    $("todo-list-help").textContent = `${state?.scope === "task" ? task ? `Filtering by task ${task.id}. ` : "Select an ordinary task on the board. " : "All current and historical project lists, including sources without a task. "}${list && state.scope === "task" && list.task_id !== task?.id ? "Your selected list is outside this filter. Trackr hasn’t changed your selection. " : ""}${!lists.length ? "No matching lists. Bind an observed source above. If its saved snapshot has no list, you can create one with init." : "Select a list by UUID. Refreshing won’t switch you to a newer generation."}`;
     $("todo-list-inspector").hidden = !list;
     const draftKey = `${state?.projectId || ""}:${state?.listId || ""}`;
     if ($("todo-operation").dataset.draftKey !== draftKey) { $("todo-operation").value = draft?.text || ""; $("todo-operation").dataset.draftKey = draftKey; }
@@ -4423,19 +4456,19 @@
         `Binding ${list.binding_id} · revision ${activeBinding?.revision ?? "unavailable"} · capability ${activeBinding?.active ? activeBinding.capability : "inactive"}`,
         `Identity ${list.identity_ambiguous ? "AMBIGUOUS — read-only" : "stored stable UUIDs"}`,
       ].join("\n");
-      $("todo-list-counts").textContent = list.present ? `${todoCounts(list.phases)}. Closed does not imply successful execution.` : list.synchronization === "pending" ? "Initialization has no committed native acknowledgement yet. No completion is implied." : "Native todo was absent at this read. A present empty list is a different state.";
+      $("todo-list-counts").textContent = list.present ? `${todoCounts(list.phases)}. Closed includes abandoned items, not just successful work.` : list.synchronization === "pending" ? "OMP hasn’t confirmed initialization yet. This doesn’t mean the work is complete." : "No native list existed at the last check. This is different from an empty list.";
       renderTodoPhases(list);
       const reason = todoEditReason(state, list), stale = draft && json(draft.guards) !== json(todoListGuards(list));
-      $("todo-edit-reason").textContent = reason || (draft?.pending ? "The retained request already has a result. Review it, then use latest list guards to author a new request." : stale ? "Draft guards are stale. Review this snapshot, then use latest list guards; JSON is retained." : list.present ? "Edit binding and live committed snapshot observed. Backend rechecks every guard; item state changes only after native acknowledgement." : "Absent native todo: only init can create a list.");
+      $("todo-edit-reason").textContent = reason || (draft?.pending ? "Review the previous result, then select Use latest list guards to start a new request." : stale ? "Your draft is out of date. Review this snapshot, then select Use latest list guards. Your JSON is unchanged." : list.present ? "The edit binding and live snapshot are ready. The server rechecks all guards. Items change only after OMP confirms the operation." : "No native list yet. Use init to create one.");
       $("todo-operation-guards").textContent = draft ? json({ list_id: list.id, ...draft.guards, ...(draft.pending ? { retained_request: draft.pending.body } : {}) }) : "No operation draft selected.";
       message(draft?.message || "", Boolean(draft?.error), "todo-operation-message");
       const related = state.lists.filter((entry) => entry.source_id === list.source_id);
       const transitions = related.flatMap((entry) => state.transitions.get(entry.id) || []);
       const evidenceErrors = related.flatMap((entry) => state.transitionErrors.has(entry.id) ? [`${entry.id}: ${state.transitionErrors.get(entry.id)}`] : []);
-      $("todo-transition-status").textContent = evidenceErrors.length ? `Transition read failed: ${evidenceErrors.join("; ")}. Previous evidence retained; editing disabled.` : related.some((entry) => !state.transitions.has(entry.id)) ? "Refresh to read transition evidence." : `${transitions.length} durable transitions for this source across its lists. Pending or delivered is not native acknowledgement.`;
-      todoRecords($("todo-transitions"), transitions.map((entry) => [entry.operation_id, `${entry.outcome} · ${todoOutcome(entry)} · ${entry.operation_id} · list ${entry.list_id}`, entry]), "No durable transitions observed for this source.");
+      $("todo-transition-status").textContent = evidenceErrors.length ? `Couldn’t load transitions: ${evidenceErrors.join("; ")}. Showing the previous records. Editing is disabled.` : related.some((entry) => !state.transitions.has(entry.id)) ? "Refresh to see the transition history." : `Saved transitions across this source’s lists: ${transitions.length}. Pending or delivered doesn’t mean OMP has confirmed the change.`;
+      todoRecords($("todo-transitions"), transitions.map((entry) => [entry.operation_id, `${entry.outcome} · ${todoOutcome(entry)} · ${entry.operation_id} · list ${entry.list_id}`, entry]), "No saved transitions for this source.");
       const history = state.histories.get(list.id);
-      $("todo-history-message").textContent = history?.error || (history?.reading ? "Reading immutable history…" : history?.loaded ? `${history.events.length} events read in ascending order.${history.next === null ? " End of observed history." : " Another page is available."}` : "Read history explicitly; automatic refresh does not replace the history you are inspecting.");
+      $("todo-history-message").textContent = history?.error || (history?.reading ? "Loading history…" : history?.loaded ? `${history.events.length} events loaded, oldest first.${history.next === null ? " End of available history." : " Another page is available."}` : "Load history to review it. Automatic refresh won’t replace the page you’re reading.");
       todoRecords($("todo-history"), (history?.events || []).map((event) => [event.id, `Event ${event.id} · ${event.kind} · source sequence ${event.source_sequence} · ${new Date(event.at_ms).toLocaleString()}`, event]), "No history page loaded.");
     }
     todoControls();
@@ -4476,7 +4509,9 @@
     const workspace = $("inspector").parentElement, board = $("board"), boardPanel = board.closest(".board-panel");
     const gap = parseFloat(getComputedStyle(workspace).rowGap) || 0;
     const minimum = Math.max(144, document.querySelector(".inspector-tabs").offsetHeight + document.querySelector(".inspector-heading").offsetHeight + 74);
-    const boardChrome = Math.max(0, boardPanel.offsetHeight - board.offsetHeight);
+    // After Graph → Kanban the heading and help can overflow the previous
+    // panel height. Reserve their full extent, not the old flex allocation.
+    const boardChrome = Math.max(0, boardPanel.scrollHeight - board.offsetHeight);
     const footer = $("main-footer"), footerStyle = getComputedStyle(footer);
     const footerHeight = footer.offsetHeight + (parseFloat(footerStyle.marginTop) || 0);
     const bottom = parseFloat(getComputedStyle(document.body).paddingBottom) || 0;
@@ -4621,21 +4656,21 @@
     const item = selected(), projection = taskTodoProjection(item), root = $("selected-todo");
     root.hidden = !projection;
     if (!projection) return;
-    $("selected-todo-status").textContent = `${projection.label}. Checklist entries are ordered work inside this task, not independent queue tasks.`;
+    $("selected-todo-status").textContent = `${projection.label}. Checklist items run in order within this task, not as separate tasks in the queue.`;
     const native = projection.native;
     $("selected-todo-open").hidden = !native;
-    $("selected-todo-open").textContent = native?.present ? "Inspect exact native checklist" : "Inspect absent native generation";
+    $("selected-todo-open").textContent = native?.present ? "View native checklist" : "View missing checklist details";
     const preview = $("selected-todo-preview"), key = json([item.id, projection.phases, Boolean(native), projection.observed]);
     preview.hidden = Boolean(native);
     if (!native && preview.dataset.todoKey !== key) {
-      preview.replaceChildren(el("summary", projection.observed ? "Full observed OMP checklist · read-only session journal" : "Full authored plan · preview, not native acknowledgement"));
-      if (projection.observed) preview.append(el("p", `Generation ${projection.observed.generation_id} · source entry ${projection.observed.source_entry_id}. Persisted evidence for this prompt only; no TodoList editing authority.`, "muted"));
+      preview.replaceChildren(el("summary", projection.observed ? "Full observed OMP checklist · read-only session journal" : "Full plan preview · not confirmation from OMP"));
+      if (projection.observed) preview.append(el("p", `Generation ${projection.observed.generation_id} · source entry ${projection.observed.source_entry_id}. This record covers only this prompt. It doesn’t grant permission to edit TodoList.`, "muted"));
       for (const phase of projection.phases) {
         const section = el("section", undefined, "todo-phase"), rows = el("ol", undefined, "todo-items");
         section.append(el("h4", phase.title));
         for (const child of phase.items) {
           const row = el("li", undefined, "todo-item");
-          row.append(el("p", child.content, "todo-content"), el("p", projection.observed ? `${todoStatusLabel(child.status)}${child.blocker ? ` · Blocked: ${child.blocker}` : ""}` : child.execution ? `Specialist: ${child.execution.agent} · ${child.execution.model}` : "Owning root agent executes this item.", "muted"));
+          row.append(el("p", child.content, "todo-content"), el("p", projection.observed ? `${todoStatusLabel(child.status)}${child.blocker ? ` · Blocked: ${child.blocker}` : ""}` : child.execution ? `Specialist: ${child.execution.agent} · ${child.execution.model}` : "The root agent runs this item.", "muted"));
           if (child.execution) row.append(el("pre", child.execution.instructions));
           rows.append(row);
         }
@@ -4655,13 +4690,13 @@
     if (root.hidden) return;
     const declared = task.prerequisite_ids || [], blocked = task.blocked_by || [];
     const admitted = task.status === "done" || task.execution_state === "running";
-    $("selected-prerequisite-status").textContent = blocked.length ? `Blocked: ${blocked.length} prerequisite${blocked.length === 1 ? "" : "s"} unresolved. This is an admission barrier, not a failure.` : declared.length ? admitted ? "No current admission blockers: already Running or Done work is not gated retroactively." : "All declared prerequisites are satisfied. Other execution gates still apply." : "[] · No explicit prerequisites.";
+    $("selected-prerequisite-status").textContent = blocked.length ? `Blocked: ${blocked.length} prerequisite${blocked.length === 1 ? "" : "s"} unresolved. The task is waiting, not failed.` : declared.length ? admitted ? "No blockers. Prerequisites don’t apply retroactively to Running or Done tasks." : "All prerequisites are satisfied. Other requirements still apply." : "[] · No explicit prerequisites.";
     $("selected-prerequisite-status").classList.toggle("warning", blocked.length > 0);
     const projectId = S.selectedProjectId, projectEpoch = S.projectEpoch;
     for (const id of new Set([...declared, ...blocked])) {
       const prerequisite = S.tasks.find((entry) => entry.id === id), row = el("li");
       row.dataset.prerequisiteId = id;
-      row.append(el("p", prerequisiteIdentity(id)), el("p", blocked.includes(id) ? "Unresolved · requires nonfailed Done and any reported goal achieved" : admitted ? "Not currently gating admitted work" : "Satisfied · Done", "muted"));
+      row.append(el("p", prerequisiteIdentity(id)), el("p", blocked.includes(id) ? "Unresolved · must be Done without failure and meet any reported goal" : admitted ? "Doesn’t block work already started" : "Satisfied · Done", "muted"));
       if (prerequisite) {
         const follow = el("button", "Go to prerequisite"); follow.type = "button";
         follow.addEventListener("click", () => {
@@ -4708,20 +4743,20 @@
         let decision;
         switch (disposition) {
           case "retry_scheduled":
-            decision = "One retry scheduled, not proof of dispatch. Read this task’s history again to check the next attempt ID and report.";
+            decision = "One retry is scheduled. Check this task’s history again for the next attempt ID and report to see whether it started.";
             break;
           case "repair_scheduled":
-            decision = "A changed-approach repair scheduled for the same owner is not proof of dispatch. Compare the linked evidence; read this task’s history again for the repair attempt ID and result.";
+            decision = "A changed-approach repair scheduled for the same owner is not proof of dispatch. Compare the linked evidence and check this task’s history for the repair attempt ID and result.";
             break;
           case "diagnostic_scheduled":
-            decision = "Read-only reconciliation scheduled. Inspect the linked attempt’s fresh readback. Do not repeat the original action.";
+            decision = "Read-only reconciliation scheduled. Check the latest result for the linked attempt. Do not repeat the original action.";
             break;
           case "prerequisite_wait":
-            decision = `Waiting for prerequisite success. No dispatch or user decision while waiting. Recheck these exact prerequisite tasks in this project: ${wait_prerequisite_ids.join(", ")}. After all succeed, the original admission guards still apply. Play or elapsed time does not clear this wait.`;
+            decision = `This task won’t start or ask for a decision until these prerequisites succeed. Check these tasks in this project: ${wait_prerequisite_ids.join(", ")}. The original requirements still apply afterward. Play or elapsed time does not clear this wait.`;
             break;
           case "waiting":
           case "escalated":
-            decision = "Held at this attempt. Check this task’s recovery incident and any decision bound to this attempt before acting. Play does not release the hold.";
+            decision = "This attempt is on hold. Check its recovery incident and any related decision before acting. Play does not release the hold.";
             break;
         }
         if (decision) row.append(el("p", `Queue decision: ${decision}`));
@@ -4752,7 +4787,7 @@
         return row;
       }));
       $("goal-status").textContent = attempts.length || recoveries.length
-        ? `${attempts.length} goal attempts, ${recoveries.length} worker incidents. Read again to refresh.`
+        ? `Goal attempts: ${attempts.length}. Worker incidents: ${recoveries.length}. Select Read goal attempts to refresh.`
         : "No recorded goal attempts or worker recovery incidents.";
     } catch (error) {
       if (current()) $("goal-status").textContent = `Goal history unavailable: ${error.message}`;
@@ -4796,7 +4831,7 @@
     }
     if (task) metadata.append(el("dt", "Images"), el("dd", imageSummary(task.images)));
     syncTaskContextControls(task);
-    $("selected-context").textContent = source ? `Observed context is read-only; no context can be assigned to this native agent through its task card.${task.context_spaces?.length ? `\n${json(task.context_spaces)}` : "\nNo retained context spaces."}` : task ? task.context_spaces?.length ? json(task.context_spaces) : "No retained context spaces for this task." : "Select a task to inspect retained context.";
+    $("selected-context").textContent = source ? `Observed context is read-only. You can’t assign context to this native agent from its task card.${task.context_spaces?.length ? `\n${json(task.context_spaces)}` : "\nNo retained context spaces."}` : task ? task.context_spaces?.length ? json(task.context_spaces) : "No retained context spaces for this task." : "Select a task to inspect retained context.";
     $("selected-execution").textContent = source ? `Observed execution: ${item.task.execution_state} · ${nativeActivityLabel(task)}. Playback and task controls do not affect this native agent. Delete removes this observation from Trackr only, without affecting Herdr work or history; this prompt will not reappear on sync or restart.` : item ? `◷ Execution: ${task.execution_state}` : "Select a task to inspect execution.";
     if (task && !source) metadata.append(el("dt", "Admission mode"), el("dd", taskTriggerLabelText(task)));
     renderSelectedSubagents(item);
@@ -4830,8 +4865,8 @@
     $("human-form").hidden = (!binding && !S.humanDraft);
     if (binding && !S.humanDraft) { S.humanDraft = binding; $("human-response").value = interventions.drafts.get(binding.questionId)?.response || ""; }
     const live = currentHuman(), question = live && pendingQuestion(live.questionId);
-    $("human-prompt").textContent = question ? question.questions[0].question : "This exact request cannot currently be answered. Refresh shared questions before continuing.";
-    $("human-binding").textContent = S.humanDraft ? `Question ${S.humanDraft.questionId} · task ${S.humanDraft.taskId} · attempt ${S.humanDraft.attemptId}. No response transfers to another request.` : "";
+    $("human-prompt").textContent = question ? question.questions[0].question : "You can’t answer this request right now. Refresh shared questions before continuing.";
+    $("human-binding").textContent = S.humanDraft ? `Question ${S.humanDraft.questionId} · task ${S.humanDraft.taskId} · attempt ${S.humanDraft.attemptId}. Your answer applies only to this request.` : "";
     $("human-submit").textContent = "Complete";
   };
   const currentDecision = () => S.decisions.find((d) => d.id === S.decisionDraft?.id && S.decisionDraft.projectId === S.selectedProjectId && S.decisionDraft.projectEpoch === S.projectEpoch && d.connection_id === S.decisionDraft.connectionId && d.revision === S.decisionDraft.revision && d.source_attempt_id === S.decisionDraft.attemptId);
@@ -4853,17 +4888,17 @@
   const bindDecision = (d, choice = "") => {
     const question = d && sourceQuestion("routing", (source) => source.decision_id === d.id);
     S.decisionDraft = d ? { questionId: question?.id, id: d.id, connectionId: d.connection_id, revision: d.revision, attemptId: d.source_attempt_id, projectId: S.selectedProjectId, projectEpoch: S.projectEpoch } : null;
-    options($("decision-choice"), question ? question.choices.map((item) => [item.id, `${item.label} → ${decisionDestination(d, item.id)}`]) : [], choice, "Choose explicitly");
+    options($("decision-choice"), question ? question.choices.map((item) => [item.id, `${item.label} → ${decisionDestination(d, item.id)}`]) : [], choice, "Select an option");
   };
   const destinationPreview = (d, choice, prefix = "Destination: ") => {
     if (!choice) return "Choose an option to preview its destination. Nothing has been routed.";
-    if (choice === "normal") return `${prefix}${decisionDestination(d, choice)}\nNo authored route will be traversed.`;
+    if (choice === "normal") return `${prefix}${decisionDestination(d, choice)}\nThe queue won’t follow a custom route.`;
     const option = decisionOptions(d).find((entry) => entry.id === choice);
-    return option ? `${prefix}${decisionDestination(d, choice)}${option.condition ? "\n" + option.condition : ""}` : "This option is no longer available. Choose from the exact receipt.";
+    return option ? `${prefix}${decisionDestination(d, choice)}${option.condition ? "\n" + option.condition : ""}` : "This option is no longer available. Choose an option from the selected receipt.";
   };
   const renderDecisions = () => {
-    const receipts = S.decisions; const entries = receipts.map((d) => [d.id, `${d.status} · ${titleFor(d.source)} · r${d.revision} · ${d.id.slice(0, 8)}`]); if (S.decisionDraft && !receipts.some((d) => d.id === S.decisionDraft.id)) entries.unshift([S.decisionDraft.id, `Retained draft · ${S.decisionDraft.id}`]); options($("decision-select"), entries, S.decisionDraft?.id, "Select an exact decision receipt");
-    const d = currentDecision(); $("decision-binding").textContent = d ? `Receipt ${d.id} · connection ${d.connection_id} r${d.revision} · attempt ${d.source_attempt_id || "none"} · ${d.status}` : S.decisionDraft ? "Draft receipt no longer exists in this snapshot; submission disabled." : "No receipt selected. Refresh never rebinds your choice to a newer decision.";
+    const receipts = S.decisions; const entries = receipts.map((d) => [d.id, `${d.status} · ${titleFor(d.source)} · r${d.revision} · ${d.id.slice(0, 8)}`]); if (S.decisionDraft && !receipts.some((d) => d.id === S.decisionDraft.id)) entries.unshift([S.decisionDraft.id, `Retained draft · ${S.decisionDraft.id}`]); options($("decision-select"), entries, S.decisionDraft?.id, "Select a decision receipt");
+    const d = currentDecision(); $("decision-binding").textContent = d ? `Receipt ${d.id} · connection ${d.connection_id} r${d.revision} · attempt ${d.source_attempt_id || "none"} · ${d.status}` : S.decisionDraft ? "You can’t submit this draft because its receipt is missing from the current snapshot." : "No receipt selected. Refreshing won’t apply your choice to a newer decision.";
     $("decision-message").textContent = d ? `${d.message || ""}${d.error ? "\nError: " + d.error : ""}${d.choice ? "\nResolved choice: " + d.choice : ""}` : ""; $("decision-context").textContent = d ? json(d) : "No receipt selected.";
     let preview = $("decision-destination");
     if (!preview) { preview = el("p", "", "route-preview"); preview.id = "decision-destination"; preview.setAttribute("aria-live", "polite"); $("decision-choice").closest("label").after(preview); }
@@ -4894,12 +4929,12 @@
     return `Question ${question.id}\n${identity}`;
   };
   const questionOutcome = (question) => {
-    if (question.status === "cancelled") return `${question.title}: request cancelled${question.error ? " — " + question.error : ""}. No answer was committed.`;
+    if (question.status === "cancelled") return `${question.title}: request cancelled${question.error ? " — " + question.error : ""}. No answer was recorded.`;
     const answer = question.answer;
-    if (question.source.kind === "recovery") return `${question.title}: decision recorded for this attempt. Read the incident for the applied result.`;
-    if (question.source.kind === "omp") return `${question.title}: ${answer?.kind === "chat" ? "chat requested" : "answer committed"} for OMP session ${question.source.session_id}. This does not mark a Trackr task Done.`;
-    if (question.source.kind === "prompt_user_to_complete_task") return `${question.title}: ${answer?.outcome === "cannot_complete" ? "cannot-complete outcome" : "completion"} committed for the exact prompt-user-to-complete-task attempt.`;
-    return `${question.title}: routing choice ${answer?.choice || ""} committed for the exact decision. Pause and usage holds remain authoritative.`;
+    if (question.source.kind === "recovery") return `${question.title}: decision recorded for this attempt. Check the incident to see what happened.`;
+    if (question.source.kind === "omp") return `${question.title}: ${answer?.kind === "chat" ? "chat requested" : "answer recorded"} for OMP session ${question.source.session_id}. This does not mark a Trackr task Done.`;
+    if (question.source.kind === "prompt_user_to_complete_task") return `${question.title}: ${answer?.outcome === "cannot_complete" ? "unable to complete" : "completed"} — recorded for this Prompt User to Complete Task attempt.`;
+    return `${question.title}: routing choice ${answer?.choice || ""} saved for this decision. Pause and usage holds still apply.`;
   };
   const retireQuestion = (question, announce = false) => {
     const id = question.id, visible = interventions.selected?.key === id;
@@ -4942,7 +4977,7 @@
       return true;
     } catch (error) {
       if (epoch === interventions.readEpoch) {
-        interventions.available = false; interventions.error = `Shared questions unavailable: ${error.message}. Drafts retained; answering is disabled until refreshed.`;
+        interventions.available = false; interventions.error = `Shared questions unavailable: ${error.message}. Your drafts are safe. Refresh before answering.`;
         renderInterventions();
         if (force) message(interventions.error, true);
       }
@@ -5014,7 +5049,8 @@
     draft.activeAskId = question.id;
     editor.dataset.askEntry = entry.key; editor.dataset.askQuestion = question.id; editor.dataset.askMode = answer.other ? "custom_input" : "note";
     editor.value = answer[editor.dataset.askMode];
-    $("intervention-response-label").dataset.title = `${entry.question.questions.length > 1 ? `Question ${index + 1} · ` : ""}${answer.other ? "Reply to agent" : "Add a note"}`;
+    const count = entry.question.questions.length;
+    $("intervention-response-label").dataset.title = `${count > 1 ? `Question ${index + 1} of ${count} · ` : ""}${answer.other ? "Reply to agent" : "Add a note"}`;
     $("intervention-response-label").dataset.requirement = answer.other ? "Required" : "Optional"; interventionNoteLabel();
   };
   const readAskResults = (entry) => {
@@ -5052,7 +5088,7 @@
     $("intervention-later").disabled = S.busy || interventions.opening || (["omp", "prompt_user_to_complete_task"].includes(entry?.kind) && !live);
     $("intervention-inspect").disabled = S.busy || interventions.opening || !entry?.projectId || !S.projects.some((project) => project.id === entry.projectId) || entry.kind === "omp";
     $("intervention-refresh").disabled = S.busy || interventions.opening || interventions.reading;
-    if (S.uncertain) $("intervention-help").textContent = "Outcome unknown for another operation. Explicitly Refresh and inspect persisted state before submitting.";
+    if (S.uncertain) $("intervention-help").textContent = "A previous change is unconfirmed. Select Refresh and check the result before submitting.";
   };
   const renderInterventions = () => {
     interventions.pending = [...interventions.questions.values()].map(questionEntry);
@@ -5087,7 +5123,7 @@
       $("intervention-title").textContent = entries.length ? "Choose a question to review" : "No questions pending"; $("intervention-title").hidden = false;
       $("intervention-question").hidden = true;
       $("intervention-eyebrow").textContent = "Across projects and OMP sessions"; $("intervention-eyebrow").hidden = false;
-      $("intervention-help").textContent = interventions.error || "The first committed answer wins across clients. Questions synchronize even when board auto-refresh is off.";
+      $("intervention-help").textContent = interventions.error || "Only the first answer is recorded, wherever you reply. Questions stay up to date even when board auto-refresh is off.";
       for (const id of ["intervention-composer", "intervention-submit"]) $(id).hidden = true;
       $("intervention-later").textContent = "Later";
       $("intervention-status").textContent = `${entries.length} awaiting human`;
@@ -5095,19 +5131,32 @@
       return;
     }
     const live = liveIntervention(), entry = live || selectedEntry;
-    $("intervention-owner").textContent = interventionOwner(entry);
+    const owner = interventionOwner(entry);
+    $("intervention-owner").textContent = owner;
     const snapshot = entry.projectId === S.selectedProjectId ? S : interventions.snapshots.get(entry.projectId);
     const human = ["omp", "prompt_user_to_complete_task"].includes(entry.kind);
-    const projectName = S.projects.find((project) => project.id === (entry.projectId || S.selectedProjectId))?.name || "Project";
     if (human) {
-      const project = el("span", projectName);
-      setTooltip(project, projectName);
-      setMenuTitle("intervention-heading", entry.kind === "prompt_user_to_complete_task" ? "person" : "message", project, ` · ${interventionKind(entry)}`);
+      const task = entry.kind === "prompt_user_to_complete_task";
+      const name = entry.projectId ? owner : entry.title;
+      const kind = task ? "Human Task" : interventionKind(entry);
+      const heading = $("intervention-heading");
+      if (heading.querySelector(".intervention-project")?.textContent !== name || heading.querySelector(".intervention-kind")?.textContent !== kind) {
+        const project = el("span", name, "intervention-project");
+        setTooltip(project, name);
+        setMenuTitle(heading, task ? "person" : "message", project, " ", el("span", kind, "intervention-kind"));
+      }
+      if (task) {
+        const title = entry.task?.title || entry.title;
+        const description = entry.task ? entry.task.description || "" : "Task information unavailable. Refresh the project snapshot.";
+        const info = $("intervention-info");
+        if ($("intervention-title").textContent !== title) $("intervention-title").textContent = title;
+        if (info.textContent !== description) info.textContent = description;
+        info.hidden = !description;
+      }
     } else setMenuTitle("intervention-heading", "decisions", interventionKind(entry));
     $("intervention-eyebrow").textContent = human ? "" : interventionOwner(entry, true); $("intervention-eyebrow").hidden = human;
-    if (entry.kind === "prompt_user_to_complete_task") $("intervention-instructions").textContent = entry.task ? `Title: ${entry.task.title}\n\nDescription:\n${entry.task.description || ""}` : "Task information unavailable. Refresh the project snapshot.";
     $("intervention-status").textContent = !live ? "Awaiting reconciliation" : entry.kind === "omp" ? "Awaiting your answer" : snapshot?.queue?.playing === false ? "Queue paused" : "Awaiting you";
-    $("intervention-help").textContent = interventions.error || (interventions.uncertain.has(entry.key) ? "Answer outcome unknown. Refresh this exact question before trying again; no retry was made." : live ? entry.kind === "omp" ? "Only Send submits your answer and the active editor. Other sends your custom reply; regular choices send the optional note. You can also answer in OMP; the first answer wins." : "This answers the exact shared request. The backend preserves pause and usage holds." : "This request is no longer available to answer. Refresh to inspect its committed state.");
+    $("intervention-help").textContent = interventions.error || (interventions.uncertain.has(entry.key) ? "Your answer wasn’t confirmed. Refresh this question before trying again. Trackr hasn’t retried." : live ? entry.kind === "omp" ? "Select Send to submit your answer. Other includes your custom reply. With any other choice, Send includes the optional note. You can also reply in OMP. Only the first answer is recorded." : "Your answer applies only to this request. Pause and usage holds still apply." : "You can no longer answer this request. Refresh to see its status.");
     $("intervention-binding").textContent = questionIdentity(entry.question);
     $("intervention-source").textContent = json({ question: entry.question, ...(entry.decision ? { decision: entry.decision } : {}) });
     if (entry.kind === "routing") {
@@ -5124,9 +5173,14 @@
     $("intervention-questions").replaceChildren(...entry.question.questions.map((question, index) => {
       const answer = draft.answers.find((result) => result.id === question.id);
       const fieldset = el("fieldset"); fieldset.dataset.askQuestion = String(index);
-      if (entry.question.questions.length > 1) fieldset.append(el("legend", question.question, "preserve-lines"));
-      else fieldset.setAttribute("aria-labelledby", "intervention-title");
+      const count = entry.question.questions.length;
+      if (count > 1) {
+        const legend = el("legend", undefined, "preserve-lines");
+        legend.append(el("span", `Question ${index + 1} of ${count} `, "ask-position"), question.question);
+        fieldset.append(legend);
+      } else fieldset.setAttribute("aria-labelledby", "intervention-title");
       if (question.header && question.header.trim() !== question.question.trim()) fieldset.append(el("p", question.header, "ask-header preserve-lines"));
+      if (question.options.length) fieldset.append(el("p", question.multi ? "Select any that apply" : "Choose one", "ask-guidance muted"));
       const addOption = (option, optionIndex, other = false) => {
         const label = el("label", undefined, "intervention-choice-card"), input = el("input"), content = el("span", undefined, "ask-option-content");
         input.type = question.multi ? "checkbox" : "radio"; input.name = `ask-${entry.key}-${index}`;
@@ -5173,11 +5227,10 @@
     if (S.decisionDraft?.questionId === entry.key) draft.choice ??= $("decision-choice").value;
     interventions.drafts.set(entry.key, draft); interventions.selected = entry;
     $("intervention-dialog").dataset.kind = entry.kind === "omp" ? "dialogue" : entry.kind;
-    $("intervention-dialog").setAttribute("aria-labelledby", entry.kind === "routing" ? "intervention-heading intervention-question" : "intervention-heading");
-    $("intervention-eyebrow").textContent = interventionKind(entry);
+    $("intervention-dialog").setAttribute("aria-labelledby", entry.kind === "routing" ? "intervention-heading intervention-question" : "intervention-heading intervention-title");
     $("intervention-title").textContent = entry.kind === "omp"
       ? entry.question.questions.length === 1 ? entry.question.questions[0].question : `Answer ${entry.question.questions.length} questions`
-      : entry.kind === "prompt_user_to_complete_task" ? "Complete the requested task:" : entry.title;
+      : entry.title;
     $("intervention-title").hidden = entry.kind === "routing";
     $("intervention-question").hidden = entry.kind !== "routing";
     $("intervention-selector-label").open = false;
@@ -5189,10 +5242,7 @@
     message("", false, "intervention-message");
     $("intervention-human").hidden = !["omp", "prompt_user_to_complete_task"].includes(entry.kind);
     $("intervention-routing").hidden = entry.kind !== "routing";
-    const instructions = entry.kind === "omp" ? "" : entry.kind === "prompt_user_to_complete_task" ? entry.task ? `Title: ${entry.task.title}\n\nDescription:\n${entry.task.description || ""}` : "Task information unavailable. Refresh the project snapshot." : questionText(entry.question);
-    $("intervention-instructions").textContent = instructions;
-    $("intervention-instructions").hidden = !instructions;
-    $("intervention-info").hidden = !instructions;
+    $("intervention-info").hidden = entry.kind !== "prompt_user_to_complete_task";
     $("intervention-response").value = draft.response ?? "";
     $("intervention-response-label").dataset.title = "Add a note"; $("intervention-response-label").dataset.requirement = "Optional";
     delete $("intervention-response").dataset.askEntry;
@@ -5204,7 +5254,7 @@
     $("intervention-submit").textContent = { routing: "Confirm", prompt_user_to_complete_task: "Done", omp: "Send" }[entry.kind];
     if (entry.kind === "omp") renderAskQuestions(entry, draft);
     else $("intervention-questions").replaceChildren();
-    $("intervention-dialog").querySelector(".intervention-body").scrollTop = 0;
+    for (const pane of $("intervention-form").querySelectorAll(".intervention-panes, .intervention-content-heading, .intervention-body")) pane.scrollTop = 0;
   };
   const openInterventions = async (key = "", automatic = false) => {
     if (S.busy || S.pick || S.drag || interventions.opening || (automatic && !canAutoOpenIntervention())) return;
@@ -5216,7 +5266,7 @@
       if (!await refreshQuestions(true)) throw new Error(interventions.error || "Shared questions could not be refreshed.");
       if (epoch !== interventions.epoch || (automatic && !canAutoOpenIntervention())) return;
       const requested = interventions.pending.find((entry) => entry.key === key) || (!key && interventions.pending.length === 1 ? interventions.pending[0] : null);
-      if (key && !requested) throw new Error("This exact question is no longer pending. Nothing was sent.");
+      if (key && !requested) throw new Error("This question is no longer pending. Nothing was sent.");
       if (requested) {
         const questionEpoch = interventions.readEpoch;
         const question = await request(`/api/questions/${requested.key}`, {}, "");
@@ -5248,13 +5298,13 @@
   };
   const submitQuestion = async (id, answer, statusId = "message") => {
     const question = pendingQuestion(id);
-    if (!question) throw new Error("This exact question is not currently answerable. Refresh shared questions; no answer was sent.");
-    if (S.busy || S.uncertain || S.pick || S.drag || interventions.opening) throw new Error("Finish or reconcile the current operation first.");
+    if (!question) throw new Error("You can’t answer this question right now. Refresh shared questions. No answer was sent.");
+    if (S.busy || S.uncertain || S.pick || S.drag || interventions.opening) throw new Error("Finish the current operation or check its outcome first.");
     const projectId = S.selectedProjectId, projectEpoch = S.projectEpoch;
     S.busy = true; ++S.readEpoch; S.reading = false; ++interventions.readEpoch; interventions.reading = false; controls();
     try {
       const result = await send(`/api/questions/${id}/answer`, "POST", answer, "");
-      if (result.id !== id || result.status !== "answered") throw new Error("Answer response did not confirm the exact question.");
+      if (result.id !== id || result.status !== "answered") throw new Error("Trackr couldn’t confirm that the answer was recorded for this question.");
       retireQuestion(result, true);
       if (projectId === S.selectedProjectId && projectEpoch === S.projectEpoch) await refresh(false, true);
     } catch (error) {
@@ -5272,18 +5322,18 @@
       } else {
         if (reconciled) interventions.questions.set(id, reconciled);
         const target = statusId === "intervention-message" && interventions.selected?.key !== id ? "message" : statusId;
-        message(`${question.title} [${id}]: ${error.message}. ${reconciled ? "This request is still pending; your draft is retained." : "Outcome unknown; refresh this exact question to reconcile."} No retry was made.`, true, target);
+        message(`${question.title} [${id}]: ${error.message}. ${reconciled ? "This request is still pending; your draft is retained." : "Outcome unknown. Refresh this question to check its status."} No retry was made.`, true, target);
       }
     } finally { S.busy = false; renderInterventions(); renderHuman(); renderDecisions(); controls(); }
   };
   const submitHuman = async (response, statusId = "message") => {
     const binding = currentHuman();
-    if (!binding) throw new Error("Human response is stale; select the exact current request again.");
+    if (!binding) throw new Error("This request is out of date. Select the current request again.");
     await submitQuestion(binding.questionId, { kind: "prompt_user_to_complete_task", outcome: "finished", response: response || null }, statusId);
   };
   const submitDecision = async (choice, statusId = "message") => {
     const question = currentDecisionQuestion();
-    if (!question?.choices.some((item) => item.id === choice)) throw new Error("Choose an allowed option for this exact shared decision.");
+    if (!question?.choices.some((item) => item.id === choice)) throw new Error("Choose one of the options for this shared decision.");
     await submitQuestion(question.id, { kind: "routing", choice }, statusId);
   };
   const renderHistory = () => {
@@ -5378,21 +5428,21 @@
     : projectManagedAgents().find(agent => agent.id === S.rosterDraft?.id);
   const nativeRosterStatus = (agent) => `${agent.liveAgent.native_mutable === true ? "Native · Live · Pane rename available" : "Native · Live · Protected"}${agent.observation ? ` · Last observed ${nativeActivityLabel(agent.observation)}` : ""}`;
   const nativeRosterModel = (agent) => agent.model ? `Last observed: ${agent.model}` : "Not reported";
-  const nativeRosterHelp = (agent) => !agent ? "This native agent is no longer in the current workspace inventory. Refresh the hierarchy."
-    : agent.liveAgent.native_mutable !== true ? "Protected runtime: native rename is unavailable. Delete requires verified Herdr guards and exact ownership, and preserves task/session history. Retained shared-worker tasks require explicit requeue or reassignment, not just Play."
-    : "Live native agent: Edit renames this pane in place; Delete closes this exact pane, including active work. Saved session history is preserved. Model, color and playback are not editable; this does not create a managed execution owner.";
+  const nativeRosterHelp = (agent) => !agent ? "This native agent is no longer listed in this workspace. Refresh the agent list."
+    : agent.liveAgent.native_mutable !== true ? "You can’t rename this protected runtime. Delete requires Herdr to verify the pane and its owner. Task and session history stay intact. Requeue or reassign any remaining shared-worker tasks. Play alone won’t restart them."
+    : "Edit renames this live Herdr pane. Delete closes only this pane and stops its active work. Saved session history stays intact. You can’t change the agent’s model, color or playback here. The agent stays native, not a managed owner.";
   const nativeRosterTarget = (agent) => ({ workspace_id: agent.liveAgent.workspace_id, tab_id: agent.tabId, expected_name: agent.name, expected_occupancy_id: agent.liveAgent.occupancy_id });
   const nativeRosterDeleteReason = (agent, draft = null) => {
-    if (!agent || !bindingReady() || !S.hierarchyAvailable) return "Refresh the exact workspace hierarchy before deleting.";
+    if (!agent || !bindingReady() || !S.hierarchyAvailable) return "Refresh the workspace’s agent list before deleting.";
     return nativeRosterEditReason(agent, draft, true);
   };
   const nativeRosterEditReason = (agent, draft = null, deleting = false) => {
     if (!agent || !deleting && agent.liveAgent.native_mutable !== true) return nativeRosterHelp(agent);
     const live = agent.liveAgent, binding = projectBinding();
-    if (!live.occupancy_id) return "This live selection has no verified occupancy. No rename or delete is available.";
-    if (!bindingReady() || !binding || live.id !== live.pane_id || !live.tab_id || !live.name || live.workspace_id !== binding.workspace_id || !deleting && projectDisplayOwner(live)) return "Exact native pane identity is unavailable. Refresh the hierarchy before editing.";
-    if (draft?.nativeReadback) return "Outcome unknown. Return to Agents and Refresh to read the exact hierarchy before another mutation. No retry was made; your name draft is retained.";
-    if (draft && (draft.endpoint !== binding.endpoint || draft.incarnation !== binding.server_incarnation || json(draft.target) !== json(nativeRosterTarget(agent)))) return "Native identity changed. Return to Agents, Refresh, then select the exact row again. Your name draft is retained; nothing was sent.";
+    if (!live.occupancy_id) return "Trackr couldn’t verify which session is in this pane, so you can’t rename or delete it.";
+    if (!bindingReady() || !binding || live.id !== live.pane_id || !live.tab_id || !live.name || live.workspace_id !== binding.workspace_id || !deleting && projectDisplayOwner(live)) return "Trackr couldn’t verify the native pane. Refresh the agent list before editing.";
+    if (draft?.nativeReadback) return "Outcome unknown. Return to Agents and select Refresh before making another change. Trackr hasn’t retried. Your name draft is still available.";
+    if (draft && (draft.endpoint !== binding.endpoint || draft.incarnation !== binding.server_incarnation || json(draft.target) !== json(nativeRosterTarget(agent)))) return "Native identity changed. Return to Agents, select Refresh and choose the same agent again. Your name draft is unchanged. Nothing was sent.";
     return "";
   };
   const agentPlaybackLabel = (agent) => agent.paused ? "Agent paused" : "Agent permitted";
@@ -5477,8 +5527,8 @@
     setTooltip(state, projectPlaybackUnavailable() || `${S.queue.playing ? "Pause" : "Play"} this project's ordinary task queue. Unsaved drafts are unchanged.`);
     $("roster-agent-total").textContent = `(${count}/${limit ?? "unavailable"})`;
     $("roster-new").disabled = locked || !bindingReady() || count >= limit;
-    setTooltip($("roster-new"), limit === null ? "Refresh project capacity before creating agents." : count >= limit ? "Agent capacity reached. Increase capacity or remove an unused agent." : "Add an idle agent here without starting playback. If both sources are configured, open the normal two-source Herdr viewer and select an Editable workspace first.");
-    const restriction = S.uncertain ? "Project Agent Limit outcome unknown. Refresh persisted state before another mutation." : S.busy ? "A change is pending. Wait for confirmation." : S.pick || S.drag ? "Finish or cancel the current selection or drag." : !S.projectLoaded || !draft || limit === null ? "Select and refresh a persisted project before changing Project Agent Limit." : !valid ? `Enter a whole decimal integer from ${Math.max(1, count)} to 65535. Arrows do not replace an invalid draft.` : "";
+    setTooltip($("roster-new"), limit === null ? "Refresh project capacity before creating agents." : count >= limit ? "Agent limit reached. Increase Project Agent Limit or remove an unused agent." : "Add an idle agent without starting playback. If both sources are configured, open Herdr with both sources and select an Editable workspace first.");
+    const restriction = S.uncertain ? "Project Agent Limit change unconfirmed. Refresh before making another change." : S.busy ? "A change is pending. Wait for confirmation." : S.pick || S.drag ? "Finish or cancel the current selection or drag." : !S.projectLoaded || !draft || limit === null ? "Select and refresh a saved project before changing Project Agent Limit." : !valid ? `Enter a whole number from ${Math.max(1, count)} to 65535. Correct the value before using the arrows.` : "";
     $("agent-limit-availability").textContent = restriction;
     message(draft?.message || "", Boolean(draft?.error), "agent-limit-message");
   };
@@ -5494,20 +5544,20 @@
     editAgentLimit();
     const limit = Number(draft.value), count = projectManagedAgents().length;
     if (!/^[1-9][0-9]{0,4}$/.test(draft.value) || limit > 65535 || limit < count) {
-      draft.message = `Project Agent Limit: enter a whole decimal integer from ${Math.max(1, count)} to 65535. Capacity cannot be less than the current roster. Nothing was sent.`;
+      draft.message = `Project Agent Limit: enter a whole number from ${Math.max(1, count)} to 65535. The limit can’t be lower than the number of agents on the roster. Nothing was sent.`;
       draft.error = true; agentLimitControls(); return;
     }
     const finishMembershipChange = beginProjectMembershipChange();
     try {
       await mutate(`/api/projects/${encodeURIComponent(projectId)}/agent-limit`, "PUT", { max_agents: limit }, (project) => {
-        if (project?.id !== projectId || !Number.isInteger(project.max_agents) || project.max_agents !== limit) throw new Error("The response did not confirm this project's exact requested capacity.");
+        if (project?.id !== projectId || !Number.isInteger(project.max_agents) || project.max_agents !== limit) throw new Error("Trackr couldn’t confirm the requested Project Agent Limit for this project.");
         upsert(S.projects, project); draft.dirty = false;
       }, "agent-limit-message");
       if (projectId !== S.selectedProjectId || epoch !== S.projectEpoch) return;
       draft.message = ""; draft.error = false;
     } catch (error) {
       if (projectId !== S.selectedProjectId || epoch !== S.projectEpoch) return;
-      draft.message = `${error.rejected ? "Change rejected" : "Outcome unknown"}: ${error.message}. Draft retained.${error.rejected ? "" : " Refresh persisted state before another mutation. No retry was made."}`; draft.error = true;
+      draft.message = `${error.rejected ? "Change rejected" : "Outcome unknown"}: ${error.message}. Draft retained.${error.rejected ? "" : " Refresh before making another change. No retry was made."}`; draft.error = true;
     } finally { finishMembershipChange(); }
     if (projectId === S.selectedProjectId && epoch === S.projectEpoch) { agentLimitControls(); rosterControls(); }
   };
@@ -5535,13 +5585,13 @@
     return parallelismDrafts.get(S.selectedProjectId);
   };
   const parallelismUnavailable = () => {
-    if (!S.projectLoaded || !Array.isArray(S.queue.active_task_ids) || projectParallelismLimit() === null) return "Refresh the project and queue snapshots before changing Project Concurrency.";
+    if (!S.projectLoaded || !Array.isArray(S.queue.active_task_ids) || projectParallelismLimit() === null) return "Refresh the project and queue before changing Project Concurrency.";
     return "";
   };
   const parallelismControls = () => {
     const draft = parallelismDraft(), limit = projectParallelismLimit(), input = $("parallelism-limit"), unavailable = parallelismUnavailable();
     const locked = S.busy || S.uncertain || Boolean(S.pick || S.drag) || !draft;
-    const restriction = S.uncertain ? "Project Concurrency outcome unknown. Explicitly Refresh and review persisted state before another mutation." : S.busy ? "A change is pending. Wait for confirmation before changing Project Concurrency." : S.pick || S.drag ? "Finish or cancel the current selection or drag before changing Project Concurrency." : !draft ? "Select a persisted project before changing Project Concurrency." : unavailable;
+    const restriction = S.uncertain ? "Project Concurrency change unconfirmed. Select Refresh and check the result before making another change." : S.busy ? "A change is pending. Wait for confirmation before changing Project Concurrency." : S.pick || S.drag ? "Finish or cancel the current selection or drag before changing Project Concurrency." : !draft ? "Select a saved project before changing Project Concurrency." : unavailable;
     if (draft && !draft.dirty) draft.value = limit === null ? "" : String(limit);
     if (input.value !== (draft?.value || "")) input.value = draft?.value || "";
     input.dataset.projectId = S.selectedProjectId; input.dataset.projectEpoch = String(S.projectEpoch);
@@ -5549,11 +5599,11 @@
     lockLimitField(stepper, input, locked || Boolean(unavailable));
     $("parallelism-save").disabled = locked || Boolean(unavailable);
     $("parallelism-save").hidden = !draft?.dirty;
-    const valid = /^(?:[1-9]|1[0-6])$/.test(input.value), invalid = valid ? "" : "Enter a whole decimal integer from 1 to 16 in Project Concurrency, then use Save. Arrows do not replace an invalid draft.";
+    const valid = /^(?:[1-9]|1[0-6])$/.test(input.value), invalid = valid ? "" : "Enter a whole number from 1 to 16 for Project Concurrency, then select Save. Correct the value before using the arrows.";
     $("parallelism-less").disabled = input.disabled || !valid || Number(input.value) <= 1;
     $("parallelism-more").disabled = input.disabled || !valid || Number(input.value) >= 16;
-    setTooltip(input, restriction || "Project Concurrency: 1–16 ordinary tasks admitted in this project.");
-    setTooltip($("parallelism-save"), restriction || "Save the typed Project Concurrency value.");
+    setTooltip(input, restriction || "Project Concurrency: run 1–16 ordinary tasks at a time in this project.");
+    setTooltip($("parallelism-save"), restriction || "Save the Project Concurrency value you entered.");
     setTooltip($("parallelism-less"), restriction || invalid || (Number(input.value) <= 1 ? "Project Concurrency is at its minimum of 1." : "Decrease Project Concurrency and save immediately."));
     setTooltip($("parallelism-more"), restriction || invalid || (Number(input.value) >= 16 ? "Project Concurrency is at its maximum of 16." : "Increase Project Concurrency and save immediately."));
     setTooltip(stepper, restriction || invalid);
@@ -5575,14 +5625,14 @@
     editParallelism();
     const unavailable = parallelismUnavailable();
     if (unavailable || draft.value !== draft.value.trim() || !/^(?:[1-9]|1[0-6])$/.test(draft.value)) {
-      draft.message = unavailable || "Project Concurrency: enter a whole decimal integer from 1 to 16, with no spaces, sign, fraction or exponent. Nothing was sent.";
+      draft.message = unavailable || "Project Concurrency: enter a whole number from 1 to 16, with no spaces, signs, fractions or exponents. Nothing was sent.";
       draft.error = true; parallelismControls(); return;
     }
     const limit = Number(draft.value), finishMembershipChange = beginProjectMembershipChange();
     let confirmed = false;
     try {
       await mutate(`/api/projects/${encodeURIComponent(projectId)}/parallelism`, "PUT", { max_parallel_tasks: limit }, (project) => {
-        if (project?.id !== projectId || !Number.isInteger(project.max_parallel_tasks) || project.max_parallel_tasks !== limit) throw new Error("The response did not confirm this project's exact requested Project Concurrency value.");
+        if (project?.id !== projectId || !Number.isInteger(project.max_parallel_tasks) || project.max_parallel_tasks !== limit) throw new Error("Trackr couldn’t confirm the requested Project Concurrency for this project.");
         upsert(S.projects, project); draft.dirty = false; confirmed = true;
       }, "parallelism-message");
       if (projectId !== S.selectedProjectId || epoch !== S.projectEpoch) return;
@@ -5625,7 +5675,7 @@
       owner.textContent = native ? `${agentDisplayLabel(native.name || "Native agent", native.model)} · ${native.id} · Tab ${native.tabId} · ${nativeRosterStatus(native)} · ${nativeRosterModel(native)}` : "Selected native agent is no longer available in this workspace. No managed agent is selected.";
       const source = native?.observation?.native_source, binding = projectBinding();
       tasks.replaceChildren(...(native ? [
-        el("li", "Present in the current exact-workspace hierarchy; this does not report model or work activity."),
+        el("li", "This agent is listed in the current workspace. Its presence doesn’t tell you which model it uses or whether it’s working."),
         el("li", nativeRosterHelp(native)),
         el("li", `Endpoint: ${binding.endpoint} · Workspace identity: ${binding.durable_id}`),
         ...(source ? [
@@ -5636,7 +5686,7 @@
       ] : []));
       return;
     }
-    owner.textContent = agent ? `${agentDisplayLabel(agent.name, agent.model)} · ${agent.id} · ${rosterActivityLabel(agent)}` : id ? "Selected agent is no longer available in this project." : "Select a named agent to inspect its retained owned attempts.";
+    owner.textContent = agent ? `${agentDisplayLabel(agent.name, agent.model)} · ${agent.id} · ${rosterActivityLabel(agent)}` : id ? "Selected agent is no longer available in this project." : "Select a named agent to see its recorded attempts.";
     const attempts = agentOwnedAttempts(agent);
     tasks.replaceChildren(...(attempts.length ? attempts.map((task) => {
       const activity = { running: "Running", paused: "Paused at boundary", waiting: "Waiting at boundary" }[task.execution_activity] || "Unknown · live evidence unavailable";
@@ -5685,7 +5735,7 @@
       entry.addEventListener("click", attempt(() => { if (currentRow()) chooseAgentOwner(`native:${agent.id}`, true); }, "roster-message"));
       if (!nativeRosterEditReason(agent)) entry.addEventListener("dblclick", attempt(() => { if (currentRow()) openAgentEditor(agent.id, true); }, "roster-message"));
       const status = el("span", nativeRosterStatus(agent), "roster-native-status");
-      setTooltip(status, agent.observation ? "Activity from the last observed project task, not live work." : "Present in the exact-workspace hierarchy; model and work activity are not reported.");
+      setTooltip(status, agent.observation ? "Activity from the last observed project task, not live work." : "This agent is in the current workspace. Its model and activity are unknown.");
       row.append(entry, status); root.append(row);
     }
     if (!root.children.length) root.append(el("p", "No agents yet.", "muted"));
@@ -5712,7 +5762,7 @@
       const reason = nativeRosterEditReason(agent, S.rosterNativeId === id ? S.rosterDraft : null);
       if (reason) throw new Error(reason);
       selectNativeRoster(id);
-      if (S.rosterDraft.nativeReadback || S.uncertain) throw new Error("Refresh the exact hierarchy before reopening this editor; the prior outcome is unknown.");
+      if (S.rosterDraft.nativeReadback || S.uncertain) throw new Error("The previous change is unconfirmed. Refresh the workspace’s agent list before reopening this editor.");
     } else editRoster(id);
     delete S.rosterDraft.renameTarget;
     setMenuTitle("roster-heading", native || id ? "edit" : "new", native ? "Edit Native Agent" : id ? "Edit Agent" : "New Agent");
@@ -5815,19 +5865,20 @@
     if (id && !agent) { rosterOptions(); throw new Error("This named agent is no longer available in the current project. Refresh the roster."); }
     S.rosterNativeId = "";
     const key = `${S.selectedProjectId}:roster:${id || "new"}`;
-    if (!restoreEditor("roster", key)) {
+    const restored = restoreEditor("roster", key);
+    if (!restored) {
       S.rosterDraft = { id };
       $("roster-form").reset();
       $("roster-name").value = agent?.name || "";
-      modelOptions($("roster-model"), agent?.model || S.defaultModel || S.models[0]?.selector);
       $("roster-color").value = agent?.color || "#89b4fa"; $("roster-color-picker").value = $("roster-color").value;
       message("", false, "roster-message");
     }
+    modelOptions($("roster-model"), restored ? $("roster-model").value : agent?.model);
     rosterOptions(); rosterControls();
     if ($("roster-dialog").open && !$("roster-form").hidden) $("roster-name").focus();
   };
   const openRoster = () => {
-    if (!S.projectLoaded) throw new Error("Wait for the workspace task snapshot before editing its roster.");
+    if (!S.projectLoaded) throw new Error("Wait for the workspace tasks to load before editing the roster.");
     syncRosterOwner(S.agentFilter);
     $("roster-details").open = false;
     showRosterOverview(); $("roster-dialog").showModal();
@@ -5836,7 +5887,7 @@
   const mutateNativeRoster = async (method) => {
     const draft = S.rosterDraft, id = S.rosterNativeId, agent = projectNativeAgents().find((entry) => entry.id === id);
     const statusId = $("roster-dialog").open ? "roster-message" : "message";
-    if (!draft?.native || draft.id !== id) throw new Error("Select the exact native agent before editing.");
+    if (!draft?.native || draft.id !== id) throw new Error("Select the native agent you want to edit.");
     const reason = method === "DELETE" ? nativeRosterDeleteReason(agent, draft) : nativeRosterEditReason(agent, draft);
     if (reason) throw new Error(reason);
     const name = $("roster-name").value;
@@ -5850,9 +5901,9 @@
     try {
       await mutate(`/api/hierarchy/agents/${encodeURIComponent(id)}${query}`, method, method === "PUT" ? { ...target, name } : undefined, (hierarchy) => {
         if (!Array.isArray(hierarchy?.agents) || !Array.isArray(hierarchy.workspaces) || !Array.isArray(hierarchy.tabs)
-          || !hierarchy.workspaces.some((workspace) => workspace.id === target.workspace_id && workspace.endpoint === draft.endpoint && workspace.server_incarnation === draft.incarnation)) throw new Error("The response did not confirm the exact workspace hierarchy.");
+          || !hierarchy.workspaces.some((workspace) => workspace.id === target.workspace_id && workspace.endpoint === draft.endpoint && workspace.server_incarnation === draft.incarnation)) throw new Error("Trackr couldn’t confirm the workspace’s agent list.");
         const live = hierarchy.agents.find((entry) => entry.id === id);
-        if (method === "PUT" ? !live || live.pane_id !== id || live.workspace_id !== target.workspace_id || live.tab_id !== target.tab_id || live.name !== name || live.occupancy_id !== target.expected_occupancy_id || live.native_mutable !== true : live) throw new Error("The response did not confirm the exact native pane mutation.");
+        if (method === "PUT" ? !live || live.pane_id !== id || live.workspace_id !== target.workspace_id || live.tab_id !== target.tab_id || live.name !== name || live.occupancy_id !== target.expected_occupancy_id || live.native_mutable !== true : live) throw new Error("Trackr couldn’t confirm the change to the selected Herdr pane.");
         S.hierarchy = hierarchy; S.hierarchyAvailable = true;
         ++agentFocus.revision; agentFocus.readScope = focusScope();
         discardEditor("roster");
@@ -5866,7 +5917,7 @@
       }
       if (projectId !== S.selectedProjectId || projectEpoch !== S.projectEpoch) return;
       rosterOptions(); rosterControls();
-      throw new Error(`${error.rejected ? "Native change rejected" : "Native outcome unknown"}: ${error.message}. Name draft retained.${error.rejected ? " Refresh and review the exact identity before editing again." : " Hierarchy readback requested; return to Agents and explicitly Refresh before another change. No retry was made."}`);
+      throw new Error(`${error.rejected ? "Native change rejected" : "Native outcome unknown"}: ${error.message}. Your name draft is unchanged.${error.rejected ? " Refresh and check the agent’s identity before editing again." : " Trackr requested the latest agent list. Return to Agents and select Refresh before making another change. No retry was made."}`);
     }
     if (projectId !== S.selectedProjectId || projectEpoch !== S.projectEpoch) return;
     if (method === "PUT") selectNativeRoster(id);
@@ -5874,7 +5925,7 @@
     showRosterOverview();
     const refreshed = await refresh();
     if (projectId !== S.selectedProjectId || projectEpoch !== S.projectEpoch) return;
-    message(`${method === "PUT" ? "Native agent renamed in place. Its session was not restarted and no managed owner was created." : "Exact native pane absence confirmed and roster projection removed. Task results and saved session history are preserved."}${refreshed ? "" : " Mutation confirmed; snapshot refresh failed. Refresh before another change; do not repeat the operation."}`, !refreshed, statusId);
+    message(`${method === "PUT" ? "Native agent renamed without restarting its session or making it a managed owner." : "Confirmed that the selected Herdr pane is gone and removed it from the roster. Task results and saved session history are intact."}${refreshed ? "" : " The change was confirmed, but the refresh failed. Refresh before making another change. Don’t repeat this one."}`, !refreshed, statusId);
   };
   const saveRoster = async () => {
     const renameTarget = S.rosterDraft?.renameTarget;
@@ -5890,20 +5941,20 @@
     const body = { name, color, model: renameTarget ? agent.model : requireModel($("roster-model").value) };
     const projectId = S.selectedProjectId, projectEpoch = S.projectEpoch;
     const savedAgent = await mutate(draft.id ? `/api/managed-agents/${encodeURIComponent(draft.id)}` : "/api/managed-agents", draft.id ? "PUT" : "POST", body, (agent) => {
-      if (!agent?.id || (draft.id && agent.id !== draft.id) || agent.project_id !== projectId || agent.name !== name || agent.color !== color || agent.model !== body.model) throw new Error("The response did not confirm the requested agent and model. Draft retained; refresh persisted state.");
+      if (!agent?.id || (draft.id && agent.id !== draft.id) || agent.project_id !== projectId || agent.name !== name || agent.color !== color || agent.model !== body.model) throw new Error("Trackr couldn’t confirm the selected agent and model. Your draft is unchanged. Refresh to check the result.");
       upsert(S.managedAgents, agent);
       for (const task of S.tasks) if (task.agent_id === agent.id) task.assigned_agent = agent;
       discardEditor("roster");
     }, "roster-message");
     if (projectId !== S.selectedProjectId || projectEpoch !== S.projectEpoch) return;
     editRoster(savedAgent.id);
-    if (!draft.id) message("Named agent created with an idle Herdr agent in this workspace. No tasks or playback started.", false, "roster-message");
+    if (!draft.id) message("Created a named agent in this Herdr workspace. It’s idle. No tasks or playback started.", false, "roster-message");
     else message("Agent saved.", false, "roster-message");
     showRosterOverview();
     await refresh();
   };
   const controlRosterPlayback = async () => {
-    if (S.rosterNativeId) throw new Error("Native playback is not editable here; playback controls apply only to named managed agents.");
+    if (S.rosterNativeId) throw new Error("Playback controls here apply only to named managed agents, not native agents.");
     return controlAgentPlayback(S.rosterDraft?.id);
   };
   const controlAgentPlayback = async (id) => {
@@ -5982,7 +6033,7 @@
     $("orchestrate-fields").hidden = !draft.orchestrate;
     $("loop-poll-row").hidden = $("loop-pattern").value !== "monitor"; $("loop-verify-fields").hidden = $("loop-pattern").value !== "verify_repair"; $("loop-fallback-fields").hidden = $("loop-pattern").value !== "escalation_fallback";
     taskAgentHelp.textContent = !draft.orchestrate && ["prompt_user_to_complete_task", "ask_user"].includes(kind)
-        ? "No new agent is created. Ask User addresses only the selected existing agent in this workspace."
+        ? "Ask User contacts only the agent you select in this workspace. It won’t create an agent."
         : !draft.orchestrate && !draft.original ? "Select a named agent to create executable work in this project." : "";
     taskImageComposer.render();
   };
@@ -5990,7 +6041,7 @@
   const todoDefinitionItems = (phase) => [...phase.querySelector(".todo-definition-items").children];
   const todoDefinitionCounts = () => {
     const phases = todoDefinitionRows(), count = phases.reduce((total, phase) => total + todoDefinitionItems(phase).length, 0);
-    $("todo-definition-counts").textContent = `${phases.length}/${TODO_LIMITS.phases} phases · ${count}/${TODO_LIMITS.items} items. Remove every phase for an empty plan; each retained phase needs at least one item.`;
+    $("todo-definition-counts").textContent = `${phases.length}/${TODO_LIMITS.phases} phases · ${count}/${TODO_LIMITS.items} items. Each phase needs at least one item. Remove all phases to leave the plan empty.`;
     const locked = S.busy || S.uncertain;
     $("todo-phase-add").disabled = locked || phases.length >= TODO_LIMITS.phases || count >= TODO_LIMITS.items;
     phases.forEach((phase, index) => {
@@ -6035,7 +6086,7 @@
       const length = scalars ? [...value].length : todoEncoder.encode(normalized).length;
       const invalid = length > limit || !normalized || (!scalars && value.includes("\0"));
       menuFieldLabel(input, label, "Required", [length, limit, scalars ? null : "UTF-8 bytes"]);
-      meter.textContent = invalid ? `Nonempty${scalars ? "" : ", NUL-free"} text within the limit is required.` : "";
+      meter.textContent = invalid ? `Enter nonempty${scalars ? "" : ", NUL-free"} text within the limit.` : "";
       meter.classList.toggle("warning", invalid); input.setAttribute("aria-invalid", String(invalid));
     };
     input.addEventListener("input", measure); measure(); return input;
@@ -6046,13 +6097,13 @@
     row.append(el("p", `Authored item ID ${row.dataset.itemId}`, "todo-item-identity"));
     const content = todoDefinitionText(row, "Full checklist content", "content", item?.content ?? "", TODO_LIMITS.contentBytes);
     const assigned = el("input"); assigned.type = "checkbox"; assigned.dataset.field = "assigned"; assigned.checked = Boolean(item?.execution);
-    const toggle = el("label", undefined, "todo-execution-toggle"); toggle.append(assigned, document.createTextNode("Assign sequential specialist execution")); row.append(toggle);
-    row.append(el("p", "Default: owning root agent executes the full checklist content. Check only to delegate this item to an explicit specialist and model.", "muted"));
+    const toggle = el("label", undefined, "todo-execution-toggle"); toggle.append(assigned, document.createTextNode("Assign this item to a specialist")); row.append(toggle);
+    row.append(el("p", "By default, the root agent runs the full item. Select this option to choose a specialist and model instead.", "muted"));
     const execution = el("fieldset"); execution.id = `todo-execution-${row.dataset.itemId}`; execution.hidden = !assigned.checked;
     execution.append(el("legend", "Optional execution assignment"));
-    execution.append(el("p", "Unchecking retains these draft values but saves execution: null: the owning root OMP agent does this item itself. Every item executes sequentially in phase/item order; checked assignments use exactly this specialist and model. Native start and completion acknowledgements are required.", "muted"));
+    execution.append(el("p", "Clearing this option keeps your draft settings but saves execution: null, so the root OMP agent runs the item. When selected, only the chosen specialist and model run it. Items run in phase and item order. OMP must confirm each start and completion.", "muted"));
     assigned.setAttribute("aria-controls", execution.id); assigned.setAttribute("aria-expanded", String(assigned.checked));
-    todoDefinitionText(execution, "Exact execution instructions", "instructions", item?.execution?.instructions ?? "", TODO_LIMITS.instructions, true);
+    todoDefinitionText(execution, "Execution instructions", "instructions", item?.execution?.instructions ?? "", TODO_LIMITS.instructions, true);
     const agent = el("select"); agent.dataset.field = "agent";
     for (const value of ["scout", "sonic", "task", "reviewer", "security_reviewer"]) agent.add(new Option(value.replaceAll("_", " "), value));
     agent.value = item?.execution?.agent ?? "task"; field(execution, "Specialist role (Required)", agent);
@@ -6083,19 +6134,19 @@
     };
     const identity = (row, key) => {
       const id = row.dataset[key];
-      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) || /^0{8}-0{4}-0{4}-0{4}-0{12}$/.test(id) || identities.has(id.toLowerCase())) fail(row.querySelector("summary"), "Phase/item IDs must be unique nonnil UUIDs. No identities were replaced.");
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) || /^0{8}-0{4}-0{4}-0{4}-0{12}$/.test(id) || identities.has(id.toLowerCase())) fail(row.querySelector("summary"), "Use a unique, nonzero UUID for each phase and item. No IDs were replaced.");
       identities.add(id.toLowerCase()); return id;
     };
     const text = (row, name, label, limit, unique = null, scalars = false) => {
       const input = row.querySelector(`[data-field="${name}"]`), value = todoDefinitionValue(input), normalized = value.trim();
       if (!normalized || (!scalars && value.includes("\0")) || (scalars ? [...value].length : todoEncoder.encode(normalized).length) > limit) fail(input, `${label} must be nonempty${scalars ? "" : ", NUL-free"} and at most ${limit} ${scalars ? "Unicode characters including outer whitespace" : "UTF-8 bytes"}. Full draft retained.`);
-      if (unique?.has(normalized)) fail(input, `${label} must be unique across the plan after trimming outer whitespace (native selectors use full text).`);
+      if (unique?.has(normalized)) fail(input, `${label} must be unique across the plan after trimming leading and trailing whitespace. OMP uses the full text to identify it.`);
       unique?.add(normalized); return value;
     };
     if (rows.length > TODO_LIMITS.phases) throw new Error(`Use at most ${TODO_LIMITS.phases} phases.`);
     const phases = rows.map((phase) => {
       const items = todoDefinitionItems(phase);
-      if (!items.length) fail(phase.querySelector('[data-action="add-item"]'), "Every phase needs at least one item. Remove the phase explicitly to omit it.");
+      if (!items.length) fail(phase.querySelector('[data-action="add-item"]'), "Add at least one item to this phase or remove the phase.");
       count += items.length;
       if (count > TODO_LIMITS.items) fail(phase.querySelector("summary"), `Use at most ${TODO_LIMITS.items} items across the plan.`);
       return {
@@ -6114,7 +6165,7 @@
       };
     });
     const config = { type: "todo_list", phases };
-    if (todoEncoder.encode(JSON.stringify(config)).length > TODO_LIMITS.configBytes) throw new Error("Todo configuration exceeds 1 MiB. Full draft retained; explicitly remove or shorten content.");
+    if (todoEncoder.encode(JSON.stringify(config)).length > TODO_LIMITS.configBytes) throw new Error("The Todo plan exceeds 1 MiB. Your full draft is still available. Shorten or remove content before saving.");
     return config;
   };
   const subagentDefinitionControls = () => {
@@ -6217,14 +6268,14 @@
     taskImageComposer.render();
   };
   const openTask = (item = null, orchestrate = false) => {
-    if (!S.projectLoaded) throw new Error("Wait for the workspace task snapshot before choosing its default model.");
+    if (!S.projectLoaded) throw new Error("Wait for the workspace tasks to load before choosing the default model.");
     requireManagedTask(item?.task);
     if (item?.task) requireManagedTask(S.tasks.find((task) => task.id === item.id));
     if (item?.task?.execution_state === "running") throw new Error("Running tasks cannot be edited.");
     const task = item?.task;
     if ((task?.task_kind ?? "standard") === "standard" && task?.task_config != null && !["todo_list", "subagents"].includes(task.task_config.type)) throw new Error("Unsupported Standard task configuration. The saved plan was not replaced.");
     if (task?.task_config?.type === "subagents") validatedSubagentPlan(task.task_config);
-    if (task?.prerequisite_ids !== undefined && !Array.isArray(task.prerequisite_ids)) throw new Error("The saved prerequisite_ids must be an array. Refresh this task; no draft was replaced.");
+    if (task?.prerequisite_ids !== undefined && !Array.isArray(task.prerequisite_ids)) throw new Error("The saved prerequisite_ids field must be an array. Refresh this task. Your draft is unchanged.");
     if (task) { S.agentFilter = taskAgentKey(item.task); S.selected = `task:${item.task.id}`; S.selectedEdge = ""; render(); centerAgentLane(); captureProjectNavigation(); }
     retainEditor("task");
     const defaultAgent = !task && !orchestrate && S.agentFilter?.startsWith("managed:") ? S.agentFilter.slice("managed:".length) : "";
@@ -6242,7 +6293,7 @@
     S.taskDraft = { orchestrate, projectId: S.selectedProjectId, preferredAgent: task?.agent_id || defaultAgent, preserveExistingOwnership: Boolean(task && !task.agent_id && ["standard", "agentic_loop"].includes(task.task_kind || "standard")), prerequisiteIds: [...(task?.prerequisite_ids === undefined ? [] : task.prerequisite_ids)], original: task, images: [...(task?.images || [])], imagesReading: false };
     $("task-form").reset(); $("task-message").textContent = ""; $("task-magic").hidden = true;
     setMenuTitle("task-heading", orchestrate ? "orchestrate" : item ? "edit" : "new", orchestrate ? "Orchestrate Task Queue" : item ? "Edit Task" : "New Task");
-    $("task-save").textContent = orchestrate ? "Generate real task list" : item ? "Save" : "Create Task";
+    $("task-save").textContent = orchestrate ? "Generate task list" : item ? "Save" : "Create Task";
     $("task-title").value = task?.title || ""; $("task-description").value = task?.description || "";
     taskImageComposer.initialize();
     $("task-kind").value = task?.task_kind || "standard";
@@ -6288,7 +6339,7 @@
     }
     requireProjectBinding();
     const triggerMode = taskTriggerSelect.value;
-    if (!TASK_TRIGGER_MODES.some((mode) => mode.value === triggerMode)) throw new Error("Choose one of the four entry/exit policies explicitly.");
+    if (!TASK_TRIGGER_MODES.some((mode) => mode.value === triggerMode)) throw new Error("Choose one of the four entry and exit policies.");
     const body = { title: $("task-title").value, ...taskImageComposer.payload(), ...assignment, ...taskPrerequisitePayload() };
     if (original) {
       const savedImages = original.images ?? [];
@@ -6302,7 +6353,7 @@
     if (!original || triggerMode !== (original.trigger_mode || "fifo")) body.trigger_mode = triggerMode;
     return body;
   };
-  const dialogTarget = () => { const workspace = requireProjectBinding().workspace_id; const agent = projectLiveAgents().find((a) => a.id === $("task-agent").value && a.tab_id === $("task-tab").value); if (!agent || !S.hierarchy.tabs.some((tab) => tab.id === agent.tab_id && tab.workspace_id === workspace)) throw new Error("Select a currently available tab and agent in the project's exact workspace."); return { tab_id: agent.tab_id, agent_id: agent.id, agent_name: agent.name }; };
+  const dialogTarget = () => { const workspace = requireProjectBinding().workspace_id; const agent = projectLiveAgents().find((a) => a.id === $("task-agent").value && a.tab_id === $("task-tab").value); if (!agent || !S.hierarchy.tabs.some((tab) => tab.id === agent.tab_id && tab.workspace_id === workspace)) throw new Error("Select an available tab and agent in this project’s workspace."); return { tab_id: agent.tab_id, agent_id: agent.id, agent_name: agent.name }; };
   const taskContentSha256 = async ({ description, images = [] }) => {
     const encoder = new TextEncoder();
     const sha = async (bytes) => new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
@@ -6326,14 +6377,14 @@
     if (draft.projectId !== S.selectedProjectId) throw new Error("This task draft belongs to another project. Reopen its project before saving.");
     if (draft.contentConflict) throw new Error("Description or attachments changed. Close, refresh the board, and reopen this task to review the saved content.");
     if (draft.imagesReading) throw new Error("Wait for image files to finish loading before saving.");
-    if (draft.orchestrate && draft.images.length) throw new Error("Orchestration cannot save image attachments. Remove its inline image tokens, or create a task instead. No images were discarded.");
+    if (draft.orchestrate && draft.images.length) throw new Error("Orchestration can’t save images. Remove the image markers or create a task instead. No images were discarded.");
     requireManagedTask(draft.original); requireManagedTask(S.tasks.find((task) => task.id === draft.original?.id));
     if (draft.orchestrate) {
       const preferences = {}; for (const kind of ["agentic_loop", "prompt_user_to_complete_task", "ask_user"]) preferences[kind] = number("preference-" + kind, 0, 5);
       requireProjectBinding();
       if (!orchestrationGoalsAvailable(draft) || !goalsFieldState(draft.goalsEditor, "orchestrate-goals")) throw new Error("Current workspace goals are unavailable or invalid. No orchestration was submitted.");
       const body = { goals: goalsFieldText(draft.goalsEditor, $("orchestrate-goals-text")), expected_goals_revision: draft.goalsEditor.record.revision, model: requireModel($("task-model").value), usage_policy: $("usage-policy").value, task_type_preferences: preferences, ask_user_target: preferences.ask_user === 1 ? null : dialogTarget() };
-      $("task-magic").hidden = false; message("The real orchestrator is running. The form remains open until its response. Tasks are created in the project queue.", false, "task-message");
+      $("task-magic").hidden = false; message("Generating tasks for the project queue… This form will stay open until the orchestrator responds.", false, "task-message");
       try { await mutate("/api/task-lists", "POST", body, (result) => { for (const task of result.tasks) upsert(S.tasks, task); clearSelection(); discardEditor("task"); $("task-dialog").close(); }, "task-message"); }
       catch (error) {
         if (error.code === "project_conflict" && draft === S.taskDraft) {
@@ -6382,11 +6433,11 @@
     const rows = [...$("connection-options").children];
     const opts = rows.map((row, index) => {
       const target = available.find((item) => refKey(item.ref) === row.querySelector("select").value);
-      if (!target) throw new Error(`Choose an available destination for Destination ${index + 1}.`);
+      if (!target) throw new Error(`Destination ${index + 1}: choose an available target.`);
       if (sameRef(target.ref, draft.source)) throw new Error("A connection cannot target its own source.");
       return { id: row.dataset.optionId, target: target.ref, label: connectionLabel(row.querySelector('[data-field="label"]').value, `Destination ${index + 1} label`) || `${source.title}->${target.title}` };
     });
-    if (!opts.length || opts.length > MAX_CONNECTIONS_PER_SIDE) throw new Error("Choose 1–5 destinations. Remove excess legacy destinations explicitly; nothing is discarded automatically.");
+    if (!opts.length || opts.length > MAX_CONNECTIONS_PER_SIDE) throw new Error("Choose 1–5 destinations. If an older connection has more than five, remove the extras. Trackr won’t remove any automatically.");
     if (new Set(opts.map((option) => refKey(option.target))).size !== opts.length) throw new Error("Each destination may appear only once. Remove or retarget the repeated destination.");
     assertDegrees(connectionDegrees([...S.connections.filter((connection) => connection.id !== draft.id), { configuration: { source: draft.source, options: opts } }]));
     requireProjectBinding();
@@ -6407,7 +6458,7 @@
       if (generated || linked) {
         const directory = conditionField(kind, "directory").value.trim(), path = conditionField(kind, "file-path").value.trim();
         if (generated && !directory) throw new Error("Choose a code directory for the generated source.");
-        if (linked && !path) throw new Error("Enter an existing server-local code file. Save binds its source; it never creates a missing file.");
+        if (linked && !path) throw new Error("Enter the path to an existing code file on the server. Save links its source and won’t create a missing file.");
         const values = generated ? opts.map((_, index) => index + 1) : opts.map((option, index) => linkedReturn(input(option.id, "return-value"), index));
         if (new Set(values.map(scalarKey)).size !== values.length) throw new Error("Each destination needs a distinct return value. true and 1 are different values.");
         const mappings = opts.map((option, index) => ({ value: values[index], choice: option.id }));
@@ -6452,13 +6503,13 @@
         option.disabled = !item || (option.value !== select.value && (counts.has(option.value) || used >= MAX_CONNECTIONS_PER_SIDE));
       }
       const invalid = duplicate || full;
-      select.setCustomValidity(duplicate ? "This destination is already used by another choice." : full ? "This destination exceeds five incoming authored arrows. Choose another target or repair existing routes." : "");
+      select.setCustomValidity(duplicate ? "This destination is already used by another choice." : full ? "This destination would have more than five incoming arrows. Choose another target or change an existing route." : "");
       select.setAttribute("aria-invalid", String(invalid)); select.closest(".option-row").classList.toggle("duplicate-destination", invalid);
       if (full) warnings.push(`${available.find((item) => refKey(item.ref) === select.value)?.title || select.value}: ${incoming}/${MAX_CONNECTIONS_PER_SIDE} incoming authored arrows.`);
     }
     $("connection-degree-summary").textContent = `Source: ${sourceCount}/${MAX_CONNECTIONS_PER_SIDE} outgoing · each destination allows ${MAX_CONNECTIONS_PER_SIDE} incoming. FIFO links do not count.`;
     $("connection-destination-warning").hidden = !warnings.length;
-    message(warnings.length ? `${warnings.join(" ")} All saved choices are retained; explicitly remove or retarget them before saving. Stored history is unchanged.` : "", true, "connection-destination-warning");
+    message(warnings.length ? `${warnings.join(" ")} All choices are still here. Remove or change the affected destinations before saving. History is unchanged.` : "", true, "connection-destination-warning");
     return sourceCount < MAX_CONNECTIONS_PER_SIDE && available.some((item) => !sameRef(item.ref, S.connectionDraft.source) && !counts.has(refKey(item.ref)) && (degrees.get(refKey(item.ref))?.incoming || 0) < MAX_CONNECTIONS_PER_SIDE);
   };
   const connectionOption = (option) => {
@@ -6483,7 +6534,7 @@
         input.dataset.field = "return-value"; input.spellcheck = false; input.placeholder = 'true, 1 or "ready"';
         const returns = (config?.code?.mappings || []).filter((mapping) => mapping.choice === option.id).map((mapping) => mapping.value);
         input.value = returns.length === 1 ? JSON.stringify(returns[0]) : returns.length ? JSON.stringify(returns) : "";
-        if (returns.length > 1) { const warning = el("p", "Choose one scalar for this destination before saving; original multi-return history is retained.", "warning"); warning.dataset.returnWarning = ""; conditionRow.append(warning); }
+        if (returns.length > 1) { const warning = el("p", "Choose one return value for this destination before saving. The previous values stay in history.", "warning"); warning.dataset.returnWarning = ""; conditionRow.append(warning); }
       } else {
         input.dataset.field = "condition"; input.maxLength = 16000; input.placeholder = "Route here when the completed source shows…";
         input.value = config?.criteria?.[option.id] ?? config?.options?.find((choice) => choice.id === option.id)?.condition ?? "";
@@ -6520,7 +6571,7 @@
         updateDefaultFile(kind);
       }
       d.defaultsReady = true;
-    } catch (error) { if (S.connectionDraft === d) { d.defaultsError = `Connection defaults unavailable: ${error.message}. Refresh persisted state to retry this read; your draft is retained.`; message(d.defaultsError, true, "connection-message"); } }
+    } catch (error) { if (S.connectionDraft === d) { d.defaultsError = `Connection defaults unavailable: ${error.message}. Refresh to load them again. Your draft is unchanged.`; message(d.defaultsError, true, "connection-message"); } }
     finally { if (S.connectionDraft === d) connectionControls(); }
   };
   const openConnection = (source, target = null, connection = null, configuration = null, titleIcon = "connect") => {
@@ -6569,10 +6620,10 @@
     for (const button of $("connection-combination").children) button.setAttribute("aria-pressed", String(button.dataset.connectionCombination === d.combination));
     $("connection-combination-row").hidden = d.enabled.length < 2;
     $("connection-combination-help").textContent = !d.enabled.length
-      ? "No conditions: all destinations become eligible after the source finishes, subject to prerequisites and entry/playback gates. Saving never starts work."
+      ? "With no conditions, all destinations can run after the source finishes if prerequisites, entry rules and playback allow. Saving won’t start work."
       : d.enabled.length === 1 ? "The active condition selects one destination or normal continuation. Add another condition to combine choices with AND or OR."
-      : d.combination === "and" ? "AND: a destination must be selected by every active condition. Human is answered first; each condition has its own timeout."
-      : "OR: a destination selected by any active condition is eligible. Human is answered first; each condition has its own timeout.";
+      : d.combination === "and" ? "AND: every active condition must select the destination. Human choice comes first. Each condition has its own timeout."
+      : "OR: any active condition can select the destination. Human choice comes first. Each condition has its own timeout.";
     $("connection-authority").hidden = !codeKind();
     for (const kind of CONNECTION_SECTIONS) {
       const human = kind === "human", generated = kind === "pre_coded", linked = kind === "linked_code", criteria = generated || kind === "llm_judge";
@@ -6586,8 +6637,8 @@
       conditionField(kind, "model-row").hidden = !(criteria || report);
       conditionField(kind, "code-fields").hidden = !(generated || linked);
       conditionField(kind, "directory-row").hidden = !generated; conditionField(kind, "file-row").hidden = !linked;
-      conditionField(kind, "report-help").textContent = report ? "The selected model prepares an evidence report; an actual person then chooses a destination or none. The model never supplies the human answer." : "Show this exact message, then wait for an actual human choice. No model is called.";
-      conditionField(kind, "code-help").textContent = generated ? "Generate & Save creates real source from these ordered criteria. No code executes while authoring." : "Save reads and binds this existing server-local source. Each destination has a distinct scalar; unknown returns and runtime errors select none.";
+      conditionField(kind, "report-help").textContent = report ? "The selected model prepares a report. A person then chooses a destination or none. The model can’t answer for them." : "Show the message as written and wait for a person to choose. No model is called.";
+      conditionField(kind, "code-help").textContent = generated ? "Generate & Save creates code from these criteria in order. Editing the connection doesn’t run the code." : "Save reads and links the existing file on the server. Each destination needs a distinct scalar return value. Unrecognized values and runtime errors select no destination.";
       for (const [index, row] of [...conditionField(kind, "options").children].entries()) {
         const input = row.querySelector("input, textarea");
         menuFieldLabel(input, `Destination ${index + 1} · ${linked ? "return value (JSON scalar)" : "routing condition"}`, "Required");
@@ -6595,7 +6646,7 @@
         const warning = row.querySelector("[data-return-warning]"); if (warning) warning.hidden = !input.value.trim().startsWith("[");
       }
     }
-    $("connection-routing-help").textContent = !d.enabled.length ? "No conditions: all destinations become eligible after the parent finishes. Prerequisites, pause and entry gates still apply." : d.enabled.length > 1 ? "Each enabled condition selects one destination or none. AND intersects selections; OR unions them. Human is answered first. Timeout applies independently per condition. Selected destinations retain their own prerequisites and entry/playback gates." : "One condition selects a destination, or normal continuation. Judge and generated code use the first matching criterion in destination order.";
+    $("connection-routing-help").textContent = !d.enabled.length ? "With no conditions, all destinations can run after the parent finishes. Prerequisites, pauses and entry rules still apply." : d.enabled.length > 1 ? "Each condition selects one destination or none. AND requires all conditions to agree. OR accepts any selection. Human choice comes first, and each condition has its own timeout. Each destination’s prerequisites, entry rules and playback settings still apply." : "One condition chooses a destination or continues the queue normally. Judge and generated code use the first match in destination order.";
     for (const [index, row] of [...$("connection-options").children].entries()) {
       row.querySelector("[data-destination-heading]").textContent = `Destination ${index + 1}`;
       row.querySelector(".remove-destination").setAttribute("aria-label", `Remove destination ${index + 1}`);
@@ -6636,13 +6687,13 @@
   const acceptGeneration = (value) => {
     const d = S.connectionDraft; if (!d) return;
     if ((d.generation && d.generation.id !== value.id) || (d.generationKey && canonical(authoredConfiguration(value.configuration)) !== d.generationKey) || !sameRef(value.configuration?.source, d.source) || value.configuration?.kind !== "pre_coded") throw new Error("Generation receipt does not belong to this draft. Nothing was saved.");
-    if (value.status === "succeeded" && (!value.code?.trim() || !value.code_sha256)) throw new Error("Generation returned no bound source. Nothing was saved.");
+    if (value.status === "succeeded" && (!value.code?.trim() || !value.code_sha256)) throw new Error("Trackr couldn’t verify the generated code and its checksum. Nothing was saved.");
     d.generation = value; d.generationKey = canonical(authoredConfiguration(value.configuration)); d.pollingError = false; upsert(S.generations, value);
     if (!["running", "succeeded"].includes(value.status)) { d.saveIntent = ""; message(`Generation ${value.status}: ${value.error || "No source saved."} Nothing was activated.`, true, "connection-message"); }
     connectionControls();
   };
   const persistConnection = async (d, configuration) => {
-    if (S.connectionDraft !== d || S.uncertain) throw new Error("This save is no longer owned by the active draft. Refresh and review before saving.");
+    if (S.connectionDraft !== d || S.uncertain) throw new Error("This save no longer matches the current draft or its status is unknown. Refresh and review the draft before saving.");
     let generationId = null;
     if (d.enabled.includes("pre_coded")) {
       if (d.generation?.status !== "succeeded" || !d.generation.code?.trim() || !d.generation.code_sha256 || canonical(connectionProjection(configuration, "pre_coded")) !== d.generationInputKey) throw new Error("The generated source no longer matches this draft. Generate again before saving.");
@@ -6674,14 +6725,14 @@
       acceptGeneration(value);
       if (value.status === "running") S.generationTimer = setTimeout(pollGeneration, 1500);
       else if (d.saveIntent) await finishGeneratedSave(d);
-      else if (value.status === "succeeded") message("Generation completed. No save was retried. Review the draft and choose Generate & Save to save this bound source.", false, "connection-message");
+      else if (value.status === "succeeded") message("Code generated. Trackr didn’t retry the save. Review the draft, then choose Generate & Save to save this code.", false, "connection-message");
     } catch (error) {
-      if (S.connectionDraft === d && d.pollEpoch === epoch && S.selectedProjectId === projectId && S.projectEpoch === projectEpoch) { d.saveIntent = ""; d.pollingError = true; message(`${error.message} No mutation was retried. Refresh generation status to recover a read; saving requires another explicit action.`, true, "connection-message"); connectionControls(); }
+      if (S.connectionDraft === d && d.pollEpoch === epoch && S.selectedProjectId === projectId && S.projectEpoch === projectEpoch) { d.saveIntent = ""; d.pollingError = true; message(`${error.message} No change was retried. Choose Refresh generation status to check the result. You’ll need to save separately.`, true, "connection-message"); connectionControls(); }
     }
   };
   const saveConnection = async () => {
     const d = S.connectionDraft;
-    if (!d || S.busy || S.uncertain || d.generation?.status === "running") throw new Error("Finish or reconcile the current operation before saving.");
+    if (!d || S.busy || S.uncertain || d.generation?.status === "running") throw new Error("Finish the current operation or check its outcome before saving.");
     const configuration = connectionConfig(), key = canonical(configuration);
     if (!d.enabled.includes("pre_coded")) return persistConnection(d, configuration);
     const projection = connectionProjection(configuration, "pre_coded"), projectionKey = canonical(projection);
@@ -6690,7 +6741,7 @@
     try {
       await mutate("/api/connection-generations", "POST", { configuration: projection }, (value) => { if (S.connectionDraft === d) acceptGeneration(value); }, "connection-message");
       if (S.connectionDraft !== d) return;
-      if (d.generation?.status === "running") { message("Generating actual source, then saving this exact draft. No code executes during authoring.", false, "connection-message"); S.generationTimer = setTimeout(pollGeneration, 1000); }
+      if (d.generation?.status === "running") { message("Generating code and saving this draft… The code won’t run during editing.", false, "connection-message"); S.generationTimer = setTimeout(pollGeneration, 1000); }
       else if (d.generation?.status === "succeeded") await finishGeneratedSave(d);
       else message(`Generation ${d.generation?.status || "failed"}: ${d.generation?.error || "No source saved."} Nothing was activated.`, true, "connection-message");
     } catch (error) { d.saveIntent = ""; d.pollingError = true; connectionControls(); throw error; }
@@ -6740,14 +6791,14 @@
       if (action==="delete" && row.category===s.uncategorized) throw new Error("Uncategorized cannot be deleted.");
       return row;
     }
-    if (!target || target.scope !== focusScope()) throw new Error("Workspace identity changed. Reopen the menu on the exact target.");
-    if (S.busy || S.uncertain || S.pick || S.drag) throw new Error("Finish the current operation, or explicitly Refresh an unknown outcome first.");
+    if (!target || target.scope !== focusScope()) throw new Error("Workspace identity changed. Reopen the menu for the workspace or agent you want.");
+    if (S.busy || S.uncertain || S.pick || S.drag) throw new Error("Finish the current operation or select Refresh to check its outcome first.");
     if (target.kind === "workspace") {
       const project = selectedProject(), draft = projectDraft(project);
       if (!project || project.id !== target.id || project.name !== target.name || !draft || draft.pending || projectStorageError || projectDrafts.create.pending) throw new Error("Workspace changed or has an unresolved operation. Review its status before trying again.");
       return project;
     }
-    if (!S.projectLoaded) throw new Error("Wait for the exact workspace snapshot.");
+    if (!S.projectLoaded) throw new Error("Wait for this workspace to load.");
     if (target.kind === "native") {
       const agent = projectNativeAgents().find((entry) => entry.id === target.id);
       const reason = action === "delete" ? nativeRosterDeleteReason(agent, target) : nativeRosterEditReason(agent, target);
@@ -6755,7 +6806,7 @@
       return agent;
     }
     const agent = projectManagedAgents().find((entry) => entry.id === target.id);
-    if (!agent || agent.name !== target.name) throw new Error("This agent changed or disappeared. Reopen its lane menu; no neighboring agent will be used.");
+    if (!agent || agent.name !== target.name) throw new Error("This agent changed or is no longer available. Reopen its lane menu. Trackr won’t select a different agent.");
     if (action === "rename" && !bindingReady()) throw new Error("Refresh the workspace binding before renaming.");
     return agent;
   };
@@ -6993,7 +7044,7 @@
     if (revision !== undefined && revision !== record.revision) throw new Error("The reviewed goals have changed.");
     const retained = editor.retained;
     if (retained && field.value !== retained.displayed && !confirm("Replace your unsaved Orchestrate goals with the currently saved workspace goals?")) {
-      if (record.revision !== retained.record.revision || record.goals !== retained.record.goals) throw new Error("Your draft was retained but its revision has changed; it cannot be submitted.");
+      if (record.revision !== retained.record.revision || record.goals !== retained.record.goals) throw new Error("Your draft was retained, but the saved goals have changed. Review the latest goals before submitting.");
       editor.record = record; editor.displayed = retained.displayed; delete editor.retained;
       return true;
     }
@@ -7122,7 +7173,7 @@
     $("owner-context-menu").close();
     if (target.kind==="category") return openCategoryForm("delete",target.s,owner,null,origin);
     contextDeleteTarget = target;
-    $("owner-delete-copy").textContent = target.kind === "workspace" ? projectDeletePrompt(owner) : `Delete "${owner.name}"? This stops its active work and removes this exact agent. Task results and saved session history are preserved.`;
+    $("owner-delete-copy").textContent = target.kind === "workspace" ? projectDeletePrompt(owner) : `Delete "${owner.name}"? This removes the selected agent and stops its active work. Task results and saved sessions stay intact.`;
     message("", false, "owner-delete-message");
     showPointerPopup($("owner-delete-dialog"), origin);
     $("owner-delete-cancel").focus();
@@ -7139,7 +7190,7 @@
         await deleteRoster();
       }
       if (!S.uncertain) closeDialog("owner-delete-dialog");
-      else message("Deletion outcome unknown. Refresh status before any further mutation.", true, "owner-delete-message");
+      else message("Deletion outcome unknown. Refresh the status before making another change.", true, "owner-delete-message");
     } finally { $("owner-delete-confirm").disabled = false; }
   };
   const saveWorkspaceRename = async () => {
@@ -7199,7 +7250,7 @@
     clearPointerPopup($(id));
     const renameOnly = id === "roster-dialog" && $("roster-dialog").classList.contains("rename-only");
     if (renameOnly) delete S.rosterDraft?.renameTarget;
-    if (id === "connection-dialog" && S.connectionDraft?.generation?.status === "running") { message("Cancel the owned generation explicitly, or wait for its result before closing.", true, "connection-message"); return; }
+    if (id === "connection-dialog" && S.connectionDraft?.generation?.status === "running") { message("Cancel generation or wait for it to finish before closing.", true, "connection-message"); return; }
     if (id === "intervention-dialog") {
       saveInterventionDraft(); ++interventions.epoch;
       // Dismiss the currently known batch, not future request identities.
@@ -7218,7 +7269,7 @@
       await refresh(); return;
     }
     const item = selected(); if (!item) return;
-    if (!isNativeTask(item.task) && !confirm(`Delete “${item.title}”? Related unresolved routing decisions are cancelled without an answer, route choice or traversal; their history is retained. Deletion waits for matching owned routing cleanup. Cancelling related routing pauses ordinary playback until you press Play. Incomplete or uncertain cleanup prevents deletion. An active task sharing its agent is rejected before cancellation: finish or explicitly stop that run first. A last-reference active task is cancelled safely before deletion. Shared agents and unrelated active work are preserved.`)) return;
+    if (!isNativeTask(item.task) && !confirm(`Delete “${item.title}”? Trackr cancels pending routing decisions for this task without answering them or following a route. Their history is kept. Cancelling those decisions pauses ordinary playback until you press Play. Deletion waits for related routing cleanup and won’t proceed if cleanup is incomplete or unconfirmed. If this task is running on a shared agent, deletion is blocked before anything is cancelled. Finish or stop the run first. If no other task uses the agent, Trackr cancels the active run before deleting the task. Shared agents and unrelated work are unaffected.`)) return;
     await mutate(`/api/tasks/${item.id}`, "DELETE", undefined, () => { S.tasks = S.tasks.filter((t) => t.id !== item.id); clearSelection(); });
     await refresh();
   };
@@ -7265,7 +7316,7 @@
   $("project-load-dialog").addEventListener("close", () => { ++projectFiles.epoch; projectFiles.listing = false; projectFiles.filename = ""; projectFileControls(); });
   $("project-archives").addEventListener("toggle", () => { if ($("project-archives").open) void refreshProjectHistory(); });
   $("project-history-refresh").addEventListener("click", refreshProjectHistory);
-  $("board").addEventListener("click", (event) => { if (S.pick || event.target.closest("button, .edge-hit")) return; clearSelection(); $("board").focus({ preventScroll: true }); render(); if (!S.uncertain) message("Nothing selected. Select a task, node or saved connection to Edit."); });
+  $("board").addEventListener("click", (event) => { if (S.pick || event.target.closest("button, .edge-hit")) return; clearSelection(); $("board").focus({ preventScroll: true }); render(); if (!S.uncertain) message("Select a task, node or saved connection to edit it."); });
   bindSegments($("view-control"), (view) => { if (!S.pick) { S.view = view; render(); centerAgentLane(); } });
   $("agent-filter").addEventListener("change", () => setAgentFilter($("agent-filter").value));
   $("agent-filter-prev").addEventListener("click", () => cycleAgentFilter(-1));
@@ -7285,7 +7336,7 @@
   $("screenshot-prompt").addEventListener("click", attempt(() => screenshotAction("prompt")));
   $("screenshot-clear").addEventListener("click", attempt(() => screenshotAction("clear")));
   $("refresh").addEventListener("click", () => refreshScreenshots());
-  $("connect").addEventListener("click", attempt(() => { if (S.pick) cancelPick(); else { if (S.busy || S.uncertain || S.drag || items().length < 2) return; S.selectedEdge = ""; render(); S.pick = { source: null }; $("board-help").textContent = "Choose a source and destination. Observed prompts create managed replay copies only after explicit submission; original sessions stay untouched. Arrow keys move focus; Enter selects. Escape cancels without writes."; syncPick(); const cards = [...document.querySelectorAll(".node-card")]; (cards.find((card) => card.dataset.ref === S.selected) || cards[0])?.focus({ preventScroll: true }); } }));
+  $("connect").addEventListener("click", attempt(() => { if (S.pick) cancelPick(); else { if (S.busy || S.uncertain || S.drag || items().length < 2) return; S.selectedEdge = ""; render(); S.pick = { source: null }; $("board-help").textContent = "Choose a source and destination. For observed prompts, Trackr creates managed replay copies only when you submit. Original sessions stay unchanged. Use the arrow keys to move focus and Enter to select. Press Escape to cancel without saving."; syncPick(); const cards = [...document.querySelectorAll(".node-card")]; (cards.find((card) => card.dataset.ref === S.selected) || cards[0])?.focus({ preventScroll: true }); } }));
   $("new-task").addEventListener("click", attempt(() => openTask()));
   $("edit-task").addEventListener("click", attempt(editSelected));
   $("orchestrate").addEventListener("click", attempt(() => openTask(null, true)));
@@ -7719,8 +7770,8 @@
     renderContextStrip(s);
     updateContextComposition(s); buildContextTree(s); renderContextSelection(s);
     $("context-notice").textContent = s.id
-      ? "Public task snapshot. Use Agents → Context in the native TUI to read live tool definitions or edit private references for an authorized owner."
-      : "No public task snapshot for this agent. To read live tool definitions or edit a private reference, use Agents → Context in the native TUI with an authorized owner.";
+      ? "This is a public task snapshot. To read live tool definitions or edit private references, open Agents → Context in the terminal UI with an authorized owner."
+      : "No public task snapshot is available for this agent. To read live tool definitions or edit private references, open Agents → Context in the terminal UI with an authorized owner.";
   };
   const contextFocusRow = (s,row,focus=false) => {
     if (s.focusRow?.button) s.focusRow.button.tabIndex=-1;
@@ -8114,7 +8165,7 @@
         confirmation.hidden=kind!=="delete";
         if (kind==="delete") {
           const count=row.items.filter(e=>s.entryCategories.get(e)===c).length;
-          confirmation.textContent=`Delete “${c.name}”? Move ${count} direct ${count===1?"entry":"entries"} to “${s.uncategorized.name}”. Child categories move up one level. Text and original history are kept.`;
+          confirmation.textContent=`Delete “${c.name}”? This moves ${count} direct ${count===1?"entry":"entries"} to “${s.uncategorized.name}”. Child categories move up one level. Text and original history are kept.`;
         }
         submit.textContent=kind==="delete" ? "Delete" : "Save";
         showPointerPopup(box,origin);
@@ -8458,8 +8509,8 @@
       retainEditor("roster"); rosterOptions(); rosterControls();
     }
     const draft = agentLimitDraft();
-    if (draft && refreshed) { draft.message = "Persisted capacity refreshed. Draft retained; review before saving."; draft.error = false; agentLimitControls(); }
-    message(refreshed && hierarchyRead ? "Persisted state and exact hierarchy refreshed. Draft fields retained; select the exact native row again to accept changed identity guards." : "Refresh failed; previous roster and draft retained. Native mutations remain unavailable until exact hierarchy readback succeeds. See the workspace status for details.", !refreshed || !hierarchyRead, "roster-message");
+    if (draft && refreshed) { draft.message = "Agent limit refreshed. Review your draft before saving."; draft.error = false; agentLimitControls(); }
+    message(refreshed && hierarchyRead ? "Workspace and roster refreshed. Your draft is unchanged. Reselect the native agent to accept its updated identity checks." : "Refresh failed. Your previous roster and draft are still available. Native agents can’t be changed until the workspace roster refreshes successfully. Check the workspace status for details.", !refreshed || !hierarchyRead, "roster-message");
   }, "roster-message"));
   $("roster-discovery-refresh").addEventListener("click", discover);
   $("task-managed-agent").addEventListener("change", taskAssignmentControls);
@@ -8555,7 +8606,7 @@
   $("todo-history-refresh").addEventListener("click", () => { void readTodoHistory(); });
   $("todo-history-more").addEventListener("click", () => { void readTodoHistory(true); });
   $("todo-operation-help").textContent = [
-    'task and phase are exact native text labels, not display positions or Trackr UUIDs. Ambiguous labels are never writable.',
+    'For task and phase, use the full native label, not a position or Trackr UUID. You can’t edit an item if its label matches more than one item.',
     '{"op":"init","list":[{"phase":"Verify","items":["Run smoke"]}]}',
     '{"op":"init","phase":"Verify","items":["Run smoke"]}',
     '{"op":"append","phase":"Verify","items":["Inspect receipt"]}',
@@ -8609,11 +8660,11 @@
   $("intervention-form").addEventListener("submit", attempt(async () => {
     saveInterventionDraft();
     const entry = liveIntervention();
-    if (!entry) throw new Error("This exact request is unavailable. Refresh shared questions; nothing was sent.");
+    if (!entry) throw new Error("This request is unavailable. Refresh shared questions. Nothing was sent.");
     let answer;
     if (entry.kind === "routing") {
       const choice = interventionChoice();
-      if (!entry.question.choices.some((item) => item.id === choice)) throw new Error("Choose an allowed option for this exact decision.");
+      if (!entry.question.choices.some((item) => item.id === choice)) throw new Error("Choose one of the options for this decision.");
       answer = { kind: "routing", choice };
     } else if (entry.kind === "prompt_user_to_complete_task") answer = { kind: "prompt_user_to_complete_task", outcome: "finished", response: $("intervention-response").value || null };
     else {
@@ -8627,7 +8678,7 @@
     const entry = liveIntervention();
     if (entry?.question.source.kind === "recovery") { closeDialog("intervention-dialog"); return; }
     if (!["prompt_user_to_complete_task", "omp"].includes(interventions.selected?.kind)) { closeDialog("intervention-dialog"); return; }
-    if (!entry) throw new Error("This exact request is unavailable. Refresh shared questions; nothing was changed.");
+    if (!entry) throw new Error("This request is unavailable. Refresh shared questions. Nothing was changed.");
     if (S.busy || interventions.opening) return;
     saveInterventionDraft();
     const projectId = entry.projectId || S.selectedProjectId, projectEpoch = S.projectEpoch;
@@ -8643,9 +8694,9 @@
     render();
   }, "intervention-message"));
   for (const action of ["retry", "cancel"]) $("decision-" + action).addEventListener("click", attempt(async () => {
-    const d = currentDecision(); if (!d) throw new Error("Select an exact decision receipt.");
-    const evidence = $("decision-evidence").value.trim(); if (action === "retry" && !evidence) throw new Error("Reconcile side effects before retrying.");
-    if (action === "cancel" && !confirm("Abandon this decision without selecting normal or traversing a route? The queue stays paused. A separate, deliberate Play continues the ordinary queue. Cancellation cannot be retried.")) return;
+    const d = currentDecision(); if (!d) throw new Error("Select a decision receipt.");
+    const evidence = $("decision-evidence").value.trim(); if (action === "retry" && !evidence) throw new Error("Check what the previous attempt changed and resolve any side effects before retrying.");
+    if (action === "cancel" && !confirm("Cancel this decision without choosing normal continuation or following a route? The queue will stay paused. Press Play separately to continue the ordinary queue. You can’t retry the cancellation.")) return;
     await mutate(`/api/connection-decisions/${d.id}/control`, "POST", { action, evidence: evidence || null }, (result) => upsert(S.decisions, result)); await refresh();
   }));
   const editorKindButtons = (container, choices, attribute, activate) => {
@@ -8683,10 +8734,10 @@
   $("generation-cancel").addEventListener("click", attempt(async () => { clearTimeout(S.generationTimer); const d = S.connectionDraft, id = d?.generation?.id; if (id) { d.saveIntent = ""; ++d.pollEpoch; await mutate(`/api/connection-generations/${id}/cancel`, "POST", {}, acceptGeneration, "connection-message"); } }, "connection-message"));
   $("connection-delete").addEventListener("click", attempt(async () => { const id = S.connectionDraft?.id; if (!id || !confirm("Disable future routing for this source? Receipts remain in history.")) return; await mutate(`/api/connections/${id}`, "DELETE", undefined, () => { S.connections = S.connections.filter((c) => c.id !== id); S.selectedEdge = ""; discardEditor("connection"); $("connection-dialog").close(); }, "connection-message"); await refresh(); }, "connection-message"));
   const generationSelect = el("select"); generationSelect.id = "generation-select";
-  field($("connection-generation-controls"), "Recover an exact generation after an unknown response", generationSelect);
+  field($("connection-generation-controls"), "Recover a generation after an unconfirmed response", generationSelect);
   generationSelect.addEventListener("change", attempt(async () => {
     const d = S.connectionDraft, generation = S.generations.find((item) => item.id === generationSelect.value);
-    if (!generation || canonical(authoredConfiguration(generation.configuration)) !== (d.generationKey || d.generationInputKey)) throw new Error("Select the receipt with this exact requested configuration.");
+    if (!generation || canonical(authoredConfiguration(generation.configuration)) !== (d.generationKey || d.generationInputKey)) throw new Error("Select the receipt that matches the requested configuration.");
     d.saveIntent = ""; acceptGeneration(generation); await pollGeneration();
   }, "connection-message"));
   const reconcile = el("button", "Refresh persisted state"); reconcile.id = "connection-reconcile"; reconcile.type = "button";
@@ -8750,7 +8801,7 @@
     if (S.inspectorResize && inspectorResizeBlocked()) finishInspectorResize();
     layoutInspector();
   });
-  for (const node of document.querySelectorAll("header, .project-tab-row, #project-authority, #project-source-message, .workspace-toolbar, #message, .board-panel > :not(.graph-viewport), .inspector-tabs, .inspector-heading, #main-footer")) inspectorLayoutObserver.observe(node);
+  for (const node of document.querySelectorAll("header, .project-tab-row, #project-authority, #project-source-message, .workspace-toolbar, #usage-status, #message, .board-panel > :not(.graph-viewport), .inspector-tabs, .inspector-heading, #main-footer")) inspectorLayoutObserver.observe(node);
   new MutationObserver(() => { if (S.inspectorResize && inspectorResizeBlocked()) finishInspectorResize(); }).observe(document.body, { attributes: true, subtree: true, attributeFilter: ["open"] });
   layoutInspector();
   prepareControlText(document.body);

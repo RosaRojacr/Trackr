@@ -49,15 +49,15 @@ pub enum StoreError {
     Conflict(String),
     #[error("{0}")]
     ContextFile(String),
-    #[error("task admission conflicts with project capacity or execution ownership")]
+    #[error("The project is at capacity or another run is using this task's execution slot.")]
     DoingConflict,
     #[error(
-        "Finish or explicitly stop the current run before editing this task or deleting a task whose agent is shared."
+        "Wait for the current run to finish or stop it before editing this task or deleting a task that shares its agent."
     )]
     RunningConflict,
     #[error("Task description or attachments changed. Reopen the saved task before editing.")]
     TaskContentConflict,
-    #[error("task ordering changed; reload the task list before reordering")]
+    #[error("The task order changed. Reload the list before reordering tasks.")]
     OrderingConflict,
     #[error(transparent)]
     Validation(#[from] ValidationError),
@@ -186,7 +186,7 @@ pub(crate) fn require_managed_task(task: &Task) -> Result<(), StoreError> {
 pub(crate) fn require_fifo_manual(task: &Task) -> Result<(), StoreError> {
     if !task.trigger_mode.fifo_entry() {
         return Err(StoreError::Conflict(
-            "Connection-only entry tasks can start only through a selected Connection.".into(),
+            "This task can start only when a Connection selects it.".into(),
         ));
     }
     Ok(())
@@ -216,10 +216,8 @@ fn queue_admission_permitted_db(db: &Connection, task: &Task, manual_start: bool
             WHEN g.replay_pending=1 AND (a.goal_scope_current IS NOT 1 OR a.worker_cancelled
                 OR (g.disposition IN ('diagnostic_scheduled','repair_scheduled','prerequisite_wait') AND NOT EXISTS(
                     SELECT 1 FROM project_playback_intent WHERE project_id=?2 AND playing))
-                OR (g.disposition='prerequisite_wait' AND EXISTS(
-                    SELECT 1 FROM json_each(g.wait_prerequisite_ids_json) w
-                    WHERE NOT EXISTS(SELECT 1 FROM satisfied_prerequisites s JOIN tasks fact ON fact.id=s.id
-                        WHERE s.id=w.value AND s.project_id=?2 AND fact.execution_state='succeeded')))
+                OR EXISTS(SELECT 1 FROM unmet_goal_prerequisites w
+                    WHERE w.task_id=g.task_id AND w.attempt_id=g.attempt_id)
                 OR (a.source_decision_id IS NULL AND EXISTS(
                     SELECT 1 FROM connection_task_admissions WHERE task_id=g.task_id))) THEN 2
             WHEN g.replay_pending=1 AND a.source_decision_id IS NOT NULL
@@ -321,7 +319,7 @@ fn validate_task_prerequisites_db(db: &Connection, task: &Task) -> Result<(), St
     while let Some(id) = pending.pop() {
         if id == task.id {
             return Err(ValidationError::new(
-                "prerequisite_ids cannot reference the task itself or form a cycle",
+                "A task can't be its own prerequisite, even through another task.",
             )
             .into());
         }
@@ -383,7 +381,7 @@ fn require_prerequisites_db(db: &Connection, task: &Task) -> Result<(), StoreErr
     let blocked = unresolved_prerequisites_db(db, task)?;
     if !blocked.is_empty() {
         return Err(StoreError::Conflict(format!(
-            "Task {} is blocked by prerequisites that are not Done or whose goals were not achieved: {}",
+            "Task {} is blocked. These prerequisites aren't Done or haven't met their goals: {}",
             task.id,
             blocked
                 .iter()
@@ -1010,6 +1008,7 @@ fn initialize_inner(path: &Path, check_integrity: bool) -> Result<(), StoreError
         };
         transaction.execute_batch(&format!(
             "DROP VIEW IF EXISTS goal_retry_traversals;
+             DROP VIEW IF EXISTS unmet_goal_prerequisites;
              DROP VIEW IF EXISTS satisfied_prerequisites;
              DROP TRIGGER IF EXISTS task_goal_owner_model;
              DROP TRIGGER IF EXISTS task_goal_revoke_scope;
@@ -1247,6 +1246,7 @@ fn initialize_inner(path: &Path, check_integrity: bool) -> Result<(), StoreError
         ("worker_watch", "TEXT"),
         ("worker_prior_turn", "INTEGER NOT NULL DEFAULT 0"),
         ("goal_scope_current", "INTEGER NOT NULL DEFAULT 0"),
+        ("goal_detached_prerequisites_json", "TEXT NOT NULL DEFAULT '{}'"),
         ("goal_play_armed", "INTEGER NOT NULL DEFAULT 0"),
         ("effect_checkpoint_json", "TEXT"),
         ("diagnostic_readback", "INTEGER"),
@@ -1304,7 +1304,12 @@ fn initialize_inner(path: &Path, check_integrity: bool) -> Result<(), StoreError
            OR OLD.images_json IS NOT NEW.images_json OR OLD.agent_id IS NOT NEW.agent_id
            OR OLD.model IS NOT NEW.model OR OLD.task_kind IS NOT NEW.task_kind
            OR OLD.task_config_json IS NOT NEW.task_config_json OR OLD.trigger_mode IS NOT NEW.trigger_mode
-           OR OLD.prerequisite_ids_json IS NOT NEW.prerequisite_ids_json
+           OR (OLD.prerequisite_ids_json IS NOT NEW.prerequisite_ids_json AND NOT EXISTS(
+               SELECT 1 FROM connection_task_attempts a WHERE a.task_id=NEW.id AND a.goal_scope_current
+                 AND json_array_length(NEW.prerequisite_ids_json)<json_array_length(OLD.prerequisite_ids_json)
+                 AND NEW.prerequisite_ids_json=(
+                     SELECT json_group_array(p.value ORDER BY p.key) FROM json_each(OLD.prerequisite_ids_json) p
+                     WHERE p.value NOT IN (SELECT key FROM json_each(a.goal_detached_prerequisites_json)))))
          BEGIN UPDATE connection_task_attempts SET goal_scope_current=0 WHERE task_id=NEW.id; END;
          CREATE TRIGGER IF NOT EXISTS task_goal_context_attach AFTER INSERT ON task_context_spaces
          BEGIN UPDATE connection_task_attempts SET goal_scope_current=0 WHERE task_id=NEW.task_id; END;
@@ -1374,6 +1379,18 @@ fn initialize_inner(path: &Path, check_integrity: bool) -> Result<(), StoreError
     transaction.execute_batch("CREATE VIEW IF NOT EXISTS satisfied_prerequisites AS
         SELECT id,project_id FROM tasks WHERE native_source_json IS NULL AND status='done' AND execution_state!='failed'
           AND COALESCE((SELECT disposition='achieved' FROM task_goal_attempts WHERE task_id=tasks.id ORDER BY sequence DESC LIMIT 1),1);")?;
+    // A conditional repair needs actual success, not just manual Done. Only the
+    // same pending attempt may use a success witnessed before its input was deleted.
+    transaction.execute_batch("CREATE VIEW IF NOT EXISTS unmet_goal_prerequisites AS
+        SELECT g.task_id,g.attempt_id,w.value AS prerequisite_id
+        FROM task_goal_attempts g JOIN tasks t ON t.id=g.task_id
+        LEFT JOIN connection_task_attempts a ON a.task_id=g.task_id AND a.attempt_id=g.attempt_id,
+             json_each(g.wait_prerequisite_ids_json) w
+        WHERE g.replay_pending AND NOT g.imported AND g.disposition='prerequisite_wait'
+          AND NOT EXISTS(SELECT 1 FROM satisfied_prerequisites s JOIN tasks fact ON fact.id=s.id
+              WHERE s.id=w.value AND s.project_id=t.project_id AND fact.execution_state='succeeded')
+          AND NOT EXISTS(SELECT 1 FROM json_each(a.goal_detached_prerequisites_json)
+              WHERE key=w.value AND value=1);")?;
     if !column_exists(&transaction,"recovery_owner_turns","answer_turn")? {
         transaction.execute("ALTER TABLE recovery_owner_turns ADD COLUMN answer_turn INTEGER NOT NULL DEFAULT 0",[])?;
     }
@@ -1543,7 +1560,7 @@ fn delete_project_if(path: &Path, id: Uuid, authority: Option<(&str, bool)>) -> 
         let absent = binding.status == crate::types::WorkspaceBindingStatus::Missing
             && binding.endpoint.as_deref() == Some(endpoint);
         if !absent && !(allow_seed && crate::project_binding::is_empty_seed_db(&transaction, id)?) {
-            return Err(StoreError::ProjectConflict("Workspace membership changed before retirement; history retained.".into()));
+            return Err(StoreError::ProjectConflict("Workspace membership changed before removal. Trackr kept the history.".into()));
         }
     }
     crate::todos::require_no_pending_db(&transaction, id)
@@ -1555,14 +1572,14 @@ fn delete_project_if(path: &Path, id: Uuid, authority: Option<(&str, bool)>) -> 
         .is_some_and(|operation| matches!(operation.state.as_str(), "pending" | "uncertain"))
     {
         return Err(StoreError::ProjectConflict(
-            "Resolve the outstanding workspace operation before deleting its evidence.".into(),
+            "Resolve the pending workspace operation before deleting its history.".into(),
         ));
     }
     let retained: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM project_session_provenance WHERE project_id=?1 AND active=1) OR EXISTS(SELECT 1 FROM project_managed_runtimes WHERE project_id=?1)",
     [id.to_string()],|row|row.get(0))?;
     if retained {
         return Err(StoreError::ProjectConflict(
-            "Retained session cleanup is unresolved; refusing to erase ownership evidence.".into(),
+            "Session cleanup is incomplete. Trackr needs to keep the ownership records.".into(),
         ));
     }
     let target = transaction
@@ -1742,7 +1759,7 @@ pub fn control_agent_limit_in(
     )?;
     if count > u64::from(input.max_agents) {
         return Err(StoreError::Conflict(format!(
-            "Agent limit cannot be below the current managed roster count ({count})."
+            "This project already has {count} managed agents. Set the agent limit to at least {count}."
         )));
     }
     transaction.execute(
@@ -1920,7 +1937,7 @@ pub(crate) fn require_focusable_owner(
     // Ownership protection also matches incomplete/provenance-only records.
     // Those do not authorize focus: require one exact running, nondeleted owner.
     let conflict = || StoreError::ProjectConflict(
-        "Native focus target has stale, ambiguous or quarantined runtime ownership.".into(),
+        "Trackr can't safely focus this native agent because its current owner couldn't be verified.".into(),
     );
     let occupancy = witness.occupancy_id.ok_or_else(conflict)?;
     let file = witness.session_file();
@@ -2184,7 +2201,7 @@ fn require_agent_capacity_db(db: &Connection, project_id: Uuid) -> Result<(), St
     ).optional()?.ok_or(StoreError::ProjectNotFound)?;
     if count >= u64::from(limit) {
         return Err(StoreError::ManagedAgentConflict(format!(
-            "Managed agent capacity reached ({count}/{limit}). Raise the project agent limit before creating another agent."
+            "You've reached the managed agent limit ({count}/{limit}). Raise the project agent limit to create another agent."
         )));
     }
     Ok(())
@@ -2269,7 +2286,7 @@ pub fn update_managed_agent_in(
         params![project_id.to_string(), prefix, format!("agent:{id}:task:*")], |row| row.get::<_, bool>(0),
     )?) {
         return Err(StoreError::ManagedAgentConflict(
-            "Native model selection is not confirmed for every retained owner runtime.".into(),
+            "Trackr couldn't confirm the selected model for all of this agent's retained sessions.".into(),
         ));
     }
     tx.execute(
@@ -2376,7 +2393,7 @@ pub fn delete_managed_agent_in(path: &Path, project_id: Uuid, id: Uuid) -> Resul
     )?;
     if retained {
         return Err(StoreError::ManagedAgentConflict(
-            "Owned native runtime cleanup must finish before deleting this managed agent.".into(),
+            "Wait for Trackr to clean up this managed agent's native session before deleting the agent.".into(),
         ));
     }
     tx.execute(
@@ -2412,7 +2429,7 @@ fn validated_managed_agent_db(
             .is_some_and(|model| model != &agent.model)
     {
         return Err(ValidationError::new(
-            "The task model must exactly match its assigned managed agent.",
+            "Choose the same model as the task's assigned managed agent.",
         )
         .into());
     }
@@ -2540,7 +2557,7 @@ pub fn create_context_space(
     let mut connection = connect(path)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if context_name_exists(&transaction, &input.name, None)? {
-        return Err(ValidationError::new("a context space with this name already exists").into());
+        return Err(ValidationError::new("A context space already uses this name. Choose another name.").into());
     }
     let (text, file_sha256, created_file) = match context_file_exists(&file_path)? {
         true => {
@@ -2558,7 +2575,7 @@ pub fn create_context_space(
         false => {
             let text = input.text.ok_or_else(|| {
                 ValidationError::new(
-                    "context file is missing; provide text to create a new context file",
+                    "The context file is missing. Enter text to create a new file.",
                 )
             })?;
             let created = create_context_file(&file_path, &text)?;
@@ -2632,7 +2649,7 @@ pub fn update_context_space(
         ));
     }
     if context_name_exists(&transaction, &input.name, Some(id))? {
-        return Err(ValidationError::new("a context space with this name already exists").into());
+        return Err(ValidationError::new("A context space already uses this name. Choose another name.").into());
     }
     let same_file = file_path_string == current.file_path;
     // An omitted/null text explicitly imports the selected file without writing it.
@@ -2645,7 +2662,7 @@ pub fn update_context_space(
         let (_, digest) = read_context_file(&file_path)?;
         if digest != current.file_sha256 {
             return Err(StoreError::Conflict(
-                "Context file changed outside Trackr; reload it explicitly with text:null or choose a new file location to preserve the external changes.".into(),
+                "The context file changed outside Trackr. To keep those changes, reload the file with text:null or save to a different location.".into(),
             ));
         }
     }
@@ -2831,7 +2848,7 @@ pub fn execution_context_spaces_in(
         let (text, digest) = read_context_file(Path::new(&context.file_path))?;
         if digest != context.file_sha256 {
             return Err(StoreError::ContextFile(format!(
-                "Assigned context {} ({}) changed outside Trackr; reload or save it before dispatch.",
+                "Assigned context {} ({}) changed outside Trackr. Reload or save it before starting the task.",
                 context.numeral, context.name
             )));
         }
@@ -2977,7 +2994,7 @@ fn canonical_context_file_path(value: &str) -> Result<PathBuf, StoreError> {
         .unwrap_or(false)
     {
         return Err(StoreError::ContextFile(
-            "Context file must not be a symbolic link; select its resolved regular-file path."
+            "Select the context file itself, not a symbolic link to it."
                 .into(),
         ));
     }
@@ -3558,7 +3575,7 @@ fn detach_lane_session(
         params![scope,old,root,dest], |row| row.get::<_, bool>(0),
     )?) {
         return Err(StoreError::Conflict(
-            "Resolve outstanding task sessions or uncertain runtime ownership before moving.".into(),
+            "Before moving this task, resolve any pending sessions and verify who owns the runtime.".into(),
         ));
     }
     let orphan: bool = tx.query_row(
@@ -3654,7 +3671,7 @@ pub(crate) fn prepare_duplicate_task_db(
             && task.images.is_empty()
         {
             return Err(StoreError::Conflict(
-                "This native observation has no persisted user-prompt text or images to replay. Create a managed task with an explicit prompt instead; the observation title is not a substitute.".into(),
+                "This native observation has no saved prompt text or images to replay. Create a managed task and enter a prompt. Trackr can't use the title as the prompt.".into(),
             ));
         }
         if task
@@ -3663,7 +3680,7 @@ pub(crate) fn prepare_duplicate_task_db(
             .is_none_or(|model| model.trim().is_empty())
         {
             return Err(StoreError::Conflict(
-                "This native observation has no persisted model selector to replay. Create a managed task with an explicit model instead; replay never selects a default model.".into(),
+                "This native observation has no saved model to replay. Create a managed task and select a model. Replay never uses a default model.".into(),
             ));
         }
         task.native_source = None;
@@ -3891,7 +3908,7 @@ pub(crate) fn insert_generated_in(path: &Path, project: Uuid, binding: u64, revi
         AND json_extract(w.binding,'$.revision')=?2 AND p.goals_revision=?3 AND p.goals_reviewed_revision=?3
         AND p.goals_invalid_reason IS NULL)", params![project.to_string(), binding, revision], |row| row.get::<_, bool>(0))?;
     if !current || tasks.iter().any(|task| task.project_id != project) {
-        return Err(StoreError::ProjectConflict("Workspace or goals changed; discarded stale orchestration.".into()));
+        return Err(StoreError::ProjectConflict("The workspace or goals changed. Trackr discarded the generated task list.".into()));
     }
     insert_prepared_db(&tx, tasks)?;
     tx.commit()?;
@@ -4327,7 +4344,7 @@ fn preflight_start_task_db(
     selected.agent_binding = agent_binding_db(db, &selected)?;
     if exclusive_work_db(db, project_id)? || crate::routing::has_pending_db_in(db, project_id)? {
         return Err(StoreError::Conflict(
-            "Exclusive project work or an unresolved connection owns the execution queue.".into(),
+            "The queue is busy with exclusive project work or a pending Connection decision.".into(),
         ));
     }
     if crate::presence::get_db(db)?.mode == crate::types::UserMode::Afk {
@@ -4336,7 +4353,7 @@ fn preflight_start_task_db(
                 && !crate::presence::ordinary_human(&selected))
         {
             return Err(StoreError::Conflict(
-                "AFK defers human-dependent work; return to Active to start this task.".into(),
+                "This task needs human input. Switch from AFK to Active to start it.".into(),
             ));
         }
         if crate::presence::ordinary_human(&selected) {
@@ -4347,7 +4364,7 @@ fn preflight_start_task_db(
     let running = running_tasks_db(db, project_id)?;
     if parallelism > 1 && !crate::routing::eligible_before_barrier_db(db, project_id, id)? {
         return Err(StoreError::Conflict(
-            "An earlier unfinished connection source gates this task.".into(),
+            "Finish the earlier Connection source task before starting this task.".into(),
         ));
     }
     let mut statement = db.prepare(
@@ -4423,7 +4440,7 @@ pub(crate) fn start_task_in(
     {
         return Err(StoreError::RunningConflict);
     }
-    let interruption = "Execution was interrupted by an explicit task switch; inspect effects before starting again.";
+    let interruption = "Switching tasks interrupted this run. Check what changed before starting again.";
     let held = doing.as_ref().filter(|previous| previous.supports_goal_report())
         .zip(expected_attempt);
     if let Some((previous, attempt)) = held {
@@ -4493,7 +4510,7 @@ pub(crate) fn start_task_in(
     {
         if !crate::routing::eligible_while_afk_db(&transaction, project_id, id)? {
             return Err(StoreError::Conflict(
-                "An unresolved human connection still gates this task.".into(),
+                "This task is waiting for someone to answer a Connection question.".into(),
             ));
         }
         let deleted = delete_afk_task_db_in(&transaction, selected)?;
@@ -4522,7 +4539,7 @@ fn claim_task_db_in(
     require_managed_task(&selected)?;
     if !queue_admission_permitted_db(connection, &selected, manual_start)? {
         return Err(StoreError::Conflict(
-            "connection_only requires an unconsumed selected Connection traversal.".into(),
+            "A Connection must select this task before it can start. Each selection can be used only once.".into(),
         ));
     }
     require_managed_agent_permitted(&selected)?;
@@ -4553,7 +4570,7 @@ fn claim_task_db_in(
             || !crate::routing::eligible_while_afk_db(connection, project_id, id)?)
     {
         return Err(StoreError::Conflict(
-            "AFK defers human-dependent work; return to Active to start this task.".into(),
+            "This task needs human input. Switch from AFK to Active to start it.".into(),
         ));
     }
     if connection.execute(
@@ -4580,6 +4597,7 @@ fn claim_task_db_in(
          WHERE 1 ON CONFLICT(task_id) DO UPDATE SET attempt_id=excluded.attempt_id,
             source_decision_id=excluded.source_decision_id,source_choice_id=excluded.source_choice_id,
             worker_dispatch='null',worker_result=NULL,worker_cancelled=0,goal_scope_current=1,goal_play_armed=excluded.goal_play_armed,
+            goal_detached_prerequisites_json='{}',
             goal_play_generation=excluded.goal_play_generation,
             worker_candidate=NULL,worker_cleanup_verified=0,worker_watch=NULL,worker_prior_turn=0,effect_checkpoint_json=NULL,diagnostic_readback=NULL",
         params![id.to_string(), attempt.to_string(), project_id.to_string()],
@@ -4634,16 +4652,15 @@ fn require_done_detachable_db(
     single: Option<Uuid>,
 ) -> Result<(), StoreError> {
     if let Some(held) = db.query_row(
-        "SELECT t.id FROM tasks t WHERE t.project_id=?1 AND t.status='done'
-         AND (?2 IS NULL OR t.id=?2)
-         AND (t.execution_state='failed' OR
-             (SELECT disposition FROM task_goal_attempts WHERE task_id=t.id ORDER BY sequence DESC LIMIT 1)!='achieved')
-         AND EXISTS(SELECT 1 FROM tasks dependent, json_each(dependent.prerequisite_ids_json) p
-             WHERE dependent.project_id=?1 AND p.value=t.id
-               AND (?2 IS NOT NULL OR dependent.status!='done')) LIMIT 1",
+        "SELECT t.id FROM tasks d,json_each(d.prerequisite_ids_json) p JOIN tasks t ON t.id=p.value
+         WHERE d.project_id=?1 AND t.project_id=?1 AND t.status='done'
+           AND (?2 IS NULL OR t.id=?2) AND (?2 IS NOT NULL OR d.status!='done')
+           AND (NOT EXISTS(SELECT 1 FROM satisfied_prerequisites s WHERE s.id=t.id AND s.project_id=?1)
+                OR EXISTS(SELECT 1 FROM unmet_goal_prerequisites w
+                    WHERE w.task_id=d.id AND w.prerequisite_id=t.id)) LIMIT 1",
         params![project_id.to_string(), single.map(|id| id.to_string())], |r| r.get::<_, String>(0),
     ).optional()? {
-        return Err(StoreError::Conflict(format!("Cannot detach unachieved prerequisite {held}.")));
+        return Err(StoreError::Conflict(format!("You can't remove prerequisite {held} until it meets its goal.")));
     }
     Ok(())
 }
@@ -4652,8 +4669,52 @@ pub(crate) fn require_done_detachable_in(path: &Path, task: &Task) -> Result<(),
     require_done_detachable_db(&connect(path)?, task.project_id, Some(task.id))
 }
 
+// A recorded recovery answer can still be waiting for its owner to apply it.
+// Carry its fingerprint through this exact subtraction only if the old scope
+// still matches. Never replace an expired permission or change the answer.
+fn detach_recovery_prerequisites_db(db: &Connection, project_id: Uuid) -> Result<(), StoreError> {
+    let permissions = db.prepare(
+        "SELECT k.operation,k.task_id,k.scope,a.goal_detached_prerequisites_json
+         FROM goal_recovery_permissions k JOIN connection_task_attempts a USING(task_id,attempt_id)
+         JOIN tasks t ON t.id=k.task_id
+         WHERE t.project_id=?1 AND k.applied_ms IS NULL AND a.goal_scope_current AND NOT a.worker_cancelled
+           AND EXISTS(SELECT 1 FROM json_each(t.prerequisite_ids_json) p
+               WHERE p.value IN (SELECT key FROM json_each(a.goal_detached_prerequisites_json)))",
+    )?.query_map([project_id.to_string()], |r| Ok((
+        r.get::<_, String>(0)?, stored_uuid(row_text(r, 1)?)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?,
+    )))?.collect::<Result<Vec<_>, _>>()?;
+    for (operation, id, original, facts) in permissions {
+        let mut task = get_connection_in(db, project_id, id)?;
+        if goal_recovery::fingerprint(&task)? != original {
+            return Err(StoreError::Conflict("Recovery permission no longer matches the task scope.".into()));
+        }
+        let removed: HashMap<Uuid, u8> = serde_json::from_str(&facts)
+            .map_err(crate::execution_support::ExecutionError::from)?;
+        task.prerequisite_ids.retain(|id| !removed.contains_key(id));
+        db.execute("UPDATE goal_recovery_permissions SET scope=?2 WHERE operation=?1",
+            params![operation, goal_recovery::fingerprint(&task)?])?;
+    }
+    Ok(())
+}
+
 fn detach_done_prerequisites_db(db: &Connection, project_id: Uuid, single: Option<Uuid>) -> Result<(), StoreError> {
     require_done_detachable_db(db, project_id, single)?;
+    // Record exactly the verified edges being removed, never a blanket trigger
+    // exemption. Multiple cleanups can affect the same attempt. A new claim
+    // discards the evidence; rollback discards it along with the graph change.
+    db.execute(
+        "UPDATE connection_task_attempts AS a
+         SET goal_detached_prerequisites_json=json_patch(a.goal_detached_prerequisites_json,removed.facts)
+         FROM (
+             SELECT d.id,json_group_object(t.id,t.execution_state='succeeded') AS facts
+             FROM tasks d,json_each(d.prerequisite_ids_json) p JOIN tasks t ON t.id=p.value
+             WHERE d.project_id=?1 AND t.project_id=?1 AND t.status='done'
+               AND (?2 IS NULL OR t.id=?2) AND (?2 IS NOT NULL OR d.status!='done')
+             GROUP BY d.id
+         ) removed WHERE a.task_id=removed.id AND a.goal_scope_current",
+        params![project_id.to_string(), single.map(|id| id.to_string())],
+    )?;
+    detach_recovery_prerequisites_db(db, project_id)?;
     db.execute(
         "WITH removed(id) AS MATERIALIZED (
              SELECT ?2 WHERE ?2 IS NOT NULL
@@ -4773,7 +4834,7 @@ fn completed_runtime_releases(db: &Connection, project_id: Uuid) -> Result<Vec<(
              OR json_extract(r.evidence,'$.workspace') IS NOT p.workspace_id) LIMIT 1",
         [&project], |row| row.get::<_, String>(0),
     ).optional()? {
-        return Err(StoreError::Conflict(format!("Done task {task} has unconfirmed runtime ownership; reconcile its runtime before cleanup.")));
+        return Err(StoreError::Conflict(format!("Done cleanup blocked. Verify who owns the runtime for task {task} before cleanup.")));
     }
     let mut slots: HashMap<String, Slot> = db.prepare(
         "WITH slots(slot_key) AS (
@@ -4824,10 +4885,10 @@ fn completed_runtime_releases(db: &Connection, project_id: Uuid) -> Result<Vec<(
     slots.into_iter().filter(|(_, slot)| slot.done && !slot.retained)
         .map(|(key, slot)| {
             if slot.workspace_mismatch {
-                return Err(StoreError::Conflict(format!("Done cleanup blocked: workspace ownership of slot {key} is uncertain.")));
+                return Err(StoreError::Conflict(format!("Done cleanup blocked. Trackr can't verify which workspace owns slot {key}.")));
             }
             let id = slot.runtime.as_deref().and_then(|id| id.parse().ok()).ok_or_else(|| {
-                StoreError::Conflict(format!("Done cleanup blocked: reconcile the missing runtime ownership evidence for slot {key}."))
+                StoreError::Conflict(format!("Done cleanup blocked. The record of who owns the runtime in slot {key} is missing."))
             })?;
             let native_work: Option<String> = db.prepare_cached(
                 "SELECT t.id FROM tasks t JOIN project_managed_runtimes r ON t.project_id=r.project_id
@@ -5360,7 +5421,7 @@ pub(crate) fn record_worker_dispatch(
                 THEN '{\"class\":\"unknown_dispatch\"}' ELSE effect_checkpoint_json END,
              worker_watch=CASE WHEN worker_dispatch=?4 THEN worker_watch END,worker_dispatch=?4
          WHERE task_id=?2 AND attempt_id=?3 AND worker_dispatch IS NOT NULL
-           AND worker_result IS NULL AND worker_cancelled=0
+           AND worker_result IS NULL AND worker_candidate IS NULL AND NOT worker_cleanup_verified AND worker_cancelled=0
            AND (worker_watch IS NULL OR json_extract(worker_watch,'$.stop') IS NULL)
            AND (worker_dispatch=?4 OR json_extract(worker_dispatch,'$.run') IS NOT json_extract(?4,'$.run'))
            AND (worker_dispatch IN ('null',?4) OR NOT EXISTS(SELECT 1 FROM task_goal_attempts g WHERE g.task_id=?2
@@ -5405,28 +5466,42 @@ pub(crate) fn record_worker_result(
 /// Preserve validated terminal evidence before cleanup can remove its private receipt.
 pub(crate) fn record_worker_candidate(
     path: &Path, task: &Task, attempt: Uuid, runtime: Uuid, result: &crate::queue::ExecutionResult,
+    observed_dispatch: Option<&str>,
 ) -> Result<bool, StoreError> {
     let encoded = serde_json::to_string(result).map_err(crate::execution_support::ExecutionError::from)?;
     Ok(connect(path)?.execute(
         "UPDATE connection_task_attempts SET worker_candidate=?5
          WHERE task_id=?2 AND attempt_id=?3 AND json_extract(worker_dispatch,'$.runtime.identity.id')=?4
+           AND (?6 IS NULL OR (worker_dispatch=?6 AND NOT worker_cancelled AND NOT worker_cleanup_verified))
            AND (worker_candidate IS NULL OR worker_candidate=?5 OR
                (json_extract(worker_candidate,'$.failure_kind')='WatchdogStopped' AND json_extract(?5,'$.failure_kind')!='WatchdogStopped'))
            AND EXISTS(SELECT 1 FROM tasks WHERE id=?2 AND project_id=?1
              AND status='doing' AND execution_state='running' AND native_source_json IS NULL)",
-        params![task.project_id.to_string(), task.id.to_string(), attempt.to_string(), runtime.to_string(), encoded],
+        params![task.project_id.to_string(), task.id.to_string(), attempt.to_string(), runtime.to_string(), encoded, observed_dispatch],
     )? == 1)
 }
 
+/// Snapshot used across native readbacks. A second turn can share the same
+/// runtime; neither its slot nor its runtime UUID alone identifies a command.
+pub(crate) struct WorkerCleanupFence<'a> {
+    pub dispatch: &'a str,
+    pub evidence: &'a str,
+    pub processes: &'a str,
+}
+
 pub(crate) fn worker_candidate(
-    path: &Path, task: &Task, attempt: Uuid,
+    path: &Path, task: &Task, attempt: Uuid, fence: &WorkerCleanupFence<'_>,
 ) -> Result<Option<crate::queue::ExecutionResult>, StoreError> {
     let encoded: Option<String> = connect(path)?.query_row(
         "SELECT a.worker_candidate FROM connection_task_attempts a JOIN tasks t ON t.id=a.task_id
+         JOIN project_managed_runtimes r ON r.project_id=t.project_id AND r.slot_key=?4
+           AND r.runtime_id=json_extract(a.worker_dispatch,'$.runtime.identity.id')
          WHERE t.id=?1 AND t.project_id=?2 AND a.attempt_id=?3 AND t.status='doing'
-           AND t.execution_state='running' AND t.native_source_json IS NULL",
-        params![task.id.to_string(), task.project_id.to_string(), attempt.to_string()], |row| row.get(0),
-    ).optional()?.flatten();
+           AND t.execution_state='running' AND t.native_source_json IS NULL AND t.agent_id IS ?5
+           AND a.worker_dispatch=?6 AND NOT a.worker_cleanup_verified AND r.evidence=?7 AND r.processes=?8",
+        params![task.id.to_string(), task.project_id.to_string(), attempt.to_string(), task.agent_slot(),
+            task.agent_id.map(|id|id.to_string()), fence.dispatch, fence.evidence, fence.processes], |row| row.get(0),
+    ).optional()?.ok_or(StoreError::RunningConflict)?;
     encoded.as_deref().map(serde_json::from_str).transpose().map_err(crate::execution_support::ExecutionError::from).map_err(Into::into)
 }
 
@@ -5573,31 +5648,43 @@ pub(crate) fn requested_watch_stop(path: &Path, task: &Task, attempt: Uuid) -> R
     }))
 }
 
-/// Spend the first (and only) guarded pane-close action for a returned attempt.
-/// Never infer non-delivery from a lost acknowledgement. Historical runtimes
-/// without an enrolled terminal or an explicit pre-close stop cannot qualify.
-pub(crate) fn reserve_recovery_close(path: &Path, task: &Task, attempt: Uuid, runtime: Uuid,
-    terminal: &str) -> Result<bool, StoreError> {
+pub(crate) enum WorkerCleanupAction { Stop, Close }
+
+/// Fence a task-local cooperative stop or spend the first guarded pane close.
+/// The phase and decision must survive a crash together. A stop marker is
+/// create-only; a closing_pane reservation is always readback-only afterwards.
+pub(crate) fn reserve_worker_cleanup(
+    path: &Path, task: &Task, attempt: Uuid, runtime: Uuid, terminal: &str,
+    fence: &WorkerCleanupFence<'_>, action: WorkerCleanupAction,
+) -> Result<bool, StoreError> {
+    let stop = matches!(action, WorkerCleanupAction::Stop);
+    let local = task.isolated_agent || !task.context_spaces.is_empty();
+    if !local && (stop || !task.supports_goal_report()) { return Ok(false); }
     let mut db = connect(path)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if !task.supports_goal_report() || crate::maintenance::get_db(&tx)?.operation_id.is_some() {
+    if crate::maintenance::get_db(&tx)?.operation_id.is_some() {
         return Ok(false);
     }
     let project = crate::project_binding::require_ready_db(&tx, task.project_id)?;
     let binding = &project.workspace_binding;
-    let changed = tx.execute("UPDATE project_managed_runtimes SET evidence=json_set(evidence,'$.phase','closing_pane')
+    let changed = tx.execute("UPDATE project_managed_runtimes SET evidence=json_set(evidence,'$.phase',?12)
         WHERE project_id=?1 AND slot_key=?2 AND runtime_id=?3
-          AND json_extract(evidence,'$.phase')='stopping' AND json_extract(evidence,'$.terminal')=?6
+          AND evidence=?13 AND processes=?14 AND json_extract(evidence,'$.terminal')=?6
+          AND (json_extract(evidence,'$.phase')='stopping' OR (?15 AND json_extract(evidence,'$.phase')='running'))
           AND json_extract(evidence,'$.identity.endpoint')=?7 AND json_extract(evidence,'$.identity.incarnation')=?8
           AND json_extract(evidence,'$.identity.workspace_durable_id')=?9 AND json_extract(evidence,'$.workspace')=?10
           AND json_extract(evidence,'$.cwd')=?11
-          AND EXISTS(SELECT 1 FROM worker_runtime_cleanup WHERE project_id=?1 AND runtime_id=?3 AND decision='stop_requested')
+          AND (EXISTS(SELECT 1 FROM worker_runtime_cleanup WHERE project_id=?1 AND runtime_id=?3 AND decision='stop_requested')
+            OR (?15 AND NOT EXISTS(SELECT 1 FROM worker_runtime_cleanup WHERE runtime_id=?3)))
           AND EXISTS(SELECT 1 FROM tasks t JOIN connection_task_attempts a ON a.task_id=t.id
-            JOIN task_worker_incidents i ON i.task_id=t.id AND i.attempt_id=a.attempt_id
+            LEFT JOIN task_worker_incidents i ON i.task_id=t.id AND i.attempt_id=a.attempt_id
             JOIN project_playback_intent p ON p.project_id=t.project_id
             WHERE t.project_id=?1 AND t.id=?4 AND a.attempt_id=?5 AND t.status='doing'
               AND t.execution_state='running' AND t.native_source_json IS NULL AND a.worker_cancelled=0
-              AND p.playing AND p.generation=i.play_generation AND i.resolved_ms IS NULL
+              AND t.agent_id IS ?16 AND a.worker_dispatch=?17 AND NOT a.worker_cleanup_verified
+              AND p.playing AND i.resolved_ms IS NULL
+              AND (p.generation=i.play_generation OR (?15 AND i.task_id IS NULL AND p.generation=a.goal_play_generation))
+              AND (NOT ?18 OR p.generation=a.goal_play_generation)
               AND (i.escalated_ms IS NULL OR EXISTS(SELECT 1 FROM recovery_owner_turns o WHERE o.task_id=t.id
                 AND o.attempt_id=a.attempt_id AND o.play_generation=p.generation AND o.inspected AND o.requested))
               AND a.worker_candidate IS NOT NULL AND json_extract(a.worker_dispatch,'$.runtime.identity.id')=?3
@@ -5611,11 +5698,20 @@ pub(crate) fn reserve_recovery_close(path: &Path, task: &Task, attempt: Uuid, ru
           AND NOT EXISTS(SELECT 1 FROM usage_guard u,json_each(u.windows_json) w
               WHERE u.enabled AND json_extract(w.value,'$.blocking'))",
         params![task.project_id.to_string(),task.agent_slot(),runtime.to_string(),task.id.to_string(),attempt.to_string(),terminal,
-            binding.endpoint,binding.server_incarnation,binding.durable_id.map(|id| id.to_string()),binding.workspace_id,binding.cwd])?;
+            binding.endpoint,binding.server_incarnation,binding.durable_id.map(|id| id.to_string()),binding.workspace_id,binding.cwd,
+            if stop { "stopping" } else { "closing_pane" }, fence.evidence, fence.processes, stop,
+            task.agent_id.map(|id|id.to_string()),fence.dispatch,local])?;
     if changed == 0 { return Ok(false); }
-    tx.execute("UPDATE worker_runtime_cleanup SET last_ms=?2,decision='close_requested',
-        detail='Recovery reserved the original guarded close after verified return and idle-shell readback.'
-        WHERE runtime_id=?1", params![runtime.to_string(),crate::execution_support::now_ms()])?;
+    let now = crate::execution_support::now_ms();
+    if stop {
+        tx.execute("INSERT INTO worker_runtime_cleanup(runtime_id,project_id,stop_requested_ms,last_ms,decision,detail)
+            VALUES(?1,?2,?3,?3,'stop_requested','Recovering the verified task-local return; awaiting exact worker exit.')
+            ON CONFLICT(runtime_id) DO NOTHING", params![runtime.to_string(),task.project_id.to_string(),now])?;
+    } else {
+        tx.execute("UPDATE worker_runtime_cleanup SET last_ms=?2,decision='close_requested',
+            detail='Recovery reserved the original guarded close after verified return and idle-shell readback.'
+            WHERE runtime_id=?1", params![runtime.to_string(),now])?;
+    }
     tx.commit()?;
     Ok(true)
 }
@@ -5747,11 +5843,11 @@ pub(crate) fn record_worker_incident(
     if let Some(cleanup_error) = cleanup_error.filter(|e| e != &first && e != &detail) {
         message.push_str(&format!(". First cleanup error: {cleanup_error}"));
     }
-    message.push_str(&format!(". {progress}; automatic retry {}.", if spent { "spent" } else { "not authorized by this observation" }));
+    message.push_str(&format!(". {progress}. Automatic retry: {}.", if spent { "already used" } else { "not authorized by this check" }));
     if escalated.is_some() {
-        message.push_str(" Inspect the original runtime and receipt or leave it held. Only verified cleanup and terminal proof can complete this attempt; do not close an unverified pane.");
+        message.push_str(" Check the original runtime and receipt, or leave the task on hold. Trackr must verify cleanup and the final result before completing this attempt. Don't close a pane you haven't verified.");
     } else {
-        message.push_str(&format!(" Waiting for exact readback or receipt; attention deadline {deadline} Unix ms."));
+        message.push_str(&format!(" Waiting for a verified status or receipt. This attempt will need attention at {deadline} Unix ms."));
     }
     tx.execute("UPDATE tasks SET execution_error=?2 WHERE id=?1 AND execution_error IS NOT ?2", params![id, message])?;
     tx.commit()?;
@@ -6131,12 +6227,14 @@ pub(crate) fn settle_worker_in(
          WHERE t.id=?1 AND t.project_id=?2 AND t.native_source_json IS NULL
            AND t.status='doing' AND t.execution_state='running' AND a.attempt_id=?3
            AND (?4 OR a.worker_cancelled=?5)
+           AND (NOT ?8 OR a.worker_cleanup_verified OR a.worker_dispatch IS NULL OR a.worker_dispatch='null'
+             OR (t.recovery_origin_attempt IS NULL AND NOT EXISTS(SELECT 1 FROM task_context_spaces WHERE task_id=t.id)))
            AND (NOT ?6 OR (a.worker_dispatch='null' AND NOT a.worker_prior_turn AND a.worker_candidate IS NULL AND a.worker_result IS NULL))
            AND (NOT ?7 OR (a.worker_result IS NULL AND a.worker_candidate IS NULL
              AND json_extract(a.worker_watch,'$.stop') IS NULL)))",
         params![id, project_id.to_string(), attempt, settlement == WorkerSettlement::Returned,
             settlement == WorkerSettlement::Cancelled, lost,
-            settlement == WorkerSettlement::GoneWithUnknownEffects],
+            settlement == WorkerSettlement::GoneWithUnknownEffects, settlement == WorkerSettlement::Recovered],
         |row| row.get::<_, bool>(0),
     )?;
     if !accepted {
@@ -6241,26 +6339,26 @@ pub(crate) fn settle_worker_in(
     let diagnostic = disposition.filter(|d| *d != "achieved").map(|d| {
         let mut message = format!("Goal {d}: {}", goal.map_or("No verified structured goal report.",|report|report.reason.as_str()));
         if candidate_hold {
-            message.push_str(". A completion candidate was submitted during this attempt or its diagnostic's source attempt. No automatic repeat is authorized; retain the receipt and verify the candidate independently.");
+            message.push_str(". A completion candidate was submitted during this attempt or the attempt being diagnosed. Keep the receipt and verify the candidate independently. No automatic retry is authorized.");
         } else if d=="diagnostic_scheduled" {
-            message.push_str(" Only a fresh read-only diagnostic for this exact task and owner is authorized; inspect existing effects before any continuation.");
+            message.push_str(" Only a new read-only check of this task by the same owner is authorized. Check what changed before continuing.");
         } else if diagnostic_attempt && d=="waiting" {
-            message.push_str(" Inspect the original target and any external receipt. Missing, mismatched or ambiguous evidence cannot authorize success or repeated work.");
+            message.push_str(" Check the original target and any external receipts. Don't mark the task successful or repeat the work if evidence is missing, inconsistent or unclear.");
         } else if d == "repair_scheduled" {
             message.push_str(". Next action: ");
             message.push_str(goal_recovery::repair_step(repeated_evidence));
         } else if d == "prerequisite_wait" {
-            message.push_str(". Waiting for verified success from these authored prerequisites: ");
+            message.push_str(". Waiting for these prerequisites to succeed: ");
             message.push_str(&required);
-            message.push_str(". When all succeed, the original owner may read their new outputs and attempt one evidence-based fix; changing Play alone does not release this wait.");
+            message.push_str(". Once Trackr verifies all of them, the original owner may use their new results to try one fix. Play won't skip this wait.");
         } else if !scoped {
-            message.push_str(". Original scope, owner, cancellation or selected traversal no longer permits continuation. Inspect before starting a new attempt.");
+            message.push_str(". Check the task's scope, owner, cancellation status and selected Connection before starting again. The previous attempt can't continue.");
         } else if d == "escalated" {
-            message.push_str(". Automatic attempts exhausted. Inspect this attempt's evidence and decide whether to leave held or close as failed. Only a scoped operator decision or explicit individual start can change the hold; Play is not permission.");
+            message.push_str(". No automatic attempts remain. Review the evidence and choose Leave held or Close as failed. Only a decision for this attempt or a manual start of this task can change the hold. Play won't release it.");
         } else if d == "waiting" && goal.is_some_and(|report|report.outcome == GoalOutcome::NeedsInput) {
-            message.push_str(". Supply or verify the missing input identified in the report before authorizing a new attempt. Leave held if it is unavailable; Play does not answer it.");
+            message.push_str(". Provide or verify the missing input listed in the report before authorizing another attempt. If it's unavailable, leave the task on hold. Play won't answer the question.");
         } else if d == "waiting" {
-            message.push_str(". Do not repeat: read the target and reconcile any external receipts first. Leave held unless an operator explicitly authorizes the next action after verification.");
+            message.push_str(". Don't repeat the work. Check the target against any external receipts. Keep the task on hold until an operator verifies the result and explicitly authorizes the next action.");
         }
         if let Some(error) = error {
             message.push_str(" Native execution: ");
@@ -6504,7 +6602,7 @@ fn require_dialog_rebound_db_in(
     )?;
     if required {
         return Err(StoreError::Conflict(
-            "Historical AskUser target requires explicit rebinding: select the intended external tab/agent and save its task configuration before Play.".into(),
+            "This imported Ask User task needs a new target. Select the external tab and agent, then save the task before selecting Play.".into(),
         ));
     }
     Ok(())
@@ -7008,7 +7106,7 @@ mod tests {
         stopped.failure_kind = crate::queue::FailureKind::WatchdogStopped;
         let original = crate::queue::ExecutionResult::verified_fixture("late original receipt");
         assert!(record_worker_result(&path, task.project_id, task.id, attempt, &stopped).unwrap());
-        assert!(record_worker_candidate(&path, &task, attempt, sample.runtime, &original).unwrap());
+        assert!(record_worker_candidate(&path, &task, attempt, sample.runtime, &original, None).unwrap());
         assert!(watch_stop_report(&path, &task, attempt).unwrap().is_none());
         assert!(expected_workers(&path, task.project_id).unwrap().pop().unwrap().result.is_none());
         assert!(settle_worker_in(&path, task.project_id, task.id, attempt, false, "", None, &[], false,
@@ -7052,6 +7150,49 @@ mod tests {
 
     fn file_checkpoint(target:&str, state:u8)->EffectCheckpoint {
         EffectCheckpoint{class:EffectClass::CommittedAction,target:Some(target.into()),sha256:Some(format!("{state:064x}")),changed:true}
+    }
+
+    #[test]
+    fn failed_diagnostic_only_appends_a_readback_and_preserves_the_blocked_graph() {
+        let dir=tempdir().unwrap();
+        let path=dir.path().join("reconciliation.sqlite");
+        let (task,attempt,sample)=watchdog_fixture(&path);
+        let p=task.project_id;
+        set_project_goals(&path,p,UpdateProjectGoals{goals:"Verify the archive".into(),expected_revision:0}).unwrap();
+        let stamp=workspace_goals::snapshot(&path,p).unwrap().stamp;
+        workspace_goals::finish(&path,p,stamp,&crate::queue::WorkspaceGoalOutcome::Valid).unwrap();
+        let mut blocked=input("Review after verified generation");
+        blocked.prerequisite_ids=vec![task.id];
+        let dependent=create_in(&path,p,blocked).unwrap();
+        let checkpoint=EffectCheckpoint{class:EffectClass::UnknownDispatch,target:None,sha256:None,changed:false};
+        assert!(goal_recovery::record_checkpoint(&path,&task,attempt,sample.runtime,sample.run,&checkpoint).unwrap());
+        settle_worker_in(&path,p,task.id,attempt,false,"",Some("provider stopped"),&[],false,false,
+            AttemptGoal::Required(None),WorkerSettlement::Returned).unwrap().unwrap();
+        let diag=claim_task(&path,false).unwrap().unwrap();
+        let run=Uuid::new_v4();
+        enroll_command(&path,&diag,sample.runtime,run);
+        assert!(goal_recovery::confirm_diagnostic(&path,&diag,diag.execution_attempt.unwrap(),attempt,sample.runtime,run,false).unwrap());
+        reported(&path,&diag,&goal(GoalOutcome::NeedsInput,false),Some("unverified")).unwrap();
+        assert!(claim_task(&path,false).unwrap().is_none());
+        let history=goal_attempts_in(&path,p,task.id).unwrap();
+        let wait=idle::observe(&path,p).unwrap().unwrap();
+        assert_eq!(wait.stage,"needs_attention");
+        connect(&path).unwrap().execute("UPDATE queue_idle_observations SET since_ms=0",[]).unwrap();
+        let next=||supervision::candidate(&path,p,None,crate::execution_support::now_ms()).unwrap().unwrap().0;
+        let first=next();
+        assert!(supervision::finish(&path,&first,"held","unknown dispatch").unwrap());
+        let review=next();
+        assert!(supervision::begin_reassessment(&path,&review,crate::execution_support::now_ms()).unwrap());
+        let reservation=supervision::reserve(&path,&review,"Reconcile the local manifest only").unwrap().unwrap();
+        let mut inspection=input("Read existing manifest");
+        inspection.model=Some("provider/model".into());
+        let check=prepare_task_in(&path,p,inspection).unwrap();
+        assert!(supervision::resolve_plan(&path,&review,reservation,std::slice::from_ref(&check),"Independent readback").unwrap());
+        assert!(supervision::readback_task(&path,&check).unwrap());
+        assert!(!supervision::readback_task(&path,&task).unwrap());
+        assert_eq!(get_in(&path,p,dependent.id).unwrap().blocked_by,vec![task.id]);
+        assert_eq!(goal_attempts_in(&path,p,task.id).unwrap(),history);
+        assert_eq!(claim_task(&path,false).unwrap().unwrap().id,check.id);
     }
 
     #[test]
@@ -7295,8 +7436,183 @@ mod tests {
             ["retry_scheduled","repair_scheduled","achieved"]);
     }
 
+    fn claim_after_prerequisites(path: &Path) -> Task {
+        test_initialize(path).unwrap();
+        let first = create(path, input("First fact")).unwrap();
+        let second = create(path, input("Second fact")).unwrap();
+        let third = create(path, input("Third fact")).unwrap();
+        let task = create(path, CreateTask {
+            prerequisite_ids: vec![third.id, first.id, second.id], ..input("Use facts")
+        }).unwrap();
+        set_playback_intent(path, task.project_id, true).unwrap();
+        for fact in [first, second, third] {
+            let claim = claim_task(path, false).unwrap().unwrap();
+            assert_eq!(claim.id, fact.id);
+            reported(path, &claim, &goal(GoalOutcome::Succeeded, false), None).unwrap();
+        }
+        let claim = claim_task(path, false).unwrap().unwrap();
+        assert_eq!(claim.id, task.id);
+        claim
+    }
+
+    #[test]
+    fn prerequisite_cleanup_preserves_running_and_pending_attempts_across_upgrade() {
+        for bulk in [false, true] {
+            for pending in [false, true] {
+                let dir = tempdir().unwrap();
+                let path = dir.path().join("upgrade.sqlite");
+                let original = claim_after_prerequisites(&path);
+                let project = original.project_id;
+                let partial = goal(GoalOutcome::Partial, true);
+                if pending {
+                    reported(&path, &original, &partial, None).unwrap();
+                }
+                // The installed trigger on the old schema revoked every dependency edit.
+                connect(&path).unwrap().execute_batch(
+                    "DROP VIEW unmet_goal_prerequisites;
+                     DROP TRIGGER task_goal_scope_edit;
+                     ALTER TABLE connection_task_attempts DROP COLUMN goal_detached_prerequisites_json;
+                     CREATE TRIGGER task_goal_scope_edit AFTER UPDATE OF prerequisite_ids_json ON tasks
+                     WHEN OLD.prerequisite_ids_json IS NOT NEW.prerequisite_ids_json
+                     BEGIN UPDATE connection_task_attempts SET goal_scope_current=0 WHERE task_id=NEW.id; END;",
+                ).unwrap();
+                test_initialize(&path).unwrap();
+                let ids = &original.prerequisite_ids;
+                if bulk {
+                    let CompletedCleanup::Deleted(deleted) = cleanup_completed_in(
+                        &path, project, std::iter::empty(), None,
+                    ).unwrap() else { panic!("unexpected runtime release") };
+                    assert_eq!(deleted, [ids[1], ids[2], ids[0]]);
+                    assert!(get(&path, original.id).unwrap().prerequisite_ids.is_empty());
+                } else {
+                    delete(&path, ids[1]).unwrap();
+                    assert_eq!(get(&path, original.id).unwrap().prerequisite_ids, [ids[0], ids[2]]);
+                }
+                let current = if pending {
+                    test_initialize(&path).unwrap();
+                    let retry = claim_task(&path, false).unwrap().unwrap();
+                    assert_eq!(retry.id, original.id);
+                    assert_ne!(retry.execution_attempt, original.execution_attempt);
+                    let summary = goal_retry_summary(&path, &retry).unwrap().unwrap();
+                    assert_eq!(serde_json::from_str::<GoalReport>(&summary).unwrap(), partial);
+                    retry
+                } else { original };
+                let done = reported(&path, &current, &goal(GoalOutcome::Succeeded, false), None).unwrap();
+                assert_eq!((done.status, done.execution_state), (Status::Done, ExecutionState::Succeeded));
+                let history = goal_attempts_in(&path, project, done.id).unwrap();
+                assert_eq!(history.len(), if pending { 2 } else { 1 });
+                assert_eq!(history.last().unwrap().disposition, "achieved");
+                assert!(claim_task(&path, true).unwrap().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn prerequisite_cleanup_preserves_one_recorded_human_retry_before_and_after_application() {
+        use crate::questions::{self, AskResult, QuestionAnswer};
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("decision.sqlite");
+        let task = claim_after_prerequisites(&path);
+        let attempt = task.execution_attempt.unwrap();
+        let operation = Uuid::new_v4();
+        reported(&path, &task, &goal(GoalOutcome::Partial, false), None).unwrap();
+        let db = connect(&path).unwrap();
+        db.execute(
+            "INSERT INTO recovery_owner_turns(operation,task_id,attempt_id,play_generation,state)
+             SELECT ?1,task_id,attempt_id,play_generation,'active' FROM task_worker_incidents
+             WHERE task_id=?2 AND attempt_id=?3",
+            params![operation.to_string(), task.id.to_string(), attempt.to_string()],
+        ).unwrap();
+        let act = || goal_recovery::act(&db, task.project_id, task.id, attempt, operation).unwrap();
+        assert!(matches!(act(), goal_recovery::Action::Waiting));
+        let question = db.query_row("SELECT question_id FROM goal_recovery_permissions WHERE operation=?1",
+            [operation.to_string()], |r| stored_uuid(row_text(r, 0)?)).unwrap();
+        questions::reserve(&path, question, &QuestionAnswer::Submit {
+            results: vec![AskResult {
+                id: "decision".into(), selected_options: vec!["Authorize one retry".into()],
+                custom_input: None, note: None, timed_out: None,
+            }],
+        }).unwrap();
+        delete(&path, task.prerequisite_ids[0]).unwrap();
+        assert!(matches!(act(), goal_recovery::Action::Applied));
+        assert!(matches!(cleanup_completed_in(&path, task.project_id, std::iter::empty(), None),
+            Ok(CompletedCleanup::Deleted(ids)) if ids.len() == 2));
+        assert!(matches!(act(), goal_recovery::Action::NotGoal));
+        let retry = claim_task(&path, false).unwrap().unwrap();
+        assert_eq!(retry.id, task.id);
+        assert!(goal_retry_summary(&path, &retry).unwrap().is_some());
+        reported(&path, &retry, &goal(GoalOutcome::Succeeded, false), None).unwrap();
+        assert!(claim_task(&path, true).unwrap().is_none());
+    }
+
+    #[test]
+    fn prerequisite_cleanup_never_excuses_an_authored_edit_or_restores_revoked_authority() {
+        for running in [false, true] {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("edited.sqlite");
+            let task = claim_after_prerequisites(&path);
+            let ids = &task.prerequisite_ids;
+            if !running {
+                reported(&path, &task, &goal(GoalOutcome::Partial, true), None).unwrap();
+            }
+            delete(&path, ids[1]).unwrap();
+            // Removing a still-present, successful prerequisite is an authored
+            // edit even though the resulting list looks just like housekeeping.
+            for prerequisites in [vec![ids[0]], vec![ids[0], ids[2]]] {
+                if running {
+                    connect(&path).unwrap().execute("UPDATE tasks SET prerequisite_ids_json=?2 WHERE id=?1",
+                        params![task.id.to_string(), serde_json::to_string(&prerequisites).unwrap()]).unwrap();
+                } else {
+                    let patch = serde_json::from_value(serde_json::json!({
+                        "title":task.title, "prerequisite_ids":prerequisites
+                    })).unwrap();
+                    update(&path, task.id, patch).unwrap();
+                }
+            }
+            delete(&path, ids[2]).unwrap();
+            if running {
+                reported(&path, &task, &goal(GoalOutcome::Succeeded, false), None).unwrap();
+                assert_eq!(goal_attempts_in(&path, task.project_id, task.id).unwrap()[0].disposition, "waiting");
+            }
+            assert_eq!(get(&path, task.id).unwrap().execution_state, ExecutionState::Failed);
+            assert!(claim_task(&path, true).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn prerequisite_cleanup_cannot_launder_an_unmet_goal_through_done() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("unmet.sqlite");
+        let task = claim_after_prerequisites(&path);
+        reported(&path, &task, &goal(GoalOutcome::Partial, true), None).unwrap();
+        let fact = get(&path, task.prerequisite_ids[0]).unwrap();
+        reported(&path, &manual_start(&path, &fact, None), &goal(GoalOutcome::Partial, false), None).unwrap();
+        assert!(matches!(delete(&path, fact.id), Err(StoreError::Conflict(_))));
+        set_status(&path, fact.id, Status::Done).unwrap();
+        for _ in 0..2 {
+            let before = snapshot_in(&path, task.project_id).unwrap();
+            assert!(matches!(delete(&path, fact.id), Err(StoreError::Conflict(_))));
+            assert!(matches!(cleanup_completed_in(&path, task.project_id, std::iter::empty(), None),
+                Err(StoreError::Conflict(_))));
+            assert_eq!(snapshot_in(&path, task.project_id).unwrap(), before);
+            assert!(claim_task(&path, true).unwrap().is_none());
+            // Resetting the failed execution state cannot erase its unachieved report.
+            set_status(&path, fact.id, Status::Todo).unwrap();
+            set_status(&path, fact.id, Status::Done).unwrap();
+        }
+    }
+
     #[test]
     fn exhausted_repair_requires_success_from_every_captured_prerequisite_and_wakes_once() {
+        check_conditional_repair(false);
+    }
+
+    #[test]
+    fn prerequisite_cleanup_keeps_conditional_repair_evidence_but_rejects_manual_done() {
+        check_conditional_repair(true);
+    }
+
+    fn check_conditional_repair(cleanup: bool) {
         let dir=tempdir().unwrap();
         let path=dir.path().join("conditional-wake.sqlite");
         test_initialize(&path).unwrap();
@@ -7331,18 +7647,36 @@ mod tests {
         for pre in [&a,&b] {set_status(&path,pre.id,Status::Done).unwrap();}
         set_playback_intent(&path,task.project_id,true).unwrap();
         assert!(claim_task(&path,true).unwrap().is_none(),"manual Done is not a verified input");
+        if cleanup {
+            assert!(matches!(delete(&path, a.id), Err(StoreError::Conflict(_))));
+            assert!(matches!(cleanup_completed_in(&path, task.project_id, std::iter::empty(), None),
+                Err(StoreError::Conflict(_))));
+        }
         reported(&path,&manual_start(&path,&a,None),&success,None).unwrap();
         assert!(claim_task(&path,true).unwrap().is_none(),"one verified input is insufficient");
+        if cleanup {
+            delete(&path, a.id).unwrap();
+            test_initialize(&path).unwrap();
+            assert!(claim_task(&path, true).unwrap().is_none());
+            let wait = idle::observe(&path, task.project_id).unwrap().unwrap();
+            assert!(wait.next_readback.contains(&b.id.to_string()));
+        }
         reported(&path,&manual_start(&path,&b,None),&success,None).unwrap();
+        if cleanup {
+            assert!(matches!(cleanup_completed_in(&path, task.project_id, std::iter::empty(), None),
+                Ok(CompletedCleanup::Deleted(ids)) if ids == [b.id]));
+            test_initialize(&path).unwrap();
+            assert_eq!(goal_attempts_in(&path, task.project_id, task.id).unwrap(), history);
+        }
         let last=claim_task(&path,false).unwrap().unwrap();
         let plan=goal_retry_summary(&path,&last).unwrap().unwrap();
         assert_eq!(last.id,task.id);
         for receipt in &history {assert!(plan.contains(&receipt.attempt_id.to_string()));}
         assert!(plan.contains(&a.id.to_string()) && plan.contains(&b.id.to_string()));
-        set_status(&path,a.id,Status::Todo).unwrap();
+        if !cleanup { set_status(&path,a.id,Status::Todo).unwrap(); }
         reported(&path,&last,&partial,None).unwrap();
         assert_eq!(goal_attempts_in(&path,task.project_id,task.id).unwrap()[3].disposition,"escalated");
-        set_status(&path,a.id,Status::Done).unwrap();
+        if !cleanup { set_status(&path,a.id,Status::Done).unwrap(); }
         assert!(claim_task(&path,true).unwrap().is_none());
     }
 
@@ -7390,6 +7724,7 @@ mod tests {
         // fields. Exercise migration with actual spent and pending receipts.
         let db = connect(&path).unwrap();
         db.execute_batch("BEGIN IMMEDIATE;
+            DROP VIEW unmet_goal_prerequisites;
             CREATE TEMP TABLE receipts AS SELECT sequence,task_id,attempt_id,report_json,execution_output,
                 execution_succeeded,execution_error,disposition,replay_pending,imported,replay_attempt_id FROM task_goal_attempts;
             DROP TABLE task_goal_attempts;

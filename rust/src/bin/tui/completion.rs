@@ -43,7 +43,7 @@ impl Panel {
         self.record = None;
         self.details = "Current verdict unavailable.".into();
         self.summary = "F6 Completion check: unavailable".into();
-        self.feedback = format!("{message} Reload the check before submitting.");
+        self.feedback = format!("{message} Press F5 to reload and reset the draft before submitting.");
     }
     pub fn receive(&mut self, project: Uuid, result: Result<CompletionCheckState, Failure>) {
         let writing = self.pending.take() == Some(Pending::Write);
@@ -51,7 +51,7 @@ impl Panel {
             Ok(s) if s.project_id == project && (!writing || self.record.as_ref().is_some_and(|old|
                 old.goals_revision == s.goals_revision && old.checker_id == s.checker_id && old.criteria == s.criteria
                     && s.candidate_sha256.as_deref() == Some(self.input.text.as_str()))) => s,
-            Ok(_) => { self.error("The server did not confirm the completion check identity.".into()); return; }
+            Ok(_) => { self.error("The server response didn't match this completion check.".into()); return; }
             Err(error) => {
                 let action = if !writing { "Could not load completion check" } else if error.uncertain { "Candidate submission not confirmed" } else { "Candidate rejected" };
                 self.error(format!("{action}: {}", error.message)); return;
@@ -60,7 +60,7 @@ impl Panel {
         if state.status == CompletionCheckStatus::Unconfigured { *self = Self::default(); return; }
         self.goals_locked = true;
         let (Some(checker), Some(criteria)) = (&state.checker_id, &state.criteria) else {
-            self.error("Incomplete checker binding.".into()); return;
+            self.error("The completion check is missing its checker ID or criteria.".into()); return;
         };
         self.summary = format!("F6 Completion check: {}", state.status);
         let mut details = format!("Checker: {checker}\nGoals revision: {}\nCriteria: {criteria}\nSubmitted SHA-256: {}\nVerdict: {}\nFindings: {}",
@@ -81,7 +81,7 @@ impl Panel {
             Control::Input(_) => self.focus = 0,
             Control::Reload => {
                 if work.send(Work::ReadCompletionCheck(id, session)).is_err() { self.error("The API worker stopped.".into()); }
-                else { self.pending = Some(Pending::Read); self.feedback = "Reading current completion check…".into(); }
+                else { self.pending = Some(Pending::Read); self.feedback = "Loading completion check…".into(); }
             }
             Control::Submit => {
                 if !self.can_submit() {
@@ -100,7 +100,7 @@ impl Panel {
         if !self.editable() || self.focus != 0 || text.is_empty() { return true; }
         let (start, end) = self.input.selection().unwrap_or((self.input.cursor, self.input.cursor));
         if !hexadecimal(text) || text.len() > 64usize.saturating_sub(self.input.text.len() - (end - start)) {
-            self.feedback = "Use at most 64 lowercase hexadecimal characters. Nothing was inserted.".into();
+            self.feedback = "Nothing pasted. Use up to 64 lowercase hexadecimal characters.".into();
         } else {
             self.input.replace_exact(start, end, text);
             self.feedback.clear();

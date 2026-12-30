@@ -436,38 +436,29 @@ pub(super) fn editor_footer(
     feedback: &str,
     keyboard_hint: &str,
 ) -> EditorFooter {
-    let padding = (if inner.width >= 96 { 2 } else { 1 }).min(inner.width / 2);
-    let text_width = inner.width.saturating_sub(padding * 2).max(1);
-    let padded = |rect: Rect| {
-        Rect::new(
-            rect.x.saturating_add(padding),
-            rect.y,
-            rect.width.saturating_sub(padding * 2),
-            rect.height,
-        )
-    };
+    // One reading column for the form, feedback, actions and shortcuts.
+    // Keep the outer header and divider full-width, and leave a separate scroll rail.
+    let left = if inner.width >= 96 { 2 } else { 1 };
+    let text_width = inner.width.saturating_sub(left + 2).min(112);
+    let x = inner.x + left + inner.width.saturating_sub(text_width + left + 2) / 2;
+    let column = |rect: Rect| Rect::new(x, rect.y, text_width, rect.height);
     let feedback_rows = if feedback.is_empty() {
         0
     } else {
         Paragraph::new(feedback)
             .wrap(Wrap { trim: false })
-            .line_count(text_width)
+            .line_count(text_width.max(1))
             .min(3)
             .min(u16::MAX as usize) as u16
     };
     let hint_rows = if keyboard_hint.is_empty() {
         0
     } else {
-        keycaps::hint_rows(keyboard_hint, text_width)
+        keycaps::hint_rows(keyboard_hint, text_width.max(1))
     };
     let minimum_body_rows = 1 + LABEL_CONTROL_BLANK_ROWS + MENU_CONTROL_HEIGHT;
     let layout = menu_layout::action_bar(inner, feedback_rows, hint_rows, minimum_body_rows);
-    let body = Rect::new(
-        layout.body.x.saturating_add(padding),
-        layout.body.y,
-        layout.body.width.saturating_sub(padding.saturating_add(2)),
-        layout.body.height,
-    );
+    let body = column(layout.body);
     let button_height = if layout.compact {
         1
     } else {
@@ -476,11 +467,11 @@ pub(super) fn editor_footer(
     let roomy = inner.width >= 96 && !layout.compact;
     let preferred_save = (save_label.width() as u16 + 4).max(if roomy { 21 } else { 12 });
     let preferred_cancel = if roomy { 16 } else { 12 };
-    let actions_width = layout.actions.width;
+    let actions_width = body.width;
     let group_width = actions_width.min(preferred_save + preferred_cancel + 1);
     let save_width = preferred_save.min(group_width.saturating_sub(9));
     let cancel_width = group_width.saturating_sub(save_width + 1);
-    let buttons_x = layout.actions.right().saturating_sub(group_width);
+    let buttons_x = body.right().saturating_sub(group_width);
     let save = Rect::new(
         buttons_x,
         layout.actions.y,
@@ -496,8 +487,8 @@ pub(super) fn editor_footer(
     EditorFooter {
         body,
         divider: layout.divider,
-        text: padded(layout.feedback),
-        hint: padded(layout.hints),
+        text: column(layout.feedback),
+        hint: column(layout.hints),
         save,
         cancel,
         compact: layout.compact,

@@ -57,10 +57,10 @@ fn read_graph(path: &Path, project: Uuid, goals: &ProjectGoals) -> Result<Graph>
     let mut db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| e.to_string())?;
     let tx = db.transaction().map_err(|e| e.to_string())?;
-    read_graph_db(&tx, project, goals)
+    read_graph_db(&tx, project, goals, false)
 }
 
-fn read_graph_db(tx: &Connection, project: Uuid, goals: &ProjectGoals) -> Result<Graph> {
+fn read_graph_db(tx: &Connection, project: Uuid, goals: &ProjectGoals, supervising: bool) -> Result<Graph> {
     let project = project.to_string();
     let current: bool = tx
         .query_row(
@@ -73,34 +73,60 @@ fn read_graph_db(tx: &Connection, project: Uuid, goals: &ProjectGoals) -> Result
         return Err("Workspace goals changed before assessment.".into());
     }
     let mut graph = Graph::default();
-    let mut remaining = GRAPH_BUDGET;
-    let mut tasks = tx.prepare("SELECT id,substr(title,1,257),substr(coalesce(description,''),1,1025),task_kind,
+    // Goal inference may sample the newest authored tasks. Play needs the
+    // blocked head and attempted work first, and an identity for every card
+    // even if the free-text budget is exhausted.
+    let mut remaining = if supervising { supervisor::REVIEW_BYTES } else { GRAPH_BUDGET };
+    let (max_tasks, title, description, detail) = if supervising {
+        (128, 1024, 16_384, 16_384)
+    } else {
+        (64, 256, 1024, 768)
+    };
+    let priority = if supervising {
+        "CASE
+          WHEN execution_state='failed' OR EXISTS(SELECT 1 FROM queue_idle_observations o
+            WHERE o.project_id=t.project_id AND o.task_id=t.id) THEN 0
+          WHEN status='doing' OR (status!='done' AND (trigger_mode!='fifo' OR prerequisite_ids_json!='[]'
+            OR EXISTS(SELECT 1 FROM managed_agents m WHERE m.project_id=t.project_id AND m.id=t.agent_id AND (m.paused OR m.deleted)))) THEN 1
+          WHEN status='done' OR EXISTS(SELECT 1 FROM connection_task_attempts a WHERE a.task_id=t.id)
+            OR EXISTS(SELECT 1 FROM task_goal_attempts g WHERE g.task_id=t.id) THEN 2
+          ELSE 3 END,"
+    } else { "" };
+    let mut tasks = tx.prepare(&format!("SELECT id,substr(title,1,?2),substr(coalesce(description,''),1,?3),task_kind,
         substr(coalesce(CASE json_extract(task_config_json,'$.type')
           WHEN 'agentic_loop' THEN json_extract(task_config_json,'$.end_condition')
           WHEN 'todo_list' THEN (SELECT group_concat(json_extract(p.value,'$.title') || ': ' || json_extract(i.value,'$.content'),char(10))
             FROM json_each(task_config_json,'$.phases') p JOIN json_each(p.value,'$.items') i)
           WHEN 'subagents' THEN (SELECT group_concat(json_extract(a.value,'$.task'),char(10)) FROM json_each(task_config_json,'$.agents') a)
-          END,''),1,769),prerequisite_ids_json
-        FROM tasks WHERE project_id=?1 AND native_source_json IS NULL
-          AND NOT EXISTS(SELECT 1 FROM workspace_supervision_retired z WHERE z.task_id=tasks.id)
-        ORDER BY rowid DESC LIMIT 65").map_err(|e| e.to_string())?;
-    let mut rows = tasks.query([&project]).map_err(|e| e.to_string())?;
+          END,''),1,?4),prerequisite_ids_json
+        FROM tasks t WHERE project_id=?1 AND native_source_json IS NULL
+          AND NOT EXISTS(SELECT 1 FROM workspace_supervision_retired z WHERE z.task_id=t.id)
+        ORDER BY {priority} t.rowid DESC LIMIT ?5")).map_err(|e| e.to_string())?;
+    let mut rows = tasks.query(params![project, title+1, description+1, detail+1, max_tasks+1])
+        .map_err(|e| e.to_string())?;
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
         let text = |i: usize| row.get::<_, String>(i).map_err(|e| e.to_string());
-        let node = Node {
+        if graph.tasks.len() == max_tasks {
+            graph.partial = true;
+            break;
+        }
+        let mut node = Node {
             id: text(0)?
                 .parse()
                 .map_err(|_| "Invalid workspace task identity.")?,
-            title: clipped(text(1)?, 256, &mut graph.partial),
-            description: clipped(text(2)?, 1024, &mut graph.partial),
+            title: clipped(text(1)?, title, &mut graph.partial),
+            description: clipped(text(2)?, description, &mut graph.partial),
             kind: text(3)?,
-            authored_detail: clipped(text(4)?, 768, &mut graph.partial),
+            authored_detail: clipped(text(4)?, detail, &mut graph.partial),
             prerequisites: serde_json::from_str(&text(5)?)
                 .map_err(|_| "Invalid workspace prerequisites.")?,
         };
-        if graph.tasks.len() == 64 || !fits(&mut remaining, &node)? {
+        if !fits(&mut remaining, &node)? {
             graph.partial = true;
-            break;
+            if !supervising { break; }
+            node.description = String::new();
+            node.authored_detail = String::new();
+            node.title = clipped(node.title, 256, &mut graph.partial);
         }
         graph.tasks.push(node);
     }
@@ -293,7 +319,7 @@ fn review_model<'a>(
     {
         return Ok(model);
     }
-    Err("No unambiguous workspace goals review model is available. Select an available Orchestrator model in Orchestrate.".into())
+    Err("Trackr couldn't choose a model to review workspace goals. Select an available Orchestrator model in Orchestrate.".into())
 }
 
 struct NativeReview<'a, T> {
@@ -344,7 +370,7 @@ impl VerifiedOmpExecutor {
         let mut usage = self.usage.subscribe();
         // Never release an existing pause to run this independent read-only operation.
         if *shutdown.borrow() || usage.borrow().paused {
-            return Err("Workspace goals assessment is held before model dispatch.".into());
+            return Err("Workspace goals review is on hold. Nothing was sent to the model.".into());
         }
         let work = self.run_goal_review(review, model, stopped);
         tokio::pin!(work);
@@ -361,7 +387,7 @@ impl VerifiedOmpExecutor {
         }
         stop.send_replace(true);
         let _ = work.await; // wait for the process owner's kill/reap, not just a cancelled join
-        Err("Workspace goals assessment was cancelled or held; no judgment was applied.".into())
+        Err("Workspace goals review was cancelled or put on hold. Trackr didn't apply a decision.".into())
     }
 
     async fn run_goal_review<T: Serialize + Sync>(
@@ -412,7 +438,7 @@ impl VerifiedOmpExecutor {
             let db = Connection::open_with_flags(&self.database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .map_err(|err| err.to_string())?;
             if store::supervision::scope(&db, project.id).map_err(|err| err.to_string())? != Some(expected) {
-                return Err("Play, binding, goals or execution evidence changed before model dispatch.".into());
+                return Err("The playback state, workspace binding, goals or execution records changed before Trackr could send the review to the model.".into());
             }
         }
         let private =

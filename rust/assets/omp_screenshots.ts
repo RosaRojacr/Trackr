@@ -13,7 +13,7 @@ function privateJson(path: string): unknown {
 	const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
 	try {
 		const stat = fstatSync(fd);
-		if (!stat.isFile() || stat.uid !== process.getuid?.() || stat.nlink !== 1 || (stat.mode & 0o077) !== 0 || stat.size > 48 * 1024 * 1024) throw new Error("Screenshot request is not a private, owned regular file.");
+		if (!stat.isFile() || stat.uid !== process.getuid?.() || stat.nlink !== 1 || (stat.mode & 0o077) !== 0 || stat.size > 48 * 1024 * 1024) throw new Error("The screenshot request must be a private, regular file you own. It can't exceed 48 MiB or have extra hard links.");
 		return JSON.parse(readFileSync(fd, "utf8"));
 	} finally { closeSync(fd); }
 }
@@ -31,8 +31,8 @@ export function installScreenshots(pi: ExtensionAPI, onTodoScreenshot?: (window:
 	if (registry[key]) return;
 	registry[key] = true;
     pi.registerCommand("trackr-screenshots", {
-        description: "Receive a guarded Trackr image-only Screenshots input",
-        handler: async (_args, ctx) => { ctx.ui.notify("Use the Trackr Screenshots prompt control with its exact native-session request.", "error"); },
+        description: "Receive an image-only prompt from Trackr for this session",
+        handler: async (_args, ctx) => { ctx.ui.notify("Use Prompt Agent with Screenshots (Alt+Shift+X) in Trackr. This command only accepts requests from Trackr for this session.", "error"); },
     });
 	let published: string | undefined;
 	const removeCapability = () => { if (published) { try { unlinkSync(published); } catch {} published = undefined; } };
@@ -54,13 +54,13 @@ export function installScreenshots(pi: ExtensionAPI, onTodoScreenshot?: (window:
 		let request: Request | undefined;
 		const validPath = isAbsolute(path) && basename(dirname(path)) === "Screenshots" && /^\.screenshot-prompt-[0-9a-f-]{36}\.json$/.test(basename(path));
 		try {
-			if (!validPath || !ctx.hasUI || event.images?.length) throw new Error("Invalid Screenshots native input; no screenshots were pasted.");
+			if (!validPath || !ctx.hasUI || event.images?.length) throw new Error("Invalid screenshot request. No screenshots were pasted.");
 			request = privateJson(path) as Request;
-			if (!request || !uuid.test(request.operation_id) || basename(path) !== `.screenshot-prompt-${request.operation_id}.json` || request.pid !== process.pid || request.incarnation !== incarnation() || request.pane_id !== process.env.HERDR_PANE_ID || request.session_file !== ctx.sessionManager.getSessionFile()) throw new Error("Screenshot request belongs to a different native agent/session.");
-			if (!Number.isSafeInteger(request.expires_at_ms) || Date.now() > request.expires_at_ms) throw new Error("Screenshot paste request expired; images remain Armed.");
-			if (!ctx.model?.input.includes("image")) throw new Error("Selected agent model does not support image input; images remain Armed.");
-			if (!Array.isArray(request.images) || request.images.length < 1 || request.images.length > 20 || request.images.some(image => image.type !== "image" || image.mimeType !== "image/png" || typeof image.data !== "string" || !image.data)) throw new Error("Screenshot request has invalid image attachments.");
-			if (request.todo_window !== undefined && (typeof request.todo_window !== "string" || !uuid.test(request.todo_window) || ctx.mode !== "tui" || ctx.agent.kind !== "main" || !onTodoScreenshot)) throw new Error("Screenshot To-do request requires the owned Trace Helper main TUI; images remain Armed.");
+			if (!request || !uuid.test(request.operation_id) || basename(path) !== `.screenshot-prompt-${request.operation_id}.json` || request.pid !== process.pid || request.incarnation !== incarnation() || request.pane_id !== process.env.HERDR_PANE_ID || request.session_file !== ctx.sessionManager.getSessionFile()) throw new Error("The screenshot request doesn't match this agent or session.");
+			if (!Number.isSafeInteger(request.expires_at_ms) || Date.now() > request.expires_at_ms) throw new Error("The screenshot paste request expired. The images are still Armed.");
+			if (!ctx.model?.input.includes("image")) throw new Error("The screenshots are still Armed. To send them, select a model that accepts images.");
+			if (!Array.isArray(request.images) || request.images.length < 1 || request.images.length > 20 || request.images.some(image => image.type !== "image" || image.mimeType !== "image/png" || typeof image.data !== "string" || !image.data)) throw new Error("A screenshot request must include 1 to 20 valid PNG images.");
+			if (request.todo_window !== undefined && (typeof request.todo_window !== "string" || !uuid.test(request.todo_window) || ctx.mode !== "tui" || ctx.agent.kind !== "main" || !onTodoScreenshot)) throw new Error("Screenshot To-do requires the main terminal session for this Trace Helper window. The images are still Armed.");
 			// Validate the turn before acknowledging the paste; commit the in-memory
 			// route only after the receipt has been written successfully.
 			const commitRoute = request.todo_window !== undefined ? onTodoScreenshot!(request.todo_window, request.images, ctx) : undefined;

@@ -1011,13 +1011,13 @@ fn observations_with_children(
             }
         }
         if is_current && report.activity == NativeTaskActivity::Working { execution_state = ExecutionState::Running; }
-        if is_current && report.activity == NativeTaskActivity::Blocked { diagnostic = Some("Native OMP is blocked; no terminal result is inferred.".into()); }
-        if partial { diagnostic = Some("Native journal has a partial final line; terminal evidence is withheld.".into()); }
+        if is_current && report.activity == NativeTaskActivity::Blocked { diagnostic = Some("Native OMP is blocked. Trackr can't confirm a final result.".into()); }
+        if partial { diagnostic = Some("The last line of the native journal is incomplete. Trackr can't confirm a final result yet.".into()); }
         if activity == NativeTaskActivity::Offline {
-            diagnostic = Some(if is_current { "Native activity is unknown; no terminal result is inferred." }
-                else { "Prompt is not in the latest persisted turn group and has no confirmed subsequent turn boundary." }.into());
+            diagnostic = Some(if is_current { "Trackr can't verify the native agent's activity or final result." }
+                else { "This prompt isn't part of the latest saved turn group. Trackr can't verify when the next turn started." }.into());
         } else if execution_state == ExecutionState::Idle && diagnostic.is_none() {
-            diagnostic = Some("No terminal native assistant evidence is available.".into());
+            diagnostic = Some("No final response from the native assistant is available.".into());
         }
         NativeTaskObservation {
             source: NativeTaskSource {
@@ -1127,7 +1127,7 @@ impl WatchState {
                 // A partial tail might be a new user prompt. Do not let the
                 // durable bootstrap ledger mistake the previous turn for it.
                 if !cache.journal.partial.is_empty() {
-                    return Err("Native journal has a partial final line; awaiting a complete source snapshot.".into());
+                    return Err("The last line of the native journal is incomplete. Waiting for a complete snapshot.".into());
                 }
                 let session_id = cache
                     .journal
@@ -1190,6 +1190,47 @@ impl WatchState {
         });
         (batches, errors)
     }
+
+    // A growing journal between the two Herdr snapshots is routine during a
+    // live turn. Use the second snapshot as a new starting witness, once.
+    // Re-read the complete set so duplicate session IDs are still detected.
+    async fn confirm<F: Future<Output = Result<Vec<Report>>> + Send>(
+        &mut self,
+        database: &Path,
+        batches: Vec<Batch>,
+        errors: Vec<SourceFailure>,
+        mut snapshot: impl FnMut() -> F,
+    ) -> Result<(Vec<Batch>, Vec<SourceFailure>, Vec<Report>)> {
+        let confirmed = snapshot().await?;
+        let database = database.to_owned();
+        let mut state = std::mem::take(self);
+        let (returned, prepared, reports) = tokio::task::spawn_blocking(move || {
+            let grew = batches.iter().any(|batch| {
+                confirmed.contains(&batch.report)
+                    && std::fs::metadata(&batch.report.key.path).is_ok_and(|file| {
+                        file.dev() == batch.stamp.device
+                            && file.ino() == batch.stamp.inode
+                            && file.len() > batch.stamp.length
+                    })
+            });
+            if grew {
+                drop((batches, errors));
+                let fresh = state.read(&database, confirmed);
+                (state, fresh, None)
+            } else {
+                (state, (batches, errors), Some(confirmed))
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        *self = returned;
+        let (batches, errors) = prepared;
+        let confirmed = match reports {
+            Some(original) => original,
+            None => snapshot().await?,
+        };
+        Ok((batches, errors, confirmed))
+    }
 }
 
 fn commit(
@@ -1210,7 +1251,7 @@ fn commit(
         {
             errors.push(SourceFailure {
                 key: batch.report.key,
-                diagnostic: "Native source changed while reading its journal; waiting for a consistent observation.".into(),
+                diagnostic: "The native source changed while Trackr was reading its journal. Waiting for a consistent update.".into(),
             });
             continue;
         }
@@ -1232,7 +1273,7 @@ fn commit(
         database,
         endpoint,
         &active,
-        "Native source is no longer authoritatively reported; execution outcome is unknown.",
+        "Trackr can no longer verify the native source. The outcome is unknown.",
         &errors,
     )
     .map_err(|e| e.to_string())?;
@@ -1290,24 +1331,18 @@ async fn watch_source(database: PathBuf, herdr: Herdr, extension_state: Option<P
             .await
             .map_err(|e| e.to_string())?;
             state = returned;
-            let (projects, mut batches, errors) = prepared?;
-            // Herdr closes one-shot request connections. Reauthenticate the same
-            // endpoint/incarnation before comparing the second snapshot.
-            let mut connection = herdr
-                .pinned(connection.endpoint.clone(), connection.incarnation.clone())
-                .binding_connection()
-                .await
-                .map_err(|e| e.to_string())?;
-            let second = connection
-                .request("session.snapshot", json!({}))
-                .await
-                .map_err(|e| e.to_string())?;
-            let confirmed = discover(
-                &second,
-                &connection.endpoint,
-                &connection.incarnation,
-                &projects,
-            )?;
+            let (projects, batches, errors) = prepared?;
+            // Herdr closes one-shot sockets. Every confirmation must prove
+            // the same endpoint and incarnation, including after an append.
+            let pinned = herdr.pinned(connection.endpoint, connection.incarnation);
+            let (mut batches, errors, confirmed) = state
+                .confirm(&database, batches, errors, || async {
+                    let mut peer = pinned.binding_connection().await.map_err(|e| e.to_string())?;
+                    let snapshot = peer.request("session.snapshot", json!({}))
+                        .await.map_err(|e| e.to_string())?;
+                    discover(&snapshot, &peer.endpoint, &peer.incarnation, &projects)
+                })
+                .await?;
             if let Some(path) = extension_state.as_ref() {
                 let since = crate::install::native_observations_since(path).map_err(|error| {
                     format!("Invalid Trackr extension state {}: {error}; use extension enable|disable to repair it", path.display())
@@ -2589,6 +2624,51 @@ mod tests {
         assert_eq!(new_source.occupancy_id, Some(replacement));
         assert_eq!(new_source.prompt_id, "second");
         assert_eq!(new.execution_state, ExecutionState::Running);
+    }
+
+    #[tokio::test]
+    async fn append_during_confirmation_gets_one_fresh_witness_before_publication() {
+        for outcome in ["stable", "more writes", "new occupant", "disconnect"] {
+            let directory = tempfile::tempdir().unwrap();
+            let database = directory.path().join("trackr.sqlite");
+            store::test_initialize(&database).unwrap();
+            let source = bound_report(&database, directory.path().join("reported.jsonl"));
+            let mut state = WatchState::default();
+            std::fs::write(&source.key.path, encoded(&[header("s"), user("p", None, "Work")])).unwrap();
+            let (batches, errors) = state.read(&database, vec![source.clone()]);
+            let mut calls = 0;
+            let result = state.confirm(&database, batches, errors, || {
+                calls += 1;
+                let mut witness = source.clone();
+                match (calls, outcome) {
+                    (1, _) => OpenOptions::new().append(true).open(&source.key.path).unwrap()
+                        .write_all(&encoded(&[answer("a", "p", "Verified answer")])).unwrap(),
+                    (2, "more writes") => OpenOptions::new().append(true).open(&source.key.path).unwrap()
+                        .write_all(&encoded(&[user("later", Some("a"), "New request")])).unwrap(),
+                    (2, "new occupant") => witness.occupancy_id = Some(Uuid::new_v4()),
+                    (2, "disconnect") => return std::future::ready(Err("lost peer".into())),
+                    (2, "stable") => {}
+                    _ => panic!("unbounded confirmation"),
+                }
+                std::future::ready(Ok(vec![witness]))
+            }).await;
+            assert_eq!(calls, 2);
+            if outcome == "disconnect" {
+                assert!(matches!(&result, Err(e) if e == "lost peer"));
+            } else {
+                let (fresh, errors, reports) = result.unwrap();
+                let diagnostic = commit(&database, None, fresh, &reports, errors).unwrap();
+                assert_eq!(diagnostic.is_none(), outcome == "stable");
+            }
+            let tasks = store::list(&database).unwrap();
+            if outcome == "stable" {
+                assert_eq!(tasks.len(), 1);
+                assert_eq!(tasks[0].execution_state, ExecutionState::Succeeded);
+                assert_eq!(tasks[0].execution_output.as_deref(), Some("Verified answer"));
+            } else {
+                assert!(tasks.is_empty(), "{outcome}");
+            }
+        }
     }
 
     #[test]

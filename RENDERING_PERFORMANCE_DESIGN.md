@@ -1,10 +1,10 @@
 # Lightweight rendering and scheduling design
 
-**Status:** Architecture proposal with implemented, measured subsets. Sections 12–13 record accepted changes, rejected experiments and acceptance limits; the full architecture and all performance gates are not complete.
+**Status:** Architecture proposal with implemented, measured subsets. Sections 12–49 record historical experiments, rejected variants and acceptance limits. They do not establish that the full architecture or all performance gates are complete.
 
 **Scope:** Trackr native graph, project tabs, input/presentation scheduling, terminal transport, and background project activity. This document records the researched design and a reproducible evaluation protocol. It does not authorize deployment, a renderer rewrite, API changes, or changes to graph/gesture semantics.
 
-[DESIGN.md](DESIGN.md) remains authoritative for existing behavior. [AGENTS.md](AGENTS.md) governs safety and interface parity. Recommendations are design judgments, not measured speedup claims. Numerical thresholds are proposed engineering gates; only the explicitly scoped results in sections 12–13 are achieved measurements.
+See the [public guide](README.md) for current installation and interface details. “Installed” and “Experimental” below identify historical comparison builds, not required checkouts or instructions to change a running installation. The measurements are scoped to the stated fixtures and environments. Raw captures, private profiles and operational records are not distributed. Numerical targets are proposed gates, not achieved results.
 
 ## 1. Objective and meaning of optimal
 
@@ -18,7 +18,7 @@ No finite benchmark proves global optimality. Here, **best measured tradeoff** m
 4. No tested configuration materially improves latency, CPU, memory, or output traffic without a meaningful cost elsewhere.
 5. The selected configuration is the simplest non-dominated candidate within the measured uncertainty.
 
-Passing against the old installed binary alone is insufficient. Compare against current Experimental source, individual optimization stages, and simpler alternatives. Report unsupported or unmeasured conditions explicitly.
+Passing against an old installed binary alone is insufficient. Compare the unmodified source baseline, individual optimization stages and simpler alternatives. Report unsupported or unmeasured conditions explicitly.
 
 ### Non-goals
 
@@ -31,7 +31,7 @@ Passing against the old installed binary alone is insufficient. Compare against 
 
 ## 2. Evidence and provenance
 
-The [installed-app report](verification/resource-mission-rnzid3p3/report.json), [graph summary](verification/resource-mission-rnzid3p3/graph-summary.json), [backend controls](verification/resource-mission-rnzid3p3/backend-idle-scaling.json), and [tab report](verification/.tabs-lag-ZcUFvV/summary.json) are the baseline evidence.
+The baseline combines four observations: the installed application's resource use, graph timings, backend idle scaling and project-tab latency. The following summaries separate measurements from proposed explanations.
 
 | Observed scenario | Result | Interpretation boundary |
 |---|---|---|
@@ -153,7 +153,7 @@ Preserve queue actors' mutation ownership, per-project serialization, independen
 - Reconnection must reconcile authoritative state; notifications are not a substitute for persistence.
 - Preserve pause, timeout, failure, cancellation, restart, and lost/duplicate notification behavior.
 
-Changes to public activity endpoints or payloads require the full interface-parity work in AGENTS.md. Prefer internal changes where sufficient; do not introduce an undocumented fallback polling mode.
+Changes to public activity endpoints or payloads must keep Rust, OpenAPI, FastAPI forwarding, HTTP/MCP tools, CLI, TUI, browser controls and documentation in sync. Prefer internal changes where sufficient; do not introduce an undocumented fallback polling mode.
 
 ### 3.7 Optional extensions, outside exact-output acceptance
 
@@ -170,7 +170,7 @@ Kitty keyboard support is not evidence of Kitty graphics support. GPU rasterizat
 
 | Stage | Work | Required evidence before proceeding |
 |---|---|---|
-| A: trustworthy baseline | Identify installed and Experimental executables; reproduce workloads with trace correlation | Raw timings, state verification, build/fixture manifest; limitations recorded |
+| A: trustworthy baseline | Identify reference and candidate executables; reproduce workloads with trace correlation | Raw timings, state verification, build/fixture manifest; limitations recorded |
 | B: remove dominant work | Validate existing route retention; optimize cold routing; independently remove empty-project polling | Warm camera route rebuilds zero; cold edits measured; idle and scheduler correctness gates pass |
 | C: bounded responsiveness | Revisions, independent UI invalidation, latest-state pacing | Barrier/reversal/drag cases pass; no growing frame backlog; semantic input remains responsive |
 | D: raster/output efficiency | Selective eviction, coherent image lifetime, measured spatial/region reuse | Pixel/state equivalence, bounded memory, bytes and CPU improve without shifting cost downstream |
@@ -181,9 +181,9 @@ Stages are dependency gates, not permission to implement everything. Stop adding
 
 ## 5. Verification safety and build identity
 
-All runs use the Experimental checkout, isolated build outputs, a separate loopback port, disposable databases/saves, and explicitly owned processes. Never use the live application's port 18002 or its tasks as fixtures. Never modify/build/install into frozen releases. Follow repository instructions over historical acceptance examples in DESIGN.md.
+Use disposable checkouts, isolated build outputs, a separate loopback port, disposable databases/saves and explicitly owned processes. Never use a live application's port, projects, sessions or tasks as fixtures. Keep reference releases read-only.
 
-**Desktop, compositor, Foot-window, and browser testing are prohibited on this workstation.** The local protocol uses CPU-only PTY/SIXEL verification. Actual terminal/display acceptance requires a separately authorized environment; do not launch it here. Missing display evidence is a declared gate limitation, not a fabricated pass.
+The historical protocol used CPU-only PTY/SIXEL verification. A drained PTY is not a display. Report browser, Foot-window and compositor measurements separately when available; missing display evidence is a declared gate limitation, not a pass.
 
 Record for every candidate:
 
@@ -220,7 +220,7 @@ Use current authoritative behavior and deterministic uncached/full-composition p
 8. Cache capacity overflow and a single oversized entry; uncached regeneration; no missing glyphs or per-frame eviction/rebuild storm hidden by averages.
 9. Backend sleep/wake, earlier deadline insertion, pause/resume, presence/usage changes, cancellation versus timeout, duplicate notifications, restart recovery, and independent projects. Use isolated harmless command effects, never paid/live agents.
 
-Keep deterministic regression tests only for plausible behavioral failures. Use temporary scenarios for performance and parameter exploration rather than fragile wall-clock unit assertions. Update existing tests the contract actually changes. Interface changes require both crates' all-target checks/tests, API/OpenAPI/client parity, and real isolated end-to-end exercise per AGENTS.md. No code test/build is required merely for this document.
+Keep deterministic regression tests only for plausible behavioral failures. Use temporary scenarios for performance and parameter exploration rather than fragile wall-clock unit assertions. Update existing tests the contract actually changes. Interface changes require both crates' all-target checks/tests, API/OpenAPI/client parity and real isolated end-to-end exercise.
 
 ## 7. Performance workload matrix
 
@@ -308,7 +308,7 @@ Use temporary benchmark controls or separate candidate builds, not permanent use
 
 | Comparison | Question |
 |---|---|
-| Installed → current Experimental → each new stage | Which improvements already exist, and what does new work add? |
+| Reference → unmodified source → each new stage | Which improvements already exist, and what does new work add? |
 | Cached versus uncached reference; cold versus warm | Is routing avoided, or merely postponed/hidden? |
 | Exact key comparison versus proven revisions | Does revision bookkeeping repay its correctness/maintenance cost? |
 | Full retained scan versus simple buckets versus richer index | Is index maintenance worthwhile across both sparse and dense visible workloads? |
@@ -343,14 +343,14 @@ If the winning result requires an unacceptable visual, memory, dependency or ter
 
 ## 10. Evidence package, release decision and cleanup
 
-Create a fresh `verification/` run directory for implementation evaluation. Preserve:
+Create a fresh private run directory outside the source tree for each evaluation. Preserve:
 
 - `manifest.json`: identities, environment, capability replies, settings, fixtures, input traces and timeout policy.
 - Raw per-event/per-frame timing and resource samples with units, sequence IDs and warm/cold labels.
 - `correctness.json`: observable state comparisons, pixel/geometry differences and each gate's pass/fail/unverified status.
 - `summary.json`: per-run statistics, confidence intervals, censoring, deadline misses and ablation/parameter tables.
 - Separate profiler evidence, decoded representative frames, and authorized terminal/display observations if available.
-- `decision.md`: chosen configuration, rejected alternatives, measured tradeoffs, remaining bottlenecks and exact scope of acceptance.
+- A decision record: chosen configuration, rejected alternatives, measured tradeoffs, remaining bottlenecks and exact scope of acceptance.
 - `cleanup.json`: owned processes stopped, disposable runtime data removed, and user/frozen state untouched.
 
 Keep fixtures or a deterministic generator/input trace sufficient to reproduce results. Retain small evidence artifacts; remove throwaway harness scaffolding after preserving what reproduction needs. Never remove user work or historical evidence to make a benchmark directory tidy.
@@ -387,7 +387,7 @@ The existing Experimental route cache already removed the installed build's roug
 
 ### Controlled measurements
 
-Evidence: [manifest](verification/optimization-study/manifest.json), [combined results, decisions and gate assessment](verification/optimization-study/results.json), [paired-run process record](verification/optimization-study/paired-manifest.json), and [real backend smoke](verification/optimization-study/backend-smoke.json).
+The study combined paired-run measurements with a real backend smoke test.
 
 Five independent process pairs per UI workload alternate AB/BA order against the same isolated backend. Dense graph: 1000 tasks, 3942 edges; tabs: 100 projects and a small active graph. Viewport: 1440×1000 pixels, 160×50 cells. Every paired run preserved tasks/connections and paused execution. Paused idle controls use separate 60-second windows with no UI.
 
@@ -420,7 +420,7 @@ The 100-empty-project idle CPU gate passes for the exercised states. Matched-run
 
 The full 16.7 ms warm-frame target is **not met**, particularly at fractional zoom. Dense cold entry remains about 0.67–0.71 seconds, missing the 500 ms target. Broad independent-layer invalidation, exact input/model/settling latency, the full hardware/workload matrix and real-terminal acceptance remain unverified or unimplemented. Fractional raster projection remains a measured next bottleneck; do not select a speculative rewrite without another experiment.
 
-No deployment, live port 18002 access, frozen-release mutation or desktop testing was performed. Reproduction scripts, raw samples and executable identities remain in the evidence directory. `results.json` combines the proposed summary/correctness/decision reports rather than duplicating them under separate filenames.
+No deployment, live service access, frozen-release mutation or desktop testing was performed.
 
 ## 13. Panning follow-up
 
@@ -445,7 +445,7 @@ Three alternating process pairs per workload, using the same synthetic graph and
 
 All navigation preserved tasks/connections and paused execution. A separate tab-scroll smoke preserved state; its single burst measured 4.84 → 3.06 CPU-s with similar output volume, not a multi-run sliding-performance guarantee. A 60-second, 100-cycle pan/zoom/reset smoke also preserved state; sampled RSS was approximately 119 MiB without growth from first to last sample. Cache bounds and exact cached-versus-fresh pixels/palettes across geometry, clipping, color and eviction transitions have regression coverage. Both crates passed checks and all tests: 554 application and 20 agent-tool tests.
 
-Evidence and experiment variants: [panning results](verification/panning-study/results.json). Three pairs provide limited precision; timings still include harness polling and are not input-to-photon measurements. These improvements do not establish the full 60 FPS target or real-terminal acceptance.
+Three pairs provide limited precision; timings still include harness polling and are not input-to-photon measurements. These improvements do not establish the full 60 FPS target or real-terminal acceptance.
 
 ## 14. Bounded parallel renderer and main deployment
 
@@ -499,15 +499,11 @@ improved. Affected paced CPU was approximately 7–10% above baseline. Slow-read
 release completion remained about 451 ms. The 16.7 ms target, global crash freedom,
 long-duration leak freedom and actual display latency are not established.
 
-The user authorized main deployment. Only the installed TUI and its ownership
-manifest were replaced, with rollback copies retained; only the dashboard service
-was restarted. The live TUI executable hash matched the verified release. Backend
-PID, backend/launcher/configuration/extension bytes and inodes were unchanged.
+The historical deployment replaced only the TUI and its ownership manifest,
+with rollback copies retained. Only the dashboard restarted. The live TUI
+matched the verified release; the backend and extension were unchanged.
 No database/saves migration or desktop testing was performed. Per-file renames
 are atomic, but the executable/manifest pair is not a filesystem transaction.
-
-Evidence, rejected variants, final executable identity and deployment receipt:
-[renderer deployment](verification/renderer-deployment/report.json).
 
 ## 15. Exact sparse projection candidate
 
@@ -556,15 +552,12 @@ separately verify pixel indices and palette state.
 These are CPU-only PTY output timings, not event-tagged input-to-photon or actual
 fullscreen desktop measurements. The candidate remains in source and as a retained
 executable; the installed application was not changed by this experiment.
-Raw results, failures/limitations, reproduction scripts and candidate identity:
-[sparse projection](verification/sparse-projection/report.json).
 
 ## 16. Trace-guided packed sparse projection
 
 Worker-admission experiments were rejected: serializing small occupied workloads
 or reducing them to two participants was slower than the original sparse
-candidate. Those changes are not retained. Their evidence remains in
-[sparse admission](verification/sparse-admission/report.json).
+candidate. Those changes are not retained.
 
 Temporary phase tracing then exercised 2400 pans with steady and varied 20/80 ms
 pacing. The historical approximately 500 ms stall cadence did not recur and is
@@ -615,18 +608,11 @@ their source snapshots are retained separately. No desktop/compositor testing
 or deployment occurred. PTY completion is not input-to-photon latency, and finite
 process blocks do not establish freedom from future stalls.
 
-Raw traces, matched results, source/binary identities and limitations:
-[packed projection](verification/stall-trace/report.json).
-
-The user subsequently authorized deployment. The verified packed binary
-(`7238da1d59e098c4a5dbc81e27cb2e7de148ace3894664c2b48790cefcac3d5e`)
-and ownership manifest were installed with per-file atomic replacements and
-rollback copies. The normal installed launcher opened the dashboard; its live
-TUI executable hash matched the candidate. The existing backend remained running
-with PID 156590 and a healthy projects endpoint. Backend/launcher/configuration/
-extension bytes and inodes were unchanged. No database/saves migration occurred.
-Deployment and rollback receipt:
-[packed deployment](verification/stall-trace/deployment-20261102T023801Z/receipt.json).
+The historical deployment replaced the packed binary and ownership manifest
+with per-file atomic replacements and rollback copies. The normal launcher
+opened the dashboard, whose executable matched the candidate. The backend
+stayed healthy; launcher, configuration and extension were unchanged.
+No database/saves migration occurred.
 
 ## 17. Fullscreen buffer and SIXEL efficiency
 
@@ -683,18 +669,11 @@ hashes. All 36 final settled graphics comparisons matched SIXEL bytes exactly;
 including the initial candidate, all 72 comparisons and 84 trials passed.
 No desktop/compositor testing or deployment occurred. The installed packed
 renderer remains unchanged; the private backend and build cache were removed.
-Raw trials, synthetic fixture, source/binary identities, oracle results, and
-limitations: [fullscreen efficiency](verification/fullscreen-efficiency/report.json).
 
-The user subsequently authorized deployment and launch. The verified compact
-candidate (`c9c2fb322386d96930dd70b34fa2053142c909d9d53008a8953684a9de197ea7`)
-and ownership manifest were installed with per-file atomic replacements and
-rollback copies. The normal launcher opened Trackr; the live TUI executable
-matched the candidate hash. Backend PID 156590 remained active and its projects
-endpoint returned HTTP 200 with valid JSON. Backend, launcher, configuration,
-and extension bytes/inodes were unchanged; no database/saves migration occurred.
-Receipt and rollback location:
-[fullscreen deployment](verification/fullscreen-efficiency/deployment-20261102T032744Z/receipt.json).
+The historical deployment replaced the compact binary and ownership manifest
+with per-file atomic replacements and rollback copies. The normal launcher
+opened Trackr. The live TUI matched the candidate; the backend remained
+healthy and returned valid project JSON. No database/saves migration occurred.
 
 ## 18. Quota-aware fractional projection scheduling
 
@@ -758,8 +737,6 @@ input-to-photon measurements. Synthetic paused workloads do not exhaust graph
 topologies or active execution. Earlier profiling still leaves substantial
 canonical rasterization cost unexamined at finer granularity; this iteration
 does not establish that further improvement is impossible.
-Raw results, identities, resource accounting, exact fidelity and cleanup:
-[quota-aware graph scheduling](verification/graph-performance-20261106-budget-validation/receipt.json).
 
 ## 19. Measured header solid-ink reuse
 
@@ -828,7 +805,6 @@ CPU quota and temporary files were removed. No browser, desktop or compositor
 testing, installation, or existing application restart occurred. Header palette
 lookup and remaining button clipping costs remain possible measured targets;
 this finite matrix does not establish that no further improvement is possible.
-Evidence: [header solid-ink reuse](verification/graph-performance-20261106-header-stages/receipt.json).
 
 ## 20. Paint-local exact-color reuse
 
@@ -895,8 +871,7 @@ CPU-only. All disposable projects/workspaces, services, profiler entry/build
 artifacts, CPU quota and temporary files were removed. No installed application,
 shared user runtime or frozen release changed; no browser/desktop test occurred.
 Palette input collection and remaining header exclusion work remain untested
-optimization targets. Evidence:
-[paint-local exact-color reuse](verification/graph-performance-20261106-palette-locality/receipt.json).
+optimization targets.
 
 ## 21. Exact-key palette input collection
 
@@ -962,7 +937,6 @@ user runtime changed; no browser/desktop/compositor testing occurred. These
 are drained-PTY output timings, not display/input-to-photon measurements.
 Remaining graph-cell paint costs and mixed tails warrant investigation;
 this finite matrix does not establish that further improvement is impossible.
-Evidence: [exact-key palette collection](verification/graph-performance-20261106-palette-collection/receipt.json).
 
 ## 22. Fullscreen fractional-paint ablations (2026-11-07)
 
@@ -1062,7 +1036,7 @@ palette allocation. This targets the projection stage (6.66 ms median at
 rounded-card painter experiments above.
 
 A private copy of the archived 1,000-task / 999-connection project and its
-tabs was selected on an isolated Rust backend at port 18183. At 426×108
+tabs was selected on an isolated Rust backend. At 426×108
 cells (9×20 pixels each), four source-matched sequential runs per zoom,
 20 paced pans each, yielded the following median/p95 milliseconds and
 aggregate exact process CPU milliseconds. Every sample contained exactly
@@ -1300,13 +1274,7 @@ instrumented stages are diagnostics, not additive whole-frame timings
 or a matched sparse/dense performance comparison. Next work should
 attribute dense route-paint and cold-entry costs before changing code.
 Do not repeat the rejected viewport-route-cache/shaft-AA experiments in
-§26 or add unmeasured allocation. The candidate remains unmerged and
-undeployed for the separately owned merge task.
-
-Reproduction inputs, hashes, paired samples, stage traces, CPU smoke
-sources and decoded output are retained under
-`verification/graph-performance-20261109-resume/`; the receipt records
-the isolated runtime cleanup and explicitly bounded measurement scope.
+§26 or add unmeasured allocation. This experiment did not include deployment.
 
 ## 29. Cold route obstacle broad phase (2026-11-09)
 
@@ -1380,10 +1348,7 @@ exact settled SIXEL bytes. The final stack-array build adds 21 exact
 comparisons across all four dense cases and the small control: **66 total**.
 CPU-decoded native output was inspected; API tasks/connections and paused
 playback were preserved across the corresponding smoke runs. No browser,
-desktop or compositor was used. Final crate checks, tests, binary/source
-hashes, reproduction inputs, raw samples, traces and cleanup are recorded
-in `verification/graph-performance-20261109-obstacles/receipt.json` and
-its evidence archive. No merge, deployment or installed-service restart.
+desktop or compositor was used. No merge, deployment or installed-service restart.
 
 The end condition remains unproven: warm pan is still around 38–42 ms
 on this dense fullscreen case. Next attribution should separate warm
@@ -1447,8 +1412,8 @@ sessions remained untouched.
 Zoom calibration caught a harness mistake before interpreting results:
 wheel bursts accumulate half-step credits after the first event. The
 initial raw two/six-event cases reached 87.5%/150%/62.5%, not their
-original 75%/250%/25% filenames. Raw files remain unchanged and the
-receipt maps them to observed labels. Additional trials used 3/11-event
+original 75%/250%/25% filenames. Results use observed labels rather
+than the intended zoom. Additional trials used 3/11-event
 bursts and asserted the actual native 75%/250%/25% labels, covering
 resolution densities 1–3. No application zoom behavior was changed.
 
@@ -1470,11 +1435,8 @@ speedup. At actual 25%, pan still takes about 81 ms with roughly 443 MiB
 TUI peak RSS; inverse-viewport source-area work also warrants attribution.
 Do not repeat the rejected FIFO-cache/tap-reduction/rounded-core trials.
 
-Final crate checks/tests, binary identity handling, reproduction inputs,
-corrected zoom metadata, raw samples, profiler sources and cleanup are
-recorded in `verification/graph-performance-20261109-blends/receipt.json`
-and its evidence archive. No browser/desktop/compositor testing, merge,
-deployment, connector changes or installed-service restart.
+No browser/desktop/compositor testing, merge, deployment, connector
+changes or installed-service restart.
 
 ## 31. Strict exact-fill coverage avoidance (2026-11-09)
 
@@ -1570,11 +1532,8 @@ palette-order, allocation-bound and all-scale performance proofs.
 The end condition remains unproven; do not repeat the rejected
 FIFO-cache/tap-reduction/rounded-core trials in §§26–27.
 
-Final small-control results, checks, binary identity, CPU-decoded native
-previews, reproduction sources and owned cleanup are recorded in
-`verification/graph-performance-20261109-exact-fill/receipt.json` and its
-evidence archive. No browser/desktop/compositor testing, connector repair
-change, merge, deployment or installed-service restart.
+No browser/desktop/compositor testing, connector repair change, merge,
+deployment or installed-service restart.
 
 The separate four-task/three-connection compact control used the same
 acknowledgement protocol and three alternating pairs: median pan
@@ -1612,9 +1571,6 @@ Original source initialization and active slice ownership remain.
 No extra clearing workers/resources are retained. This is evidence
 against this particular resource allocation, not proof of a hardware
 bandwidth bottleneck. Do not repeat it without new attribution.
-Raw samples and rejected source are retained alongside the subsequent
-text-run experiment in
-`verification/graph-performance-20261109-source-work/receipt.json`.
 
 ## 33. Deferred blank text runs (2026-11-09)
 
@@ -1696,9 +1652,6 @@ storage before foreground/projection work. Source buffers still contain
 601,092 forty-byte cells. Source-area/ownership costs warrant further
 attribution; neither the failed clearing trial nor a speculative sparse
 representation proves that those costs can safely be removed.
-Durable inputs, both trials, matched profiler sources, checks, decoded
-native output and owned cleanup are recorded in
-`verification/graph-performance-20261109-source-work/receipt.json`.
 No browser/desktop/compositor testing, interface/connector change, merge,
 deployment or installed-service restart.
 
@@ -1710,7 +1663,7 @@ screen transcripts and an independently exercised decoder are archived.
 The measured root executable remained byte-identical after uniquely named
 private profiler builds. Disposable project/workspace, services/session,
 input data, temporary sources and unique diagnostic build outputs are
-removed as recorded in the final receipt; normal Cargo caches remain.
+removed; normal Cargo caches remain.
 
 ## 34. Bounded snapshot cell-vector reuse (2026-11-10)
 
@@ -1772,8 +1725,7 @@ comparisons matched bytes exactly. First-loaded Kanban is excluded because
 independent observations may race. Task/connection API snapshots remained
 unchanged and playback stayed paused. Own builds/tests did not overlap
 performance probes; unrelated sessions and the installed app were left
-alone. Reproduction sources, primitive/real samples and final verification
-are retained in `verification/graph-performance-20261110-snapshots/receipt.json`.
+alone.
 
 Matched private profiles scope the same UI-thread Rust allocator counter
 around `Snapshot::update` in both builds. Last 25 actual Graph paints:
@@ -1808,10 +1760,8 @@ includes the strengthened identical-content/different-area transition.
 A fresh release rebuild remained byte-identical to the measured candidate.
 Native 25%/112.5% graphics layers were CPU-decoded and inspected after
 tests; the standalone archived decoder was exercised and pixel-matched.
-Final artifact hashes and owned project/workspace, services/session,
-temporary-source/data and unique diagnostic-build cleanup are recorded
-in the receipt. No browser/desktop/compositor test, interface/connector
-change, merge, deployment or installed-service restart.
+No browser/desktop/compositor test, interface/connector change, merge,
+deployment or installed-service restart.
 
 ## 35. Shared exact source rows and post-projection clearing (2026-11-10)
 
@@ -1912,8 +1862,6 @@ cover every glyph/shape/direct-write path, unsampled margins and resource
 fallback before any speedup can be claimed. Do not substitute unsafe pan
 reuse or repeat §32's rejected parallel-clear experiment.
 
-Sources, matched diagnostics, actual samples, verification and owned
-cleanup are retained in `verification/graph-performance-20261110-source-rows/receipt.json`.
 No browser/desktop/compositor test, interface/connector change, merge,
 deployment or installed-service restart.
 
@@ -1923,9 +1871,7 @@ ran serially after all probes. A fresh release rebuild remained byte-identical
 to the measured candidate after uniquely named private diagnostic builds.
 Native 25%/112.5% graphics layers were CPU-decoded and inspected; separate
 ANSI screen transcripts are archived. The portable archived decoder was
-executed and pixel-matched. Owned project/workspace, services/session,
-temporary source/data and unique diagnostic-build cleanup are recorded
-in the final receipt; normal dependency/build caches remain.
+executed and pixel-matched. Cleanup left normal dependency/build caches intact.
 
 ## 36. Bounded write spans instead of full-source scans (2026-11-10)
 
@@ -2016,8 +1962,6 @@ The end condition remains unproven. The worst measured median is still
 matched profile. Remaining source-buffer preparation/capture and painting
 need attribution rather than assuming stable canonical bytes; §35's
 stability diagnostic did not establish a reusable canonical-content key.
-Sources, actual measurements, final checks and owned cleanup are retained
-in `verification/graph-performance-20261110-write-spans/receipt.json`.
 No browser/desktop/compositor test, interface/connector change, merge,
 deployment or installed-service restart.
 
@@ -2028,10 +1972,8 @@ to the measured candidate after uniquely named private profiler builds.
 Peak process RSS at 25% changed 421.92→422.94 MiB; this is not a memory
 reduction. Native 25%/112.5% graphics layers were CPU-decoded and inspected,
 and the portable archived decoder was executed and pixel-matched; ANSI
-labels remain in separate screen transcripts. Final source/artifact hashes
-and owned project/workspace, service/session, temporary-root and unique
-diagnostic-output cleanup are recorded in the receipt. Normal Cargo caches
-and unrelated/live resources remain untouched.
+labels remain in separate screen transcripts. Normal Cargo caches and
+unrelated/live resources remain untouched.
 
 ## 37. Distance-bounded opaque and empty row runs (2026-11-10)
 
@@ -2133,9 +2075,6 @@ observations, not isolated guarantees for each sub-millisecond delta.
 The end condition remains unproven: 25% still has a 56.81-ms median and
 13.847-ms source-paint diagnostic; source-buffer preparation/capture also
 remains measurable. No complete canonical reuse key has been established.
-Sources, mathematical premise, primitive and native samples, final checks
-and owned cleanup are retained in
-`verification/graph-performance-20261110-distance-runs/receipt.json`.
 No browser/desktop/compositor test, interface/connector change, merge,
 deployment or installed-service restart.
 
@@ -2153,9 +2092,7 @@ all six settled comparisons matched the measured candidate's output.
 
 Fresh native graphics were CPU-decoded and inspected; the portable decoder
 was executed and pixel-matched. Ordinary ANSI labels remain in separate
-screen transcripts. Both executable identities, source/artifact hashes
-and owned project/workspace, service/session, temporary-root, primitive
-benchmark and unique profiler-output cleanup are recorded in the receipt.
+screen transcripts.
 Normal caches and unrelated/live resources remain untouched.
 
 ## 38. Rejected whole-cell reset and final handoff (2026-11-10)
@@ -2235,10 +2172,6 @@ The end condition “little room for improvement” remains **unproven**.
 This trial failed to justify another low-risk change, but that is not
 proof that the remaining source painting/preparation/capture can no longer
 improve. Do not silently weaken that condition or deploy the candidate.
-The separately owned graph merge task retains merge/deployment authority.
-Raw trial inputs, CPU/tail tradeoffs, clock-difference diagnosis, restored
-source and final verification/cleanup are recorded in
-`verification/graph-performance-20261110-final-reset-trial/receipt.json`.
 
 Final restored-source locked all-target checks/tests passed for both
 crates: **766 application tests passed, one ignored; 19 agent-tool tests
@@ -2251,14 +2184,12 @@ and playback paused. CPU-decoded native layers were inspected; the portable
 decoder was executed and matched every RGB and alpha channel, with ordinary
 ANSI labels retained separately. Owned project/workspace, services/session,
 temporary sources/data/binaries and unique diagnostic build outputs are
-removed as recorded in the receipt; normal caches, installed services,
+removed; normal caches, installed services,
 connector repair and unrelated/live sessions remain untouched.
 
 ## 39. Row-local native text access (2026-11-10)
 
-The new managed run resumes §38's retained candidate; the older recovery
-note's `.local`/`/tmp` paths were already removed. Its archived receipt and
-sources, not a fresh implementation, establish the baseline. All six
+This experiment resumes §38's retained candidate. All six
 tracked graph-source hashes matched §38, and the starting release TUI
 matched its recorded SHA-256 exactly.
 
@@ -2339,9 +2270,6 @@ earlier cohorts must not be combined into a claimed cumulative speedup.
 Next attribution should separate route attachment/card-candidate search
 from route coverage before proposing another spatial index or cache.
 
-Sources, native samples, private profiler sources, final verification and
-owned cleanup are retained in
-`verification/graph-performance-20261110-row-access-attribution/receipt.json`.
 No browser/desktop/compositor testing, interface/connector change, merge,
 deployment or installed-service restart.
 
@@ -2364,8 +2292,6 @@ resources remain untouched.
 This records the initial densities-1/2 trial. Section 41 extends admission
 to density 3 after a separate sample-membership argument and acceptance run.
 
-The preceding investigation is retained in
-`verification/graph-performance-20261110-attachment-coverage/receipt.json`.
 Attachment search measured only 0.037 ms of 5.927 ms of dense 25% route
 painting, so no attachment index was added. Coverage diagnostics instead
 found 13,552 segment calls with eight normalized endpoint geometries and
@@ -2464,9 +2390,6 @@ The end condition remains **unproven**: the measured 25% median is still
 50.41 ms, and density-3 coverage remains entirely scalar. Nonbinary sampling
 would require a separately proved membership/key admission rule, not simply
 removing the density guard; source/view preparation also remains measurable.
-Raw samples, complete profiler sources, retained source identities, final
-verification and owned cleanup are recorded in
-`verification/graph-performance-20261110-segment-masks/receipt.json`.
 No browser/desktop/compositor testing, interface/connector change, merge,
 deployment or installed-service restart.
 
@@ -2585,9 +2508,6 @@ The end condition remains **unproven**: the 25% production median is still
 raster computation and protocol/output costs, rather than blindly adding
 workers or repeating rejected reset/parallel-clear/attachment-index trials.
 
-Raw proof sources/results, complete native inputs/samples, retained source
-identity, final checks and owned cleanup are recorded in
-`verification/graph-performance-20261110-density-three/receipt.json`.
 No browser/desktop/compositor testing, interface/connector change, merge,
 deployment or installed-service restart.
 
@@ -2765,10 +2685,6 @@ Fresh final 25%/100%/112.5%/300% runs matched all 12/12 settled captures
 and preserved task/connection state and paused playback. Final 25% and
 112.5% layers were CPU-decoded and inspected; ANSI labels are separate.
 
-Raw inputs, legacy/corrected probe identities, trial sources, samples,
-native captures, checks, retained source identity and owned cleanup are
-recorded in
-`verification/graph-performance-20261110-record-descriptors/receipt.json`.
 No browser/desktop/compositor testing, interface/connector change,
 installed-service restart, merge or deployment.
 
@@ -2907,10 +2823,6 @@ render cost and repeated two-frame input tails prohibit a ceiling claim.
 Do not repeat the rejected global reset/metadata/attachment-index trials
 without a different hypothesis or bypass geometry ordering blindly.
 
-Raw inputs, original mismatches, live quota observations, both production
-cohorts, matched traces, temporary oracle, retained source identities,
-checks and owned cleanup are recorded in
-`verification/graph-performance-20261110-lazy-vertical-colors/receipt.json`.
 The disposable project/workspace/runtime and uniquely named probe build
 outputs are removed. No browser/desktop/compositor testing, interface/
 connector change, installed-service restart, merge or deployment.
@@ -3024,10 +2936,6 @@ also remain material. Preserve last-rendered geometry invariants;
 do not blindly suppress refreshes or repeat rejected global reset/
 metadata/attachment-index trials.
 
-Raw original/candidate identities, split traces, unchanged-protocol
-samples, complete native captures, numeric/encoder proofs, source
-identities, checks and owned cleanup are recorded in
-`verification/graph-performance-20261110-sixel-decimal/receipt.json`.
 Disposable project/workspace/session/runtime files and uniquely named
 probe build outputs are removed. No browser/desktop/compositor testing,
 interface/schema/adapter/connector change, shared-runtime restart,

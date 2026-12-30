@@ -105,7 +105,9 @@ impl<'a> Groups<'a> {
                 let group = match window.window {
                     UsageWindowKind::FiveHour => self.guarded[0],
                     UsageWindowKind::Weekly => self.guarded[1],
-                    UsageWindowKind::Other => return Some((index, window)),
+                    UsageWindowKind::Other => {
+                        return (!window.is_codex_monthly_plan()).then_some((index, window));
+                    }
                 };
                 let (first, most_used) = group?;
                 (index == first).then(|| (most_used, &self.windows[most_used]))
@@ -117,10 +119,10 @@ fn layout(status: &UsageStatus, groups: &Groups<'_>, available: u16) -> (usize, 
     if !status.policy.enabled || available == 0 {
         return (0, 0);
     }
-    if status.windows.is_empty() {
+    let total = groups.iter().count();
+    if total == 0 {
         return (0, available.min(18));
     }
-    let total = groups.iter().count();
     let mut width = 0;
     let mut count = 0;
     for (_, window) in groups.iter() {
@@ -384,11 +386,11 @@ impl State {
                 lines.push(Line::raw(reset_description(window, now)));
                 if window.elapsed_fraction(now).is_none() {
                     lines.push(Line::raw(
-                        "Reset interval timing unknown; pie progress unavailable.",
+                        "Can't show progress without a known reset interval.",
                     ));
                 }
                 if window.window == UsageWindowKind::Other {
-                    lines.push(Line::raw("No configured pause limit for this window."));
+                    lines.push(Line::raw("No pause limit set for this window."));
                 }
             }
         }
@@ -396,7 +398,7 @@ impl State {
             lines.push(Line::raw(error.clone()));
         }
         if lines.is_empty() {
-            lines.push(Line::raw("Provider quota observations unavailable."));
+            lines.push(Line::raw("Provider quota unavailable."));
         }
         let (rect, maximum) =
             view::hover_box(frame, view::hover_anchor(region.rect, self.pointer), lines, &mut self.scroll, &mut self.scene);
@@ -419,7 +421,7 @@ fn reset_description(window: &UsageWindow, now: u64) -> String {
     let verb = window.reset_label.as_deref().unwrap_or("Resets");
     match window.reset_at_ms {
         None => "Reset time unknown.".into(),
-        Some(reset) if reset <= now => "Reset due; awaiting provider refresh.".into(),
+        Some(reset) if reset <= now => "Reset due. Waiting for a provider update.".into(),
         Some(reset) => {
             let minutes = (reset - now).div_ceil(60_000);
             let days = minutes / (24 * 60);
@@ -468,6 +470,59 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect()
+    }
+
+    #[test]
+    fn codex_monthly_plan_does_not_consume_header_or_overflow_space() {
+        let mut monthly = window(UsageWindowKind::Other, 100.0, "openai-codex");
+        monthly.scope = "0ebae7986b31e02b612db6e4f6de3e87ae302555c19d24cdec31e89657cfc4ab".into();
+        monthly.duration_ms = Some(2_592_000_000);
+        monthly.window_label = Some("30 days".into());
+        let mut status = UsageStatus::default();
+        let empty_width = width(&status, 100);
+        status.windows.push(monthly.clone());
+        assert_eq!(width(&status, 100), empty_width);
+
+        let mut scoped = monthly.clone();
+        scoped.scope = "independent".into();
+        scoped.used_percent = 42.0;
+        let mut other_provider = monthly.clone();
+        other_provider.provider = "another-provider".into();
+        other_provider.used_percent = 37.0;
+        let mut daily = monthly;
+        daily.duration_ms = Some(86_400_000);
+        daily.window_label = Some("Daily".into());
+        daily.used_percent = 7.0;
+        status.windows.extend([
+            window(UsageWindowKind::Weekly, 63.0, "openai-codex"),
+            window(UsageWindowKind::FiveHour, 21.0, "openai-codex"),
+            scoped,
+            other_provider,
+            daily,
+        ]);
+        let summary = |available| {
+            let mut terminal = Terminal::new(TestBackend::new(available, 1)).unwrap();
+            terminal
+                .draw(|frame| {
+                    State::default().draw(
+                        frame,
+                        &status,
+                        Rect::new(0, 0, width(&status, available), 1),
+                        &mut Scene::default(),
+                        0,
+                    );
+                })
+                .unwrap();
+            text(&terminal)
+        };
+        let compact = summary(45);
+        assert!(compact.contains("Weekly") && compact.contains("63%"));
+        assert!(compact.contains("+4"));
+        assert!(!compact.contains("30 days"));
+        let full = summary(240);
+        assert_eq!(full.matches("30 days").count(), 2);
+        assert!(full.contains("42%") && full.contains("37%"));
+        assert!(full.contains("Daily") && full.contains("5h"));
     }
 
     #[test]

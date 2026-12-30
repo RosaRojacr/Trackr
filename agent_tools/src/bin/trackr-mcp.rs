@@ -13,7 +13,7 @@ const TOOL: &str = "translate_latex";
 const MAX_REPLY: usize = 4096;
 
 #[derive(Parser)]
-#[command(name = "trackr-mcp", about = "Connect an operator-approved provider in this running Trackr-managed OMP session")]
+#[command(name = "trackr-mcp", about = "Connect an approved provider to this Trackr-managed OMP session")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -21,8 +21,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Connect or reverify ALMA in this session. Requires a matching managed root and workspace approval.
-    #[command(after_help = "Accepts no executable, URL, configuration file or workspace override. Each success requires a fresh translate_latex tools/call. No HTTP or global configuration fallback.")]
+    /// Connect ALMA or verify the connection again. Requires a matching managed root and workspace approval.
+    #[command(after_help = "Each check requires a new, successful translate_latex tools/call. You can't override the executable, URL, configuration file or workspace. There's no fallback to HTTP or global configuration.")]
     Connect { #[arg(value_enum)] provider: Provider },
 }
 
@@ -63,7 +63,7 @@ impl Session {
             let parent: u32 = fields.nth(1).context("Missing parent PID")?.parse()?;
             if pid == self.pid {
                 let ticks: u64 = fields.nth(17).context("Missing process start ticks")?.parse()?;
-                ensure!(ticks == self.start_ticks, "Session process incarnation changed");
+                ensure!(ticks == self.start_ticks, "The session process no longer has the expected start time");
                 return Ok(());
             }
             ensure!(parent > 0 && parent != pid, "Connector is not an ancestor of this command");

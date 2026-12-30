@@ -64,6 +64,19 @@ class PublicationAuditTests(PublicationAuditFixture):
         changed = audit(self.root)
         self.assertNotEqual(initial["inventory_sha256"], changed["inventory_sha256"])
 
+    def test_only_the_reviewed_context_image_can_enter_the_public_inventory(self):
+        image = "assets/screenshots/trackr-context.png"
+        capture = "assets/screenshots/private.png"
+        self.put(capture, b"unpublished capture")
+        path = self.put(image, (Path(__file__).parents[2] / image).read_bytes())
+        report = audit(self.root)
+        self.assertTrue(report["audit_passed"], report["findings"])
+        files = {entry["path"] for entry in report["files"]}
+        self.assertIn(image, files)
+        self.assertNotIn(capture, files)
+        path.write_bytes(b"replacement capture")
+        self.assertIn({"code": "readme-image-mismatch", "path": image}, audit(self.root)["findings"])
+
     def test_companion_notices_cannot_replace_project_license_or_each_other(self):
         (self.root / "LICENSE").unlink()
         herdr = self.root / "native/LICENSE-Herdr"
@@ -79,6 +92,11 @@ class PublicationAuditTests(PublicationAuditFixture):
             ".local/capture.txt",
             "verification/result.json",
             "saves/project.json",
+            "saves-local/project.json",
+            "ContextPresets/context.json",
+            "CategoryPresets/category.json",
+            "agent_tools/src/goal_loop.py",
+            "rust/src/bin/trackr-retry.rs",
             "rust/saves/project.json",
             "task_tracker/old.py",
             "tests/__pycache__/private.py",

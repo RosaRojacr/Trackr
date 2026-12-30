@@ -111,7 +111,7 @@ fn exact_float_integer(n: &serde_json::Number, f: f64) -> bool {
 fn validate_returns(values: &[Value]) -> Result<()> {
     if values.is_empty() || values.len() > 65 {
         return Err(repair(
-            "declare 1..65 distinct finite boolean, numeric or string returns",
+            "Declare 1–65 distinct return values using booleans, finite numbers or strings",
         ));
     }
     for (i, value) in values.iter().enumerate() {
@@ -754,8 +754,8 @@ fn inspect_sync(input: InspectInput) -> Result<InspectResponse> {
             profile.entrypoints()
         )));
     }
-    let mut warnings = vec!["Inspection only reads source; it does not compile or execute code. Approved code has local process authority, not a sandbox.".into()];
-    warnings.push("Execution uses the approved source snapshot in a private temporary working directory. Sibling files and project dependencies are not copied or resolved automatically.".into());
+    let mut warnings = vec!["Inspection reads the source without compiling or running it. Approved code runs with the local process's permissions, not in a sandbox.".into()];
+    warnings.push("Trackr runs the approved copy in a private temporary directory. It doesn't automatically copy neighboring files or resolve project dependencies.".into());
     if language == "javascript" {
         warnings.push("JavaScript .js/.mjs files use ES modules; use .cjs for CommonJS. choose(context) must be exported.".into());
     }
@@ -779,7 +779,7 @@ fn inspect_sync(input: InspectInput) -> Result<InspectResponse> {
         ),
     };
     if matches!(language, "rust" | "c" | "cpp" | "go") {
-        warnings.push("Standalone source only. Compilation occurs after approval within the execution timeout; external project dependencies are not resolved automatically.".into());
+        warnings.push("Use standalone source code. Compilation starts only after approval and counts toward the execution timeout. Trackr doesn't automatically resolve external project dependencies.".into());
     }
     if entrypoint == "choose" && language == "rust" {
         warnings.push("Rust choose(context: &str) receives JSON text and must return bool or a numeric primitive; program mode supports JSON strings.".into());
@@ -868,7 +868,7 @@ fn discover_returns(
             }
         }
     }
-    warnings.push("Returns cannot be proven from source. Map a distinct scalar to each destination; unrecognized results continue normally with a diagnostic.".into());
+    warnings.push("Trackr couldn't verify the return values from the source. Map a distinct scalar value to each destination. For an unrecognized value, Trackr logs a diagnostic and continues normally.".into());
     Ok((Vec::new(), "unknown"))
 }
 

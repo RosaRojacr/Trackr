@@ -128,11 +128,7 @@
   "build_scope": "Historical combined-runtime build; fresh public-source reconstruction is recorded separately in base_manifest.",
   "public_source_round_trip": "Public commit plus AFK-base, Codex, TODO and headless patches applied with zero fuzz; all layer pre/post source witnesses match. See native/omp-afk-base.json.",
   "build": "bun run --cwd packages/coding-agent build",
-  "candidate_binary": "[REDACTED: historical copied-input candidate binary path; not an executable current path]",
-  "candidate_sha256": "22aaa275fe2373dd87ecf7345dba98d922650b35989cac0258b4c51b9f7ae1f8",
-  "installed_runtime_modified": true,
-  "installed_companion_manifest": "native/omp-integrated.json",
-  "verification": "verification/todo-graph-sync/receipt.json",
+  "combined_build_manifest": "native/omp-integrated.json",
   "durability": "Native session backend flush/visibility, not fsync/power-loss guarantee",
   "patch_round_trip": "Codex, TODO and headless patches applied with --fuzz=0 to pristine copies; all 33 combined result files match the tested source."
 }

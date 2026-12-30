@@ -167,6 +167,7 @@ fn committed_action_requires_its_own_diagnostic_not_an_unrelated_success() {
     let prior = Uuid::new_v4();
     review.evidence.attempts.push(Receipt { task_id:f.task, attempt_id:prior, parent_attempt:None,
         execution_succeeded:false, report:None, disposition:"diagnostic_scheduled".into(),
+        replay_pending:false, wait_prerequisites:Vec::new(), omitted_report_outcome:None,
         checkpoint:Some(EffectClass::CommittedAction), readback:None, imported:false });
     review.evidence.attempts[0].readback = Some(true);
     assert!(review.protected().is_some());
@@ -199,4 +200,100 @@ fn reopened_graph_never_reactivates_superseded_rows_even_above_graph_limit() {
     assert!(!serde_json::to_string(&review).unwrap().contains("Obsolete work"));
     let Verdict::Repair { remaining, .. } = decision(&review,repair(vec![f.task])).unwrap() else { panic!("expected review of remaining work") };
     assert!(!remaining.contains("Obsolete work"));
+}
+
+#[test]
+fn forty_four_large_cards_and_receipts_survive_review_and_keep_their_own_titles() {
+    let f=Fixture::new();
+    let tx=f.db.unchecked_transaction().unwrap();
+    for i in 1..44 {
+        let task=Uuid::new_v4().to_string();
+        let attempt=Uuid::new_v4().to_string();
+        let title=format!("Chapter {i}");
+        tx.execute("INSERT INTO tasks(project_id,id,title,description,status,execution_state)
+            VALUES(?1,?2,?3,?4,'done','succeeded')",
+            params![f.project.to_string(),task,title,"章".repeat(1000)]).unwrap();
+        tx.execute("INSERT INTO connection_task_attempts(task_id,attempt_id,goal_scope_current) VALUES(?1,?2,1)",
+            params![task,attempt]).unwrap();
+        let report=json!({"outcome":"succeeded","reason":title,"evidence":"page ".repeat(500),"replay_safe":false});
+        tx.execute("INSERT INTO task_goal_attempts(task_id,attempt_id,report_json,execution_output,disposition,execution_succeeded)
+            VALUES(?1,?2,?3,'','achieved',1)",params![task,attempt,report.to_string()]).unwrap();
+    }
+    tx.commit().unwrap();
+    let review=f.review(Reason::AfterHold).unwrap();
+    assert_eq!(review.graph.tasks.len(),44);
+    assert_eq!(review.evidence.tasks.len(),44);
+    assert_eq!(review.evidence.attempts.len(),44);
+    assert!(review.protected().is_none());
+    assert!(decision(&review,json!({"kind":"met","reason":"Unsupported reversal.","evidence_task_ids":[f.task]})).is_err());
+    let Verdict::Repair{remaining,..}=decision(&review,repair(vec![f.task])).unwrap() else {panic!("expected a safe remainder")};
+    let handoff:Value=serde_json::from_str(remaining.split_once('\n').unwrap().1).unwrap();
+    let work=handoff["existing_work"].as_array().unwrap();
+    assert_eq!(work.len(),44);
+    for item in work {
+        if item["id"]==json!(f.task) {
+            assert_eq!(item["receipt"]["evidence"],"Archive receipt #44.");
+        } else {
+            assert_eq!(item["title"],item["receipt"]["reason"]);
+        }
+    }
+}
+
+#[test]
+fn oldest_failure_and_idle_head_survive_even_an_overflowing_unstarted_tail() {
+    let f=Fixture::new();
+    let tx=f.db.unchecked_transaction().unwrap();
+    tx.execute("UPDATE tasks SET status='doing',execution_state='failed' WHERE id=?1",[f.task.to_string()]).unwrap();
+    tx.execute("UPDATE task_goal_attempts SET report_json='null',disposition='waiting',execution_succeeded=0,
+        effect_checkpoint_json='{\"class\":\"unknown_dispatch\"}' WHERE task_id=?1",[f.task.to_string()]).unwrap();
+    tx.execute("INSERT INTO project_playback_intent(project_id,playing,generation) VALUES(?1,1,8)
+        ON CONFLICT(project_id) DO UPDATE SET playing=1,generation=8",[f.project.to_string()]).unwrap();
+    tx.execute("INSERT INTO queue_idle_observations(project_id,task_id,stage,generation,since_ms) VALUES(?1,?2,'needs_attention',8,50)",
+        params![f.project.to_string(),f.task.to_string()]).unwrap();
+    let description="pending work ".repeat(900);
+    for _ in 1..44 {
+        tx.execute("INSERT INTO tasks(project_id,id,title,description,status,execution_state) VALUES(?1,?2,'Pending',?3,'todo','idle')",
+            params![f.project.to_string(),Uuid::new_v4().to_string(),description]).unwrap();
+    }
+    tx.commit().unwrap();
+    let review=f.review(Reason::Idle).unwrap();
+    assert!(review.graph.partial);
+    assert_eq!(review.graph.tasks.len(),44);
+    assert_eq!(review.graph.tasks[0].id,f.task);
+    assert_eq!(review.evidence.tasks.len(),44);
+    assert_eq!(review.evidence.tasks[0].execution_state,"failed");
+    assert_eq!(review.evidence.idle_task,Some(f.task));
+    assert_eq!(review.evidence.attempts[0].attempt_id,f.attempt);
+    assert_eq!(review.evidence.attempts[0].checkpoint,Some(EffectClass::UnknownDispatch));
+    assert!(matches!(decision(&review,repair(vec![f.task])),Ok(Verdict::Hold(_))));
+    assert!(matches!(decision(&review,json!({"kind":"met","reason":"No work left.","evidence_task_ids":[f.task]})),Ok(Verdict::Hold(_))));
+}
+
+#[test]
+fn reconciliation_is_append_only_cites_the_failed_head_and_cannot_settle_it() {
+    let f=Fixture::new();
+    f.db.execute("UPDATE tasks SET status='doing',execution_state='failed' WHERE id=?1",[f.task.to_string()]).unwrap();
+    f.db.execute("UPDATE task_goal_attempts SET report_json='null',disposition='waiting',execution_succeeded=0,
+        effect_checkpoint_json='{\"class\":\"unknown_dispatch\"}' WHERE task_id=?1",[f.task.to_string()]).unwrap();
+    let pending=Uuid::new_v4();
+    f.db.execute("INSERT INTO tasks(project_id,id,title,status,execution_state) VALUES(?1,?2,'Other work','todo','idle')",
+        params![f.project.to_string(),pending.to_string()]).unwrap();
+    let mut review=f.review(Reason::AfterHold).unwrap();
+    review.evidence.idle_task=Some(f.task);
+    review.evidence.idle_stage=Some("needs_attention".into());
+    let readback=json!({"kind":"repair","remaining_goals":"Read the existing archive receipt.",
+        "exclusions":"No writes or new archive.","evidence_task_ids":[f.task]});
+    assert!(matches!(decision(&review,readback.clone()),Ok(Verdict::Hold(_))));
+    review.reconciliation_only=true;
+    assert!(matches!(decision(&review,repair(vec![pending])),Ok(Verdict::Hold(_))));
+    assert!(matches!(decision(&review,json!({"kind":"met","reason":"It exists.","evidence_task_ids":[f.task]})),Ok(Verdict::Hold(_))));
+    let Verdict::Repair{remaining,..}=decision(&review,readback.clone()).unwrap() else {panic!("expected a scoped readback")};
+    assert!(remaining.starts_with(RECONCILE));
+    assert!(!remaining.contains("replaces unstarted FIFO work"));
+    let handoff:Value=serde_json::from_str(remaining.split_once('\n').unwrap().1).unwrap();
+    assert_eq!(handoff["reconciliation_attempts"][0]["attempt_id"],json!(f.attempt));
+    assert_eq!(handoff["reconciliation_attempts"][0]["checkpoint"],"unknown_dispatch");
+    assert!(handoff["reconciliation_attempts"][0]["report"].is_null());
+    review.evidence.partial=true;
+    assert!(matches!(decision(&review,readback),Ok(Verdict::Hold(_))));
 }

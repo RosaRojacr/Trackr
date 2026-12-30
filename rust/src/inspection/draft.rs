@@ -116,13 +116,13 @@ pub(crate) struct DraftSaveRequest {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DraftError {
-    #[error("Context draft is not authorized for this selection.")]
+    #[error("You don’t have permission to use a draft for this selection.")]
     Denied,
-    #[error("The draft revision or its source scope changed, or no verified source is available. Reopen the exact selection.")]
+    #[error("The draft or its source changed, or Trackr couldn’t verify the source. Reopen the same selection.")]
     Conflict,
     #[error("{0}")]
     Invalid(&'static str),
-    #[error("Context draft storage unavailable.")]
+    #[error("Draft storage is unavailable.")]
     Internal,
 }
 
@@ -201,7 +201,7 @@ fn validate_presentation(p: &DraftPresentation) -> Result<()> {
     let valid = |s: &str, max| !s.is_empty() && s.len() <= max && s.trim() == s && !s.chars().any(char::is_control);
     if !valid(&p.name, 128) || !valid(&p.symbol, 32) || p.symbol.chars().any(char::is_whitespace)
         || p.color.len() != 7 || !p.color.starts_with('#') || !p.color.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit) {
-        return Err(DraftError::Invalid("Expected a nonempty name (up to 128 UTF-8 bytes), a non-whitespace symbol (up to 32 bytes), and #RRGGBB color."));
+        return Err(DraftError::Invalid("Enter a name (1–128 UTF-8 bytes), a nonblank symbol (up to 32 bytes) and a color in #RRGGBB format."));
     }
     Ok(())
 }
@@ -214,7 +214,7 @@ fn apply(document: &mut ContextDraft, edits: Vec<DraftEdit>) -> Result<()> {
         edit_rows(&mut document.categories, &mut document.entries, edit)?;
     }
     if document.entries.iter().filter_map(|e| e.markdown.as_ref()).map(String::len).sum::<usize>() > MAX_MARKDOWN_BYTES {
-        return Err(DraftError::Invalid("Draft Markdown exceeds 64 KiB across all entries."));
+        return Err(DraftError::Invalid("Keep the combined Markdown for all entries within 64 KiB."));
     }
     Ok(())
 }

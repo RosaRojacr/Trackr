@@ -9,8 +9,8 @@ use uuid::Uuid;
 #[derive(Debug, Parser)]
 #[command(
     name = "trackr-maintenance",
-    about = "Inspect or own backend-wide admission-only maintenance",
-    after_help = "Uses TASK_TRACKER_API_URL (default http://127.0.0.1:8000). TASK_TRACKER_PROJECT_ID is ignored. A durable hold lets current work finish while queued work waits; it never pauses active agent turns. Play records desired intent and cannot bypass maintenance. Acquire acknowledges only after new admissions are fenced. Reusing the same operation UUID is replay-safe; another owner conflicts. Release requires that exact UUID, is idempotent when already clear, and wakes only eligible dispatch without fabricating Play or retrying failed tasks. No automatic retries: use show after an uncertain write. Ordinary queue Pause remains a separate dispatch pause."
+    about = "Manage maintenance across all projects without interrupting active work",
+    after_help = "Uses TASK_TRACKER_API_URL (default http://127.0.0.1:8000) and ignores TASK_TRACKER_PROJECT_ID.\n\nA maintenance hold persists across restarts. Current work can finish, but queued work waits. Play records your choice without bypassing the hold. Queue Pause is separate.\n\nAcquire succeeds only once new work is blocked. You can repeat it with the same operation UUID. A different UUID conflicts. Release requires the original UUID and is safe to repeat after the hold clears. Only eligible work can resume. Release doesn't press Play or retry failed tasks.\n\nThe CLI never retries automatically. If you're unsure whether a change took effect, run show."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -19,14 +19,14 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Show the persisted global maintenance owner, or null when clear.
+    /// Show the operation holding maintenance across all projects, or null if there's no hold.
     Show,
-    /// Acquire the durable admission hold for this operation; current work can finish.
+    /// Block new work for this operation. Current work can finish.
     Acquire {
         #[arg(value_name = "OP_UUID")]
         operation_id: Uuid,
     },
-    /// Release only this operation's hold without changing desired Play/Pause.
+    /// Release only this operation's hold. Keep the current Play/Pause setting.
     Release {
         #[arg(value_name = "OP_UUID")]
         operation_id: Uuid,

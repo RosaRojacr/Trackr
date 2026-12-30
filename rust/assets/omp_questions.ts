@@ -150,12 +150,12 @@ function nativeAnswer(details: NativeDetails, questions: AskQuestion[]): Questio
 	const results = details.results ?? (details.selectedOptions === undefined ? undefined : [details]);
 	// Native Ask can return a validation error (no details), rather than an answer.
 	if (!results) return undefined;
-	if (results.length !== questions.length) throw new Error("Native Ask returned a mismatched question count.");
+	if (results.length !== questions.length) throw new Error("Ask returned the wrong number of answers.");
 	return { kind: "submit", results: results.map((result, index) => {
 		const question = questions[index];
-		if ("id" in result && result.id !== question.id) throw new Error("Native Ask returned a mismatched question identity.");
+		if ("id" in result && result.id !== question.id) throw new Error("Ask returned an answer for a different question.");
 		if (result.customInput !== undefined && !question.allow_custom_input) {
-			throw new Error("Native Ask returned unsupported custom input.");
+			throw new Error("Ask returned a custom answer for a question that only accepts listed options.");
 		}
 		return {
 			id: question.id,
@@ -177,11 +177,11 @@ function trackrAnswer(question: Question, result: ExtensionAskDialogResult): Que
 	// Chat/dismiss is Later for an authored Trackr request, not a domain answer.
 	if (result.kind === "chat") return undefined;
 	if (result.results.some(item => item.note !== undefined && item.note !== "")) {
-		throw new Error("This authored Trackr request has typed response/error fields, not an answer-note field. Put text in the authored field; no note has been discarded or submitted.");
+		throw new Error("This request doesn't accept notes. Enter your text in the response or error field instead. Your note wasn't submitted or discarded.");
 	}
 	const get = (id: string) => {
 		const item = result.results.find(entry => entry.id === id);
-		if (!item) throw new Error(`Trackr answer is missing ${id}.`);
+		if (!item) throw new Error(`Missing answer for “${id}”.`);
 		return item;
 	};
 	switch (question.source.kind) {
@@ -193,7 +193,7 @@ function trackrAnswer(question: Question, result: ExtensionAskDialogResult): Que
 			const selected = get("outcome");
 			const label = selected.selectedOptions.length === 1 && selected.customInput === undefined ? selected.selectedOptions[0] : undefined;
 			const outcome = label === "Finished" ? "finished" : label === "Cannot complete" ? "cannot_complete" : undefined;
-			if (!outcome) throw new Error("Choose Finished or Cannot complete; response text belongs in the response question.");
+			if (!outcome) throw new Error("Choose Finished or Cannot complete. Enter any details in Response.");
 			const response = get("response").customInput;
 			return { kind: "prompt_user_to_complete_task", outcome, ...(response === undefined ? {} : { response }) };
 		}
@@ -201,18 +201,18 @@ function trackrAnswer(question: Question, result: ExtensionAskDialogResult): Que
 			const selected = get("choice");
 			const matches = selected.selectedOptions.length === 1 && selected.customInput === undefined
 				? question.choices.filter(choice => choice.label === selected.selectedOptions[0]) : [];
-			if (matches.length !== 1) throw new Error("Choose one of the authored routing options; free text is not a routing choice.");
+			if (matches.length !== 1) throw new Error("Select one of the listed routes. You can't enter a custom route.");
 			return { kind: "routing", choice: matches[0].id };
 		}
 		case "manual": {
 			const text = get("output").customInput;
-			if (text === undefined || text.trim() === "") throw new Error("Manual output must be JSON, including JSON null when appropriate.");
+			if (text === undefined || text.trim() === "") throw new Error("Enter the manual output as JSON. Use null if there's no value.");
 			let output: unknown;
-			try { output = JSON.parse(text); } catch { throw new Error("Manual output is not valid JSON. The request remains pending."); }
+			try { output = JSON.parse(text); } catch { throw new Error("The manual output isn't valid JSON. The request is still pending."); }
 			const error = get("error").customInput;
 			return { kind: "manual", output, ...(error === undefined ? {} : { error }) };
 		}
-		case "omp": throw new Error("Another OMP session's question cannot be presented here.");
+		case "omp": throw new Error("This question belongs to another OMP session. Open it there.");
 	}
 }
 
@@ -220,6 +220,11 @@ function trackrAnswer(question: Question, result: ExtensionAskDialogResult): Que
 export function installQuestions(pi: ExtensionAPI, initialOptions: QuestionOptions,
 	notePolicyNotice?: (sessionId: string, payload: object) => void,
 	noteAskDeclaration?: (native: object, definition: object) => void): QuestionBridge {
+	// Stock OMP can gate Trackr Ask, but only the bundled runtime can
+	// enforce the policy across all native dialogs for managed work.
+	if (initialOptions.managed && typeof pi.setHumanInteractionPolicy !== "function") {
+		throw new Error("Managed Trackr sessions require the bundled OMP with native human-interaction policy support.");
+	}
 	// v1 belongs to the retired public-UI adapter, not this native-policy ABI.
 	const key = Symbol.for("herdr-trackr.questions.v2");
 	type AskExecution = ToolDefinition<InstanceType<ExtensionAPI["pi"]["AskTool"]>["parameters"]>["execute"];
@@ -281,7 +286,7 @@ export function installQuestions(pi: ExtensionAPI, initialOptions: QuestionOptio
 			// its own policy instead of leaving an unpolled denial behind.
 			const owner = client.ctx && registry.sessions.get(client.ctx.sessionManager.getSessionId());
 			const reason = owner && owner !== controller ? undefined : denialReason();
-			api.setHumanInteractionPolicy(reason ? { allowed: false, reason } : undefined);
+			api.setHumanInteractionPolicy?.(reason ? { allowed: false, reason } : undefined);
 		}
 	};
 	const refreshPolicy = async () => {
@@ -296,7 +301,7 @@ export function installQuestions(pi: ExtensionAPI, initialOptions: QuestionOptio
 				if (!response.ok) throw new QuestionRequestError(response.status, await response.text());
 				const presence: unknown = await response.json();
 				if (!presence || typeof presence !== "object" || !("mode" in presence) ||
-					(presence.mode !== "active" && presence.mode !== "afk")) throw new Error("Trackr returned invalid user presence.");
+					(presence.mode !== "active" && presence.mode !== "afk")) throw new Error("Trackr returned an invalid presence status.");
 				if (revision === policyEpoch) {
 					reachable = true;
 					mode = presence.mode;
@@ -332,9 +337,14 @@ export function installQuestions(pi: ExtensionAPI, initialOptions: QuestionOptio
 			? `${registration.synchronized && modeFresh ? "connected" : "disconnected"}:${mode ?? "unknown"}` : undefined;
 		if (registration.indicator === indicator) return;
 		registration.indicator = indicator;
+		const connected = indicator?.startsWith("connected:");
+		const label = `Trackr ${connected ? "Connected" : "Disconnected"} | User ${mode === "afk" ? "AFK" : mode === "active" ? "Active" : "Unknown"}`;
+		if (indicator && (typeof pi.pi.Image !== "function" || typeof pi.pi.truncateToWidth !== "function" || typeof pi.pi.visibleWidth !== "function")) {
+			// Stock OMP need not expose the private TUI image or layout helpers.
+			registration.ctx.ui.setWidget("trackr-questions", [label, ""], { placement: "bottom" });
+			return;
+		}
 		registration.ctx.ui.setWidget("trackr-questions", indicator ? (surface, theme) => {
-			const connected = indicator.startsWith("connected:");
-			const label = `Trackr ${connected ? "Connected" : "Disconnected"} | User ${mode === "afk" ? "AFK" : mode === "active" ? "Active" : "Unknown"}`;
 			const dot = theme.fg(connected ? "success" : "error", "●");
 			const iconName = mode === "afk" ? "coffee" : mode === "active" ? "keyboard" : undefined;
 			const icon = iconName ? new pi.pi.Image(presenceIcons[iconName], "image/png", {
@@ -431,7 +441,7 @@ export function installQuestions(pi: ExtensionAPI, initialOptions: QuestionOptio
 					registry.managedOwner = undefined;
 				}
 				if (ownsSession(api, ctx)) registry.sessions.delete(ctx.sessionManager.getSessionId());
-				api.setHumanInteractionPolicy(undefined);
+				api.setHumanInteractionPolicy?.(undefined);
 			});
 			api.on("before_agent_start", async (_event, ctx) => {
 				if (!controller.nativeOffline() || !ctx.hasUI) {
@@ -523,10 +533,10 @@ export function installQuestions(pi: ExtensionAPI, initialOptions: QuestionOptio
 		updateIndicator(registration);
 		const message = errorText(error);
 		if (options.managed) {
-			if (lastFailure !== message) console.error(`Trackr question synchronization failed: ${message}. Ask is disabled until reconnection.`);
+			if (lastFailure !== message) console.error(`Ask is disabled until Trackr reconnects. Question sync failed: ${message}`);
 		} else {
 			if (!registration.dashboardOpen && !explicit) return;
-			if (explicit || lastFailure !== message) registration.ctx.ui.notify(`Trackr questions are not synchronized: ${message}. Reconnect Trackr to synchronize questions.`, "error");
+			if (explicit || lastFailure !== message) registration.ctx.ui.notify(`Question sync stopped. Reconnect to Trackr to resume. Error: ${message}`, "error");
 		}
 		lastFailure = message;
 	};
@@ -553,7 +563,7 @@ export function installQuestions(pi: ExtensionAPI, initialOptions: QuestionOptio
 				registration.heartbeatAt = Date.now();
 				registration.synchronized = true;
 				registration.communicationFailed = false;
-				if (lastFailure && !options.managed && registration.dashboardOpen) registration.ctx.ui.notify("Trackr question synchronization reconnected. Cancelled requests must be asked again.", "info");
+				if (lastFailure && !options.managed && registration.dashboardOpen) registration.ctx.ui.notify("Trackr resumed syncing questions. Ask any cancelled questions again.", "info");
 				lastFailure = undefined;
 				updateIndicator(registration);
 			} catch (error) {
@@ -588,7 +598,7 @@ export function installQuestions(pi: ExtensionAPI, initialOptions: QuestionOptio
 			// Closing is independent of the now-aborted presentation lifetime.
 			await request(registration, `/api/question-sessions/${registration.instance_id}/close`, {}, AbortSignal.timeout(3000));
 		} catch (error) {
-			const message = `Trackr could not close this exact session instance: ${errorText(error)}. Its lease expires within 45 seconds.`;
+			const message = `Trackr couldn't close this session's registration. It expires within 45 seconds. Error: ${errorText(error)}`;
 			if (options.managed && !controller.nativeOffline(error instanceof QuestionNetworkError)) console.error(message);
 			else if (!(error instanceof QuestionNetworkError) && await dashboardIsOpen(options)) registration.ctx.ui.notify(message, "error");
 		}
@@ -596,7 +606,7 @@ export function installQuestions(pi: ExtensionAPI, initialOptions: QuestionOptio
 	const terminal = async (registration: Registration, id: string, signal: AbortSignal): Promise<Question> => {
 		while (!signal.aborted) {
 			const question = await request<Question>(registration, `/api/questions/${id}`, undefined, signal);
-			if (question.id !== id) throw new Error("Trackr returned a different question identity.");
+			if (question.id !== id) throw new Error("Trackr returned a different question.");
 			if (question.status !== "pending") return question;
 			await delay(750, signal);
 		}
@@ -627,7 +637,7 @@ export function installQuestions(pi: ExtensionAPI, initialOptions: QuestionOptio
 		try {
 			await requireInteraction();
 			const fresh = await request<Question>(registration, `/api/questions/${question.id}`);
-			if (fresh.id !== question.id || fresh.source.kind === "omp") throw new Error("Trackr returned a different authored question identity.");
+			if (fresh.id !== question.id || fresh.source.kind === "omp") throw new Error("Trackr returned a different question or source.");
 			await requireInteraction();
 			// Fetching must not create a window in which a newly opened picker,
 			// editor draft, or running turn can be replaced by this selector.
@@ -652,12 +662,12 @@ export function installQuestions(pi: ExtensionAPI, initialOptions: QuestionOptio
 			const answer = trackrAnswer(fresh, outcome.value);
 			if (!answer) { deferred.add(fresh.id); return; }
 			const winner = await commit(registration, fresh, answer);
-			if (winner.status === "cancelled") registration.ctx.ui.notify(winner.error || "This Trackr request was cancelled; no answer was applied.", "warning");
+			if (winner.status === "cancelled") registration.ctx.ui.notify(winner.error || "This Trackr request was cancelled. No answer was applied.", "warning");
 		} catch (error) {
 			if (interactionDenied(error)) return;
 			if (!registration.life.signal.aborted && (failedWhileOpen || !signal.aborted)) {
 				deferred.add(question.id);
-				registration.ctx.ui.notify(`Trackr request remains unresolved: ${errorText(error)}. Use /trackr-questions to reopen it.`, "error");
+				registration.ctx.ui.notify(`Trackr couldn't finish this request. Use /trackr-questions to reopen it. ${errorText(error)}`, "error");
 			}
 		} finally {
 			stopWatching.abort();
@@ -732,7 +742,7 @@ export function installQuestions(pi: ExtensionAPI, initialOptions: QuestionOptio
 			});
 			if (!ctx.ui.askDialog) {
 				await refreshPresence(registration);
-				notifyFailure(registration, new Error("This OMP runtime lacks the native rich Ask dialog; OMP 18.2.6 is required"));
+				notifyFailure(registration, new Error("This version of OMP doesn't have the required Ask dialog. Use OMP 18.2.6."));
 				return;
 			}
 		}
@@ -755,11 +765,11 @@ export function installQuestions(pi: ExtensionAPI, initialOptions: QuestionOptio
 			const owner = registry.sessions.get(ctx.sessionManager.getSessionId());
 			if (owner && owner !== controller) return owner.openQuestions(args, ctx);
 			if (args.trim()) { ctx.ui.notify("Usage: /trackr-questions (no arguments)", "error"); return; }
-			if (policyOptions().managed) { ctx.ui.notify("Managed workers only synchronize their own authorized HumanCheckpoint Ask calls.", "warning"); return; }
+			if (policyOptions().managed) { ctx.ui.notify("Managed workers can only sync their own approved HumanCheckpoint questions through Ask.", "warning"); return; }
 			const registration = current;
 			const focused = tui?.getFocused();
 			if (!registration || asksWaiting || presented || !canPresent(ctx, focused)) {
-				ctx.ui.notify("Trackr questions can open only in an enrolled, idle session with an empty editor and no active selector.", "warning");
+				ctx.ui.notify("Open questions in an enrolled OMP session when it's idle, the editor is empty, and no selectors are open.", "warning");
 				return;
 			}
 			deferred.clear();
@@ -770,7 +780,7 @@ export function installQuestions(pi: ExtensionAPI, initialOptions: QuestionOptio
 				const pending = await request<{ questions: Question[] }>(registration, "/api/questions");
 				const next = pending.questions.find(question => question.source.kind !== "omp" && question.status === "pending");
 				if (next) await presentTrackr(registration, next, focused);
-				else ctx.ui.notify("No authored Trackr questions are pending.", "info");
+				else ctx.ui.notify("No pending questions from Trackr.", "info");
 			} catch (error) {
 				await refreshPresence(registration);
 				notifyFailure(registration, error, true);
@@ -799,12 +809,12 @@ export function installQuestions(pi: ExtensionAPI, initialOptions: QuestionOptio
 			if (controller.nativeOffline()) return runNative();
 			try { await requireInteraction(); }
 			catch (error) { if (controller.nativeOffline()) return runNative(); throw error; }
-			if (!ctx.hasUI || !ctx.invokeTool || !ctx.ui.askDialog) throw new Error("Synchronized Ask requires the native interactive OMP 18.2.6 runtime.");
+			if (!ctx.hasUI || !ctx.invokeTool || !ctx.ui.askDialog) throw new Error("Synchronized Ask requires an interactive session in OMP 18.2.6.");
 			asksWaiting++;
 			if (presented?.kind === "trackr") presented.abort.abort();
 			try { return await serialize(async () => {
 				const registration = current;
-				if (!registration || registration.session_id !== ctx.sessionManager.getSessionId()) throw new Error("This exact OMP session has not enrolled with Trackr; start or resume an enrolled session.");
+				if (!registration || registration.session_id !== ctx.sessionManager.getSessionId()) throw new Error("This OMP session isn't enrolled with Trackr. Start or resume an enrolled session.");
 				signal?.throwIfAborted();
 				try {
 					await requireInteraction();
@@ -819,7 +829,7 @@ export function installQuestions(pi: ExtensionAPI, initialOptions: QuestionOptio
 					const schema = native.parameters.toJsonSchema({ fallback: ctx => ctx.base });
 					structuredAsk = Array.isArray(schema.required) && schema.required.includes("questions");
 				}
-				if (!structuredAsk) throw new Error("Synchronized Ask requires a structured native questions schema; HTML forms cannot be published to this broker.");
+				if (!structuredAsk) throw new Error("Synchronized Ask requires a structured native questions schema. Trackr can't sync HTML forms.");
 				// OMP 18.2.6 Ask appends Other for both single- and multi-select,
 				// independently of authored option labels. Publish that capability.
 				const questions: AskQuestion[] = params.questions.map(question => ({
@@ -839,10 +849,10 @@ export function installQuestions(pi: ExtensionAPI, initialOptions: QuestionOptio
 				const format = async (winner: Question) => {
 					if (winner.status !== "answered" || !winner.answer) throw new Error(winner.error || "The shared Ask request was cancelled.");
 					const answer = winner.answer;
-					if (answer.kind !== "submit" && answer.kind !== "chat") throw new Error("Trackr returned an answer for a different source kind.");
+					if (answer.kind !== "submit" && answer.kind !== "chat") throw new Error("Trackr returned an answer for a different type of request.");
 					if (answer.kind === "submit" && (answer.results.length !== questions.length ||
 						answer.results.some((result, index) => result.id !== questions[index].id))) {
-						throw new Error("Trackr returned answers for a different question order or identity.");
+						throw new Error("The answers from Trackr don't match the questions or their order.");
 					}
 					// Use the native formatter, with a per-call UI adapter, not a global
 					// monkeypatch. Disable repeat speech and notifications only here.
@@ -857,7 +867,7 @@ export function installQuestions(pi: ExtensionAPI, initialOptions: QuestionOptio
 						model: ctx.model,
 						isIdle: () => ctx.isIdle(),
 						hasQueuedMessages: () => ctx.hasPendingMessages(),
-						abort: () => { throw new Error("Trackr returned a cancelled native answer instead of a committed answer."); },
+						abort: () => { throw new Error("Trackr returned a cancellation instead of a confirmed answer."); },
 						ui: { ...ctx.ui, askDialog: async displayQuestions => answer.kind === "chat" ? answer : ({
 							kind: "submit", results: answer.results.map((result, index) => ({
 								id: displayQuestions[index].id, selectedOptions: result.selected_options,
@@ -904,7 +914,7 @@ export function installQuestions(pi: ExtensionAPI, initialOptions: QuestionOptio
 					local.abort();
 					await localResult;
 					const ended = await cancel(registration, question, errorText(error)).catch(async cancelError => {
-						ctx.ui.notify(`Trackr could not cancel question ${question.id}: ${errorText(cancelError)}. Closing its exact session lease; stale requests expire within 45 seconds.`, "error");
+						ctx.ui.notify(`Trackr couldn't cancel question ${question.id}. Closing the session registration. Any stale requests expire within 45 seconds. Error: ${errorText(cancelError)}`, "error");
 						// Never renew a lease with an abandoned, uncancelled Ask.
 						if (current === registration) { await close(); await start(ctx); }
 						return undefined;
@@ -917,7 +927,7 @@ export function installQuestions(pi: ExtensionAPI, initialOptions: QuestionOptio
 					presented = undefined;
 				}
 			}); } catch (error) {
-				if (!delegated && !signal?.aborted && !interactionDenied(error)) ctx.ui.notify(`Synchronized Ask did not complete: ${errorText(error)}. No detached answer was returned.`, "error");
+				if (!delegated && !signal?.aborted && !interactionDenied(error)) ctx.ui.notify(`Ask couldn't sync with Trackr, so it didn't return a local answer. Error: ${errorText(error)}`, "error");
 				throw error;
 			} finally { asksWaiting--; }
 	};

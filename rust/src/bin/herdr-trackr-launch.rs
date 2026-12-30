@@ -11,37 +11,37 @@ use herdr_trackr::{
 #[command(
     name = "herdr-trackr-launch",
     about = "Install, manage or open native Trackr",
-    after_help = "Extension management: herdr-trackr-launch [--config PATH] extension enable|disable|status. State is stored at PATH.extension.json, adjacent to the launch configuration (default: $XDG_CONFIG_HOME/herdr-trackr/launch.json.extension.json, or $HOME/.config/herdr-trackr/launch.json.extension.json). The installed extension uses its embedded configuration path; select that same --config for management. No --agent-dir, backend connection or OMP settings change is needed. Missing state means legacy enabled. Changes apply only after restarting OMP; existing hooks and committed managed tasks are not unloaded or replayed. Composer prompts always execute natively; extension selection controls observation and integration."
+    after_help = "Manage the OMP extension with herdr-trackr-launch [--config PATH] extension enable|disable|status. Use the same --config path as the installed extension. You don't need --agent-dir, a backend connection or changes to OMP settings.\n\nThe setting is saved beside the launch configuration in PATH.extension.json (default: $XDG_CONFIG_HOME/herdr-trackr/launch.json.extension.json or $HOME/.config/herdr-trackr/launch.json.extension.json). If the file is missing, the extension stays enabled for compatibility.\n\nRestart OMP to apply changes. This won't unload existing hooks or replay committed managed tasks. The extension controls observation and integration. Composer prompts always run natively."
 )]
 struct Arguments {
     /// Launch configuration (default: $XDG_CONFIG_HOME/herdr-trackr/launch.json).
-    /// Optional native_editor in that JSON pins {herdr,omp,herdr_socket,owner_socket}
-    /// (absolute paths). Alternatively source_coexistence pins {legacy:{herdr,herdr_socket,sha256},
+    /// To pin one editor, set native_editor to {herdr,omp,herdr_socket,owner_socket} using absolute paths.
+    /// For two sources, use source_coexistence instead: {legacy:{herdr,herdr_socket,sha256},
     /// private_session,private_herdr_sha256,native_editor:{herdr,omp,herdr_socket,owner_socket}}.
-    /// An enrolled pair can add private_omp_sha256 and private_launch:{broker_socket,model}
-    /// together to pin both private executables and configure the private receiver's launch broker.
-    /// A single native_editor may add native_launch:{broker_socket,model,herdr_sha256}
-    /// for bare omp in the ordinary unnamed Herdr session. For a private named receiver set
-    /// herdr_session and add client:"installation" and omp_sha256 to native_launch. Neither
-    /// profile migrates a session or replaces the login's ordinary Herdr or OMP.
+    /// For an enrolled pair, add both private_omp_sha256 and private_launch:{broker_socket,model}
+    /// to pin both private executables and configure the private receiver's launch broker.
+    /// With one native_editor, add native_launch:{broker_socket,model,herdr_sha256} to run bare
+    /// omp in the default unnamed Herdr session. For a private named receiver, set herdr_session
+    /// and add client:"installation" and omp_sha256 to native_launch. Neither profile migrates
+    /// sessions or replaces your usual Herdr or OMP installation.
     #[arg(long, global = true)]
     config: Option<PathBuf>,
-    /// Skip desktop operations. Only an installation-owned named receiver may be started headlessly.
+    /// Skip desktop actions. Only a named receiver owned by this installation can start without a desktop.
     #[arg(long, global = true)]
     backend_only: bool,
-    /// Require already-running coexistence peers with these exact boot:pid:start identities. Never start a receiver.
+    /// Require both sources to be running with these exact boot:pid:start IDs. Never start a receiver.
     #[arg(long, num_args = 2, value_names = ["LEGACY", "PRIVATE_EDITOR"])]
     require_source_incarnations: Option<Vec<String>>,
-    /// Guarded cold coexistence launch (first enrollment or staged transition): require this exact legacy boot:pid:start and a vacant private slot.
+    /// Start a private receiver for first enrollment or a staged transition. The legacy receiver must match this boot:pid:start ID and the private slot must be empty.
     #[arg(long, value_name = "LEGACY", requires = "enrollment_source_witness", conflicts_with = "require_source_incarnations")]
     enroll_source_incarnation: Option<String>,
-    /// New private file for the authenticated source pair; persisted before any enrolled backend can start.
+    /// Save the authenticated source pair to a new private file before starting any enrolled backend.
     #[arg(long, value_name = "PATH", requires = "enroll_source_incarnation")]
     enrollment_source_witness: Option<PathBuf>,
-    /// Cold rollback only: source legacy history evidence from this exact installation's sealed runtime selection.
+    /// Cold rollback only: read legacy history evidence from this installation's sealed runtime selection.
     #[arg(long, value_name = "PATH", requires = "enroll_source_incarnation")]
     rollback_history_from_selection: Option<PathBuf>,
-    /// Managed rollback only: require this original legacy boot:pid:start on an unprofiled launch. Never start Herdr.
+    /// Managed rollback only: launch without a profile and require the original legacy boot:pid:start ID. Never start Herdr.
     #[arg(long, value_name = "LEGACY", conflicts_with_all = ["enroll_source_incarnation", "require_source_incarnations"])]
     require_legacy_incarnation: Option<String>,
     #[command(subcommand)]
@@ -50,19 +50,32 @@ struct Arguments {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Install built sibling binaries and the user-local OMP /trackr command.
+    /// Install the binaries built alongside this launcher and the /trackr command for the current user.
     Install(InstallOptions),
     /// Validate the launch configuration and executable pins without contacting or starting any service.
     CheckConfig,
-    /// Attach the real Herdr client to this installation's already-running, qualified named receiver.
-    OpenHerdr,
-    /// Read-only native_launch preflight: print the authenticated single receiver's exact source witness.
+    /// Open the native Herdr client on this installation's verified named receiver.
+    OpenHerdr {
+        /// If stopped, restore only the saved terminal layout. Never start Trackr or resume agents.
+        #[arg(long)]
+        restore_layout: bool,
+    },
+    /// Open this installation's dashboard on one live Herdr pane's workspace.
+    OpenWorkspace {
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long)]
+        workspace: String,
+        #[arg(long)]
+        pane: String,
+    },
+    /// Verify the single receiver configured by native_launch and print its authenticated source record. Read-only.
     CheckSource {
         /// Also verify the HTTP, launch broker and editor listeners and this backend's launch environment.
         #[arg(long)]
         backend_pid: Option<u32>,
     },
-    /// Read-only staged-pair check. Requires existing enrollment, live legacy birth and exact private pins.
+    /// Check a staged pair without changing it. Requires prior enrollment, the original running legacy receiver and matching private executable hashes.
     CheckPairedRuntime {
         #[arg(long)]
         herdr_sha256: String,
@@ -70,16 +83,16 @@ enum Command {
         omp_sha256: String,
         #[arg(long)]
         legacy_incarnation: String,
-        /// Reuse this exact live private birth. Omit only to require an empty private slot with no retained owners.
+        /// Require this running private receiver's exact boot:pid:start ID. Omit only to require an empty private slot with no retained owners.
         #[arg(long)]
         private_incarnation: Option<String>,
-        /// Check this prospective backend instead of the not-yet-updated configured backend. Never used by launch.
+        /// Check this candidate backend instead of the configured one. This does not change which backend starts.
         #[arg(long)]
         candidate_backend: Option<PathBuf>,
     },
-    /// Select ordinary extension behavior for the next OMP launch.
+    /// Manage the Trackr extension for the next OMP launch.
     #[command(
-        after_help = "Uses --config PATH plus .extension.json, without loading the backend. Missing state means legacy enabled. Restart OMP after enable/disable. Existing managed task bridges remain independent; no submitted prompt is replayed."
+        after_help = "This command uses PATH.extension.json next to --config PATH and does not load the backend. If the file is missing, the extension stays enabled for compatibility. Restart OMP after enabling or disabling it. The setting does not affect existing managed task bridges or replay submitted prompts."
     )]
     Extension {
         #[command(subcommand)]
@@ -105,12 +118,19 @@ async fn main() -> Result<()> {
         Some(Command::Extension { command }) => {
             install::run_extension(arguments.config.as_deref(), command)
         }
-        Some(Command::OpenHerdr) => {
+        Some(Command::OpenHerdr { restore_layout }) => {
             let path = match arguments.config {
                 Some(path) => path,
                 None => install::default_config_path()?,
             }.canonicalize().context("Cannot resolve launcher configuration")?;
-            launcher::open_herdr(&path).await
+            launcher::open_herdr(&path, restore_layout).await
+        }
+        Some(Command::OpenWorkspace { socket, workspace, pane }) => {
+            let path = match arguments.config {
+                Some(path) => path,
+                None => install::default_config_path()?,
+            };
+            launcher::open_workspace(&path, &socket, &workspace, &pane).await
         }
         Some(Command::CheckSource { backend_pid }) => {
             let path = match arguments.config {
@@ -135,7 +155,7 @@ async fn main() -> Result<()> {
                 None => install::default_config_path()?,
             };
             let path = fs::canonicalize(&path).with_context(|| format!(
-                "Cannot open Trackr configuration {}; run herdr-trackr-launch install first or select an existing --config", path.display()
+                "Cannot open Trackr configuration {}. Run herdr-trackr-launch install first or use --config to select an existing file", path.display()
             ))?;
             let mode = if arguments.backend_only {
                 LaunchMode::BackendOnly
@@ -157,6 +177,9 @@ async fn main() -> Result<()> {
             } else {
                 SourceStart::Normal
             };
+            if mode == LaunchMode::Desktop && matches!(sources, SourceStart::Normal) {
+                return launcher::launch_desktop(&path).await;
+            }
             launcher::launch(&path, mode, sources).await
         }
     }

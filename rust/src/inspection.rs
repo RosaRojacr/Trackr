@@ -95,7 +95,7 @@ pub struct ContextReport {
 
 #[derive(Debug, thiserror::Error)]
 pub enum InspectionError {
-    #[error("Context read is not authorized for this selection.")] Denied,
+    #[error("You don’t have permission to read this context.")] Denied,
     #[error("Selected task not found.")] NotFound,
     #[error("Context broker unavailable.")] Internal,
 }
@@ -329,7 +329,7 @@ fn public_fields(database:&Path,target:&Target, report:&mut ContextReport) -> Re
         let text=String::from_utf8(bytes).map_err(|_|InspectionError::Internal)?;
         report.entries.push(ContextEntry {category:category.into(),label:label.into(),raw:Some(text),timestamp_ms:None,estimate:None,tool:None,truncated});
     }
-    if !report.entries.is_empty() { report.basis=ContextBasis::TaskSnapshot; report.reason=Some("Public task fields only; no verified runtime metrics.".into()); }
+    if !report.entries.is_empty() { report.basis=ContextBasis::TaskSnapshot; report.reason=Some("Only public task details are available. Live usage couldn’t be verified.".into()); }
     Ok(())
 }
 
@@ -362,7 +362,7 @@ async fn read_authorized(database: &Path, executor: &VerifiedOmpExecutor, projec
         Ok(())
     };
     recheck()?;
-    let mut report=empty(&target,"No attested owner snapshot for the selected task.");
+    let mut report=empty(&target,"Trackr couldn’t verify a context snapshot for this task.");
     match &target.mode {
         Mode::Live { dispatch, instance, .. } => {
             let limit=deadline.saturating_duration_since(Instant::now());
@@ -376,7 +376,7 @@ async fn read_authorized(database: &Path, executor: &VerifiedOmpExecutor, projec
                     reg.purge();
                     if !reg.grants.contains_key(&key) {return Err(InspectionError::Denied);}
                     if Instant::now() >= deadline {
-                        return Ok(empty(&target,"Owner sampling deadline expired."));
+                        return Ok(empty(&target,"The agent didn’t return a context snapshot in time."));
                     }
                     let stamp = ArchiveStamp { dispatch: *dispatch, instance: *instance, snapshot, generation };
                     reg.freeze(&target, &report, stamp, entries);
@@ -392,7 +392,7 @@ async fn read_authorized(database: &Path, executor: &VerifiedOmpExecutor, projec
                 }
                 _ if requires_private_owner() => return Err(InspectionError::Denied),
                 Ok(Err(reason))=>report.reason=Some(reason.into()),
-                Err(_)=>report.reason=Some("Owner sampling deadline expired.".into()),
+                Err(_)=>report.reason=Some("The agent didn’t return a context snapshot in time.".into()),
             }
         }
         Mode::Completed(stamp) => {
@@ -402,7 +402,7 @@ async fn read_authorized(database: &Path, executor: &VerifiedOmpExecutor, projec
                 reg.frozen.get(&target.key).filter(|f| Some(&f.stamp)==stamp.as_ref()).map(|f| f.report.clone())
             };
             if let Some(mut saved)=stored {
-                saved.basis=ContextBasis::TaskSnapshot; saved.reason=Some("Retained confirmed sample of this completed attempt.".into());
+                saved.basis=ContextBasis::TaskSnapshot; saved.reason=Some("Showing the last verified snapshot from this completed attempt.".into());
                 if !entries { saved.entries.clear(); saved.categories.clear(); }
                 report=saved;
             } else if entries { public_fields(database,&target,&mut report)?; }

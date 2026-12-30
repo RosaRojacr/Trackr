@@ -40,7 +40,7 @@ impl Inspector {
         self.focus == id && self.find.as_ref().is_none_or(|f| f.cursor == find::Cursor::Outside) && self.category_menu.is_none()
             && (!self.working.active || !self.working.inside_focus())
     }
-    fn reader_cursor(&self) -> Option<Hit> {
+    pub(super) fn reader_cursor(&self) -> Option<Hit> {
         if self.working.active && self.working.inside_focus() { return None; }
         Some(match self.focus {
             0 => Hit::Row(self.focus_row.unwrap_or(self.row)),
@@ -53,7 +53,10 @@ impl Inspector {
             4 => Hit::TreeView(self.focused_chronological),
             9 => Hit::Work(working::Command::New), 10 => Hit::Work(working::Command::Edit),
             11 => Hit::Work(working::Command::Delete),
-            21 => Hit::Action(InspectorAction::Move), 22 => Hit::Action(InspectorAction::History),
+            28 => Hit::Action(InspectorAction::SaveText),
+            29 => Hit::Action(InspectorAction::DiscardText),
+            30 => Hit::Action(InspectorAction::SaveAll),
+            31 => Hit::Action(InspectorAction::DiscardAll),
             n => Hit::Action(*InspectorAction::FOOTER.iter().find(|a| a.focus() == n)?),
         })
     }
@@ -116,7 +119,15 @@ impl Inspector {
             }
             if self.working.active && self.working.step_row_focus(down) { return; }
         }
-        let next = destination(self.targets(), self.current_target(), k);
+        let current = self.current_target();
+        // Skip disabled actions horizontally without jumping to a different
+        // control row across the gap left by the two bulk buttons.
+        let same_row = if matches!(k.code, KeyCode::Left | KeyCode::Right)
+            && let Some(Target::Reader(Hit::Action(action))) = current
+            && let Some((rect, _)) = self.hits.iter().find(|(_, hit)| *hit == Hit::Action(action)) {
+            destination(self.targets().filter(|(r, _)| r.y == rect.y), current, k)
+        } else { None };
+        let next = same_row.or_else(|| destination(self.targets(), current, k));
         if let Some(find) = &mut self.find && let Some(target) = next {
             find.cursor = if let Target::Find(c) = target { c } else { find::Cursor::Outside };
         }
@@ -158,6 +169,8 @@ impl Inspector {
             if self.working.writing() { return Exit::Stay; }
             match hit {
                 Hit::Tab(i) if self.working.inline() => self.working.paper_tab(i),
+                Hit::Action(InspectorAction::DiscardText | InspectorAction::SaveText | InspectorAction::SaveAll |
+                    InspectorAction::DiscardAll | InspectorAction::Close) if self.working.inline() => return self.activate(hit, c),
                 Hit::Summary | Hit::Wrap | Hit::Owner(None) | Hit::Task(None) => {}
                 _ if !self.working.leave_inline() => return Exit::Stay, _ => {}
             }
@@ -227,8 +240,7 @@ mod tests {
         v.key(KeyEvent::from(KeyCode::Enter), &mut c);
         term.draw(|f| v.draw(f, &mut Scene::default())).unwrap();
         assert!(!v.targets().any(|(_, t)| matches!(t, Target::Working(Action::SaveText | Action::DiscardText))));
-        v.working.point_focus(Action::View(0));
-        v.key(KeyEvent::from(KeyCode::Right), &mut c);
+        v.working.point_focus(Action::View(1));
         assert!(v.working.is_focused(Action::View(1)));
         v.key(KeyEvent::from(KeyCode::Right), &mut c);
         assert!(v.working.is_focused(Action::View(2)) && v.working.paper_mode() == 1);

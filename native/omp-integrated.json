@@ -4,11 +4,10 @@
   "base_source": "https://github.com/can1357/oh-my-pi.git",
   "base_git_head": "276169d5168bbbb8196ca090661296fb5a23721a",
   "base_description": "Pristine public v18.22.1 plus the consolidated existing Trackr integration, adapted to native worker routing and generated RPC contracts.",
-  "source": ".local/omp-update-18.22.1/source",
   "patch_order": [
     {
       "path": "native/omp-integrated-18.22.1.patch",
-      "sha256": "a84dd6ee9dab155e9d7d7048d4b5efb927d66af3e8e53d85cfc62d5a79415fe9"
+      "sha256": "826a155d29fad1d68152365018007da10a847ab566de12427ef615d2966af4b6"
     }
   ],
   "patch_files": {
@@ -250,7 +249,7 @@
     },
     "packages/tui/CHANGELOG.md": {
       "base_sha256": "682df002348170638675894a5f179ac13cd61dbee9cb2888ce2d0c6a77a4bad4",
-      "patched_sha256": "fadfb9c8ff4f2ec887569f25e1ee5a265d27eebb6414090fa4d5cfce2b1ca8e1"
+      "patched_sha256": "75d5e068e99d4810103c617b9649c2417b8d73f559de2941e1b8c543d917d43f"
     },
     "packages/tui/src/native/backend.ts": {
       "base_sha256": "eb405f5581141c03b41a211d0592f68668400a007bc2b4d2fd3cd60501038ca1",
@@ -266,7 +265,7 @@
     },
     "packages/tui/src/prompt/composer.ts": {
       "base_sha256": "4f157ca158f1899a2c7e72d8124e52b6a247a9bcd550984a3455a9a0fba4c555",
-      "patched_sha256": "6b57b235c720a3c65b3e6cc43c5cd9ab469178c06b44555660f3d83ce2b4065e"
+      "patched_sha256": "b13d778b5b86903bf4c15a9f31981bf7965362e1f3f3bf1853a57c9d3c0bb63e"
     },
     "packages/tui/src/tools/todo.ts": {
       "base_sha256": "a1ce78ce77959874f96ad82155f8121a55f44ffd3ed45cf017095226983a8d73",
@@ -282,7 +281,7 @@
     },
     "packages/tui/test/composer-inline-shrink.test.ts": {
       "base_sha256": "692802c60c3f0cc530eb11a60a706de81f77203d359dbc0c7cf15fa949faa01e",
-      "patched_sha256": "3898cfdcc70c43b26b0a1c6b558532f3d6cdd2f09e9bd6611ce0e63dfbaa5f11"
+      "patched_sha256": "288d339ff10613305c9ead1ffa41ed968d6d50a7202d92350c15b7703e7e38e4"
     },
     "packages/tui/test/native/backend.test.ts": {
       "base_sha256": "64c159079db9a9c6c24c3a51e4d6d5b9bf3602592aee588a4ecb15f4b1796a14",
@@ -305,13 +304,14 @@
   "composition_verification": "Consolidated patch applied with zero fuzz to pristine upstream files; all 72 final file witnesses matched.",
   "build": {
     "bun_version": "1.4.4",
+    "bun_lock_sha256": "8ddea9f0f8fe2399b431e391987c8fd36a6922c7791548d42c522a854047ec7e",
     "commands": [
       "bun install --frozen-lockfile --ignore-scripts",
       "bun --cwd=packages/coding-agent run gen:rpc",
       "bun --cwd=packages/coding-agent run check:types",
       "bun --cwd=packages/coding-agent run build"
     ],
-    "native_addons": "Version-matched public release addons extracted through the normal loader using a private HOME, then copied into packages/natives/native; no older/private native addon reused. This update did not compile the Rust addon from source."
+    "native_addons": "On a compatible Linux x64 host, verify the official standalone against checksum_url and standalone_sha256 before executing it. Run --help twice in an empty private HOME, first with PI_NATIVE_VARIANT=baseline and then PI_NATIVE_VARIANT=modern. Verify the two files in $HOME/.omp/natives/18.22.1/ against official_native_inputs.addons and copy them to packages/natives/native/ before running commands from the source root. No Rust addon compilation or installed companion is required."
   },
   "official_native_inputs": {
     "version": "18.22.1",
@@ -324,17 +324,14 @@
     }
   },
   "verification": {
+    "scope": "Fresh Linux x64 source build using the verified official addons. The binary digest identifies this output, not a bit-for-bit reproducibility guarantee or an installed runtime.",
     "coding_agent_typecheck_files": 5032,
-    "native_tests_passed": 538,
-    "native_test_files": 16,
-    "worker_policy_smoke": "Real worker and integration codec: initial/nested deny-wins, live abort, transient deny/allow, session fencing and unrelated scope isolation.",
-    "compiled_runtime_smoke": "Private credential-only profile: actual model discovery; committed native Todo init/block/unblock, idempotent replay, stale-write rejection and headless policy denial through a real loaded extension against a persisted disposable session. A fresh unpublished session correctly rejected with persistence_unconfirmed.",
-    "terminal_smoke": "Actual installed executable launched on a CPU-only PTY; bottom-widget ready marker rendered; disposable process stopped. No desktop/compositor/browser actions.",
-    "rust_application_tests_passed": 1048,
-    "rust_application_tests_ignored": 1,
-    "agent_tools_tests_passed": 26,
-    "both_crates_all_target_checks": "passed",
-    "scope": "Dependency upgrade verification, not a new full Trackr release certificate or provider-backed task execution acceptance."
+    "witnesses_matched_after_rpc_generation_and_build": 72,
+    "native_test_selection": "bun test --max-concurrency 2 with the 17 test files listed under patch_files (paths containing /test/)",
+    "native_tests_passed": 502,
+    "native_test_files": 17,
+    "relocated_cli_version": "omp/18.22.1",
+    "relocated_addons": "Both --help variants extracted the exact official_native_inputs.addons in a new private HOME."
   },
   "capabilities": [
     "Dynamic upstream Codex negotiation with 0.169.0 floor",
@@ -345,20 +342,14 @@
     "Generated RPC TypeScript/Python/Rust/Go parity for todo_updated and blocked Todo state"
   ],
   "standalone": "The native core owns its session, Ask, todos and tool roster. HumanInteractionPolicyScope has no denial unless a loaded extension or inherited parent sets one. No native Trackr endpoint or process is required. The connector is shipped separately by Trackr (rust/assets/omp_launch.ts, omp_questions.ts, omp_todos.ts, omp_bridge.ts). Ordinary sessions and private roots without admitted work can use native interaction offline; active/pending managed work remains fenced. These extension changes do not alter the native binary or patch witnesses.",
-  "candidate_binary": ".local/omp-update-18.22.1/source/packages/coding-agent/dist/omp",
-  "binary_sha256": "eb3603115094c8e7defb69e4d3783114bf2aa41da9ed4298753cfe378f464904",
-  "installed_binary": "User-local PATH omp executable",
-  "installed_runtime_modified": true,
-  "previous_source_modified": false,
-  "backup": ".local/omp-update-18.22.1/omp-18.2.6-trackr.backup",
-  "existing_processes": "No running session or backend restarted. Existing processes retain their loaded runtime until restarted; fresh launches use 18.22.1. User configuration and history were not modified by the installer.",
+  "candidate_binary": "packages/coding-agent/dist/omp",
+  "binary_sha256": "d43bd55126a7b2940edf735d3d04a8c0349d9ebb6b1dfce0b91e4b1b0039b671",
   "historical_18_2_6": {
     "protocol_version": 1,
     "base_version": "18.2.6",
     "base_source": "https://github.com/can1357/oh-my-pi.git",
     "base_git_head": "78b753124d11f8dd3ae73e2524125890ff7c977e",
     "base_description": "Pristine public v18.2.6 commit; the first patch reconstructs the previously local AFK/native-policy base. No preserved working tree is a required source input.",
-    "source": ".local/omp-integrated-native/source",
     "patch_order": [
       {
         "path": "native/omp-afk-base.patch",
@@ -436,14 +427,6 @@
       "private_home_and_credential_free_environment": true,
       "installed_runtime_changed": false
     },
-    "deployment_scope": "Installed binary/backup and historical build/check fields below describe earlier deployments, not this source reconstruction or host build.",
-    "build": {
-      "scope": "Historical installed build, including copied dependencies/addons. Source reconstruction is independently verified; this record alone is not a fresh public-input native build.",
-      "cwd": "[REDACTED: historical private copied-input checkout path; not a current recipe]",
-      "command": "Historical command (not executable; private toolchain path redacted): env PATH=\"[REDACTED PRIVATE WORKSTATION TOOLCHAIN PATH]:$PATH\" bun run --cwd packages/coding-agent build",
-      "bun_version": "1.4.4",
-      "dependency_lock": "Existing frozen bun.lock; copied hoisted dependencies and prebuilt 18.2.6 native addons preserved."
-    },
     "capabilities": [
       "Codex client 0.166.0",
       "setHumanInteractionPolicy and native pause gate",
@@ -455,26 +438,6 @@
       "file": "rust/assets/omp_bridge.ts",
       "change": "Root-only native initialization followed by sequential root or exact assigned-child execution; every item requires durable native start/completion and unchanged task/session/generation ownership.",
       "required_deployment": "Rebuild/install the workspace integration backend together with this native runtime."
-    },
-    "checks": {
-      "scope": "Historical combined-runtime verification; not a claim that the newly documented public-input build has passed.",
-      "native_tests": {
-        "passed": 168,
-        "files": 11
-      },
-      "coding_agent_typecheck": "passed",
-      "catalog_typecheck": "Unchanged catalog; prior passed result retained in verification/integrated-runtime/receipt.json.",
-      "release_build": "passed",
-      "real_runtime": "AFK root-only authored plan, actual TUI-menu Todo creation, spontaneous Standard native list, shared-root continuation, autonomous loop and exact scout/model mixed plan succeeded through isolated Rust/FastAPI; no human questions."
-    },
-    "candidate_binary": "[REDACTED: historical copied-input candidate binary path; not an executable current path]",
-    "binary_sha256": "22aaa275fe2373dd87ecf7345dba98d922650b35989cac0258b4c51b9f7ae1f8",
-    "installed_binary": "[REDACTED: historical private workstation installation path]",
-    "installed_runtime_modified": true,
-    "original_source_modified": false,
-    "existing_processes": "Atomic binary replacement does not update already-running OMP processes. Restart an existing OMP session to load the new runtime; fresh task agents use it immediately.",
-    "verification_receipt": "verification/todo-graph-sync/receipt.json",
-    "backup": "[REDACTED: historical private workstation backup path]",
-    "previous_verification_receipt": "verification/integrated-runtime/receipt.json"
+    }
   }
 }

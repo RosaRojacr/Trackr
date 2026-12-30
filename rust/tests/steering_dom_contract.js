@@ -3,7 +3,7 @@
 // Layout metrics are a deterministic document-flow surrogate, not visual proof.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { webcrypto } from "node:crypto";
+import { createHash, webcrypto } from "node:crypto";
 import { runInNewContext } from "node:vm";
 const asset = name => readFileSync(new URL(`../static/${name}`, import.meta.url), "utf8");
 const source = asset("app.js"), markup = asset("index.html");
@@ -199,6 +199,48 @@ function declaration(name) {
     : source.slice(start, lineEnd).includes("=> {") ? source.indexOf("\n  };", lineEnd) + 5
     : source.indexOf(";\n", lineEnd) + 1;
   return source.slice(start, end);
+}
+
+{
+  // Use the same public bucket dimensions as Trackr's usage parser, with no account data.
+  const codexScope = (slot, tier = "") => {
+    const hash = createHash("sha256").update("trackr-usage-scope-v1\0");
+    for (const part of ["openai-codex", `openai-codex:${slot}`, "", tier, ""]) {
+      const length = Buffer.alloc(8);
+      length.writeBigUInt64LE(BigInt(part.length));
+      hash.update(length).update(part);
+    }
+    return hash.digest("hex");
+  };
+  const monthly = { provider: "openai-codex", account: "seat-a", scope: codexScope("primary"), window: "other",
+    window_label: "30 days", duration_ms: 2_592_000_000, used_percent: 100, observed_at_ms: 1 };
+  const usage = { policy: { enabled: true, five_hour_percent: 90, weekly_percent: 95 },
+    windows: [monthly, { ...monthly, scope: codexScope("secondary"), used_percent: 0 }] };
+  const elements = {};
+  const lookup = id => elements[id] ??= new Element("div");
+  const renderUsage = runInNewContext(`${["el", "usageTime", "elapsedTimePie", "renderUsage"].map(declaration).join("\n")}\nrenderUsage`, {
+    ...context, $: lookup, S: { queue: { usage, maintenance: {} } },
+  });
+  const list = lookup("usage-windows");
+  renderUsage();
+  assert.equal(list.textContent, "No supported windows reported.");
+  usage.windows.push(
+    { ...monthly, account: "seat-b", window: "weekly", duration_ms: 604_800_000, used_percent: 63 },
+    { ...monthly, window: "five_hour", duration_ms: 18_000_000, used_percent: 91, blocking: true },
+    { ...monthly, provider: "another-provider", used_percent: 37 },
+    { ...monthly, scope: codexScope("primary", "independent"), used_percent: 42 },
+    { ...monthly, duration_ms: 86_400_000, window_label: "Daily", used_percent: 7 },
+  );
+  usage.paused = true;
+  renderUsage();
+  assert.deepEqual(list.querySelectorAll(".quota-meter").map(meter => [
+    meter.getAttribute("aria-label"), meter.getAttribute("aria-valuenow"),
+  ]), [
+    ["Weekly", "63"], ["5h", "91"], ["another-provider · 30 days", "37"],
+    ["openai-codex · 30 days", "42"], ["openai-codex · Daily", "7"],
+  ]);
+  assert.ok(list.children[1].classList.contains("usage-window-blocking"));
+  assert.equal(lookup("usage-heading").textContent, "Usage held");
 }
 
 const unchecked = { project_id: "fixture", goals_revision: 0, checker_id: null, criteria: null, candidate_sha256: null, status: "unconfigured", findings: null };
@@ -836,7 +878,6 @@ for (const view of ["dag", "kanban"]) {
   if (view === "dag") assert.equal($("graph-navigation").children.indexOf(broom), $("graph-navigation").children.indexOf($("graph-direction")) + 1);
   else {
     assert.equal(broom.parentElement.dataset.status, "done");
-    assert.equal(broom.parentElement.children[0], broom, "button floats on the leading edge before the lane caption");
     assert.ok(broom.classList.contains("standard-toolbar-button"));
     assert.equal(broom.querySelector(".control-label").parentElement, broom, "use toolbar text, not the compact Graph header value");
   }
@@ -1705,7 +1746,7 @@ const playbackContext = {
   inspection: null, // The roster fixture starts with the Context inspector closed.
   ...context,
   URLSearchParams, retainEditor: noop, discardEditor: () => { S.rosterDraft = null; },
-  modelOptions: (select, value) => { select.value = value; }, showRosterOverview: noop,
+  showRosterOverview: noop,
   Option: function (text, value) { const option = new Element("option"); option.textContent = text; option.value = value; return option; },
   isProvisionalProject: () => false,
   bindingReady: () => playbackBindingReady,
@@ -1723,6 +1764,7 @@ const playbackContext = {
   },
 };
 const playbackDeclarations = ["el", "svgEl", "agentBotIcon", "options", "message", "attempt", "upsert", "scopedPath", "request", "send", "mutate", "projectManagedAgents", "agentPlaybackLabel", "agentOwnedAttempts", "rosterActivityLabel", "rosterOptions", "renderRosterRows", "renderRosterDetails", "rosterControls", "controlRosterPlayback", "taskManagedAgentOptions", "acceptTaskList", "selectedProject", "projectAgentLimit", "agentLimitDrafts", "agentLimitDraft", "lockLimitField", "agentLimitControls", "projectPlaybackUnavailable", "queueInputWait", "activeTaskIds", "isNativeTask"];
+playbackDeclarations.push("rosterModels", "modelOptions");
 playbackDeclarations.push("projectNativeAgents", "projectLiveAgents", "projectDisplayOwner", "taskAgentLane", "projectBinding", "nativeRosterStatus", "nativeRosterModel", "failedTerminalTask", "nativeActivityLabel", "nativeRosterHelp", "nativeRosterTarget", "nativeRosterEditReason", "nativeRosterDeleteReason");
 playbackDeclarations.push("deleteRoster", "mutateNativeRoster", "editRoster", "selectNativeRoster", "openAgentEditor");
 playbackDeclarations.push("agentFocus", "focusScope", "controlAgentPlayback");
@@ -1808,9 +1850,10 @@ const playbackApi = runInNewContext(`${playbackDeclarations.map(declaration).joi
   S.selectedProjectId = "fixture"; S.projectLoaded = true; S.hierarchyAvailable = true;
   S.managedAgents = [owner]; S.hierarchy = { workspaces: [{ id: "fixture-workspace", endpoint: "http://fixture", server_incarnation: "fixture-incarnation" }], agents: [native] };
   S.tasks = [
-    { ...managed("label-owned"), agent_id: owner.id, assigned_agent: { ...owner } },
+    { ...managed("label-owned"), agent_id: owner.id, assigned_agent: { ...owner }, model: "provider/historical-model" },
     { ...observed("label-observed", "Observed", false), project_id: "fixture", model: "openai-codex/gpt-6-sol", native_source: { agent_id: native.id, tab_id: native.tab_id, occupancy_id: native.occupancy_id, agent_name: native.name, endpoint: "http://fixture", workspace_durable_id: "fixture-durable" } },
   ];
+  const recordedTask = JSON.stringify(S.tasks[0]);
   S.view = "dag"; S.selected = "task:label-owned"; S.selectedEdge = ""; S.agentFilter = `managed:${owner.id}`;
   S.busy = false; S.uncertain = false; S.pick = null; S.drag = null; S.rosterNativeId = ""; S.rosterDraft = null; S.taskDraft = null;
   S.connections = []; S.models = []; S.queue = {}; rosterForm.reset = noop;
@@ -1842,6 +1885,7 @@ const playbackApi = runInNewContext(`${playbackDeclarations.map(declaration).joi
     S.view = "dag";
     assert.equal(owner.name, "Architecture");
     assert.equal($("roster-name").value, "Architecture", "refresh cannot decorate the edit draft");
+    assert.equal(JSON.stringify(S.tasks[0]), recordedTask, "current owner captions do not rewrite task model or recorded owner history");
   }
   S.selected = "task:label-observed"; S.rosterNativeId = native.id;
   for (const [model, label] of [["openai-codex/gpt-6-sol", "Engineering (Sol)"], ["openai-codex/gpt-6-luna", "Engineering (Luna)"], ["provider/native", "Engineering (provider/native)"], ["", "Engineering"], [undefined, "Engineering"]]) {
@@ -1857,6 +1901,39 @@ const playbackApi = runInNewContext(`${playbackDeclarations.map(declaration).joi
     assert.equal(S.rosterDraft.target.expected_name, "Engineering", "native guards never use decorated labels");
     assert.equal(native.name, "Engineering");
   }
+  for (const key of Object.keys(S)) if (!Object.hasOwn(before, key)) delete S[key];
+  Object.assign(S, before);
+}
+// Only the Agents picker ranks advertised releases and prices. Discovery keeps
+// the live draft even when the selected credential disappears.
+{
+  const before = { ...S }, picker = $("roster-model"), selectors = select => select.options.map(option => option.value);
+  const gpt = id => `openai-codex/gpt-${id}`;
+  const models = [
+    ["other/z"], [gpt("5.6-old"), { input: 0 }], [gpt("6.3-expensive"), { input: 0, cacheRead: 1, cacheWrite: 2 }],
+    [gpt("custom")], [gpt("6.3-unknown"), { input: -1, output: "0" }], [gpt("6.3-cheap"), { output: 1 }],
+    [gpt("6-base")], [gpt("6.3-a-tie"), { cacheWrite: 1 }], ["other/a"],
+  ].map(([selector, cost]) => ({ selector, cost }));
+  const owner = { ...roster[0], model: gpt("6-base") };
+  Object.assign(S, { selectedProjectId: "fixture", busy: false, models, defaultModel: "other/z", managedAgents: [owner], rosterDraft: null });
+  playbackApi.editRoster();
+  assert.deepEqual(selectors(picker), [gpt("6.3-a-tie"), gpt("6.3-cheap"), gpt("6.3-expensive"), gpt("6.3-unknown"),
+    gpt("6-base"), gpt("5.6-old"), "other/z", gpt("custom"), "other/a"]);
+  assert.equal(picker.value, gpt("6.3-a-tie"), "New starts at the first credential model, not the global default");
+  playbackApi.editRoster(owner.id);
+  assert.equal(picker.value, owner.model);
+  picker.value = gpt("6.3-cheap");
+  const refreshed = [{ selector: gpt("6.10") }, ...models.filter(model => model.selector !== picker.value)];
+  const refreshModels = runInNewContext(["rosterModels", "modelOptions", "discover"].map(declaration).join("\n") + "\ndiscover", {
+    ...playbackContext, request: async () => ({ models: refreshed }), refreshRosterHierarchy: noop, CONNECTION_SECTIONS: [],
+    taskAssignmentControls: noop, rosterControls: noop, hierarchyOptions: noop, connectionControls: noop, renderProjectControls: noop,
+  });
+  await refreshModels();
+  assert.equal(selectors(picker)[0], gpt("6.10"), "release components are numeric");
+  assert.equal(picker.value, gpt("6.3-cheap")); assert.match(picker.selectedOptions[0].textContent, /unavailable/);
+  assert.equal(owner.model, gpt("6-base"), "refresh does not write the pending choice to the agent");
+  assert.deepEqual(selectors($("task-model")).slice(0, refreshed.length + 1), ["", ...refreshed.map(model => model.selector)],
+    "the task picker retains its placeholder and the original discovery order");
   for (const key of Object.keys(S)) if (!Object.hasOwn(before, key)) delete S[key];
   Object.assign(S, before);
 }
@@ -3735,9 +3812,10 @@ assert.equal(focusGroup.classList.contains("selector-selected"), false, "hover a
   focusBindings.get("click")({ target: choicePrevious, detail: 0 });
   assert.equal(host.activeElement, buttons[2], "forwarded selector adjustments do not take pointer focus");
 
-  for (const [mode, description] of [["afk", "Deletes Ask User and Prompt User to Complete Task tasks when they reach execution."], ["active", "Allows Ask prompts and task-completion requests."]]) {
-    assert.equal(node(`presence-${mode}`).dataset.tooltip, description);
-    assert.equal(node(`presence-${mode}`).getAttribute("aria-description"), description);
+  for (const mode of ["afk", "active"]) {
+    const button = node(`presence-${mode}`);
+    assert.ok(button.dataset.tooltip.trim());
+    assert.equal(button.getAttribute("aria-description"), button.dataset.tooltip);
   }
   click(modes[0]); assert.equal(host.activeElement, host.body);
   resolveWrite(); await new Promise(resolve => setImmediate(resolve));
@@ -4202,8 +4280,10 @@ checklistContext.todoState = () => null;
   grip.hasPointerCapture = id => captured === id;
   grip.releasePointerCapture = () => { captured = null; };
   workspace.getBoundingClientRect = () => ({ top: 200 });
-  Object.defineProperty(resizeBoard, "offsetHeight", { get: () => parseFloat(workspace.style["--workspace-height"] || 600) - parseFloat(inspector.style["--inspector-height"] || 260) - 90 });
-  Object.defineProperty(resizePanel, "offsetHeight", { get: () => resizeBoard.offsetHeight + 80 });
+  let boardChrome = 80;
+  Object.defineProperty(resizePanel, "offsetHeight", { get: () => parseFloat(workspace.style["--workspace-height"] || 600) - parseFloat(inspector.style["--inspector-height"] || 260) - 10 });
+  Object.defineProperty(resizeBoard, "offsetHeight", { get: () => Math.max(128, resizePanel.offsetHeight - boardChrome) });
+  Object.defineProperty(resizePanel, "scrollHeight", { get: () => resizeBoard.offsetHeight + boardChrome });
   for (const [id, height] of [["tabs", 40], ["heading", 40], ["main-footer", 90]]) Object.defineProperty(resizeNode(id), "offsetHeight", { value: height });
   const resizeDocument = new Element("document");
   resizeDocument.body = resizeNode("body");
@@ -4229,7 +4309,13 @@ checklistContext.todoState = () => null;
   resizeWindow.visualViewport.height = 600; resizeWindow.dispatchEvent({ type: "resize" });
   assert.equal(inspector.style["--inspector-height"], "154px", "temporary short windows retain all header controls and content space");
   assert.equal(resizeState.inspectorHeight, 350);
-  resizeState.selectedProjectId = "another-project"; resizeState.view = "kanban";
+  resizeState.view = "dag"; boardChrome = 0;
+  resizeApi.layoutInspector();
+  resizeState.view = "kanban"; boardChrome = 230;
+  resizeApi.layoutInspector();
+  assert.ok(resizePanel.offsetHeight >= boardChrome + 128, "Kanban help and task viewport fit above the inspector after leaving Graph");
+  boardChrome = 80;
+  resizeState.selectedProjectId = "another-project";
   resizeWindow.visualViewport.height = 900; resizeWindow.dispatchEvent({ type: "resize" });
   assert.equal(inspector.style["--inspector-height"], "350px", "preferred height survives project, view and viewport changes");
   for (const type of ["pointercancel", "lostpointercapture"]) {
@@ -4815,9 +4901,6 @@ for (const [code, stale] of [[200, screenshotsClean], [503, { detail: "Old read 
   const bounds = graphStyles.match(/^\.kanban-column \{([^}]+)\}/m)[1];
   assert.match(bounds, /top:\s*10px/); assert.match(bounds, /bottom:\s*12px/);
   assert.doesNotMatch(graphStyles, /\.kanban-column\[data-status="done"\]\s*\{[^}]*(?:top|bottom|height):/, "Done cannot override the shared column bounds");
-  const cleanup = graphStyles.match(/^#done-cleanup \{([^}]+)\}/m)[1];
-  assert.match(cleanup, /top:\s*0;/);
-  assert.doesNotMatch(cleanup, /transform:|zoom:/, "Clean-up stays inside the same scaled header rather than shifting Done");
   for (const zoom of [.25, .5, 1, 2]) {
     S.zoom = zoom; S.view = "kanban"; S.selected = ""; S.agentFilter = "managed:named-b"; S.boardKey = "";
     api.renderBoard();

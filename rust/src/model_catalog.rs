@@ -219,6 +219,7 @@ pub(crate) fn prepare_omp(
     })?;
     let mut command = Command::new(&program);
     command
+        .env_remove("BUN_BE_BUN")
         .args(args)
         .current_dir(&cwd)
         .env("PWD", &cwd)
@@ -271,7 +272,7 @@ fn resolve_executable(
             }
         }
     }
-    Err("Oh My Pi executable was not found in PATH or the current user's local installation directories. Set TRACKR_OMP_BIN to its absolute path; keep HOME and OMP configuration set for the user with credentials.".into())
+    Err("Trackr couldn't find Oh My Pi in PATH or the current user's local installation directories. Set TRACKR_OMP_BIN to its absolute path. Keep HOME and the OMP settings for the user who signed in.".into())
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -372,7 +373,7 @@ pub(crate) async fn run(
     }
     let problem = diagnostic_problem(&stderr);
     if !status.success() || problem.is_some() {
-        let detail = problem.unwrap_or("Oh My Pi rejected the command. Run it in the same workspace to inspect the local diagnostic; raw output is not displayed because it may contain credentials.");
+        let detail = problem.unwrap_or("Oh My Pi rejected the command. Run it in the same workspace to see the error. Trackr hides the raw output because it may contain credentials.");
         return Err(format!(
             "{detail} Executable: {}; working directory: {}.",
             program.display(),
@@ -388,11 +389,11 @@ fn diagnostic_problem(stderr: &[u8]) -> Option<&'static str> {
     let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
     if text.contains("models.yml validation failed") || text.contains("invalid config") {
         Some(
-            "Oh My Pi rejected its model configuration. Correct models.yml/configuration in the selected user profile or workspace; custom providers may be disabled.",
+            "Oh My Pi rejected the model configuration. Check models.yml and the settings for this profile or workspace. Custom providers may be disabled.",
         )
     } else if text.contains("failed to load extension") {
         Some(
-            "Oh My Pi could not load a configured extension. Repair the extension in the selected workspace/profile so its model providers can be discovered.",
+            "Oh My Pi couldn't load an extension. Fix it in the selected workspace or profile to make its model providers available.",
         )
     } else if [
         "unauthorized",
@@ -425,11 +426,11 @@ fn diagnostic_problem(stderr: &[u8]) -> Option<&'static str> {
     .any(|needle| text.contains(needle))
     {
         Some(
-            "Oh My Pi could not contact a model provider. Check provider connectivity, proxy and certificate settings in this process environment.",
+            "Oh My Pi couldn't reach a model provider. Check the network, proxy and certificate settings in the environment where Trackr is running.",
         )
     } else if text.contains("permission denied") || text.contains("eacces") {
         Some(
-            "Oh My Pi could not access its configuration or credentials. Check the current user's HOME/profile and file permissions.",
+            "Oh My Pi couldn't access its settings or credentials. Check the current user's HOME, profile and file permissions.",
         )
     } else {
         None
@@ -468,7 +469,7 @@ fn parse(bytes: &[u8]) -> Result<Value, String> {
     }
     models.retain(|model| seen.insert(model["selector"].as_str().unwrap().to_owned()));
     if models.is_empty() {
-        return Err("Oh My Pi returned no credential-available models for this user/workspace. Check that the application uses the same profile and provider environment as your authenticated OMP session.".into());
+        return Err("Oh My Pi found no models available with your credentials in this workspace. Check that Trackr uses the same profile and provider settings as the OMP session where you signed in.".into());
     }
     // Move advertised preferences to the front without allocating or changing
     // the relative order of legacy/other entries. Consumers retain this order.

@@ -99,7 +99,8 @@ const stableScope = (s:Scope) => JSON.stringify([s.run_id,s.project_id,s.task_id
  * This uses nonblocking libc AF_UNIX directly: Bun's portable net.Socket has no
  * public SO_PEERCRED API. No synchronous read ever waits for the remote peer. */
 export function installContext(config:{directory:string;backendPid?:number;backendStartTicks?:string;contextVerifyKey?:string},host:ContextHost|undefined,
-	identity:()=>Identity|undefined, allowSourceRead:()=>boolean):ContextConnection|undefined {
+	identity:()=>Identity|undefined, allowSourceRead:()=>boolean,
+	beginTipEdit?:()=>((removed:boolean)=>void)):ContextConnection|undefined {
 	if (process.platform !== "linux" || host?.version !== version || !host.available() || !Number.isSafeInteger(config.backendPid) ||
 		!config.backendStartTicks || !/^\d+$/.test(config.backendStartTicks)) return;
 	const backend = config.backendPid!, uid=process.geteuid?.(), selfTicks=birth(process.pid), socketPath=join(config.directory,"context.sock");
@@ -229,9 +230,30 @@ export function installContext(config:{directory:string;backendPid?:number;backe
 			ownerPin={pid,start}; signedFor={session_id:proof.session_id,instance_id:proof.instance_id}; return true;
 		} finally {closeSync(fd);ownerOperations--;release();}
 	};
-	const exchange=async(proof:Identity,request:object)=>{
+	// A replacement backend can restore the question heartbeat well before it
+	// publishes this root's sockets. Wait for the signed enrollment and its
+	// empty policy read, never for a path alone. No request has been sent yet.
+	let pendingEnrollment:PromiseWithResolvers<void>|undefined;
+	const waitForEnrollment=()=>{
+		if(pendingEnrollment)return pendingEnrollment.promise;
+		const pending=pendingEnrollment=Promise.withResolvers<void>();
+		const timer=setTimeout(()=>pending.reject(new Error(
+			"Trackr couldn't reconnect to this session's Context. No request was sent."
+		)),45000);
+		return pending.promise.finally(()=>{clearTimeout(timer);pendingEnrollment=undefined;});
+	};
+	const exchange=async(proof:Identity,request:object,providerRead=false)=>{
 		if(!current(proof)) throw new Error("Owner identity unavailable");
-		const fd=dial("owner-context.sock"); ownerOperations++;
+		let fd:number;
+		try {fd=dial("owner-context.sock");}
+		catch(e){
+			const absent=(e as NodeJS.ErrnoException).code==="ENOENT";
+			if(!providerRead || !verifier || disposed || (!absent && birth(ownerPin.pid)===ownerPin.start))throw e;
+			await waitForEnrollment();
+			if(!current(proof))throw new Error("Owner session changed");
+			fd=dial("owner-context.sock");
+		}
+		ownerOperations++;
 		try {
 			const until=performance.now()+ttl, {readFrame,send}=frames(fd,()=>performance.now()<until && current(proof));
 			await send({v:ownerVersion,...request,session_id:proof.session_id,instance_id:proof.instance_id});
@@ -241,9 +263,14 @@ export function installContext(config:{directory:string;backendPid?:number;backe
 		} finally {closeSync(fd);ownerOperations--;release();}
 	};
 	let nativeOwner:Identity|undefined;
-	const readPolicy=async(session:string,origins:Origin[]):Promise<Binding>=>{
-		const proof=identity(); if(!proof || proof.session_id!==session) throw new Error("Owner session changed");
-		const reply=await exchange(proof,{op:"policy",origins});
+	const readPolicy=async(session:string,origins:Origin[],providerRead=false):Promise<Binding>=>{
+		let proof=identity();
+		if(!proof && providerRead && verifier && !disposed && birth(ownerPin.pid)!==ownerPin.start){
+			await waitForEnrollment();
+			proof=identity();
+		}
+		if(!proof || proof.session_id!==session) throw new Error("Owner session changed");
+		const reply=await exchange(proof,{op:"policy",origins},providerRead);
 		if(!keys(reply,["v","document"]) || !isPolicy(reply.document)) throw new Error("Owner policy unavailable");
 		const document=reply.document;
 		// The question registration fences in-flight dispatch. Native overlays
@@ -293,7 +320,7 @@ export function installContext(config:{directory:string;backendPid?:number;backe
 				retryEnrollment();
 				return;
 			}
-			if(current(proof)){enrolled=incarnation;enrollmentDelay=100;}
+			if(current(proof)){enrolled=incarnation;enrollmentDelay=100;pendingEnrollment?.resolve();}
 		} catch { /* absent endpoint: wait for its publication, not an idle timer */ }
 		finally {
 			enrolling=false;
@@ -379,8 +406,10 @@ export function installContext(config:{directory:string;backendPid?:number;backe
 				} else if(edit.op==="save_live" && keys(edit,["v","op","session_id","stamp",...(Object.hasOwn(edit,"id")?["id"]:[]),...(Object.hasOwn(edit,"text")?["text"]:[])]) &&
 					(typeof edit.id==="string" || typeof edit.text==="string") && (!Object.hasOwn(edit,"id") || short(edit.id)) &&
 					(!Object.hasOwn(edit,"text") || typeof edit.text==="string") && (typeof edit.text!=="string" || Buffer.byteLength(edit.text)<=16*1024)) {
+					const commitTip = edit.id === "message_tip" ? beginTipEdit?.() : undefined;
 					await host.saveBoundLive!({session:proof.session_id,stamp:live.stamp,
 						...(typeof edit.id==="string"?{id:edit.id}:{}),...(typeof edit.text==="string"?{text:edit.text}:{})});
+					commitTip?.(edit.text === undefined);
 				} else return;
 			} catch(e) {
 				const error=e instanceof Error && ["conflict","invalid","unavailable"].includes(e.message)?e.message:"unknown";
@@ -433,9 +462,14 @@ export function installContext(config:{directory:string;backendPid?:number;backe
 			if(name==="owner-context.sock" || name==="ctx-rekey.sock")void enroll();
 		});
 	} catch {libc.close();return;}
-	const close=()=>{if(disposed)return;disposed=true;clearTimeout(enrollmentRetry);watcher.close();used.clear();release();};
+	const close=()=>{
+		if(disposed)return;
+		disposed=true;
+		pendingEnrollment?.reject(new Error("Owner session changed"));
+		clearTimeout(enrollmentRetry);watcher.close();used.clear();release();
+	};
 	watcher.on("error",close);
-	try {if(owner)host.installOwner!(readPolicy,allowSourceRead);} catch(e){close();throw e;}
+	try {if(owner)host.installOwner!((session,origins)=>readPolicy(session,origins,true),allowSourceRead);} catch(e){close();throw e;}
 	connect();
 	return Object.assign(close,{owner,requestInputs:owner && typeof host.editRequestInput==="function",reconnect:owner && !!verifier,enroll});
 }

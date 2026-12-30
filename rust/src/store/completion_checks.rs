@@ -71,7 +71,7 @@ pub(super) fn possible_contributor(db: &Connection, task: &str, attempt: &str, d
 
 pub(super) fn require_removable_db(db: &Connection, project: Uuid) -> Result<(), StoreError> {
     if configured(db,project)? {
-        return Err(conflict("This workspace retains an operator-enrolled completion check; its evidence cannot be deleted."));
+        return Err(conflict("An operator set up a completion check for this workspace. Its evidence can't be deleted."));
     }
     Ok(())
 }
@@ -175,7 +175,7 @@ pub fn submit(path: &Path, project: Uuid, input: SubmitCompletionCandidate) -> R
     let mut db = connect(path)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let h = head(&tx, project)?;
-    if h.state.checker_id.is_none() { return Err(conflict("This project has no trusted completion enrollment.")); }
+    if h.state.checker_id.is_none() { return Err(conflict("No trusted completion check is set up for this project.")); }
     if input.expected_goals_revision != h.state.goals_revision || input.expected_candidate_sha256 != h.state.candidate_sha256 {
         return Err(conflict("The completion candidate or goals revision changed; read the current state before submitting."));
     }
@@ -278,9 +278,9 @@ pub(crate) fn complete(path: &Path, t: &Ticket, req: &CheckRequest, verdict: Ver
         params![req.check_id.to_string(),status,findings,now])?;
     if status == "passed" {
         if ledger::protected(&tx,s.project)? {
-            ledger::append(&tx,t,"held","External check passed; existing authority, decisions or unverified effects prevent settlement.",None)?;
+            ledger::append(&tx,t,"held","The external check passed, but Trackr still needs to verify ownership, pending decisions or earlier changes before marking the goal complete.",None)?;
         } else {
-            ledger::append(&tx,t,"met","The external completion check passed for the current candidate and frozen criteria.",None)?;
+            ledger::append(&tx,t,"met","The current candidate passed the external completion check against the fixed criteria.",None)?;
         }
     }
     tx.commit()?;

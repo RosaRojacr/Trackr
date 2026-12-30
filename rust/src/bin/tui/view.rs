@@ -43,15 +43,16 @@ pub(super) fn rounded() -> Block<'static> {
         .style(normal())
 }
 
-pub(super) fn kanban_task_area(column: Rect, done: bool) -> Rect {
+fn kanban_task_area(column: Rect, cleanup: Rect) -> Rect {
     let inner = rounded().inner(column);
     let left_clearance = inner.width.saturating_sub(1).min(2);
-    let heading = if done { kanban_cleanup_height(column).saturating_add(1) } else { 1 };
+    let top = inner.y + 1.min(inner.height);
+    let bottom = if cleanup.is_empty() { inner.bottom() } else { cleanup.y };
     Rect::new(
         inner.x.saturating_add(left_clearance),
-        inner.y.saturating_add(heading),
+        top,
         inner.width.saturating_sub(left_clearance),
-        inner.height.saturating_sub(heading + 1),
+        bottom.saturating_sub(top).saturating_sub(1),
     )
 }
 
@@ -264,7 +265,7 @@ fn task_kind_symbol(kind: TaskKind) -> Option<&'static str> {
 
 fn task_kind_explanation(kind: TaskKind) -> String {
     let explanation = match kind {
-        TaskKind::Standard => "Run once, with an optional checklist.",
+        TaskKind::Standard => "Run once, optionally with a checklist or subagents.",
         TaskKind::AgenticLoop => "Repeat until the end condition is met.",
         TaskKind::PromptUserToCompleteTask => "Wait for a person to complete the work.",
         TaskKind::AskUser => "Ask through the selected workspace agent.",
@@ -1187,6 +1188,7 @@ pub struct Geometry {
     pub body_height: u16,
     pub description_width: usize,
     pub columns: [Rect; 3],
+    pub(super) kanban_tasks: [Rect; 3],
     pub dag: Rect,
     pub dag_headings: Vec<(Rect, super::KanbanAgent)>,
     pub(super) dag_context_headers: Vec<(Rect, super::graph_lanes::Owner)>,
@@ -1338,6 +1340,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     app.task_drag_scene.reset(pixel_graphics);
     app.project_tabs_scene.reset(pixel_graphics);
     app.header_scene.reset(pixel_graphics);
+    app.kanban_control_scene.reset(pixel_graphics);
     app.form_scene.reset(pixel_graphics);
     app.popup_scene.reset(pixel_graphics);
     app.popup_scene.overlay = true;
@@ -1416,6 +1419,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             &app.models,
             &app.hierarchy,
             app.started.elapsed().as_millis(),
+            &mut app.form_scene,
         );
         let focused = app.connections.close_focused();
         window_control_icon(
@@ -1484,7 +1488,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         {
             usage_tooltip = hover_box(
                 frame, hover_anchor(hit.rect, pointer),
-                "Duplicate creates a fresh managed Standard To-do using this saved native prompt and model. The original observation and OMP session stay unchanged. Nothing starts automatically.",
+                "Duplicate copies the saved prompt and model to a managed Default task in To do. The original record and OMP session stay unchanged. Nothing starts automatically.",
                 &mut 0, &mut app.usage_display.scene,
             ).0;
         }
@@ -1577,6 +1581,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     };
     app.project_tabs_scene.tab_exclusion = popup;
     app.header_scene.tab_exclusion = popup;
+    app.kanban_control_scene.tab_exclusion = popup;
     app.inspector.scene.tab_exclusion = popup;
     app.connections.scene.native_text = native_cover;
     app.connections.scene.tab_exclusion = popup;
@@ -2674,7 +2679,7 @@ impl TaskGraphCache {
         &self, geometry: &Geometry, tasks: &[Task], agent: &herdr_trackr::types::ManagedAgent,
         x: u16, y: u16,
     ) -> Result<Option<(usize, bool)>, &'static str> {
-        let stale = "Destination layout changed; refresh before moving.";
+        let stale = "The destination changed. Refresh before moving the task.";
         let transform = geometry.dag_projection.ok_or(stale)?;
         let lane = self.layout.agent_lanes.iter().position(|lane|
             lane.agent == super::KanbanAgent::Managed(agent.id) && lane.model == agent.model
@@ -5994,16 +5999,20 @@ fn graph_control_rects(viewport: Rect) -> [Rect; 3] {
     })
 }
 
-fn kanban_cleanup_height(column: Rect) -> u16 {
-    if column.height >= 7 && column.width >= 7 { 3 } else { column.height.min(1) }
-}
-
-fn kanban_cleanup_rect(column: Rect, play: Rect) -> Rect {
+fn kanban_cleanup_rect(column: Rect, play: Rect, cell: Option<super::graphics::Metrics>) -> Rect {
     let inner = rounded().inner(column);
     let width = inner.width.min(BOARD_CONTROL_WIDTH);
     let x = (play.x + play.width / 2).saturating_sub(width / 2)
         .clamp(inner.x, inner.right().saturating_sub(width));
-    Rect::new(x, inner.y, width, kanban_cleanup_height(column).min(inner.height))
+    // Preserve the Play-aligned horizontal position. Match its inset as
+    // closely as the row grid allows, without covering the task area on short terminals.
+    let right = inner.right() - (x + width);
+    let height = if inner.height >= 6 && column.width >= 7 { 3 } else { inner.height.min(1) };
+    let bottom = cell.map_or(right, |cell| {
+        ((i32::from(right) * cell.width + cell.height / 2) / cell.height) as u16
+    });
+    let bottom = bottom.min(inner.height.saturating_sub(height + 3));
+    Rect::new(x, inner.bottom() - bottom - height, width, height)
 }
 
 fn extend_header_clip(scene: &mut super::graphics::Scene, rect: Rect) {
@@ -6035,14 +6044,15 @@ fn draw_cleanup(frame: &mut Frame, app: &mut App, geometry: &mut Geometry, rect:
         } else {
             Line::from(label)
         };
-        extend_header_clip(&mut app.header_scene, rect);
+        let scene = &mut app.kanban_control_scene;
+        scene.extend_clip(rect);
         toolbar_button(
             frame, content, rect,
             normal().fg(if available { MUTED } else { PLACEHOLDER }),
             ButtonState::new(app.toolbar_selected == Some(ToolbarHover::Cleanup), app.pressed_button == Some(MenuHover::CleanCompleted)).style(available), 0,
-            Some((&mut app.header_scene, Some((icon, if available { Color::White } else { PLACEHOLDER })))),
+            Some((scene, Some((icon, if available { Color::White } else { PLACEHOLDER })))),
         );
-        if hovered && let Some(broom) = app.header_scene.icons.last_mut().filter(|i| i.kind == icon) {
+        if hovered && let Some(broom) = scene.icons.last_mut().filter(|i| i.kind == icon) {
             let columns = label.width() + 3;
             broom.gradient = Some([standard_hover_color(0, columns, elapsed_ms), standard_hover_color(1, columns, elapsed_ms)]);
         }
@@ -6954,9 +6964,9 @@ pub(super) fn inspector_details(
             ),
         ]));
         lines.push(Line::from(if agent.paused {
-            "Agent Paused · new work blocked; active turns hold at model/tool boundary."
+            "Agent paused · No new work. Active turns pause between model or tool calls."
         } else {
-            "Agent Permitted · project Play and quota still required."
+            "Agent permitted · Work still requires project Play and available quota."
         }));
         lines.push(Line::from(format!("Roster ID: {}", agent.id)));
     } else if let Some(id) = task.agent_id.or_else(|| task.assigned_agent.as_ref().map(|agent| agent.id)) {
@@ -7061,10 +7071,10 @@ pub(super) fn inspector_details(
         }
         Some(TaskConfig::TodoList { phases }) => {
             lines.push(Line::from(format!(
-                "Authored Todo phases: {} · item content up to 32768 UTF-8 bytes",
+                "Planned Todo phases: {} · up to 32,768 UTF-8 bytes per item",
                 phases.len()
             )));
-            lines.push(Line::from("Native initialization first; every item executes sequentially. Unassigned items are performed by the owning OMP."));
+            lines.push(Line::from("OMP sets up the native list, then runs items in order. The owning OMP handles unassigned items."));
             for phase in phases {
                 lines.push(user_text_line(&phase.title, normal(), elapsed_ms));
                 lines.push(Line::from(format!("Phase definition ID: {}", phase.id)));
@@ -7083,13 +7093,13 @@ pub(super) fn inspector_details(
                             elapsed_ms,
                         ));
                     } else {
-                        lines.push(Line::from("Owning OMP work · execution: null"));
+                        lines.push(Line::from("Assigned to the owning OMP (execution: null)"));
                     }
                 }
             }
         }
         Some(TaskConfig::Subagents { agents }) => {
-            lines.push(Line::from(format!("Subagent plan: {} requested (not execution evidence)", agents.len())));
+            lines.push(Line::from(format!("Subagent plan: {} requested (this doesn't confirm they ran)", agents.len())));
             for child in agents {
                 lines.push(Line::from(format!("{} · role: {}", child.name, child.agent)));
                 lines.extend(child.task.lines().map(|line| user_text_line(line, normal(), elapsed_ms)));
@@ -7108,7 +7118,7 @@ pub(super) fn inspector_details(
                 .map(|line| user_text_line(line, normal(), elapsed_ms)));
         }
     } else if matches!(task.task_config, Some(TaskConfig::Subagents { .. })) {
-        lines.push(Line::from("No OMP subagent evidence reported."));
+        lines.push(Line::from("No OMP subagent runs reported."));
     }
     lines.push(Line::from(format!("Task ID: {}", task.id)));
     lines
@@ -7569,7 +7579,7 @@ fn board(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) -> Rect {
             .direction(Direction::Horizontal)
             .constraints([Constraint::Ratio(1, 3); 3])
             .split(regions[1]);
-        cleanup = kanban_cleanup_rect(columns[2], controls[9]);
+        cleanup = kanban_cleanup_rect(columns[2], controls[9], app.cell_metrics);
         let edges = app.connections.world_edges();
         let mut lane_counts = [[0u16; 2]; 3];
         if !edges.is_empty() {
@@ -7601,12 +7611,13 @@ fn board(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) -> Rect {
             }
         }
         for (column, area) in kanban_areas.iter_mut().enumerate() {
-            *area = kanban_task_area(columns[column], column == 2);
+            *area = kanban_task_area(columns[column], if column == 2 { cleanup } else { Rect::default() });
             let left = lane_counts[column][0].min(area.width.saturating_sub(1));
             let right = lane_counts[column][1].min(area.width.saturating_sub(left + 1));
             area.x += left;
             area.width -= left + right;
         }
+        geometry.kanban_tasks = kanban_areas;
         for (column, (status, label, color)) in [
             (Status::Todo, "To do", CYAN),
             (Status::Doing, "Doing", YELLOW),
@@ -8080,8 +8091,12 @@ fn board(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) -> Rect {
                 row += 1;
             }
             world_bottom = world_bottom.max(world_y + 8);
-            // Keep SIXEL route ink below the terminal-native Done controls, including while scrolling.
-            let route_top = if column == 2 { inner.y } else { rect.y + 1 };
+            let route_top = rect.y + 1;
+            let route_bottom = if column == 2 && !cleanup.is_empty() {
+                cleanup.y
+            } else {
+                rect.bottom().saturating_sub(1)
+            };
             geometry
                 .routing
                 .column_viewports
@@ -8090,7 +8105,7 @@ fn board(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) -> Rect {
                         rect.x,
                         route_top,
                         rect.width,
-                        rect.bottom().saturating_sub(1).saturating_sub(route_top),
+                        route_bottom.saturating_sub(route_top),
                     ),
                     offset_x: 0,
                     offset_y: -scroll,
@@ -8812,7 +8827,7 @@ pub(super) fn editor_mount(
     editor_mount_inner(frame, body, rect, scroll, follow, focus, busy, hits, None)
 }
 
-fn editor_mount_scene(
+pub(super) fn editor_mount_scene(
     frame: &mut Frame,
     body: Body,
     rect: Rect,
@@ -8929,6 +8944,15 @@ fn editor_mount_inner(
     maximum
 }
 
+/// Keep the counter clipped by the same width budget as `menu_label`.
+pub(super) fn editor_label(buffer: &mut Buffer, row: Rect, label: &str, style: Style) {
+    let (name, count) = label.split_once(": ").unwrap_or((label.trim_end_matches(':'), ""));
+    Line::styled(name, style).render(row, buffer);
+    if !count.is_empty() && count.width() < usize::from(row.width) {
+        Line::styled(count, normal().fg(MAUVE)).right_aligned().render(row, buffer);
+    }
+}
+
 fn label(form: &Form, field: Field, available_width: u16) -> String {
     let (title, requirement) = match field {
         Field::Mode => return String::new(),
@@ -8967,14 +8991,13 @@ fn label(form: &Form, field: Field, available_width: u16) -> String {
         Field::TodoInstructions => ("Execution Instructions", Some("Required")),
         Field::TodoAgent => ("Configured Specialist Role", None),
         Field::TodoModel => ("Exact Execution Model", None),
-        Field::Tab => ("Tab Selection", None),
-        Field::Agent if form.is_list_maker() => ("Ask User Target Agent", None),
-        Field::Agent => ("Agent Selection", None),
-        Field::ManagedAgent => ("Agent Selection", None),
+        Field::Tab => ("Tab", None),
+        Field::Agent => ("Target agent", None),
+        Field::ManagedAgent => ("Assigned agent", None),
         Field::TriggerMode => ("Trigger Mode", None),
         Field::Model if form.is_list_maker() => ("Orchestrator Model", None),
         Field::Model if form.has_checklist() || form.has_subagents() => ("Owning OMP Model", None),
-        Field::Model => ("Model Selection", None),
+        Field::Model => ("Model", None),
         Field::Usage => ("Planning Subagent Usage", None),
         Field::TaskPreference(kind) => {
             return menu_label(
@@ -9097,9 +9120,6 @@ fn field_height(
     models: &[super::models::Model],
     loading: bool,
 ) -> u16 {
-    if form.is_list_maker() && matches!(field, Field::Tab | Field::Agent) {
-        return 5;
-    }
     if Form::is_action(field) {
         return 3;
     }
@@ -9113,15 +9133,13 @@ fn field_height(
         return 4;
     }
     if field == Field::Mode {
-        let text_width = (width.saturating_sub(3) / FORM_TASK_KINDS.len() as u16)
-            .saturating_sub(2)
-            .max(1);
         let tabs_height = 2 + FORM_TASK_KINDS
             .iter()
-            .map(|kind| {
+            .zip(task_tab_widths(width))
+            .map(|(kind, tab_width)| {
                 Paragraph::new(kind.label())
                     .wrap(Wrap { trim: false })
-                    .line_count(text_width)
+                    .line_count(tab_width.saturating_sub(2).max(1))
             })
             .max()
             .unwrap_or(1) as u16;
@@ -9164,6 +9182,34 @@ fn field_height(
     }
 }
 
+fn task_tab_widths(width: u16) -> [u16; 4] {
+    let available = width.saturating_sub(3);
+    let mut widths = FORM_TASK_KINDS.map(|kind| kind.label().width() as u16 + 2);
+    let minimum = widths.iter().sum::<u16>();
+    let extra = if available >= minimum {
+        available - minimum
+    } else {
+        widths.fill(0);
+        available
+    };
+    for (i, width) in widths.iter_mut().enumerate() {
+        *width += extra / 4 + u16::from(i < usize::from(extra % 4));
+    }
+    widths
+}
+
+fn form_section(form: &Form, field: Field) -> Option<&'static str> {
+    match field {
+        Field::TriggerMode => Some("Workflow"),
+        Field::LoopPattern => Some("Loop settings"),
+        Field::NativePlan => Some("Plan"),
+        Field::Tab => Some("Ask User routing"),
+        Field::ManagedAgent => Some("Execution"),
+        Field::Model if form.is_list_maker() => Some("Planning"),
+        _ => None,
+    }
+}
+
 fn task_kind_explanation_height(kind: TaskKind, width: u16) -> u16 {
     Paragraph::new(task_kind_explanation(kind))
         .wrap(Wrap { trim: false })
@@ -9183,44 +9229,38 @@ fn body(
     busy: bool,
     pixel_graphics: bool,
 ) -> Body {
-    let fields = form
-        .fields()
-        .into_iter()
-        .filter(|field| !matches!(field, Field::Save | Field::Cancel))
-        .map(|field| {
-            (
-                field,
-                field_height(form, field, width, available, models, loading),
-            )
-        })
-        .collect::<Vec<_>>();
-    let content_height = fields
-        .iter()
-        .fold(0_u16, |height, (_, rows)| height.saturating_add(*rows));
-    let content_height = if form.is_list_maker() {
-        content_height.saturating_add(2)
-    } else if form.has_task_tabs() || form.context_only {
-        content_height
-    } else {
-        content_height
-            .saturating_add(task_kind_explanation_height(form.task_kind, width))
-            .saturating_add(1)
-    };
-    let content_height = if form.notice.is_empty() {
-        content_height
-    } else {
-        content_height.saturating_add(3)
-    };
-    let inherited_height = 1;
-    let content_height = content_height
-        .saturating_add(inherited_height)
-        .saturating_add(1);
+    let paired = width >= 88;
+    let tab_width = width / 3;
+    let mut content_height = 2_u16;
+    let mut target_y = 0;
+    let order = form.fields();
+    let mut fields = Vec::with_capacity(order.len());
+    for field in order {
+        if matches!(field, Field::Save | Field::Cancel) {
+            continue;
+        }
+        if form_section(form, field).is_some() {
+            content_height = content_height.saturating_add(1);
+        }
+        let (x, y, w) = match field {
+            Field::Tab if paired => {
+                target_y = content_height;
+                (0, target_y, tab_width)
+            }
+            Field::Agent if paired => (tab_width + 2, target_y, width - tab_width - 2),
+            _ => (0, content_height, width),
+        };
+        let height = field_height(form, field, w, available, models, loading);
+        let rect = Rect::new(x, y, w, height);
+        content_height = content_height.max(rect.bottom());
+        fields.push((field, rect));
+    }
     let mut body = Body {
         buffer: Buffer::empty(Rect::new(0, 0, width.max(1), content_height.max(1))),
         hits: vec![],
-        fields: vec![],
+        fields,
         cursor: None,
-        height: 0,
+        height: content_height,
         scene: super::graphics::Scene::default(),
     };
     body.scene.enabled = pixel_graphics;
@@ -9233,54 +9273,30 @@ fn body(
             }
         })
     };
-    let mut y = 0_u16;
-    Paragraph::new(ellipsis(&form.inherited_context, usize::from(width)))
-        .alignment(Alignment::Left)
-        .style(normal().fg(MUTED))
-        .render(Rect::new(0, y, width, inherited_height), &mut body.buffer);
-    y = y.saturating_add(inherited_height).saturating_add(1);
-    if !form.notice.is_empty() {
-        Paragraph::new(form.notice.as_str())
-            .style(normal().fg(GREEN))
-            .wrap(Wrap { trim: false })
-            .render(Rect::new(0, y, width, 3), &mut body.buffer);
-        y = y.saturating_add(3);
-    }
-    for (field, height) in fields {
-        if form.is_list_maker() && field == Field::Tab {
+    let accent = form_focus_color(form);
+    let status = if form.project_ready { GREEN } else { YELLOW };
+    Line::from(vec![
+        Span::styled("● ", normal().fg(status)),
+        Span::raw(ellipsis(&form.inherited_context, usize::from(width.saturating_sub(2)))),
+    ]).render(Rect::new(0, 0, width, 1), &mut body.buffer);
+    for i in 0..body.fields.len() {
+        let (field, Rect { x, y, width, height }) = body.fields[i];
+        if let Some(section) = form_section(form, field) {
             Block::default()
                 .borders(Borders::TOP)
                 .border_style(normal().fg(MENU_DIVIDER))
-                .render(Rect::new(0, y + 1, width, 1), &mut body.buffer);
-            y = y.saturating_add(2);
+                .title(Line::from(vec![Span::styled(section, normal().fg(accent)), Span::raw(" ")]))
+                .render(Rect::new(0, y - 1, body.buffer.area.width, 1), &mut body.buffer);
         }
-        if field == Field::Title && !form.is_list_maker() && !form.has_task_tabs() {
-            let explanation_height = task_kind_explanation_height(form.task_kind, width);
-            Paragraph::new(task_kind_explanation(form.task_kind))
-                .style(normal().fg(task_kind_base(form.task_kind)))
-                .wrap(Wrap { trim: false })
-                .render(Rect::new(0, y, width, explanation_height), &mut body.buffer);
-            y = y.saturating_add(explanation_height).saturating_add(1);
-        }
-        let field_rect = Rect::new(0, y, width, height);
-        body.fields.push((field, field_rect));
         if field == Field::Mode {
             let explanation_height = task_kind_explanation_height(form.task_kind, width);
             let tabs_y = y;
             let tabs_height = height.saturating_sub(explanation_height.saturating_add(1));
-            for (index, kind) in FORM_TASK_KINDS.into_iter().enumerate() {
+            let mut left = 0;
+            for (index, (kind, tab_width)) in FORM_TASK_KINDS.into_iter().zip(task_tab_widths(width)).enumerate() {
                 let text = kind.label();
-                let available = width.saturating_sub(3);
-                let left =
-                    (u32::from(available) * index as u32 / FORM_TASK_KINDS.len() as u32) as u16;
-                let right = (u32::from(available) * (index as u32 + 1)
-                    / FORM_TASK_KINDS.len() as u32) as u16;
-                let rect = Rect::new(
-                    left + index as u16,
-                    tabs_y,
-                    right.saturating_sub(left),
-                    tabs_height,
-                );
+                let rect = Rect::new(left, tabs_y, tab_width, tabs_height);
+                left = rect.right().saturating_add(1);
                 let selected = form.task_kind == kind;
                 let target = Target::TaskKind(kind);
                 let focused = !form.header_close && form.focus == field && form.focus_component == index as i8;
@@ -9311,17 +9327,15 @@ fn body(
                     Rect::new(0, tabs_y + tabs_height, width, explanation_height),
                     &mut body.buffer,
                 );
-            y = y
-                .saturating_add(height)
-                .saturating_add(u16::from(form.is_list_maker()));
             continue;
         }
+        let focused = !form.header_close && field == form.focus;
         let title = label(form, field, width);
         let label_height = u16::from(!title.is_empty());
         if label_height > 0 {
-            Paragraph::new(title)
-                .style(form_label_style())
-                .render(Rect::new(0, y, width, label_height), &mut body.buffer);
+            let row = Rect::new(x, y, width, 1);
+            let style = if focused { normal().fg(accent) } else { form_label_style() };
+            editor_label(&mut body.buffer, row, &title, style);
         }
         let selector = (form.input(field).is_none() && !Form::is_action(field)).then(|| {
             let (choice, detail, index, total) = form.selector(field, models, loading);
@@ -9365,7 +9379,7 @@ fn body(
             0
         };
         let control = Rect::new(
-            0,
+            x,
             y.saturating_add(label_height),
             width,
             if selector.is_some() || field == Field::Title {
@@ -9387,32 +9401,31 @@ fn body(
                 .style(normal().fg(MUTED))
                 .wrap(Wrap { trim: false })
                 .render(
-                    Rect::new(0, detail_y, width, detail_height),
+                    Rect::new(x, detail_y, width, detail_height),
                     &mut body.buffer,
                 );
         }
-        let focused = !form.header_close && field == form.focus;
         if let Some(input) = form.input(field) {
             let multiline = Form::multiline(field);
             let placeholder = match field {
                 Field::Title => "What needs to happen?",
-                Field::WorkspaceGoals => "Describe your goals, or leave blank to infer goals from existing tasks.",
+                Field::WorkspaceGoals => "Describe your goals, or leave blank to use goals inferred from existing tasks.",
                 Field::Description => {
-                    "Describe the task, useful context, and what a successful result should look like…"
+                    "Describe the work, any useful context, and the result you expect."
                 }
                 Field::EndCondition => {
-                    "Describe the observable state that proves this loop is complete…"
+                    "How will you know the loop is finished?"
                 }
                 Field::VerificationCommand => {
                     "Enter the exact command to run after every model turn…"
                 }
                 Field::SubagentName => "Unique name: start with a letter; ASCII letters and digits only",
-                Field::SubagentRole => "Exact OMP role identifier; letters, digits, underscores and hyphens",
-                Field::SubagentTask => "Describe this child's assignment",
-                Field::TodoPhaseTitle => "A unique native phase title",
-                Field::TodoItemContent => "Full checklist content; unique across this plan",
+                Field::SubagentRole => "Exact OMP role ID: letters, digits, underscores and hyphens",
+                Field::SubagentTask => "What should this subagent do?",
+                Field::TodoPhaseTitle => "Give this phase a unique title",
+                Field::TodoItemContent => "Describe this item. Use unique text for each item in the plan.",
                 Field::TodoInstructions => {
-                    "Describe exactly what this subagent must do and how success is verified…"
+                    "What should the specialist do, and how should it check the result?"
                 }
                 _ => "OMP agent name",
             };
@@ -9507,7 +9520,7 @@ fn body(
             }
             let (choice, _, index, total) = selector.expect("selector field has a value");
             let locked_model = field == Field::Model && form.assignment().is_some();
-            let counter = if locked_model {
+            let counter = if locked_model || index == 0 || total < 2 {
                 String::new()
             } else {
                 format!(" ({index}/{total})")
@@ -9546,9 +9559,7 @@ fn body(
                 false,
             );
         }
-        y = y.saturating_add(height);
     }
-    body.height = y;
     body
 }
 
@@ -9688,8 +9699,7 @@ fn form_view(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
     geometry.form_stops.clear();
     let form = app.form.as_mut().expect("form exists");
     let orchestrate = form.task_id.is_none() && form.is_list_maker();
-    let validation = form.validation();
-    let blocked = form.uncertain || validation.is_some();
+    let blocked = form.uncertain || form.validation().is_some();
     if !app.busy && !form.header_close {
         if form.focus == Field::Save && blocked {
             form.enter_field(Field::Cancel);
@@ -9740,17 +9750,13 @@ fn form_view(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
         );
         return;
     }
-    let error = if !form.error.is_empty() {
-        form.error.as_str()
-    } else {
-        validation.unwrap_or("")
-    };
+    let error = form.error.as_str();
     let pending = if app.busy && form.is_list_maker() {
-        "Orchestrating… planning and validating To-do items"
+        "Planning and checking tasks…"
     } else if app.busy && form.uses_model() {
-        "Saving and binding the exact-model agent… please wait"
+        "Saving the task and assigning its agent and model…"
     } else if app.busy {
-        "Saving… please wait"
+        "Saving…"
     } else {
         ""
     };
@@ -9758,26 +9764,30 @@ fn form_view(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
     let hint = if app.busy {
         "Esc Cancel"
     } else if matches!(focus, FormStop::Resize(_)) && form.editing {
-        "↑/↓ Resize · Enter Finish Resizing · Ctrl+E Maximize · Ctrl+S Save · Esc Cancel"
+        "↑/↓ Resize · Enter Finish · Ctrl+E Expand · Esc Cancel"
+    } else if inner.width < 54 {
+        "Ctrl+S Save · Esc Cancel"
+    } else if Form::multiline(form.focus) && inner.width >= 80 {
+        if form.input(form.focus).is_some_and(|input| input.expanded) {
+            "Tab Focus · Ctrl+E Retract · Alt+↑/↓ Resize · Ctrl+S Save · Esc Cancel"
+        } else {
+            "Tab Focus · Ctrl+E Expand · Alt+↑/↓ Resize · Ctrl+S Save · Esc Cancel"
+        }
+    } else if inner.width < 86 {
+        "Tab Focus · Enter Select · Ctrl+S Save · Esc Cancel"
     } else {
-        "Arrows Focus · Shift←/→ Adjust · Enter Activate · Ctrl+S Save · Esc Cancel · Ctrl+E Maximize · Alt+↑/↓ Resize"
+        "Arrows Focus · Shift←/→ Adjust · Enter Select · Ctrl+S Save · Esc Cancel"
     };
-    let mut footer_lines = Vec::with_capacity(2);
-    if !error.is_empty() {
-        footer_lines.push(Line::from(Span::styled(error, normal().fg(RED))));
-    }
-    if !pending.is_empty() {
-        footer_lines.push(Line::from(Span::styled(pending, normal().fg(MUTED))));
-    }
-    let footer_text = Paragraph::new(footer_lines)
-        .alignment(Alignment::Left)
-        .wrap(Wrap { trim: false });
-    let feedback = match (!error.is_empty(), !pending.is_empty()) {
-        (true, true) => format!("{error}\n{pending}"),
-        (true, false) => error.to_owned(),
-        (false, true) => pending.to_owned(),
-        (false, false) => String::new(),
+    let (feedback, color) = if !error.is_empty() {
+        (error, RED)
+    } else if !pending.is_empty() {
+        (pending, MUTED)
+    } else if form.uses_model() && !app.model_error.is_empty() {
+        ("Models unavailable. Check OMP sign-in and run `omp models` in this workspace.", YELLOW)
+    } else {
+        ("", MUTED)
     };
+    let footer_text = Paragraph::new(feedback).style(normal().fg(color)).wrap(Wrap { trim: false });
     let save_label = if form.task_id.is_some() {
         "Save Changes"
     } else if orchestrate {
@@ -9790,7 +9800,7 @@ fn form_view(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
             TaskKind::Standard => "Create Task",
         }
     };
-    let footer_layout = super::menu::editor_footer(inner, save_label, &feedback, hint);
+    let footer_layout = super::menu::editor_footer(inner, save_label, feedback, hint);
     let compact = footer_layout.compact;
     let body_rect = if let Some(goals) = &form.goals {
         completion_entry(frame, &mut geometry.hits, footer_layout.body, &goals.completion)
@@ -9817,9 +9827,15 @@ fn form_view(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
                 let stop = match hit.target {
                     Target::TaskKind(kind) => FormStop::Kind(kind),
                     Target::Field(field) => {
-                        // Arrow/value/arrow is one full-width keyboard control.
-                        rect.x = 0;
-                        rect.width = body_rect.width;
+                        // Arrow/value/arrow is a single keyboard stop within its column.
+                        if matches!(field, Field::Tab | Field::Agent) {
+                            let (_, column) = body.fields.iter().find(|(f, _)| *f == field).unwrap();
+                            rect.x = column.x;
+                            rect.width = column.width;
+                        } else {
+                            rect.x = 0;
+                            rect.width = body_rect.width;
+                        }
                         FormStop::Field(field)
                     }
                     Target::ResizeInput(field) => {
@@ -9906,7 +9922,7 @@ fn form_view(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
         })
     });
     let scrollbar_rect = Rect::new(
-        inner.right().saturating_sub(1),
+        body_rect.right() + 1,
         body_rect.y,
         1,
         body_rect.height,
@@ -9948,7 +9964,7 @@ fn form_view(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
         );
     } else {
         let color = if blocked {
-            RED
+            PLACEHOLDER
         } else if orchestrate {
             orchestrate_base
         } else if let Some(kind) = task_action_kind {
@@ -10015,7 +10031,7 @@ fn deletion(frame: &mut Frame, app: &mut App, geometry: &mut Geometry) {
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(question),
-            Line::from("Related unresolved routing decisions are cancelled without an answer, choice or traversal; history is retained. Deletion waits for matching owned routing cleanup. Cancelling related routing pauses ordinary playback until explicit Play. Incomplete or uncertain cleanup prevents deletion. An active task sharing its agent is rejected before cancellation: finish or explicitly stop that run first. A last-reference active task is cancelled safely before deletion. Shared agents and unrelated active work are preserved. This cannot be undone."),
+            Line::from("This cannot be undone. If this task is running and shares an agent, finish or stop the run first. Otherwise, Trackr cancels this task's run before deleting it. Shared agents and unrelated work are unaffected. Trackr cancels pending routing decisions for this task without answering, choosing or following a route. History is kept. Cancelling routing pauses playback until you press Play. Deletion waits for Trackr to confirm routing cleanup."),
         ])
         .wrap(Wrap { trim: false }),
         message,
@@ -10512,6 +10528,8 @@ mod tests {
             project_tabs_scene: super::super::graphics::Scene::default(),
             project_tab_scroll: Default::default(),
             header_scene: super::super::graphics::Scene::default(),
+            kanban_control_scene: super::super::graphics::Scene::default(),
+            cell_metrics: None,
             form_scene: super::super::graphics::Scene::default(),
             popup_scene: super::super::graphics::Scene::default(),
             suppress_task_release: false,
@@ -10565,6 +10583,7 @@ mod tests {
             project_source: None,
             catalog_request: 0,
             project_watch_revision: None,
+            project_watch_selection: None,
             project_watch_error: None,
             project_forms: std::collections::HashMap::new(),
             project_files: super::super::project_files::State::default(),
@@ -12107,9 +12126,10 @@ mod tests {
     }
 
     #[test]
-    fn kanban_column_outlines_align_with_cleanup_inside_done_header() {
-        for (width, height) in [(40, 24), (98, 24), (160, 60)] {
+    fn kanban_column_outlines_align_with_cleanup_inside_done_footer() {
+        for (width, height) in [(40, 24), (98, 24), (160, 60), (210, 54)] {
             let mut app = actionable_toolbar_app();
+            app.cell_metrics = Some(super::super::graphics::Metrics { width: 9, height: 20 });
             let buffer = render_app(&mut app, width, height);
             let columns = app.geometry.columns;
             for column in columns {
@@ -12121,9 +12141,16 @@ mod tests {
             let cleanup = app.geometry.hits.iter()
                 .find(|hit| matches!(hit.target, Target::CleanCompleted)).unwrap().rect;
             let inner = rounded().inner(columns[2]);
-            assert!(cleanup.y >= inner.y && cleanup.bottom() <= inner.bottom());
-            assert!(cleanup.x >= inner.x && cleanup.right() <= inner.right());
-            assert!(kanban_task_area(columns[2], true).y >= cleanup.bottom());
+            let play = app.geometry.hits.iter()
+                .find(|hit| matches!(hit.target, Target::Play)).unwrap().rect;
+            let old_x = (play.x + play.width / 2).saturating_sub(cleanup.width / 2)
+                .clamp(inner.x, inner.right() - cleanup.width);
+            assert_eq!(cleanup.x, old_x);
+            let gap_px = (inner.right() - cleanup.right()) * 9;
+            assert!(((inner.bottom() - cleanup.bottom()) * 20).abs_diff(gap_px) <= 10);
+            assert_eq!(app.geometry.kanban_tasks[2].y, app.geometry.kanban_tasks[0].y);
+            assert!(app.geometry.kanban_tasks[2].bottom() <= cleanup.y);
+            assert_eq!(app.geometry.routing.column_viewports[2].area.bottom(), cleanup.y);
         }
     }
 
@@ -12285,6 +12312,44 @@ mod tests {
             );
             assert_eq!(selectable_kinds(&new_body), selectable_kinds(&edit_body));
         }
+    }
+
+    #[test]
+    fn form_routes_share_a_row_only_when_both_targets_fit() {
+        let form = valid_new_form(TaskKind::AskUser);
+        for width in [44, 80, 88, 112] {
+            let rendered = body(&form, &[], false, width, 32, None, 0, false, false);
+            let tab = body_field(&rendered, Field::Tab);
+            let agent = body_field(&rendered, Field::Agent);
+            assert!(tab.intersection(agent).is_empty());
+            assert_eq!(tab.y == agent.y, width >= 88);
+            for (field, area) in [(Field::Tab, tab), (Field::Agent, agent)] {
+                for hit in &rendered.hits {
+                    if matches!(hit.target, Target::Field(f) | Target::Arrow(f, _) if f == field) {
+                        assert_eq!(hit.rect.intersection(area), hit.rect);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn form_feedback_distinguishes_discovery_from_submitted_errors() {
+        let mut app = animation_app();
+        app.model_error = "Oh My Pi rejected the command. Executable: /private/runtime/omp".into();
+        app.form = Some(Form::new(TaskKind::Standard, None, None, Default::default(), &[]));
+        let screen = |app: &mut App| {
+            let buffer = render_app(app, 144, 36);
+            buffer.content.iter().map(|c| c.symbol()).collect::<String>()
+        };
+        let new = screen(&mut app);
+        assert!(new.contains("Models unavailable"));
+        assert!(!new.contains("/private/runtime") && !new.contains("Select a named agent"));
+        app.form.as_mut().unwrap().select_kind(TaskKind::PromptUserToCompleteTask);
+        let human = screen(&mut app);
+        assert!(!human.contains("Models unavailable") && !human.contains("A title is required"));
+        app.save();
+        assert!(screen(&mut app).contains("A title is required"));
     }
 
     #[test]
@@ -14802,12 +14867,22 @@ mod tests {
             color: "#89b4fa".into(),
             paused: false,
         });
+        let mut task = dag_task(0, TaskKind::Standard, Status::Done, "Retained model provenance");
+        task.agent_id = Some(id);
+        task.model = Some("provider/historical-model".into());
+        task.assigned_agent = Some(herdr_trackr::types::ManagedAgent {
+            name: "Historical owner name".into(),
+            model: "provider/historical-model".into(),
+            ..app.managed_agents[0].clone()
+        });
+        app.tasks.push(task.clone());
         app.kanban_agent = Some(super::super::KanbanAgent::Managed(id));
         for (name, model, expected) in [
             ("Architecture", "openai-codex/gpt-6.2-astra", "Architecture (Astra)"),
             ("Architecture", "openai-codex/gpt-6-sol", "Architecture (Sol)"),
             ("Engineering", "openai-codex/gpt-6-sol", "Engineering (Sol)"),
             ("Quality", "openai-codex/gpt-6-luna", "Quality (Luna)"),
+            ("Quality", "openai-codex/gpt-6.1-terra", "Quality (Terra)"),
             ("Quality", "provider/custom", "Quality (provider/custom)"),
             ("Quality", "", "Quality"),
         ] {
@@ -14833,6 +14908,7 @@ mod tests {
             }
             assert_eq!(app.managed_agents[0].name, name);
             assert_eq!(app.managed_agents[0].model, model);
+            assert_eq!(app.tasks[0], task, "display refresh must not rewrite recorded provenance");
         }
     }
 

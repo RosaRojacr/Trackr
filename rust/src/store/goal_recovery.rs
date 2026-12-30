@@ -135,7 +135,9 @@ pub(crate) fn candidates(path:&Path,project:Uuid)->Result<Vec<(Task,Uuid)>,Store
         WHERE t.project_id=?1 AND p.playing AND p.generation=i.play_generation AND i.observation='goal_decision' AND i.resolved_ms IS NULL
           AND NOT a.worker_cancelled AND a.goal_scope_current
           AND NOT EXISTS(SELECT 1 FROM managed_agents WHERE id=t.agent_id AND (paused OR deleted))
-          AND t.status='todo' AND t.execution_state='failed' AND (o.operation IS NULL OR o.state IN ('reserved','active') OR (o.state='waiting_input' AND q.status='answered'))
+          AND t.status='todo' AND t.execution_state='failed' AND (o.operation IS NULL OR o.state IN ('reserved','active')
+            OR (o.state='waiting_input' AND NOT o.answer_turn AND NOT o.requested AND k.applied_ms IS NULL
+                AND k.task_id=i.task_id AND k.attempt_id=i.attempt_id AND q.project_id=t.project_id AND q.task_id=t.id AND q.status='answered'))
         ORDER BY i.first_ms,t.id")?;
     query.query_map([project.to_string()],|r|Ok((stored_uuid(row_text(r,0)?)?,stored_uuid(row_text(r,1)?)?)))?
         .map(|row| {let (id,attempt)=row?;Ok((get_connection_in(&db,project,id)?,attempt))}).collect()
@@ -166,7 +168,10 @@ pub(crate) fn act(db:&Connection,project:Uuid,task_id:Uuid,attempt:Uuid,operatio
         FROM task_worker_incidents i JOIN tasks t ON t.id=i.task_id JOIN connection_task_attempts a ON a.task_id=t.id AND a.attempt_id=i.attempt_id
         JOIN task_goal_attempts g ON g.task_id=t.id AND g.attempt_id=i.attempt_id JOIN recovery_owner_turns o ON o.task_id=i.task_id AND o.attempt_id=i.attempt_id
         WHERE t.id=?1 AND t.project_id=?2 AND a.attempt_id=?3 AND i.observation='goal_decision' AND i.resolved_ms IS NULL AND o.operation=?4
+          AND o.state='active' AND NOT o.requested AND o.play_generation=i.play_generation
+          AND EXISTS(SELECT 1 FROM project_playback_intent WHERE project_id=t.project_id AND playing AND generation=o.play_generation)
           AND g.execution_succeeded AND NOT g.imported AND NOT g.replay_pending AND a.goal_scope_current
+          AND g.report_json!='null' AND g.disposition IN ('waiting','escalated') AND g.replay_attempt_id IS NULL
           AND NOT a.worker_cancelled AND t.status='todo' AND t.execution_state='failed'",
         params![task_id.to_string(),project.to_string(),attempt.to_string(),operation.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
     let Some((unspent,fifo_claim,disposition,reason))=authority else{return Ok(Action::NotGoal)};
@@ -175,33 +180,46 @@ pub(crate) fn act(db:&Connection,project:Uuid,task_id:Uuid,attempt:Uuid,operatio
     // Never reinterpret a routed destination as a FIFO task or silently drop authored context/attachments.
     let follow=task.trigger_mode==crate::types::TaskTriggerMode::Fifo && fifo_claim && task.task_config.is_none() && task.images.is_empty() && task.context_spaces.is_empty();
     let scope=fingerprint(&task)?;
-    let existing:Option<(String,String,Option<String>)>=db.query_row("SELECT k.scope,q.status,json_extract(q.snapshot,'$.answer') FROM goal_recovery_permissions k JOIN shared_questions q ON q.id=k.question_id WHERE k.operation=?1 AND k.applied_ms IS NULL",[operation.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-    let Some((original,status,answer))=existing else {
-        let source=QuestionSource::Recovery{task_id,attempt_id:attempt,operation_id:operation};
+    let source=QuestionSource::Recovery{task_id,attempt_id:attempt,operation_id:operation};
+    // A missing or spent question is not permission to create a new decision.
+    let existing:Option<(String,Option<String>)>=db.query_row(
+        "SELECT k.scope,q.snapshot FROM goal_recovery_permissions k LEFT JOIN shared_questions q
+           ON q.id=k.question_id AND q.project_id=?2 AND q.task_id=?3 AND k.task_id=q.task_id AND k.attempt_id=?4
+           AND k.applied_ms IS NULL AND json_extract(q.snapshot,'$.id')=q.id AND json_extract(q.snapshot,'$.status')=q.status
+         WHERE k.operation=?1",
+        params![operation.to_string(),project.to_string(),task_id.to_string(),attempt.to_string()],
+        |r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let Some((original,snapshot))=existing else {
         let request=if disposition=="escalated" {
-            format!("Automatic attempts are exhausted. Latest goal report: {reason}. Inspect this attempt's evidence before deciding whether to retain the hold or close the goal as failed.")
+            format!("Latest goal report: {reason}. Review the evidence before deciding whether to keep the task on hold or close it as failed.")
         } else {
-            format!("Latest goal report: {reason}. Inspect the recorded evidence and current effects before authorizing any further work.")
+            format!("Latest goal report: {reason}. Review the evidence and check what changed before authorizing more work.")
         };
         let question=crate::questions::recovery_permission(db,project,source,task_id,&task.title,&request,retry,follow)?;
         db.execute("INSERT INTO goal_recovery_permissions(operation,task_id,attempt_id,scope,question_id) VALUES(?1,?2,?3,?4,?5)",params![operation.to_string(),task_id.to_string(),attempt.to_string(),scope,question.to_string()])?;
         return Ok(Action::Waiting);
     };
     if scope!=original{return Err(StoreError::Conflict("Task scope changed after the recovery question; permission is stale".into()))}
-    if status!="answered" {return Ok(Action::Waiting)}
-    let answer=answer.ok_or_else(||StoreError::Conflict("Missing confirmed recovery answer".into()))?;
-    let QuestionAnswer::Submit{results}=serde_json::from_str(&answer).map_err(crate::execution_support::ExecutionError::from)? else{return Err(StoreError::Conflict("Invalid recovery permission".into()))};
+    let snapshot=snapshot.ok_or_else(||StoreError::Conflict("Recovery permission is missing, stale or already applied".into()))?;
+    let question:crate::questions::Question=serde_json::from_str(&snapshot).map_err(crate::execution_support::ExecutionError::from)?;
+    if question.project_id!=Some(project) || question.source!=source {
+        return Err(StoreError::Conflict("Recovery answer belongs to another operation".into()))
+    }
+    if question.status!=crate::questions::QuestionStatus::Answered {return Ok(Action::Waiting)}
+    let answer=question.answer.as_ref().ok_or_else(||StoreError::Conflict("Missing confirmed recovery answer".into()))?;
+    answer.validate(&question)?;
+    let QuestionAnswer::Submit{results}=answer else{return Err(StoreError::Conflict("Invalid recovery permission".into()))};
     let reply=results.first().and_then(|r|r.custom_input.as_deref().or_else(||r.selected_options.first().map(String::as_str))).ok_or_else(||StoreError::Conflict("Empty recovery permission".into()))?;
     let mut replacement=None;
-    let (disposition,detail)=if reply=="Leave held" {("left_held","Operator chose to retain the original goal hold.".to_owned())}
+    let (disposition,detail)=if reply=="Leave held" {("left_held","The operator kept the original goal on hold.".to_owned())}
     else if reply=="Authorize one retry" && retry {
         if db.execute("UPDATE task_goal_attempts SET replay_pending=1 WHERE task_id=?1 AND attempt_id=?2 AND replay_pending=0 AND replay_attempt_id IS NULL",params![task_id.to_string(),attempt.to_string()])? != 1 {
             return Err(StoreError::Conflict("The original retry budget is no longer available".into()))
         }
         db.execute("UPDATE tasks SET execution_state='idle' WHERE id=?1",[task_id.to_string()])?;
-        ("retry_authorized","One explicit retry authorized; admission and live dispatch are separate readbacks.".into())
+        ("retry_authorized","One retry was authorized. Check separately whether it entered the queue and whether it started.".into())
     } else if reply=="Close as failed" || (follow && reply.strip_prefix("Follow up: ").is_some_and(|s|!s.trim().is_empty() && s.len()<=1000)) {
-        let mut detail="Operator confirmed the original goal cannot be completed. Original goal history and success prerequisites remain unchanged.".to_owned();
+        let mut detail="The operator confirmed that the original goal can't be met. Its history and prerequisites for success are unchanged.".to_owned();
         if let Some(text)=reply.strip_prefix("Follow up: ") {
             let input:CreateTask=serde_json::from_value(serde_json::json!({"title":"Authorized recovery follow-up","description":format!("Separately authorized goal, not satisfaction of task {task_id} (attempt {attempt}):\n{text}"),"agent_id":task.agent_id,"model":if task.agent_id.is_none(){task.model.as_deref()}else{None},"prerequisite_ids":task.prerequisite_ids,"trigger_mode":task.trigger_mode})).map_err(crate::execution_support::ExecutionError::from)?;
             let mut new=pending_task(project,input.normalize()?);new.space_id=task.space_id.clone();new.space_name=task.space_name.clone();resolve_managed_agent_db(db,&mut new)?;insert_task(db,&new)?;

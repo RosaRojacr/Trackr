@@ -94,7 +94,8 @@ impl AppState {
         let editor = crate::inspection::start_operator_listener(&database, &workdir, &api_url);
         let broker = crate::native_launch::Broker::bind(editor)?;
         let usage = UsageMonitor::start(database.clone(), workdir.clone());
-        let guard = usage.gate();
+        let mut guard = usage.gate();
+        guard.resources = crate::resources::Gate::start();
         let executor = Arc::new(VerifiedOmpExecutor::new(
             database.clone(),
             workdir.clone(),
@@ -439,10 +440,10 @@ async fn prompt_agent_with_screenshots(
                 agent.managed_agent_id == Some(id)
                     && Some(agent.workspace_id.as_str()) == binding.workspace_id.as_deref()
             });
-            let agent = matches.next().ok_or_else(|| ScreenshotError::Conflict("Header-selected managed agent has no live owned runtime; no screenshots were sent.".into()))?;
+            let agent = matches.next().ok_or_else(|| ScreenshotError::Conflict("The managed agent selected in the header has no active session that Trackr can verify. No screenshots were sent.".into()))?;
             if matches.next().is_some() {
                 return Err(ScreenshotError::Conflict(
-                    "Header-selected owner has multiple live runtimes; no screenshots were sent."
+                    "The agent selected in the header has multiple active sessions. No screenshots were sent."
                         .into(),
                 )
                 .into());
@@ -945,7 +946,7 @@ async fn create_project(
         && (assertion == crate::types::NativeSourceChoice::PrivateEditor) != state.herdr.is_coexistence()
     {
         return Err(StoreError::ProjectConflict(
-            "The requested source does not match this installation's source for new workspaces; nothing was created or replayed.".into(),
+            "This installation uses a different source for new workspaces. Nothing was created or replayed.".into(),
         ).into());
     }
     let project = crate::project_binding::create(&state.database, &state.herdr, input).await?;
@@ -1075,7 +1076,7 @@ async fn delete_project(
     store::completion_checks::require_removable(&state.database, id)?;
     let project = crate::project_binding::project(&state.database, id)?;
     let endpoint = project.workspace_binding.endpoint.as_deref().ok_or_else(||
-        StoreError::ProjectConflict("Cannot close a workspace without its enrolled source.".into()))?;
+        StoreError::ProjectConflict("Trackr can't close this workspace without its registered source.".into()))?;
     if state.herdr.is_coexistence() {
         // Refuse a foreign/replaced source before tearing down even a local
         // queue. Close validates the same source again after owner cleanup.
@@ -1085,7 +1086,7 @@ async fn delete_project(
         if project.workspace_binding.workspace_id.is_none()
             || project.workspace_binding.operation.as_ref().is_some_and(|op| matches!(op.state.as_str(), "pending" | "uncertain"))
         {
-            return Err(StoreError::ProjectConflict("Cannot close a workspace with an unresolved identity or operation.".into()).into());
+            return Err(StoreError::ProjectConflict("Verify the workspace identity and resolve any pending operations before closing it.".into()).into());
         }
     }
     state.queue.remove_project(id).await?;
@@ -1147,7 +1148,7 @@ async fn load_project(
         Ok(project) => loaded.project = project,
         Err(error) => {
             loaded.warnings.push(format!(
-                "Import {id} is committed; the native workspace was not confirmed: {error}. Refresh Projects to inspect this exact project; do not repeat Load."
+                "Import {id} was saved, but Trackr couldn't confirm the native workspace: {error}. Refresh Projects and check this project. Don't select Load again."
             ));
             match crate::project_binding::project(&state.database, id) {
                 Ok(project) => loaded.project = project,
@@ -1296,7 +1297,7 @@ async fn hierarchy_owner(
         })
         .ok_or_else(|| {
             StoreError::ProjectConflict(
-                "Bind this exact workspace to a project before creating tabs or agents.".into(),
+                "Link this workspace to a project before creating tabs or agents.".into(),
             )
         })?;
     let project =
@@ -1347,7 +1348,7 @@ async fn create_agent(
         .clone();
     let (herdr, project) = if let Some(project) = scope {
         if project.workspace_binding.workspace_id.as_deref() != Some(&workspace) {
-            return Err(StoreError::ProjectConflict("Target pane is outside the addressed project.".into()).into());
+            return Err(StoreError::ProjectConflict("The selected pane is outside this project.".into()).into());
         }
         (source, project)
     } else {
@@ -1365,7 +1366,7 @@ async fn create_agent(
             .any(|model| model["selector"].as_str() == Some(input.model.as_str()))
     }) {
         return Err(ValidationError::new(
-            "model must be an exact credential-available selector from /api/models",
+            "Choose a model available with your credentials. Use its exact selector from /api/models.",
         )
         .into());
     }
@@ -1437,7 +1438,7 @@ async fn native_agent_owner(
         || binding.server_incarnation.as_deref() != Some(source.incarnation.as_str())
     {
         return Err(StoreError::ProjectConflict(
-            "This native agent does not belong to the addressed project's exact live workspace."
+            "This native agent doesn't belong to the project's current workspace."
                 .into(),
         )
         .into());
@@ -1451,7 +1452,7 @@ async fn native_agent_owner(
         || authorized.workspace_binding.durable_id != binding.durable_id
     {
         return Err(StoreError::ProjectConflict(
-            "The project workspace identity changed; refresh before editing its native agents."
+            "The project's workspace changed. Refresh before editing its native agents."
                 .into(),
         )
         .into());
@@ -1486,7 +1487,7 @@ async fn mutate_native_agent(
                 != binding
             {
                 return Err(StoreError::ProjectConflict(
-                    "Project workspace authority changed before native deletion.".into(),
+                    "The workspace binding changed before deletion. Refresh and check the selected agent.".into(),
                 )
                 .into());
             }
@@ -1507,7 +1508,7 @@ async fn mutate_native_agent(
     let current = crate::project_binding::require_ready(&state.database, project_id)?;
     if current.workspace_binding != binding {
         return Err(StoreError::ProjectConflict(
-            "Project workspace authority changed before native mutation.".into(),
+            "The workspace binding changed before the edit. Refresh and check the selected agent.".into(),
         )
         .into());
     }
@@ -1560,7 +1561,7 @@ async fn mutate_native_agent(
         witness.session_file(),
     )? {
         return Err(StoreError::ProjectConflict(
-            "This physical agent is a managed, shared or quarantined runtime; native mutation is forbidden."
+            "You can't edit or delete this native agent directly. Its runtime is managed, shared or quarantined."
                 .into(),
         ).into());
     }
@@ -1602,7 +1603,7 @@ async fn focus_native_agent(
     let witness = source.native_agent_witness(&id, &target, binding.durable_id.expect("ready durable id")).await?;
     let require_source = || -> Result<(), ApiError> {
         if crate::project_binding::require_ready(&state.database, project)?.workspace_binding != binding {
-            return Err(StoreError::ProjectConflict("Project workspace changed during agent focus; refresh.".into()).into());
+            return Err(StoreError::ProjectConflict("The workspace changed while selecting the agent. Refresh and select the agent again.".into()).into());
         }
         store::require_focusable_owner(
             &state.database, project, binding.endpoint.as_deref().expect("ready endpoint"),
@@ -1614,7 +1615,7 @@ async fn focus_native_agent(
     let hierarchy = source.focus_native_agent(&target, &witness, input.expected_occupancy_id).await?;
     if require_source().is_err() {
         return Err(herdr::HerdrError::OperationUncertain(
-            "Project or agent ownership changed during focus; refresh before selecting again.".into(),
+            "The project or agent changed owners. Refresh before selecting the agent again.".into(),
         ).into());
     }
     mutation_hierarchy(&state, project, &binding, hierarchy)
@@ -2908,13 +2909,6 @@ mod tests {
         let before = store::projects(&state.database).unwrap();
         assert_eq!(post("?native_source=legacy", &create).await.unwrap().status(), StatusCode::CONFLICT);
         assert_eq!(store::projects(&state.database).unwrap(), before);
-        // No terminal viewer has advertised this exact pair. Reject before any
-        // native or durable intent; reopening the viewer permits the same UUID.
-        let invisible = post("", &create).await.unwrap();
-        assert_eq!(invisible.status(), StatusCode::CONFLICT);
-        assert!(invisible.text().await.unwrap().contains("normal Herdr workspace viewer"));
-        assert_eq!(store::projects(&state.database).unwrap(), before);
-        let _viewer = editor.serve_test_viewer();
         let created: Project = post("", &create).await.unwrap().error_for_status().unwrap().json().await.unwrap();
         assert_eq!(created.workspace_binding.endpoint.as_deref(), editor.configured_endpoint());
         let replay: Project = post("?native_source=private_editor", &create).await.unwrap().error_for_status().unwrap().json().await.unwrap();
@@ -2925,6 +2919,9 @@ mod tests {
             .json(&json!({})).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
         let load = |query: &str| client.post(format!("{base}/api/project-load{query}"))
             .json(&json!({"filename":saved.filename})).send();
+        // Empty workspaces need no terminal client. Importing saved work still does.
+        assert_eq!(load("").await.unwrap().status(), StatusCode::CONFLICT);
+        let _viewer = editor.serve_test_viewer();
         assert_eq!(load("?native_source=private_editor").await.unwrap().status(), StatusCode::BAD_REQUEST);
         assert_eq!(client.delete(format!("{path}/{}?native_source=legacy", created.id)).send().await.unwrap().status(), StatusCode::BAD_REQUEST);
 

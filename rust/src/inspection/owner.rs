@@ -680,10 +680,7 @@ fn change(doc: &mut OwnerDocument, action: Operation, proof: Option<&OwnerProof>
     let mut policy_changed = true;
     match action {
         Operation::Read => return Err(Error::Invalid),
-        Operation::Author { change } => {
-            policy_changed = doc.authored.changes_policy(&change);
-            doc.authored.apply(change)?;
-        }
+        Operation::Author { change } => policy_changed = doc.authored.apply(change)?,
         Operation::RenameBuiltinCategory { category, name } if valid_builtin_category_name(&category, &name) => {
             policy_changed = false;
             doc.category_names.insert(category, name);
@@ -1090,6 +1087,39 @@ mod tests {
         assert_eq!(removed.policy_revision, 11);
         assert_eq!(policy(&removed)["notes"], old["notes"]);
         assert_eq!(f.read(&f.b).revision, 0);
+    }
+
+    #[test]
+    fn authored_subtree_removal_commits_once_and_only_removed_future_notes_advance_policy() {
+        use authored::{Change, Effect};
+        let f = Fixture::new();
+        let apply = |rev, change| f.apply(&f.a, rev, Operation::Author { change });
+        let category = |rev, parent_id| apply(rev, Change::CreateCategory { parent_id, name: "same".into() })
+            .unwrap().authored.categories.last().unwrap().id;
+        let active = category(0, None);
+        let nested = category(1, Some(active));
+        let reference = category(2, None);
+        let entry = |parent, effect| Change::CreateEntry {
+            parent_id: Some(parent), name: "same".into(), text: "same".into(), effect,
+        };
+        apply(3, entry(nested, Effect::NextRequest)).unwrap();
+        let prior = apply(4, entry(reference, Effect::Reference)).unwrap();
+        assert!(matches!(apply(4, Change::DeleteSubtree { id: active }), Err(Error::Conflict)));
+        assert!(matches!(apply(5, Change::Delete { id: active }), Err(Error::Invalid)));
+        assert!(matches!(apply(5, Change::DeleteSubtree { id: prior.authored.entries[0].id }), Err(Error::Invalid)));
+        assert!(serde_json::to_vec(&f.read(&f.a).stored()).unwrap() == serde_json::to_vec(&prior.stored()).unwrap());
+
+        apply(5, Change::DeleteSubtree { id: reference }).unwrap();
+        let kept = f.read(&f.a);
+        assert_eq!((kept.revision, kept.policy_revision), (6, 4));
+        assert!(kept.authored.entries == prior.authored.entries[..1]);
+        assert!(kept.authored.categories == prior.authored.categories[..2]);
+
+        apply(6, Change::DeleteSubtree { id: active }).unwrap();
+        let empty = f.read(&f.a);
+        assert_eq!((empty.revision, empty.policy_revision), (7, 7));
+        assert!(empty.authored.categories.is_empty() && empty.authored.entries.is_empty());
+        assert!(serde_json::to_value(empty.policy()).unwrap()["notes"].as_array().unwrap().is_empty());
     }
 
     #[tokio::test]

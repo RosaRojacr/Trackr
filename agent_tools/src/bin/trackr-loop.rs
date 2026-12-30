@@ -63,8 +63,8 @@ impl From<AgentArgument> for SpecialistAgent {
 #[derive(Debug, Parser)]
 #[command(
     name = "trackr-loop",
-    about = "Create a fully configured Trackr agentic-loop task",
-    after_help = "Select an exact credential-available --root-model from trackr-models, or select a named managed roster identity with --agent-id and inherit its current exact model. Supplying both requires an exact model match. Omitted agent_id uses Shared model agent mode: same-workspace/model tasks share an agent; distinct roster identities never share merely because their models match. Task creation provisions the assigned agent; Play permits execution subject to project concurrency and admission barriers. A fallback model remains an explicit separate selection. Graph shows the end condition in a rectangular While: not (<condition>) node with True/False branches. Hovering any part of the Loop group animates its labels together; this is display-only and does not change the saved condition or execution."
+    about = "Create a Trackr Agentic Loop task",
+    after_help = "For --root-model, copy an available selector from trackr-models. To use a named agent's current model, pass its managed UUID with --agent-id. If you supply both, the models must match exactly. Choose a fallback model separately.\n\nWithout --agent-id, Shared model agent mode shares one agent across tasks in the same workspace with the same model. Named agents stay separate even when their models match. Creating a task sets up its agent immediately. Play allows it to run when project concurrency and other requirements permit.\n\nGraph shows a rectangular While: not (<condition>) node with True and False branches. Hover anywhere in the Loop group to animate its labels together. This doesn't change the saved condition or execution."
 )]
 struct Arguments {
     #[arg(long)]
@@ -81,7 +81,7 @@ struct Arguments {
     )]
     root_model: Option<String>,
 
-    /// Durable managed roster UUID, not a native hierarchy agent ID.
+    /// Named agent UUID from the managed roster, not a native hierarchy agent ID.
     #[arg(long, value_name = "UUID")]
     agent_id: Option<Uuid>,
 
@@ -89,8 +89,8 @@ struct Arguments {
     #[arg(long = "prerequisite", value_name = "UUID")]
     prerequisites: Vec<Uuid>,
 
-    /// Entry/exit routing policy; fifo intentionally defaults both to queue continuation.
-    /// Connection-only entry requires a fresh selected traversal, never manual Doing.
+    /// Choose how the task starts and what runs next. Both follow the queue by default (fifo).
+    /// With connection-only entry, a Connection must select the task each time. You can't start it by choosing Doing.
     #[arg(long, value_enum, default_value = "fifo")]
     trigger_mode: TaskTriggerArgument,
 

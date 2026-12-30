@@ -42,3 +42,14 @@ Trackr can enable the live editor for new workspaces without moving existing ter
 ## Deployment update
 
 Read and edit supported agent context from the Context menu. Save and load authored categories and their entries as presets. On appropriately configured installations, managed agents can use `trackr-mcp connect alma`; success requires the live agent to verify a translation. ALMA remains optional. Paired upgrades can now verify retained legacy history against the original enrollment backup without granting the new receiver access to old sessions. This update includes the portable installer source and its tests. It does not distribute native companions or a downloadable installer archive.
+
+## Deployment update
+
+- Keep separate Context drafts while switching entries, save them individually or together, and see when text is read-only. With a compatible private companion, `trackr-context inputs` can change verified inputs for future requests without rewriting past requests or source files.
+- Context keeps the selected tab on refresh and lets you scroll Metadata without losing an inline draft. Switching from Graph to Kanban no longer hides cards behind Details.
+- Restart recovery can finish interrupted worker cleanup and resume an authorized retry after its recovery terminal exits. An exited worker with incomplete subagent evidence is not replayed. Resource holds no longer consume the recovery deadline. Cleaning up completed prerequisites preserves a dependent task’s result.
+- `check-paired-runtime` leaves the private session directory untouched. Startup can clear stale sockets without waiting on a busy listener or removing a socket that is still starting.
+- Trackr adjusts task concurrency under memory and CPU pressure and resumes held work gradually as resources recover.
+- Assistant Messages keeps published replies readable during work. Human-task and question dialogs show the active question and progress alongside the response controls.
+- Opening Trackr from a supported Herdr pane selects its workspace. Agent model changes are checked against the enrolled session, and the dashboards no longer show a misleading monthly quota meter.
+- Added a public source verifier for offline builds, regression suites, API compatibility, companion checksums and release contents.

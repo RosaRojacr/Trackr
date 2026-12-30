@@ -66,7 +66,7 @@ impl Inspector {
                     self.runtime.basis = Some("Unavailable");
                     if let Some(task) = task { self.task.clone_from(&task.title); }
                     self.rebuild();
-                    self.notice = "Context unavailable: no valid grant for this selection. F2: read again.".into();
+                    self.notice = "Can’t verify access to this context. Press F2 to try again.".into();
                 }
                 return;
             }
@@ -88,7 +88,7 @@ impl Inspector {
         let (path, origin) = (file.clone(), origin.clone());
         let (tx, rx) = mpsc::sync_channel(1);
         self.runtime.pending = Some(rx);
-        if self.runtime.sampled_at_ms.is_none() { self.notice = "Requesting an authorized context sample…".into(); }
+        if self.runtime.sampled_at_ms.is_none() { self.notice = "Loading task context…".into(); }
         std::thread::spawn(move || {
             let reply = PrivateGrant::load(&path).and_then(|grant| grant.read_blocking(&origin, project, task_id, &owner));
             let _ = tx.send(reply.ok());
@@ -165,6 +165,14 @@ impl Inspector {
             });
         }
         self.captured = composition::CapturedText::from_entries(&self.entries);
+        // An initial private sample can start with a withheld or empty row.
+        // Keep it in the tree, but open the first disclosed body if available.
+        let mut initial = 0;
+        if self.page == Page::Live && old_entries.is_empty()
+            && let Some(index) = self.entries.iter().position(|e| e.available && !e.text.is_empty()) {
+            self.expanded[self.entries[index].group] = true;
+            initial = index;
+        }
         for source in local_sources {
             let Some(group) = group(&source.category) else { continue };
             if old_entries.is_empty() && self.entries.is_empty() { self.expanded[group] = true; }
@@ -198,7 +206,7 @@ impl Inspector {
                 };
                 found.map_or(Node::Category(old.group), Node::Entry)
             }
-            _ => Node::Entry(0),
+            _ => Node::Entry(initial),
         };
         // If the selected file disappeared, its category is the safe fallback, not
         // whichever chronological row happens to occupy the old position.

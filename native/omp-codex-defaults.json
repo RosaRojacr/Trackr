@@ -6,22 +6,6 @@
   "base_description": "Public base_git_head with required_base_patch applied exactly once; base file hashes are authoritative.",
   "base_manifest": "native/omp-afk-base.json",
   "required_base_patch": "native/omp-afk-base.patch",
-  "copied_source": ".local/omp-codex-defaults-native/source",
-  "copy": {
-    "scope": "Historical copied working tree/dependencies/addons. Public source reconstruction instead uses base_source and required_base_patch.",
-    "method": "cp --archive --reflink=auto",
-    "excluded_paths": [
-      ".git",
-      "packages/coding-agent/dist"
-    ],
-    "source_symlinks": {
-      "count": 55,
-      "absolute": 0,
-      "outside_source": 0,
-      "broken": 0
-    },
-    "note": "Dependencies and prebuilt native addons copied; workspace-relative symlinks preserved without pointing back to the original. No hardlinks to original input."
-  },
   "codex_client_version": {
     "base": "0.153.0",
     "patched": "0.166.0"
@@ -52,42 +36,5 @@
     "cwd": "Fresh independent checkout of base_source at base_git_head after required_base_patch, before this Codex patch",
     "command": "patch --batch --fuzz=0 -p1 -i \"$TRACKR_SOURCE/native/omp-codex-defaults.patch\""
   },
-  "build": {
-    "scope": "Historical copied-input build; not proof of a fresh public-input build.",
-    "cwd": "[REDACTED: historical private copied-input checkout path; not a current recipe]",
-    "command": "Historical command (not executable; private toolchain path redacted): env PATH=\"[REDACTED PRIVATE WORKSTATION TOOLCHAIN PATH]:$PATH\" bun run --cwd packages/coding-agent build",
-    "output": ".local/omp-codex-defaults-native/source/packages/coding-agent/dist/omp",
-    "prerequisites": [
-      "Repo .local/native-toolchain/bun on PATH (root package requires Bun >=1.4).",
-      "Copied hoisted node_modules, including @huggingface/transformers and stats/tool-view generator dependencies.",
-      "Copied packages/natives/native/pi_natives.linux-x64-modern.node and pi_natives.linux-x64-baseline.node; embedding validates their 18.2.6 version sentinels."
-    ],
-    "note": "Build generates stats and tool views, embeds existing native addons, and compiles only the coding-agent binary; no Rust/Bazel rebuild or dependency installation is required by this command."
-  },
-  "suggested_checks": {
-    "cwd": "[REDACTED: historical private copied-input checkout path; not a current recipe]",
-    "commands": [
-      "Historical check command (not executable; private toolchain path redacted): env PATH=\"[REDACTED PRIVATE WORKSTATION TOOLCHAIN PATH]:$PATH\" bun test packages/catalog/test/codex-discovery.test.ts",
-      "Historical check command (not executable; private toolchain path redacted): env PATH=\"[REDACTED PRIVATE WORKSTATION TOOLCHAIN PATH]:$PATH\" bun test packages/ai/test/openai-codex-responses-lite.test.ts",
-      "Historical check command (not executable; private toolchain path redacted): env PATH=\"[REDACTED PRIVATE WORKSTATION TOOLCHAIN PATH]:$PATH\" bun test packages/coding-agent/test/human-interaction-policy.test.ts",
-      "Historical check command (not executable; private toolchain path redacted): env PATH=\"[REDACTED PRIVATE WORKSTATION TOOLCHAIN PATH]:$PATH\" bun run --cwd packages/catalog check:types"
-    ]
-  },
-  "compatibility_inspection": {
-    "method": "Static source inspection plus raw discovery fields reported by the parent; not runtime verification.",
-    "model_rows": "No model rows, pricing rules, capability rules, API contracts, or selection defaults added or changed.",
-    "discovery": "Unknown visible slugs are normalized dynamically. Existing GPT taxonomy handles 6 and 6.1 revisions; the shared version constant is used for discovery and Codex request headers.",
-    "limits": "Sol6.1/Terra6.1 reported 500000 context and 872000 maximum; Luna6 reported 272000 and 872000. Discovery preserves these values without applying the legacy GPT5.6 1M floor.",
-    "reasoning_limitation": "Codex discovery reduces advertised effort levels to a reasoning boolean. Existing >=5.6 compatibility rules expose low/medium/high/xhigh/max, so the newly observed ultra tier on Sol6.1/Terra6.1/Astra6 is not exposed. Luna6 matches the existing five-tier ladder. Left unchanged within negotiation-only scope.",
-    "pricing_limitation": "Discovery supplies neutral zero costs; no curated new Sol6.1/Terra6.1/Luna6 pricing exists in these inspected Codex rules. Zero is not a claim of free usage.",
-    "existing_astra_override": "The pre-existing Astra-specific rules continue to use 272000 default context and a curated 922000 maximum, rather than the reported 872000 maximum. Unchanged."
-  },
-  "build_run": true,
-  "tests_run": true,
-  "installed_runtime_modified": true,
-  "original_source_modified": false,
-  "binary_sha256": "3831de21940a48be2616d16a88c6e076e791d0dc0869c2c70856ba2874d70f8c",
-  "verification_receipt": "verification/codex-model-defaults/receipt.json",
-  "superseded_by": "native/omp-integrated.json",
-  "verification": "Release build, 61 Codex discovery/Responses Lite/human-policy tests and catalog typecheck passed. Three-file patch round trip passed. Real OMP and Trackr PTY menus, explicit legacy override and real Luna6/Sol6.1/Terra6.1 task completions passed. Installed scoped defaults and binaries preserve existing task definitions and live native process identities."
+  "superseded_by": "native/omp-integrated.json"
 }

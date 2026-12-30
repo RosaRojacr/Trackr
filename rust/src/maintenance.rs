@@ -63,7 +63,7 @@ pub fn get(path: &Path) -> Result<MaintenanceState, MaintenanceError> {
 pub(crate) fn require_available_db(db: &Connection) -> Result<(), StoreError> {
     if let Some(owner) = get_db(db)?.operation_id {
         return Err(StoreError::Conflict(format!(
-            "Maintenance operation {owner} is holding new admissions."
+            "New work is on hold until maintenance operation {owner} finishes."
         )));
     }
     Ok(())

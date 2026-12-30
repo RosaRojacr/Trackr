@@ -53,6 +53,211 @@ fn unbound_host_notebook_is_readable_but_click_does_not_open_a_live_write() {
 }
 
 #[test]
+fn busy_session_can_read_its_replies_without_a_snapshot_or_edit_target() {
+    let mut view = Inspector::roster(managed(1), "Alpha".into(), "");
+    let key = NativeKey { project: Uuid::from_u128(11), endpoint: "host".into(), durable_id: Some(Uuid::from_u128(1)),
+        workspace_id: "workspace".into(), server_incarnation: "server".into(), agent_id: "pane".into(),
+        tab_id: "tab".into(), occupancy_id: Some(Uuid::from_u128(2)) };
+    let tasks: [Task; 1] = serde_json::from_value(serde_json::json!([{
+        "id":Uuid::from_u128(3),"project_id":key.project,"title":"Observed","task_kind":"standard",
+        "status":"done","execution_state":"succeeded","execution_output":"Earlier published answer",
+        "native_source":{"endpoint":"host","workspace_durable_id":key.durable_id,"occupancy_id":key.occupancy_id,
+            "session_id":"session-A","prompt_id":"prompt","session_file":"/session","agent_id":"pane",
+            "tab_id":"tab","agent_name":"Alpha","activity":"idle"}
+    }])).unwrap();
+    let mut busy = doc();
+    busy.live_scope = live_doc("one", "").live_scope;
+    view.owner_panel.as_mut().unwrap().finish(Ok(busy), false);
+    view.load(&tasks, None);
+    view.sync_public_sources(&tasks, Some(&key));
+    let row = view.rows.iter().position(|n| *n == Node::Category(6)).unwrap();
+    view.select_tree_row(row);
+    view.sync_public_sources(&tasks, Some(&key));
+    assert_eq!(view.public_sources[0].body(6), Some("Earlier published answer"));
+    assert!(view.owner_target().is_none() && view.runtime.owner_epoch.is_none());
+    assert!(!view.owner_command_allowed(Command::Delete));
+    assert!(view.copy_text(false).is_empty());
+    view.scroll = 4;
+    let mut between = doc();
+    between.live_scope = live_doc("one", "").live_scope;
+    for sample in [observed_doc("in flight"), between] {
+        view.owner_panel.as_mut().unwrap().finish(Ok(sample), false);
+        view.load(&tasks, None);
+        view.sync_public_sources(&tasks, Some(&key));
+        assert_eq!(view.rows[view.row], Node::Category(6));
+        assert_eq!(view.scroll, 4);
+        assert_eq!(view.public_sources[0].body(6), Some("Earlier published answer"));
+    }
+    view.sync_public_sources(&tasks, None);
+    assert!(view.public_sources.is_empty() && !view.rows.contains(&Node::Category(6)));
+}
+
+fn template_doc(future: bool, source: &str) -> OwnerDocument {
+    use herdr_trackr::inspection::owner::LocalSource;
+    let mut d = live_doc("before", "");
+    let live = d.live.as_mut().unwrap();
+    if future {
+        live.snapshot = LoadedSnapshot::default();
+        live.edit_guards.clear();
+    } else {
+        live.snapshot.entries.push(ContextEntry { category: "system".into(), label: "Protected system block 1".into(),
+            raw: None, estimate: Some(2524), timestamp_ms: None, tool: None, truncated: false });
+        live.snapshot.local_sources.push(LocalSource { kind: LocalSourceKind::BundledTemplate, id: "a".repeat(64),
+            category: "system".into(), label: "system-prompt.md".into(), raw: "Bundled reference only".into() });
+    }
+    live.request_inputs = Some(serde_json::from_value(serde_json::json!({
+        "revision": if future { "future:before" } else { "idle:before" }, "rows":[
+            {"id":"b".repeat(64),"category":"instructions","kind":"text","effect":"original","label":"system-prompt.md","text":source},
+            {"id":"c".repeat(64),"category":"system","kind":"text","effect":"original","label":"system-prompt.md","text":source}
+        ]
+    })).unwrap());
+    d
+}
+
+#[test]
+fn template_click_saves_the_displayed_request_id_in_both_views_even_while_busy() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let source = format!("{{{{#if hasTools}}}}\r\n\t猫ABC\n{}", "Prefer the verified source.\n".repeat(500));
+    let expected = source.replacen("ABC", "A!BC", 1);
+    let id = "c".repeat(64);
+    for tab in [0, 1] {
+        for (future, chronological, snapshot) in [(false,false,true), (false,false,false), (true,false,false), (true,true,false)] {
+            let d = template_doc(future, &source);
+            let mut after = d.clone();
+            let mut v = Inspector::roster(managed(1), "A".into(), "private");
+            let mut c = Clipboard::Memory(String::new());
+            v.owner_panel.as_mut().unwrap().finish(Ok(d), false);
+            v.load(&[], None);
+            assert!(matches!(v.owner_target(), Some(Target::Request(_, key)) if key == id));
+            let panel = v.owner_panel.as_ref().unwrap();
+            if future {
+                assert!(panel.status().contains("future requests") && panel.connection().contains("Busy"));
+                assert!(panel.pin_preset(PresetTarget::Session).is_none() && panel.pin_preset(PresetTarget::Root).is_none());
+                assert!(!panel.paper_allowed(&Target::Add, Command::Write));
+                assert!(!v.rows.iter().any(|&n| v.owner_tree.target(n) == Some(&Target::Session)));
+            }
+            if chronological {
+                v.set_tree_view(true);
+                assert!(matches!(v.owner_target(), Some(Target::Request(_, key)) if key == id));
+            } else {
+                let row = v.rows.iter().position(|&node| if snapshot { node == Node::Category(0) } else {
+                    v.owner_tree.target(node) == Some(&Target::RequestGroup) && v.input_category(node) == Some("system")
+                }).unwrap();
+                v.select_tree_row(row);
+                assert_eq!(v.copy_text(false), if snapshot { "" } else { source.as_str() });
+            }
+            v.activate(Hit::Tab(tab), &mut c);
+            let mut term = Terminal::new(TestBackend::new(120, 25)).unwrap();
+            let draw = |v: &mut Inspector, t: &mut Terminal<TestBackend>| {
+                v.hits.clear();
+                t.draw(|f| { let area = f.area(); v.draw_viewer(f, &mut Scene::default(), area, [0; 4]); }).unwrap();
+            };
+            let press = |column,row| MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column, row, modifiers: KeyModifiers::NONE };
+            draw(&mut v, &mut term);
+            let area = v.paper.area;
+            let (x, y) = (area.y..area.bottom()).find_map(|y| (area.x..area.right())
+                .find(|&x| term.backend().buffer()[(x,y)].symbol() == "B").map(|x| (x, y))).unwrap();
+            v.mouse(press(x, y), &mut c);
+            assert!(v.read_only_tip.is_none());
+            v.paste("!");
+            draw(&mut v, &mut term);
+            assert!(v.can_save_text() && v.can_save_all());
+            let save = v.hits.iter().find(|(_,h)| *h == Hit::Action(InspectorAction::SaveText)).unwrap().0;
+            v.mouse(press(save.x+1, save.y), &mut c);
+            let panel = v.owner_panel.as_mut().unwrap();
+            let sent = panel.submitted.as_ref().unwrap();
+            assert!(sent.expected_scope == after.live_scope && sent.expected_revision.is_none());
+            let Operation::EditRequestInput { session_id, stamp, request_edit } = &sent.action else { panic!() };
+            assert_eq!(session_id, "session-A");
+            assert_eq!(stamp, "before");
+            assert!(request_edit.id == id && request_edit.action == RequestAction::Replace);
+            assert_eq!(request_edit.revision, if future { "future:before" } else { "idle:before" });
+            assert_eq!(request_edit.text.as_deref(), Some(expected.as_str()));
+            let live = after.live.as_mut().unwrap();
+            live.stamp = "after".into();
+            let inputs = live.request_inputs.as_mut().unwrap();
+            inputs.revision = if future { "future:after" } else { "idle:after" }.into();
+            inputs.rows[1].text = Some(expected.clone());
+            inputs.rows[1].effect = RequestEffect::Replaced;
+            panel.pending = None;
+            panel.finish(Ok(after), true);
+            assert!(panel.feedback().contains("verified") && panel.edit_count() == 0);
+            v.load(&[], None);
+            assert_eq!(v.copy_text(false), expected);
+            assert_eq!(v.chronological, chronological);
+            assert!(matches!(v.owner_target(), Some(Target::Request(_, key)) if key == id));
+        }
+    }
+}
+
+#[test]
+fn read_only_click_shows_a_temporary_nonmodal_message_and_preserves_copy() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut v = Inspector::roster(managed(1), "A".into(), "");
+    v.owner_panel.as_mut().unwrap().finish(Ok(live_doc("idle", "private notebook")), false);
+    v.load(&[], None);
+    let mut c = Clipboard::Memory(String::new());
+    let mut term = Terminal::new(TestBackend::new(120, 25)).unwrap();
+    let mut draw = |v: &mut Inspector, pixels| {
+        term.draw(|f| {
+            let area = f.area();
+            v.draw_viewer(f, &mut Scene::default(), area, [0; 4]);
+            let mut popup = Scene::default();
+            popup.reset(pixels);
+            v.draw_dialog(f, &mut popup);
+            if pixels && !popup.clip.is_empty() { assert!(popup.native_overlay && !popup.native_text.is_empty()); }
+        }).unwrap();
+        term.backend().buffer().content.iter().map(|cell| cell.symbol()).collect::<String>()
+    };
+    for tab in [0, 1] {
+        v.set_tab(tab);
+        assert!(draw(&mut v, false).contains("Loaded from selected root"));
+        let area = v.paper.area;
+        for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] {
+            v.mouse(MouseEvent { kind, column: area.x + 1, row: area.y + u16::from(tab == 0), modifiers: KeyModifiers::NONE }, &mut c);
+        }
+        assert!(draw(&mut v, true).contains("This context is read only."));
+        assert!(!v.can_save_text() && !v.working.active);
+        v.read_only_tip.as_mut().unwrap().1 -= READ_ONLY_HOLD + READ_ONLY_FADE;
+        assert!(v.animation_active());
+        assert!(!draw(&mut v, false).contains("This context is read only."));
+        v.key(key(KeyCode::Char('c')), &mut c);
+        assert_eq!(c.paste().unwrap(), "Loaded from selected root");
+    }
+}
+
+#[test]
+fn a_receipt_or_an_unbound_template_never_opens_an_editor() {
+    use ratatui::{Terminal, backend::TestBackend};
+    for tab in [0, 1] {
+        let mut v = Inspector::roster(managed(1), "A".into(), "private");
+        let mut c = Clipboard::Memory(String::new());
+        v.owner_panel.as_mut().unwrap().finish(Ok(template_doc(false, "previous input")), false);
+        v.load(&[], None);
+        v.owner_panel.as_mut().unwrap().finish(Ok(observed_doc("busy")), false);
+        v.load(&[], None);
+        let row = v.rows.iter().position(|n| *n == Node::Category(0)).unwrap();
+        v.select_tree_row(row);
+        v.set_tab(tab);
+        let mut term = Terminal::new(TestBackend::new(120, 25)).unwrap();
+        let draw = |v: &mut Inspector, t: &mut Terminal<TestBackend>| {
+            v.hits.clear();
+            t.draw(|f| { let area = f.area(); v.draw_viewer(f, &mut Scene::default(), area, [0; 4]); }).unwrap();
+        };
+        draw(&mut v, &mut term);
+        let area = v.paper.area;
+        for y in area.y..area.bottom() {
+            for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] {
+                v.mouse(MouseEvent { kind, column: area.x + 1, row: y, modifiers: KeyModifiers::NONE }, &mut c);
+            }
+        }
+        let panel = v.owner_panel.as_ref().unwrap();
+        assert!(panel.observing() && !panel.paper_active() && panel.edit_count() == 0 && panel.pending.is_none());
+        assert!(!v.can_save_all() && !v.can_save_text());
+    }
+}
+
+#[test]
 fn private_source_leaves_keep_identity_and_raw_selection_without_becoming_task_content() {
     use herdr_trackr::inspection::owner::LocalSource;
     use ratatui::{Terminal, backend::TestBackend};
@@ -131,7 +336,9 @@ fn private_source_leaves_keep_identity_and_raw_selection_without_becoming_task_c
     v.key(key(KeyCode::Char('c')), &mut c);
     assert_eq!(c.paste().unwrap(), "template, not a prompt");
     v.key(key(KeyCode::F(3)), &mut c);
-    assert!(v.page == Page::History && v.entries.is_empty() && !v.working.has_snapshot());
+    assert!(v.page == Page::Live && !v.working.has_snapshot());
+    assert_eq!(v.copy_text(false), "template, not a prompt");
+    let mut v = Inspector::new(managed(1), "A".into());
     let task: Task = serde_json::from_value(serde_json::json!({
         "id": Uuid::from_u128(2), "project_id": Uuid::from_u128(11), "agent_id": Uuid::from_u128(1),
         "title": "Public title", "description": "Public request",
@@ -590,6 +797,28 @@ fn mismatched_save_session_clears_both_draft_and_loaded_content() {
 }
 
 #[test]
+fn effect_only_edit_survives_blur_and_can_be_reverted() {
+    use herdr_trackr::inspection::owner::authored::Entry;
+    let id = Uuid::from_u128(71);
+    let mut d = doc();
+    d.authored.entries.push(Entry { id, parent_id: None, name: "Greeting".into(), text: "Hello".into(), effect: Effect::Reference });
+    let mut panel = Panel::new(&managed(1), "");
+    panel.finish(Ok(d), false);
+    let mut c = Clipboard::Memory(String::new());
+    panel.paper_point(Target::Entry(id), 1);
+    panel.inline_origin(0, 0);
+    panel.paper_key(key(KeyCode::F(4)), &mut c);
+    assert!(panel.can_discard_text() && panel.park_inline());
+    assert_eq!(panel.edit_count(), 1);
+    panel.paper_point(Target::Entry(id), 0);
+    panel.inline_origin(0, 0);
+    assert!(matches!(operation(&panel), Some(Operation::Author { change: Change::EditEntry {
+        effect: Effect::NextRequest, text, .. } }) if text == "Hello"));
+    panel.paper_key(key(KeyCode::F(4)), &mut c);
+    assert_eq!(panel.edit_count(), 0);
+}
+
+#[test]
 fn generated_alternative_is_independent_and_selects_only_the_new_id_from_its_receipt() {
     use herdr_trackr::inspection::owner::authored::Entry;
     let first = Uuid::from_u128(71);
@@ -800,7 +1029,7 @@ fn stale_or_unknown_durable_save_keeps_copyable_bytes_but_never_rearms_the_write
 }
 
 #[test]
-fn nested_destinations_are_id_scoped_and_nonempty_deletion_is_refused() {
+fn nested_destinations_and_cascading_removal_are_id_scoped() {
     use herdr_trackr::inspection::owner::authored::Category;
     let (a,b,child) = (Uuid::from_u128(1),Uuid::from_u128(2),Uuid::from_u128(3));
     let cat = |id,parent_id| Category { id,parent_id,name:"Same".into() };
@@ -808,7 +1037,17 @@ fn nested_destinations_are_id_scoped_and_nonempty_deletion_is_refused() {
     d.authored.categories = vec![cat(a,None),cat(child,Some(a)),cat(b,None)];
     let mut p = Panel::new(&managed(1),"");
     p.finish(Ok(d),false);
-    assert!(!p.paper_allowed(&Target::Category(a),Command::Delete));
+    p.paper_command(Target::Category(a),Command::Delete);
+    assert!(p.category_dialog());
+    assert!(matches!(operation(&p),Some(Operation::Author { change: Change::DeleteSubtree { id } }) if id == a));
+    let old = p.document().unwrap();
+    let mut next = old.clone();
+    next.revision += 1;
+    next.authored.categories.remove(0);
+    assert!(p.form.as_ref().unwrap().receipt(old,&next,None).is_none());
+    next.authored.categories.remove(0);
+    assert_eq!(p.form.as_ref().unwrap().receipt(old,&next,None),Some(Target::Root));
+    p.act(Action::Cancel);
     p.paper_command(Target::Category(a),Command::Move);
     assert_eq!(p.form.as_ref().unwrap().destinations.iter().map(|p| p.0).collect::<Vec<_>>(),vec![None,Some(b)]);
     let mut c = Clipboard::Memory(String::new());
@@ -845,6 +1084,323 @@ fn initial_paper_press_starts_a_grapheme_drag_and_multiline_replacement_is_undoa
     assert_eq!(p.editor.as_ref().unwrap().input.text,"αa\nbxy\nsecond");
     p.paper_key(KeyEvent::new(KeyCode::Char('z'),KeyModifiers::CONTROL),&mut c);
     assert_eq!(p.editor.as_ref().unwrap().input.text,raw);
+}
+
+#[test]
+fn deleting_a_sampled_category_never_removes_just_its_last_writable_message() {
+    let mut view = Inspector::roster(managed(1),"Press".into(),"http://127.0.0.1:1");
+    let mut doc = live_doc("one","one");
+    let live = doc.live.as_mut().unwrap();
+    live.snapshot.categories[0].id = "system_context".into();
+    let entry = &mut live.snapshot.entries[0];
+    entry.category = "system_context".into();
+    entry.raw = Some("one".into());
+    live.leaf_bindings.push(herdr_trackr::inspection::owner::LeafBinding { entry_index: 0, target_id:"context_notes".into() });
+    let group = Node::Category(runtime::group("system_context").unwrap());
+    view.owner_panel.as_mut().unwrap().finish(Ok(doc.clone()),false);
+    view.load(&[],None);
+    view.rebuild_at(Some(group),None);
+    assert!(view.owner_command_allowed(Command::Delete));
+    view.open_work(Command::Delete);
+    let p = view.owner_panel.as_mut().unwrap();
+    assert!(matches!(&p.mode, Mode::RemoveLive(t) if t.id.as_deref()==Some("context_notes")));
+    p.act(Action::Cancel);
+    let live = doc.live.as_mut().unwrap();
+    live.stamp = "two".into();
+    live.snapshot.entries.push(live.snapshot.entries[0].clone());
+    p.finish(Ok(doc),false);
+    view.load(&[],None);
+    view.rebuild_at(Some(group),None);
+    assert!(!view.owner_command_allowed(Command::Delete));
+}
+
+fn instruction_inputs() -> OwnerDocument {
+    let mut doc = live_doc("sample", "");
+    doc.live.as_mut().unwrap().request_inputs = Some(serde_json::from_value(serde_json::json!({
+        "revision":"before","rows":[
+            {"id":"alpha","category":"instructions","kind":"text","effect":"original","label":"AGENTS.md","text":"**撰** proof"},
+            {"id":"beta","category":"instructions","kind":"text","effect":"original","label":"AGENTS.md","text":"**撰** proof"}
+        ]
+    })).unwrap());
+    doc
+}
+
+fn greeting_doc(stamp: &str) -> OwnerDocument {
+    use herdr_trackr::inspection::owner::authored::Entry;
+    let mut d = live_doc(stamp, "notebook");
+    d.authored.entries.push(Entry { id: Uuid::from_u128(71), parent_id: None, name: "Greeting".into(),
+        text: "Hello".into(), effect: Effect::Reference });
+    d
+}
+
+fn inline_greeting(t: &mut ratatui::Terminal<ratatui::backend::TestBackend>, c: &mut Clipboard) -> Inspector {
+    let mut v = Inspector::roster(managed(1), "A".repeat(100), "");
+    v.owner_panel.as_mut().unwrap().finish(Ok(greeting_doc("before")), false);
+    v.load(&[], None);
+    let i = v.entries.iter().position(|e| e.text == "Hello").unwrap();
+    v.expanded[v.entries[i].group] = true;
+    v.rebuild_at(Some(Node::Entry(i)), None);
+    t.draw(|f| v.draw(f, &mut Scene::default())).unwrap();
+    let area = v.paper.area;
+    let (column, row) = (area.y..area.bottom()).find_map(|y| (area.x..area.right()).find(|&x|
+        t.backend().buffer()[(x,y)].symbol() == "H").map(|x| (x,y))).unwrap();
+    v.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column, row, modifiers: KeyModifiers::NONE }, c);
+    v.key(key(KeyCode::Char('!')), c);
+    t.draw(|f| v.draw(f, &mut Scene::default())).unwrap();
+    v
+}
+
+#[test]
+fn inline_tab_choice_survives_same_scope_refresh_with_the_draft() {
+    use ratatui::{Terminal, backend::TestBackend};
+    for tab in [2, 0] {
+        let mut t = Terminal::new(TestBackend::new(110, 24)).unwrap();
+        let mut c = Clipboard::Memory(String::new());
+        let mut v = inline_greeting(&mut t, &mut c);
+        if tab == 2 {
+            let r = v.hits.iter().find(|(_,h)| *h == Hit::Tab(2)).unwrap().0;
+            v.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: r.x, row: r.y,
+                modifiers: KeyModifiers::NONE }, &mut c);
+        } else {
+            v.key(key(KeyCode::F(5)), &mut c);
+        }
+        t.draw(|f| v.draw(f, &mut Scene::default())).unwrap();
+        assert_eq!(v.tab, tab);
+        v.owner_panel.as_mut().unwrap().finish(Ok(greeting_doc("after")), false);
+        v.load(&[], None);
+        t.draw(|f| v.draw(f, &mut Scene::default())).unwrap();
+        assert_eq!(v.tab, tab);
+        assert_eq!(v.owner_target(), Some(Target::Entry(Uuid::from_u128(71))));
+        let p = v.owner_panel.as_ref().unwrap();
+        assert!(p.inline());
+        assert_eq!(p.editor.as_ref().unwrap().input.text, "!Hello");
+    }
+}
+
+#[test]
+fn inline_metadata_keys_scroll_the_reader_without_editing_the_draft() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut t = Terminal::new(TestBackend::new(110, 24)).unwrap();
+    let mut c = Clipboard::Memory(String::new());
+    let mut v = inline_greeting(&mut t, &mut c);
+    v.key(key(KeyCode::F(7)), &mut c);
+    t.draw(|f| v.draw(f, &mut Scene::default())).unwrap();
+    assert_eq!(v.tab, 2);
+    assert!(v.max_scroll > 0);
+    let page = usize::from(v.paper.area.height).min(v.max_scroll);
+    for (code, expected) in [(KeyCode::PageDown, page), (KeyCode::PageUp, 0), (KeyCode::End, v.max_scroll),
+        (KeyCode::Home, 0), (KeyCode::Down, 1), (KeyCode::Up, 0)] {
+        v.key(key(code), &mut c);
+        t.draw(|f| v.draw(f, &mut Scene::default())).unwrap();
+        assert_eq!(v.scroll, expected, "{code:?}");
+    }
+    v.key(key(KeyCode::F(8)), &mut c);
+    t.draw(|f| v.draw(f, &mut Scene::default())).unwrap();
+    v.key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT), &mut c);
+    assert!(v.horizontal > 0);
+    v.key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT), &mut c);
+    assert_eq!(v.horizontal, 0);
+    v.key(key(KeyCode::Backspace), &mut c);
+    v.key(key(KeyCode::Char('x')), &mut c);
+    v.paste("ignored");
+    assert_eq!(v.owner_panel.as_ref().unwrap().editor.as_ref().unwrap().input.text, "!Hello");
+    v.key(key(KeyCode::F(6)), &mut c);
+    v.key(key(KeyCode::Char('?')), &mut c);
+    assert_eq!(v.owner_panel.as_ref().unwrap().editor.as_ref().unwrap().input.text, "!?Hello");
+}
+
+#[test]
+fn inline_click_uses_the_pictured_grant_and_toolbar_preserves_the_native_draft() {
+    use ratatui::{Terminal, backend::TestBackend};
+    for tab in [0,1] {
+        let mut v = Inspector::roster(managed(1),"Press".into(),"http://127.0.0.1:1");
+        v.owner_panel.as_mut().unwrap().finish(Ok(instruction_inputs()),false);
+        v.load(&[],None);
+        let mut c = Clipboard::Memory(String::new());
+        let mut t = Terminal::new(TestBackend::new(154,42)).unwrap();
+        let draw = |v:&mut Inspector,t:&mut Terminal<TestBackend>| {
+            t.draw(|f| v.draw(f,&mut Scene::default())).unwrap();
+        };
+        let press = |x,y| MouseEvent { kind:MouseEventKind::Down(MouseButton::Left), column:x, row:y,modifiers:KeyModifiers::NONE };
+        let at = v.rows.iter().position(|&n| matches!(v.owner_tree.target(n), Some(Target::Request(_,id)) if id=="beta")).unwrap();
+        v.activate(Hit::Row(at),&mut c);
+        v.set_tab(tab);
+        draw(&mut v,&mut t);
+        let area = v.paper.area;
+        let (x,y) = (area.y..area.bottom()).find_map(|y| (area.x..area.right()).find(|&x|
+            t.backend().buffer()[(x,y)].symbol()=="p").map(|x|(x,y))).unwrap();
+        let discard_hit = Hit::Action(InspectorAction::DiscardText);
+        let clean = |v:&Inspector| !v.hits.iter().any(|(_, h)| *h == discard_hit);
+        assert!(clean(&v));
+        v.mouse(press(x,y),&mut c);
+        draw(&mut v,&mut t);
+        assert!(clean(&v));
+        v.key(key(KeyCode::Char('!')),&mut c);
+        v.key(key(KeyCode::Backspace),&mut c);
+        draw(&mut v,&mut t);
+        assert!(clean(&v));
+        v.key(key(KeyCode::Char('!')),&mut c);
+        draw(&mut v,&mut t);
+        let panel = v.owner_panel.as_ref().unwrap();
+        assert!(matches!(&panel.mode, Mode::Request(d) if d.id=="beta" && d.scope.epoch==Uuid::from_u128(123)));
+        assert_eq!(panel.editor.as_ref().unwrap().input.text,"**撰** !proof");
+        let slot = |v:&Inspector,h| v.hits.iter().find(|(_,a)| *a==h).unwrap().0;
+        let save = slot(&v,Hit::Action(InspectorAction::SaveText));
+        let discard = slot(&v,discard_hit);
+        assert_eq!(slot(&v,Hit::Wrap).right(),discard.x);
+        assert_eq!(discard.right(),save.x);
+        if tab == 0 {
+            let raw = slot(&v,Hit::Tab(1));
+            v.mouse(press(raw.x+1,raw.y),&mut c);
+        } else {
+            v.key(key(KeyCode::F(5)),&mut c);
+        }
+        v.key(key(KeyCode::F(8)),&mut c);
+        assert_eq!(v.tab,1-tab);
+        assert!(v.working.nowrap);
+        assert_eq!(v.owner_panel.as_ref().unwrap().editor.as_ref().unwrap().input.text,"**撰** !proof");
+        v.key(key(KeyCode::BackTab),&mut c);
+        assert_eq!(v.focus,InspectorAction::SaveText.focus());
+        v.key(key(KeyCode::Left),&mut c);
+        assert_eq!(v.focus,InspectorAction::DiscardText.focus());
+        if tab == 0 { v.key(key(KeyCode::Enter),&mut c); }
+        else { v.mouse(press(discard.x+1,discard.y),&mut c); }
+        draw(&mut v,&mut t);
+        assert!(clean(&v));
+        assert!(v.owner_panel.as_ref().unwrap().editor.is_none());
+        assert_eq!(v.copy_text(false),"**撰** proof");
+    }
+}
+
+#[test]
+fn blur_keeps_distinct_input_edits_without_writing_and_each_discard_is_scoped() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut v = Inspector::roster(managed(1), "Print".into(), "private");
+    v.owner_panel.as_mut().unwrap().finish(Ok(instruction_inputs()), false);
+    v.load(&[], None);
+    let mut c = Clipboard::Memory(String::new());
+    let mut t = Terminal::new(TestBackend::new(180, 52)).unwrap();
+    let draw = |v: &mut Inspector, t: &mut Terminal<TestBackend>| {
+        t.draw(|f| v.draw(f, &mut Scene::default())).unwrap();
+    };
+    let click = |v: &mut Inspector, c: &mut Clipboard, hit: Hit| {
+        let rect = v.hits.iter().find(|(_,h)| *h == hit).unwrap().0;
+        v.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: rect.x+1,
+            row: rect.y, modifiers: KeyModifiers::NONE }, c);
+    };
+    let [a, b] = ["alpha", "beta"].map(|id| v.rows.iter().position(|&n|
+        matches!(v.owner_tree.target(n), Some(Target::Request(_,s)) if s == id)).unwrap());
+    v.set_tab(1);
+    for (i, next, prefix) in [(a,b,"First "), (b,a,"Second ")] {
+        let Node::Entry(index) = v.rows[i] else { panic!() };
+        assert!(v.owner_point(index, 0));
+        v.focus = 2;
+        v.paste(prefix);
+        draw(&mut v,&mut t);
+        click(&mut v,&mut c,Hit::Row(next));
+        assert_eq!(v.row, next);
+        assert!(v.owner_panel.as_ref().unwrap().pending.is_none());
+    }
+    assert_eq!(v.copy_text(false), "First **撰** proof");
+    assert!(matches!(v.key(key(KeyCode::Esc), &mut c), Exit::Stay));
+    draw(&mut v,&mut t);
+    assert!(v.can_save_text() && v.can_save_all() && v.can_discard_all());
+    click(&mut v,&mut c,Hit::Action(InspectorAction::DiscardText));
+    assert_eq!(v.copy_text(false), "**撰** proof");
+    assert!(!v.can_save_text() && v.can_discard_all());
+    click(&mut v,&mut c,Hit::Row(b));
+    assert_eq!(v.copy_text(false), "Second **撰** proof");
+    let Node::Entry(index) = v.rows[b] else { panic!() };
+    assert!(v.owner_point(index, 7));
+    v.focus = 2;
+    v.paste("updated ");
+    assert_eq!(v.owner_panel.as_ref().unwrap().editor.as_ref().unwrap().input.text, "Second updated **撰** proof");
+    draw(&mut v,&mut t);
+    click(&mut v,&mut c,Hit::Action(InspectorAction::DiscardAll));
+    assert_eq!(v.copy_text(false), "**撰** proof");
+    let panel = v.owner_panel.as_ref().unwrap();
+    assert!(panel.pending.is_none() && !panel.paper_active() && !v.can_save_all() && !v.can_discard_all());
+}
+
+#[test]
+fn only_verified_sibling_receipts_advance_parked_request_grants() {
+    let mut after = instruction_inputs();
+    let live = after.live.as_mut().unwrap();
+    live.stamp = "new-stamp".into();
+    let inputs = live.request_inputs.as_mut().unwrap();
+    inputs.revision = "new-revision".into();
+    inputs.rows[0].text = Some("saved alpha".into());
+    inputs.rows[0].effect = RequestEffect::Replaced;
+    let target = Target::Request(Uuid::from_u128(123), "beta".into());
+    for (write, changed) in [(true,false), (true,true), (false,false)] {
+        let mut panel = Panel::new(&managed(1), "private");
+        panel.finish(Ok(instruction_inputs()), false);
+        panel.paper_point(target.clone(), 0);
+        panel.inline_origin(0,0);
+        panel.paste("beta draft ");
+        assert!(panel.park_inline());
+        let mut next = after.clone();
+        if changed {
+            next.live.as_mut().unwrap().request_inputs.as_mut().unwrap().rows[1].text = Some("external edit".into());
+        }
+        assert_eq!(panel.reconcile_drafts(&next,write,true), !write || changed);
+        panel.doc = Some(next);
+        if write && !changed {
+            assert!(panel.can_save_parked(&target));
+            assert!(panel.resume_draft(&target));
+            assert!(matches!(&panel.mode, Mode::Request(d) if d.id == "beta" && d.revision == "new-revision" && d.stamp == "new-stamp"));
+        } else {
+            assert!(panel.parked_text(&target).is_none() && !panel.can_save_all());
+        }
+    }
+}
+
+#[test]
+fn changing_owner_epoch_drops_parked_edits_and_never_retargets_equal_text() {
+    let mut panel = Panel::new(&managed(1), "private");
+    panel.finish(Ok(live_doc("v1","original")),false);
+    panel.paper_point(notebook(),0);
+    panel.inline_origin(0,0);
+    panel.paste("unsaved ");
+    assert!(panel.park_inline());
+    let mut next = live_doc("v2","original");
+    next.live_scope.as_mut().unwrap().epoch = Uuid::from_u128(444);
+    panel.finish(Ok(next),false);
+    assert!(panel.parked_text(&notebook()).is_none());
+    assert!(!panel.can_save_all() && panel.pending.is_none());
+}
+
+#[test]
+fn request_category_delete_pins_all_ids_and_stops_on_changed_neighbors() {
+    let mut v = Inspector::roster(managed(1),"Press".into(),"http://127.0.0.1:1");
+    v.owner_panel.as_mut().unwrap().finish(Ok(instruction_inputs()),false);
+    v.load(&[],None);
+    let mut c = Clipboard::Memory(String::new());
+    let group = v.rows.iter().position(|&n| v.owner_tree.target(n)==Some(&Target::RequestGroup)).unwrap();
+    v.activate(Hit::Row(group),&mut c);
+    v.key(key(KeyCode::Delete),&mut c);
+    assert!(v.owner_panel.as_ref().unwrap().category_dialog());
+    v.key(key(KeyCode::Esc),&mut c);
+    assert!(!v.owner_panel.as_ref().unwrap().paper_active());
+    v.activate(Hit::Work(Command::Delete),&mut c);
+    let p = v.owner_panel.as_mut().unwrap();
+    assert!(p.category_dialog() && p.pending.is_none());
+    let Mode::Request(d) = &p.mode else { panic!() };
+    let id = d.id.clone();
+    let mut next = instruction_inputs();
+    let live = next.live.as_mut().unwrap();
+    live.stamp = "next".into();
+    let inputs = live.request_inputs.as_mut().unwrap();
+    inputs.revision = "after".into();
+    let changed = inputs.rows.iter_mut().find(|r| r.id == id).unwrap();
+    changed.effect = RequestEffect::Excluded;
+    changed.text = None;
+    let mut concurrent = next.clone();
+    concurrent.live.as_mut().unwrap().request_inputs.as_mut().unwrap().rows.iter_mut()
+        .find(|r| r.id != id).unwrap().id = "substitute".into();
+    assert!(p.advance_removal(&concurrent).is_err());
+    assert!(p.advance_removal(&next).unwrap());
+    assert!(matches!(&p.mode,Mode::Request(d) if d.id!=id && d.current(&next)));
 }
 
 fn observed_doc(raw: &str) -> OwnerDocument {
@@ -926,8 +1482,8 @@ fn in_flight_inputs_are_reachable_typed_read_only_leaves_not_a_live_or_aggregate
     v.owner_panel.as_mut().unwrap().finish(Ok(observed_doc(raw)), false);
     v.load(&[], None);
     assert!(matches!(v.owner_target(), Some(Target::Request(_, id)) if id == "d"));
-    v.change_page(Page::History);
-    assert!(v.entries.is_empty() && !v.owner_panel.as_ref().unwrap().observing());
+    v.key(key(KeyCode::F(3)), &mut c);
+    assert!(v.page == Page::Live && v.owner_panel.as_ref().unwrap().observing());
 }
 
 #[test]

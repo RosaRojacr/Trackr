@@ -5,16 +5,16 @@ use clap::Parser;
 #[derive(Parser)]
 #[command(name = "herdr-trackr-tui", about = "Native Trackr dashboard")]
 struct Arguments {
-    /// Local HTTP backend origin; defaults to TASK_TRACKER_API_URL or http://127.0.0.1:8000.
+    /// Local API address. Defaults to TASK_TRACKER_API_URL or http://127.0.0.1:8000.
     #[arg(long)]
     api_url: Option<String>,
     /// Disable animated project-tab scrolling.
     #[arg(long)]
     reduce_motion: bool,
-    /// Internal global shortcut delivery: exact existing dashboard socket; requires --screenshot-hotkey-action. No backend discovery or key injection.
+    /// Send global shortcuts to this existing dashboard socket. Requires --screenshot-hotkey-action. Does not look for a backend or simulate keystrokes.
     #[arg(long, requires = "screenshot_hotkey_action", conflicts_with_all = ["api_url", "reduce_motion"])]
     screenshot_hotkey_socket: Option<std::path::PathBuf>,
-    /// Send take, prompt, or clear to the explicitly supplied dashboard socket and exit.
+    /// Send take, prompt, or clear to the specified dashboard socket and exit.
     #[arg(long, value_enum, requires = "screenshot_hotkey_socket")]
     screenshot_hotkey_action: Option<herdr_trackr::window_control::ScreenshotHotkeyAction>,
 }
@@ -38,7 +38,7 @@ fn main() -> anyhow::Result<()> {
             && url.query().is_none()
             && url.fragment().is_none()
             && url.path() == "/",
-        "The API URL must be a local HTTP origin such as http://127.0.0.1:8000."
+        "Use a local HTTP address without a path, such as http://127.0.0.1:8000."
     );
     tui::run(
         url.as_str().trim_end_matches('/').to_owned(),

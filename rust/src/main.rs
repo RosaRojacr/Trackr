@@ -61,6 +61,19 @@ struct Args {
     #[arg(long, value_name = "PAIRED_LAUNCH_JSON", requires = "database",
           conflicts_with_all = ["migrate_database_only", "recover_prelaunch_runtimes", "extension_state", "workdir", "save_directory"])]
     reattest_cold_legacy: Option<PathBuf>,
+    /// Offline post-reboot recovery of a stopped named installation against its
+    /// restored, launcher-owned Herdr layout. Leaves old owners paused, retains
+    /// their session history, and starts no broker, agents or other services.
+    #[arg(long, value_name = "LAUNCH_JSON", requires = "database",
+          conflicts_with_all = ["reattest_cold_legacy", "migrate_database_only", "recover_prelaunch_runtimes", "extension_state", "workdir", "save_directory"])]
+    reattest_cold_installation: Option<PathBuf>,
+    /// Exact retired receiver for a planned same-boot rotation or witnessed crash recovery.
+    #[arg(long, requires = "reattest_cold_installation", value_name = "BOOT:PID:START")]
+    retired_receiver: Option<String>,
+    /// Recover an idle, disconnected named installation after a receiver crash.
+    /// Restore the saved layout only. Preserve Play generations with owners paused.
+    #[arg(long, requires = "retired_receiver", value_name = "PRE_RESTART_SESSION_JSON")]
+    recover_idle_crash: Option<PathBuf>,
 }
 
 fn migrate_database(database: &Path) -> anyhow::Result<()> {
@@ -116,15 +129,23 @@ async fn serve() -> anyhow::Result<()> {
     if !database.is_absolute() {
         bail!("TASK_TRACKER_DB must be an absolute SQLite file path");
     }
-    if let Some(path) = args.reattest_cold_legacy {
+    let named_recovery = args.reattest_cold_installation.is_some();
+    if let Some(path) = args.reattest_cold_installation.or(args.reattest_cold_legacy) {
         ensure!(path.is_absolute() && path.canonicalize()? == path && database.canonicalize()? == database
             && database.is_file(), "Cold recovery needs canonical existing configuration and database paths");
         let config = herdr_trackr::launcher::LaunchConfig::load(&path)?;
         ensure!(config.database == database && config.backend.canonicalize()? == env::current_exe()?,
             "Cold recovery must run the selected backend against its configured database");
         let _lock = DatabaseLock::acquire(&database)?;
-        let count = herdr_trackr::launcher::reattest_cold_legacy(&path, &config).await?;
-        println!("Re-attested {count} durable legacy workspaces. No agent, queue or private receiver started.");
+        if named_recovery {
+            let count = herdr_trackr::launcher::reattest_cold_installation(
+                &path, &config, args.retired_receiver.as_deref(), args.recover_idle_crash.as_deref(),
+            ).await?;
+            println!("Re-attested {count} durable installation workspaces. Previous owners are paused; no backend or agent started.");
+        } else {
+            let count = herdr_trackr::launcher::reattest_cold_legacy(&path, &config).await?;
+            println!("Re-attested {count} durable legacy workspaces. No agent, queue or private receiver started.");
+        }
         return Ok(());
     }
     if args.migrate_database_only {

@@ -1,6 +1,6 @@
 //! A category archive is exactly one authored subtree. Unlike a session preset it has
 //! no native payload, owner policy, session identifier, or conversation import path.
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use sha2::{Digest, Sha256};
 
@@ -16,18 +16,11 @@ enum CategoryPreset {
 
 impl CategoryPreset {
     fn capture(mut authored: Authored, root: Uuid) -> Result<Self, Error> {
-        // The storage reader already validated the tree (including acyclicity and depth).
-        let selected = authored.categories.iter_mut().find(|c| c.id == root).ok_or(Error::Conflict)?;
-        selected.parent_id = None;
-        let mut selected = HashSet::from([root]);
-        loop {
-            let before = selected.len();
-            for c in &authored.categories {
-                if c.parent_id.is_some_and(|p| selected.contains(&p)) { selected.insert(c.id); }
-            }
-            if before == selected.len() { break; }
-        }
-        authored.categories.retain(|c| selected.contains(&c.id));
+        let selected = authored.subtree_ids(root).ok_or(Error::Conflict)?;
+        authored.categories.retain_mut(|c| {
+            if c.id == root { c.parent_id = None; }
+            selected.contains(&c.id)
+        });
         authored.entries.retain(|e| e.parent_id.is_some_and(|p| selected.contains(&p)));
         Ok(Self::V1 { authored })
     }

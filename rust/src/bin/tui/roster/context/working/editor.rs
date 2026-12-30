@@ -24,7 +24,9 @@ pub(in super::super) struct Editor {
     pub entry: Uuid,
     pub input: Input,
     pub(in super::super) generation: u64,
-    limit: usize,
+    pub(in super::super) inline: bool,
+    active_line: Option<(u64, usize, usize)>,
+    pub(super) limit: usize,
     undo: VecDeque<Edit>,
     redo: Vec<Edit>,
     projection: Projection,
@@ -45,7 +47,7 @@ impl Editor {
     pub(in super::super) fn new(entry: Uuid, saved: Option<&str>, limit: usize) -> Self {
         Self {
             entry, input: Input::new(saved.unwrap_or("")), limit,
-            generation: 0,
+            generation: 0, inline: false, active_line: None,
             undo: VecDeque::new(), redo: Vec::new(), projection: Projection::default(),
             layout_key: None, first: 0, column: None, viewport: Rect::default(), follow: true, drag: false,
             measure: None, horizontal: 0, widest: 0, rails: scrollbar::Rails::default(), click: None,
@@ -62,11 +64,21 @@ impl Editor {
         self.follow();
     }
 
-    fn projection_key(&self, formatted: bool, focused: bool, width: usize) -> LayoutKey {
+    pub(in super::super) fn open_inline(&mut self, first: usize, horizontal: usize) {
+        self.inline = true;
+        self.first = first;
+        self.horizontal = horizontal;
+    }
+
+    fn projection_key(&mut self, formatted: bool, focused: bool, width: usize) -> LayoutKey {
         // Syntax on the caret line stays visible so it can be directly edited.
         let active = (formatted && focused).then(|| {
-            let byte = byte(&self.input.text, self.input.cursor);
-            self.input.text[..byte].rfind('\n').map_or(0, |i| i + 1)
+            let cursor = self.input.cursor;
+            if let Some((generation, pos, start)) = self.active_line && generation == self.generation && pos == cursor { return start; }
+            let at = byte(&self.input.text, cursor);
+            let start = self.input.text[..at].rfind('\n').map_or(0, |i| i + 1);
+            self.active_line = Some((self.generation, cursor, start));
+            start
         });
         (width.max(1), formatted, active, self.generation)
     }
@@ -142,13 +154,18 @@ impl Editor {
         self.record(range, value, |input, range| input.replace_exact(range.start, range.end, value))
     }
 
-    fn record(&mut self, range: Range<usize>, value: &str, apply: impl FnOnce(&mut Input, Range<usize>)) -> Result<(), &'static str> {
+    pub(super) fn validate_text(value: &str) -> Result<(), &'static str> {
         if value.chars().any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t')) {
-            return Err("Draft text accepts UTF-8 without control characters other than Tab, CR and LF.");
+            return Err("Use UTF-8 text. The only control characters allowed are tabs and line breaks.");
         }
+        Ok(())
+    }
+
+    fn record(&mut self, range: Range<usize>, value: &str, apply: impl FnOnce(&mut Input, Range<usize>)) -> Result<(), &'static str> {
+        Self::validate_text(value)?;
         let bytes = byte(&self.input.text, range.start)..byte(&self.input.text, range.end);
         if self.input.text.len() - bytes.len() + value.len() > self.limit {
-            return Err("Draft byte limit reached. Shorten this or another working entry.");
+            return Err("This draft is full. Shorten this entry or another one.");
         }
         if self.input.text[bytes.clone()] == *value {
             self.input.place_text_position(range.end, None);
@@ -242,7 +259,8 @@ impl Editor {
                 return self.record(a..b, value, |input, _| { input.key(key, usize::MAX, true); }).map_err(Into::into);
             }
             KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
-                self.layout(self.projection_key(formatted, true, self.layout_key.map_or(usize::MAX, |k| k.0)));
+                let layout = self.projection_key(formatted, true, self.layout_key.map_or(usize::MAX, |k| k.0));
+                self.layout(layout);
                 let (row, column) = self.projection.position(cursor);
                 let distance = if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
                     usize::from(self.viewport.height).saturating_sub(1).max(1)
@@ -528,10 +546,12 @@ mod tests {
         let ctrl = KeyModifiers::CONTROL;
         editor.key(key(KeyCode::Home, KeyModifiers::SHIFT), true, &mut clipboard).unwrap();
         assert_eq!(editor.input.selected_text().as_deref(), Some("last"));
-        editor.layout(editor.projection_key(true, true, 32));
+        let formatted = editor.projection_key(true, true, 32);
+        editor.layout(formatted);
         assert_eq!(editor.projection.paint(0, seed, None).to_string(), "Heading");
         assert_eq!(editor.projection.paint(2, seed, None).to_string(), "Bold  ");
-        editor.layout(editor.projection_key(false, true, 32));
+        let raw = editor.projection_key(false, true, 32);
+        editor.layout(raw);
         assert_eq!(editor.projection.paint(0, seed, None).to_string(), "## Heading");
         editor.key(key(KeyCode::Char('x'), ctrl), false, &mut clipboard).unwrap();
         assert_eq!(clipboard.paste().unwrap(), "last");

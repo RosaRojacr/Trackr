@@ -10,6 +10,9 @@ pub(super) struct Document {
     pub source: Option<DraftSource>,
     pub categories: Vec<DraftCategory>,
     pub entries: Vec<DraftEntry>,
+    // Only public inline editors are parked. Category edits can change the row
+    // order, but never the entry IDs, and replacing the document drops them all.
+    pub(super) parked: std::collections::HashMap<Uuid, Editor>,
     visible: Vec<bool>,
 }
 impl From<ContextDraft> for Document {
@@ -19,7 +22,8 @@ impl From<ContextDraft> for Document {
 }
 impl Document {
     fn new(id: Uuid, revision: i64, source: Option<DraftSource>, categories: Vec<DraftCategory>, entries: Vec<DraftEntry>) -> Self {
-        let mut doc = Self { id, revision, source, categories, entries, grouping_changed: false, visible: Vec::new() };
+        let mut doc = Self { id, revision, source, categories, entries, grouping_changed: false,
+            parked: Default::default(), visible: Vec::new() };
         doc.refresh_visibility();
         doc
     }
@@ -74,6 +78,82 @@ pub(in super::super) fn user_created_category(id: &str) -> bool {
 
 impl Working {
     pub(super) fn is_snapshot(&self) -> bool { self.doc.as_ref().is_some_and(|d| d.source.is_none()) }
+
+    pub(in super::super) fn has_unsaved(&self) -> bool {
+        self.doc.as_ref().is_some_and(|d| d.source.is_none() && (!d.parked.is_empty() || self.dirty()))
+    }
+
+    pub(in super::super) fn can_save_all(&self) -> bool { self.has_unsaved() }
+    pub(in super::super) fn can_discard_all(&self) -> bool { self.has_unsaved() }
+
+    pub(in super::super) fn save_all(&mut self) {
+        if !self.can_save_all() { return; }
+        // Validate the entire projected copy before moving any parked buffers
+        // into saved Markdown. Existing task text can contain control bytes.
+        let active = self.editor.as_ref().filter(|_| self.dirty());
+        let doc = self.doc.as_mut().unwrap();
+        let message = if self.active { &mut self.message } else { self.root_notice.get_or_insert_default() };
+        let mut remaining = MAX_MARKDOWN_BYTES;
+        for entry in &doc.entries {
+            let bytes = if let Some(edit) = active.filter(|e| e.entry == entry.id).or_else(|| doc.parked.get(&entry.id)) {
+                if let Err(error) = Editor::validate_text(&edit.input.text) {
+                    *message = error.into();
+                    return;
+                }
+                if edit.input.text.len() > MAX_ENTRY_BYTES {
+                    *message = "Draft Markdown must be at most 16 KiB per entry.".into();
+                    return;
+                }
+                edit.input.text.len()
+            } else { entry.markdown.as_ref().map_or(0, String::len) };
+            if bytes > remaining {
+                *message = "This draft is full. Shorten this entry or another one.".into();
+                return;
+            }
+            remaining -= bytes;
+        }
+        for entry in &mut doc.entries {
+            if let Some(edit) = doc.parked.remove(&entry.id) {
+                entry.markdown = Some(edit.input.text);
+            } else if let Some(edit) = active.filter(|e| e.entry == entry.id) {
+                entry.markdown.get_or_insert_default().clone_from(&edit.input.text);
+            }
+        }
+        doc.revision += 1;
+        *message = "Saved in this window only. The original is unchanged.".into();
+    }
+
+    pub(in super::super) fn discard_all(&mut self) {
+        if !self.can_discard_all() { return; }
+        let doc = self.doc.as_mut().unwrap();
+        doc.parked.clear();
+        doc.revision += 1;
+        self.message.clear();
+        if self.dirty() { self.discard(); }
+    }
+
+    pub(in super::super) fn resume_snapshot(&mut self, index: usize, tab: usize) {
+        if self.active { return; }
+        let Some(doc) = &self.doc else { return };
+        let Some(entry) = doc.entries.get(index) else { return };
+        if !doc.parked.contains_key(&entry.id) { return; }
+        let Some(row) = self.rows.iter().position(|r| *r == RowKey::Entry(index)) else { return };
+        self.inline = true;
+        self.active = true;
+        self.mode = tab;
+        self.message.clear();
+        self.select(row);
+        // Selecting in the tree enables the individual actions, not typing.
+        self.blur();
+    }
+
+    pub(in super::super) fn request_close(&mut self) {
+        if !self.active {
+            self.active = true;
+            self.original_under_dialog = true;
+        }
+        self.act(Action::Close);
+    }
     pub(in super::super) fn visible_draft_category(&self, group: usize) -> bool {
         self.doc.as_ref().and_then(|d| d.visible.get(group)).copied().unwrap_or(false)
     }
@@ -124,14 +204,15 @@ impl Working {
         // Never seed a working document from a private file, even if a caller
         // mistakenly passes the live tree. Filtering would also misalign entry indices.
         if public.is_some_and(|rows| rows.iter().any(|e| e.local_source().is_some())) {
-            self.root_notice = Some("Private sources are read-only and cannot be used in task working copies.".into());
+            self.root_notice = Some("Private sources are read-only. You can’t add them to a task’s working copy.".into());
             return;
         }
         if public.is_none() && matches!(command, Command::Write | Command::Move) {
-            self.root_notice = Some("Select a public snapshot entry. F4 opens a separately authorized working copy.".into());
+            self.root_notice = Some("Select a public snapshot entry. Press F4 to open a working copy if you have access.".into());
             return;
         }
         // Only the explicit public read path supplies entries. A refused private grant must never fall back.
+        if self.inline() && !self.leave_inline() { return; }
         self.hits.clear();
         self.chronological = false;
         self.inline = command == Command::Write;
@@ -214,11 +295,11 @@ impl Working {
             Command::Delete if row.is_some() && self.enabled(Action::Delete) => self.act(Action::Delete),
             Command::Delete if category_id == UNCATEGORIZED => self.message = "Uncategorized cannot be deleted.".into(),
             Command::Move if entry.is_some() && row.is_some() => self.act(Action::Move),
-            Command::Move => self.message = "Select an individual snapshot entry to move.".into(),
+            Command::Move => self.message = "Select one snapshot entry to move.".into(),
             Command::Write if entry.is_some() && row.is_some() => self.act(Action::Editor),
             Command::Write => {
                 self.editor = None;
-                self.message = "Select an individual available snapshot entry to edit.".into();
+                self.message = "Select one available snapshot entry to edit.".into();
             }
             Command::NewSubcategory | Command::Edit | Command::Delete => self.message="This category does not exist in the working copy.".into(),
             _ => {}

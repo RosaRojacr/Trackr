@@ -106,12 +106,12 @@
     if (part) normalized.push(part);
     if (!quote && !escaped && normalized.length && normalized.every((p) => ANCHOR.test(p) && imagePath(p))) return normalized;
     const whole = trimmed;
-    if ((quote || escaped) && ANCHOR.test(whole.replace(/^['"]/, "")) && imagePath(whole.replace(/['"\\]+$/, ""))) throw new Error("Image path has unfinished shell quoting or escaping. Nothing was inserted.");
-    if (/^https?:\/\/\S+$/i.test(trimmed) && imagePath(trimmed)) throw new Error("Remote image URLs are not imported. Drop or paste image files, or a backend-local image path.");
+    if ((quote || escaped) && ANCHOR.test(whole.replace(/^['"]/, "")) && imagePath(whole.replace(/['"\\]+$/, ""))) throw new Error("Check for an unclosed quote or a trailing escape in the image path. Nothing was inserted.");
+    if (/^https?:\/\/\S+$/i.test(trimmed) && imagePath(trimmed)) throw new Error("Trackr can’t import images from web links. Drop or paste an image file or a path on the server.");
     if ((!quote && !escaped && normalized.length && normalized.every((p) => !/\s/.test(p) && imagePath(p) && !ANCHOR.test(p)))
-      || (/^\.\.?\//.test(whole) && imagePath(whole)) || ((trimmed[0] === "'" || trimmed[0] === '"') && imagePath(whole) && !ANCHOR.test(whole))) throw new Error("Relative image paths are not imported. Use an absolute path or ~/ on the backend host, or drop a browser File.");
+      || (/^\.\.?\//.test(whole) && imagePath(whole)) || ((trimmed[0] === "'" || trimmed[0] === '"') && imagePath(whole) && !ANCHOR.test(whole))) throw new Error("Use an absolute path or ~/ on the server instead of a relative path, or drop the image file here.");
     if (!/[\r\n]/.test(trimmed) && ANCHOR.test(whole) && imagePath(whole)) {
-      if (quote || escaped) throw new Error("Image path has unfinished shell quoting or escaping. Nothing was inserted.");
+      if (quote || escaped) throw new Error("Check for an unclosed quote or a trailing escape in the image path. Nothing was inserted.");
       if (/(?<!\\)\s(?:\/|~\/|file:\/\/|\.\.?\/|[A-Za-z]:[\\/]|\\\\)/i.test(whole)) throw new Error("Quote or shell-escape each image path separately. Nothing was inserted.");
       return [whole];
     }
@@ -167,7 +167,7 @@
     new ResizeObserver(syncMirrorSize).observe(input);
     const reason = () => {
       const x = context();
-      return !x.draft || !x.open ? "Open a task description before attaching images." : x.draft.projectId !== x.projectId ? "This image draft belongs to another project. Reopen it in its project." : input.disabled || input.matches(":disabled") ? "This description is disabled. No images were added." : x.native ? "Observed native tasks are read-only; image input was not added." : !x.supported ? "This operation does not accept image attachments. Nothing was inserted." : x.busy || x.uncertain ? "Wait for the pending change or reconcile its outcome before attaching images." : x.draft.imagesReading ? "Wait for the current image import before attaching more images." : "";
+      return !x.draft || !x.open ? "Open a task description before attaching images." : x.draft.projectId !== x.projectId ? "Reopen the project this draft belongs to before adding images." : input.disabled || input.matches(":disabled") ? "You can’t edit this description right now. No images were added." : x.native ? "Observed native tasks are read-only. No images were added." : !x.supported ? "This operation does not accept image attachments. Nothing was inserted." : x.busy || x.uncertain ? "Wait for the pending change to finish or check whether it went through before adding images." : x.draft.imagesReading ? "Wait for this import to finish before adding more images." : "";
     };
     const render = () => {
       const x = context(), c = x.draft?.composer, focusedCard = band.contains(document.activeElement) ? document.activeElement.dataset.imageId : null; ink.replaceChildren(); band.replaceChildren();
@@ -186,7 +186,7 @@
           const dims = entry.dims ? entry.dims.join("x") : "Dimensions unavailable";
           card.type = "button"; card.className = "task-image-card"; card.style.setProperty("--attachment-color", PALETTE[index % PALETTE.length]);
           card.dataset.imageId = String(entry.id);
-          card.setAttribute("aria-label", `Image #${index + 1}, ${dims}. Select its inline token; Delete or Backspace removes the image.`);
+          card.setAttribute("aria-label", `Image #${index + 1}, ${dims}. Select the image marker, then press Delete or Backspace to remove the image.`);
           card.disabled = Boolean(reason()); card.dataset.selected = String(document.activeElement === input && c.atoms.some((a) => a.id === entry.id && input.selectionStart < a.end && input.selectionEnd > a.start));
           title.className = "task-image-card-title"; title.textContent = label(index + 1); photo.className = "task-image-card-photo"; photo.textContent = ICON; photo.setAttribute("aria-hidden", "true");
           caption.className = "task-image-card-dimensions"; caption.textContent = dims; card.append(title, photo, caption);
@@ -199,10 +199,10 @@
       const tooLong = Boolean(c && input.maxLength >= 0 && length > input.maxLength);
       const validation = tooLong ? `Description exceeds ${input.maxLength} characters after inline image markers expand. Shorten the description before saving.` : "";
       input.setCustomValidity(validation);
-      status.textContent = x.draft?.imagesReading ? "Importing image bytes; wait before saving. Closing or switching discards this pending import." : validation;
-      notice.hidden = !c?.migration; notice.textContent = c?.migration ? "Existing images had no saved inline positions. Their chips were appended; saving records these positions. Cancel leaves the saved task unchanged." : "";
+      status.textContent = x.draft?.imagesReading ? "Importing images… Wait before saving. Closing or switching away discards this import." : validation;
+      notice.hidden = !c?.migration; notice.textContent = c?.migration ? "Some images had no saved position, so their markers are at the end of the description. Save to keep these positions or cancel to leave the task unchanged." : "";
       help.hidden = x.supported;
-      help.textContent = x.supported ? "" : "This operation does not accept images; file/path drop and image paste are rejected.";
+      help.textContent = x.supported ? "" : "You can’t drop or paste images or image paths here.";
       band.hidden = !c?.entries.length; const readOnly = Boolean(x.draft?.imagesReading || x.native); if (input.readOnly !== readOnly) input.readOnly = readOnly;
       if (focusedCard) [...band.children].find((card) => card.dataset.imageId === focusedCard && !card.disabled)?.focus({ preventScroll: true });
       syncMirrorSize();
@@ -268,7 +268,7 @@
     input.addEventListener("select", normalizeSelection); input.addEventListener("keyup", () => { normalizeSelection(); selectionBias = 0; }); input.addEventListener("pointerdown", () => { selectionBias = 0; }); input.addEventListener("pointerup", normalizeSelection);
     input.addEventListener("copy", normalizeSelection); input.addEventListener("cut", normalizeSelection);
     input.addEventListener("dragstart", (event) => {
-      const c = state(); if (c?.atoms.some((a) => input.selectionStart < a.end && input.selectionEnd > a.start)) { event.preventDefault(); onError(new Error("Image tokens cannot be dragged as plain text. Delete the token to remove it, or drop/paste the image at its new caret position.")); }
+      const c = state(); if (c?.atoms.some((a) => input.selectionStart < a.end && input.selectionEnd > a.start)) { event.preventDefault(); onError(new Error("You can’t drag an image marker. To move the image, delete its marker, then drop or paste the image where you want it.")); }
     });
     input.addEventListener("scroll", syncMirrorSize); input.addEventListener("focus", render);
     input.addEventListener("blur", () => { for (const node of surface.querySelectorAll('[data-selected="true"]')) node.dataset.selected = "false"; for (const node of band.querySelectorAll('[data-selected="true"]')) node.dataset.selected = "false"; });
@@ -289,22 +289,22 @@
       const live = () => { const current = context(); return owned() && current.supported && !current.native && !current.busy && !current.uncertain && !input.disabled && !input.matches(":disabled") && input.value === original; };
       const [start, end] = selectionRange(c, before.selection[0], before.selection[1]), retained = new Set(c.atoms.filter((a) => a.end <= start || a.start >= end).map((a) => a.id));
       const existing = c.entries.filter((entry) => retained.has(entry.id)).map((entry) => entry.image), count = files ? files.length : paths.length;
-      if (existing.length + count > 20) throw new Error("At most 20 images are allowed. No images were added.");
-      if (files && files.some((f) => !f.size)) throw new Error("Every image must be nonempty. No images were added.");
-      if (files && files.some((f) => f.size > 10 * 1024 * 1024)) throw new Error("Cannot add image. 10 MiB max per image.");
-      if (files && existing.reduce((total, image) => total + byteLength(image), 0) + files.reduce((total, file) => total + file.size, 0) > 32 * 1024 * 1024) throw new Error("Cannot add image. 32 MiB max memory for image attachments.");
+      if (existing.length + count > 20) throw new Error("You can attach up to 20 images. No images were added.");
+      if (files && files.some((f) => !f.size)) throw new Error("An image file is empty. No images were added.");
+      if (files && files.some((f) => f.size > 10 * 1024 * 1024)) throw new Error("Each image must be 10 MiB or smaller. No images were added.");
+      if (files && existing.reduce((total, image) => total + byteLength(image), 0) + files.reduce((total, file) => total + file.size, 0) > 32 * 1024 * 1024) throw new Error("Image attachments can total up to 32 MiB. No images were added.");
       draft.imagesReading = true; render(); onChange();
       try {
         const images = files ? await Promise.all(files.map(async (file) => {
           const type = mime(new Uint8Array(await file.slice(0, 12).arrayBuffer()));
           if (!type) throw new Error(`${file.name || "Clipboard image"}: PNG, JPEG, GIF or WebP required. No images were added.`);
-          const data = await new Promise((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result).split(",")[1]); reader.onerror = reader.onabort = () => reject(new Error("Image reading failed. No images were added.")); reader.readAsDataURL(file); });
+          const data = await new Promise((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result).split(",")[1]); reader.onerror = reader.onabort = () => reject(new Error("Couldn’t read an image file. No images were added.")); reader.readAsDataURL(file); });
           return { type: "image", data, mimeType: type };
         })) : (await importPaths(paths)).images;
         if (!live()) { if (owned()) throw new Error("The description changed or became unavailable during image import. No images were added."); return; }
-        if (!Array.isArray(images) || images.length !== count || images.some((image) => image?.type !== "image" || typeof image.data !== "string" || !image.data || !["image/png", "image/jpeg", "image/gif", "image/webp"].includes(image.mimeType))) throw new Error("The image import response did not confirm the exact batch. No images were added.");
-        if (images.some((image) => byteLength(image) > 10 * 1024 * 1024)) throw new Error("Cannot add image. 10 MiB max per image.");
-        if ([...existing, ...images].reduce((total, image) => total + byteLength(image), 0) > 32 * 1024 * 1024) throw new Error("Cannot add image. 32 MiB max memory for image attachments.");
+        if (!Array.isArray(images) || images.length !== count || images.some((image) => image?.type !== "image" || typeof image.data !== "string" || !image.data || !["image/png", "image/jpeg", "image/gif", "image/webp"].includes(image.mimeType))) throw new Error("Trackr couldn’t verify all the imported images. No images were added.");
+        if (images.some((image) => byteLength(image) > 10 * 1024 * 1024)) throw new Error("Each image must be 10 MiB or smaller. No images were added.");
+        if ([...existing, ...images].reduce((total, image) => total + byteLength(image), 0) > 32 * 1024 * 1024) throw new Error("Image attachments can total up to 32 MiB. No images were added.");
         input.setSelectionRange(...before.selection); insertImages(images, before);
       } catch (error) { if (owned()) throw error; }
       finally { if (epoch === ownEpoch) { draft.imagesReading = false; if (context().draft === draft) { render(); onChange(); } } }
@@ -343,7 +343,7 @@
       retain() { const c = state(); if (c) c.selection = [input.selectionStart, input.selectionEnd, input.selectionDirection]; },
       render,
       payload() {
-        const c = state(); if (!c || input.value !== c.text) throw new Error("Description image positions are not synchronized. Reopen the retained draft before saving.");
+        const c = state(); if (!c || input.value !== c.text) throw new Error("The image positions no longer match the description. Reopen your draft before saving.");
         compact(c, input); const description = expandedText(c);
         if (input.maxLength >= 0 && expandedLength(c) > input.maxLength) throw new Error(`Description exceeds ${input.maxLength} characters after inline image markers expand.`);
         return { description: description || null, images: c.entries.map((e) => e.image) };

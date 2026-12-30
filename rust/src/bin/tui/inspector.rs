@@ -339,17 +339,17 @@ impl State {
                         None => { let _ = writeln!(overlay.text, "Goal: no structured report · {disposition}\nNo replay permission."); }
                     }
                     match attempt.disposition.as_str() {
-                        "retry_scheduled" => overlay.text.push_str("Queue decision: one retry scheduled, not proof of dispatch. Reopen these Task Details to check the next attempt ID and report.\n"),
-                        "repair_scheduled" => overlay.text.push_str("Queue decision: changed-approach repair scheduled for the same owner, not proof of dispatch. Compare the linked evidence and reopen these Task Details for the repair attempt ID and result.\n"),
-                        "diagnostic_scheduled" => overlay.text.push_str("Queue decision: read-only reconciliation scheduled. Inspect the linked attempt’s fresh readback. Do not repeat the original action.\n"),
+                        "retry_scheduled" => overlay.text.push_str("Queue decision: one retry scheduled. This is not proof of dispatch. Reopen Task Details to see the next attempt ID and report.\n"),
+                        "repair_scheduled" => overlay.text.push_str("Queue decision: changed-approach repair scheduled for the same owner. It may not have started yet. Compare the linked evidence, then reopen Task Details for the repair attempt ID and result.\n"),
+                        "diagnostic_scheduled" => overlay.text.push_str("Queue decision: read-only reconciliation scheduled. Check the linked attempt for the latest result. Do not repeat the original action.\n"),
                         "prerequisite_wait" => {
-                            overlay.text.push_str("Queue decision: waiting for prerequisite success. No dispatch or user decision while waiting. Recheck these exact prerequisite tasks in this project:\n");
+                            overlay.text.push_str("Queue decision: waiting for prerequisite success. This task can't start and needs no decision yet. Check these tasks in this project:\n");
                             for id in &attempt.wait_prerequisite_ids {
                                 let _ = writeln!(overlay.text, "  {id}");
                             }
-                            overlay.text.push_str("After all succeed, the original admission guards still apply. Reopen this task’s history for the next attempt and its result. Play or elapsed time does not clear this wait.\n");
+                            overlay.text.push_str("Neither Play nor waiting longer can bypass these prerequisites. Once they succeed, the original start conditions still apply. Reopen this task's history to see the next attempt and result.\n");
                         }
-                        "waiting" | "escalated" => overlay.text.push_str("Queue decision: held at this attempt. Check this task’s recovery incident and any decision bound to this attempt before acting. Play does not release the hold.\n"),
+                        "waiting" | "escalated" => overlay.text.push_str("Queue decision: attempt on hold. Review the recovery details and any decision for this attempt before acting. Play does not release the hold.\n"),
                         _ => {}
                     }
                     overlay.text.push('\n');
@@ -374,7 +374,7 @@ impl State {
                     let latest = if open { "Outstanding uncertainty" } else { "Last observation" };
                     let _ = writeln!(overlay.text, "First observation: {}\n{latest} ({}): {}\nCleanup: {}\nProgress: {}",
                         recovery.first_failure, recovery.observation, recovery.detail,
-                        recovery.cleanup_phase.as_deref().unwrap_or("no cleanup proof"), recovery.progress);
+                        recovery.cleanup_phase.as_deref().unwrap_or("not confirmed"), recovery.progress);
                     for (label, values) in [("Recent actions", recovery.recent_actions), ("Reported capabilities", recovery.capabilities)] {
                         let _ = write!(overlay.text, "{label}: ");
                         if values.is_empty() { overlay.text.push_str("none recorded"); }
@@ -384,7 +384,7 @@ impl State {
                         }
                         overlay.text.push('\n');
                     }
-                    let _ = writeln!(overlay.text, "Guarded stop: {}\nRetry spent: {} · Play generation: {}\nFirst/last/deadline (Unix ms): {}/{}/{}",
+                    let _ = writeln!(overlay.text, "Guarded stop: {}\nRetry used: {} · Play generation: {}\nFirst/last/deadline (Unix ms): {}/{}/{}",
                         recovery.stop_state.as_deref().unwrap_or("none recorded"),
                         recovery.retry_spent, recovery.play_generation, recovery.first_ms, recovery.last_ms, recovery.deadline_ms);
                     if recovery.elapsed_ms != 0 || recovery.run_id.is_some() {
@@ -500,7 +500,7 @@ pub(super) fn native_activity(task: &Task) -> Option<&'static str> {
             NativeTaskActivity::Idle => "idle",
             NativeTaskActivity::Offline if super::failed_terminal_task(task) => "offline",
             NativeTaskActivity::Offline => "offline · outcome unknown",
-            NativeTaskActivity::Archived => "archived · non-executable",
+            NativeTaskActivity::Archived => "archived · can't run",
         })
 }
 
@@ -555,7 +555,7 @@ fn activity<'a>(app: &App, task: &'a Task) -> Vec<Event<'a>> {
     {
         events.push(Event {
             kind: EventFilter::Output,
-            title: "Herdr observation diagnostic".into(),
+            title: "Herdr diagnostics".into(),
             text: Cow::Borrowed(diagnostic),
         });
     }
@@ -572,7 +572,7 @@ fn activity<'a>(app: &App, task: &'a Task) -> Vec<Event<'a>> {
             title: if task.native_source.is_some() {
                 "Observed Herdr output"
             } else {
-                "Retained execution output"
+                "Saved execution output"
             }
             .into(),
             text: Cow::Borrowed(output),
@@ -598,7 +598,7 @@ fn activity<'a>(app: &App, task: &'a Task) -> Vec<Event<'a>> {
         if record["source"] == reference {
             events.push(Event {
                 kind: EventFilter::Routing,
-                title: "Retained routing decision".into(),
+                title: "Saved routing decision".into(),
                 text: Cow::Owned(
                     serde_json::to_string_pretty(record).unwrap_or_else(|_| record.to_string()),
                 ),
@@ -707,19 +707,19 @@ pub(super) fn prerequisite_details(app: &App, task: &Task) -> String {
         return String::new();
     }
     let mut text = if task.blocked_by.is_empty() {
-        "PREREQUISITES · No current admission blockers\n".to_owned()
+        "PREREQUISITES · None blocking this task\n".to_owned()
     } else {
         format!(
-            "BLOCKED · Waiting for {} prerequisite(s), not a failure\n",
+            "BLOCKED · Unmet prerequisites: {}. Waiting isn't a failure.\n",
             task.blocked_by.len()
         )
     };
-    text.push_str("Prerequisites must be Done without failed execution; any latest goal disposition must be achieved. [] means no explicit prerequisites. Manual Doing cannot bypass.\n");
+    text.push_str("Each prerequisite must be Done without a failed run. If it has a goal status, the latest status must be achieved. [] means no explicit prerequisites. Moving this task to Doing can't bypass these checks.\n");
     for id in &task.prerequisite_ids {
         let state = if task.blocked_by.contains(id) {
             "UNRESOLVED"
         } else {
-            "No current admission blocker"
+            "Not blocking this task"
         };
         if let Some((index, prerequisite)) = app
             .tasks
@@ -843,7 +843,7 @@ fn details_body(app: &App, task: &Task, width: u16, height: u16) -> view::Body {
         (
             "Trigger mode",
             Line::raw(if task.native_source.is_some() {
-                "fifo · native observation; non-executable"
+                "fifo · observed only, can't run"
             } else {
                 task.trigger_mode.label()
             }),
@@ -1214,9 +1214,9 @@ fn activity_body(app: &App, task: &Task, width: u16, height: u16) -> view::Body 
             + 1
     });
     let empty = Paragraph::new(if events.is_empty() {
-        "No retained activity records for this task."
+        "No saved activity for this task."
     } else {
-        "No retained events match this filter."
+        "No saved events match this filter."
     })
     .style(view::normal().fg(Color::DarkGray))
     .wrap(Wrap { trim: false });
@@ -1642,7 +1642,7 @@ pub(super) fn action(app: &mut App, action: Action) {
                 let id = task.id;
                 let managed = task.native_source.is_none();
                 if managed {
-                    text.push_str("\nGoal attempts and worker recovery (oldest first; separate from execution state)\nPlay permits eligible work. It does not change the owner, answer a decision or authorize replay of uncertain effects.\n");
+                    text.push_str("\nGoal attempts and worker recovery (oldest first, separate from run status)\nPlay lets eligible work start. It doesn't change the owner, make decisions or authorize repeating an action whose outcome is unknown.\n");
                 }
                 app.inspector.open("Task Details", None, text);
                 let overlay = app.inspector.overlay.as_mut().unwrap();
@@ -1667,7 +1667,7 @@ pub(super) fn action(app: &mut App, action: Action) {
                 }
                 let events = activity(app, task);
                 if events.is_empty() {
-                    text.push_str("\n\nNo retained activity records for this task.");
+                    text.push_str("\n\nNo saved activity for this task.");
                 }
                 for event in events {
                     text.push_str(&format!("\n\n{}\n{}", event.title, event.text));
@@ -1769,7 +1769,7 @@ pub(super) fn action(app: &mut App, action: Action) {
         }
         Action::Help => app
             .inspector
-            .open("Keyboard Shortcuts", Some(super::graphics::IconKind::Keyboard), format!("SELECTORS\nShift+Left/Right or < / > adjusts the focused selector; plain arrows focus, Enter activates.\nName/HEX keep shifted text selection. Bottom controls show the applicable keys.\n\n{HELP}\n\nTODOS\nT / F9 opens canonical Todos for all tasks and observed project sources.\nTab changes Sources/Lists/Inspector/Draft/History/Outcomes; Enter selects a source/list.\nSources: O observe, E edit binding, U unbind. Other panes: E edits native operation JSON.\nF2 refreshes; F5 explicitly accepts latest identity/revision; Ctrl+S sends guarded intent.\nH history; N next page; PgUp/PgDn scroll full text. Esc closes retaining drafts.\nCtrl+Y in a draft, or Y outside it, replays the exact pending/uncertain operation UUID and guards.\nChecklist CLOSED includes abandoned items and never completes execution.\n\nINSPECTOR CONTROLS\nFocused Details: Enter opens full description and configuration; I copies the full task ID.\nFocused Activity: F opens the event filter; O opens all retained diagnostics and output.\nClick Incoming/Outgoing headings to collapse; ⋮ opens connection edit/navigation actions.\nClick an activity record to read its complete retained content.\nDropdowns: Up/Down selects; Enter activates; Esc or click outside dismisses.")),
+            .open("Keyboard Shortcuts", Some(super::graphics::IconKind::Keyboard), format!("SELECTORS\nArrows move focus. Shift+Left/Right or < / > changes the focused option. Enter activates it.\nIn Name and HEX, Shift+arrows selects text. The footer shows available shortcuts.\n\n{HELP}\n\nTODOS\nT / F9 opens Todos for all tasks and observed sources in the project.\nTab cycles through Sources, Lists, Inspector, Draft, History and Outcomes.\nPress Enter to select a source or list. In Sources, O grants read access, E grants edit access and U unbinds. Elsewhere, E opens the native JSON editor.\nF2 refreshes. F5 accepts the latest list identity and revision. Ctrl+S submits the change against that revision.\nH opens history. N shows the next page. PgUp/PgDn scroll. Esc closes Todos and keeps drafts.\nFor pending or uncertain requests, Ctrl+Y in Draft or Y elsewhere retries the same operation with its original ID and checks.\nCLOSED includes abandoned items. Closing the checklist doesn't complete the run.\n\nINSPECTOR CONTROLS\nDetails: Enter opens the full description and settings. I copies the full task ID.\nActivity: F opens the filter. O shows all saved diagnostics and output.\nClick Incoming or Outgoing to collapse a section. Use ⋮ to edit a connection or open a linked task.\nClick an activity record to read it in full.\nDropdowns: Up/Down selects, Enter activates. Press Esc or click outside to close.")),
         Action::Status => {
             let mut text = status(app);
             text.push_str("\n\nWorkspace:\n");
@@ -1789,12 +1789,12 @@ pub(super) fn action(app: &mut App, action: Action) {
             }
             if let Some(wait) = &app.queue.idle_wait {
                 use std::fmt::Write;
-                let _ = write!(text, "\n\nIdle admission: {}\nTask: {}\nNamed owner: ", wait.stage, wait.task_id);
+                let _ = write!(text, "\n\nWaiting to start: {}\nTask: {}\nNamed owner: ", wait.stage, wait.task_id);
                 match wait.owner_id {
                     Some(id) => { let _ = write!(text, "{id}"); }
                     None => text.push_str("none recorded"),
                 }
-                let _ = write!(text, "\nSince (Unix ms): {}\nNext readback: {}", wait.since_ms, wait.next_readback);
+                let _ = write!(text, "\nSince (Unix ms): {}\nNext check: {}", wait.since_ms, wait.next_readback);
             }
             text.push_str(&format!(
                 "\n\nPlayback requested: {} · quota hold: {}",
@@ -1802,7 +1802,7 @@ pub(super) fn action(app: &mut App, action: Action) {
             ));
             if let Some(operation_id) = app.queue.maintenance.operation_id {
                 text.push_str(&format!(
-                    "\n\nAdmission-only maintenance: {operation_id}\nCurrent work can finish; queued work waits. Play records desired intent and cannot bypass the hold. Only the owning operation may release it; release does not fabricate Play or retry failed tasks. Ordinary Pause still pauses active turns at model/tool boundaries."
+                    "\n\nMaintenance: {operation_id}\nCurrent work can finish, but queued work must wait. Play records your request without bypassing the hold. Only this maintenance operation can lift the hold. Lifting it doesn't turn on Play or retry failed tasks. Pause still stops active turns between model or tool calls."
                 ));
             }
             app.inspector.open("Application Status", None, text);
@@ -2261,7 +2261,7 @@ pub(super) fn status(app: &App) -> String {
     }
     if let Some(pair) = app.connections.focused_portal() {
         return format!(
-            "Source: {} · column {} / border x {} / row {}\nTarget: {} · column {} / border x {} / row {}\nConnection: {}\n{} endpoints overlap here; repeated click or F6 / arrows cycles distinct pairs. Alt+S shows these details.",
+            "Source: {} · column {} / border x {} / row {}\nTarget: {} · column {} / border x {} / row {}\nConnection: {}\n{} endpoints overlap here. Click again or use F6 or the arrow keys to cycle through pairs. Alt+S shows these details.",
             task_label(app, &pair.source),
             pair.source_endpoint.column + 1,
             pair.source_endpoint.border_x,
@@ -2295,7 +2295,7 @@ pub(super) fn status(app: &App) -> String {
     }
     if app.queue.maintenance.operation_id.is_some() {
         return format!(
-            "Maintenance · current work can finish; queued work waits · Play intent {} (not a bypass)",
+            "Maintenance · Queued work waits. Current work can finish. Play: {}",
             if app.queue.playing { "on" } else { "off" }
         );
     }
@@ -2304,9 +2304,9 @@ pub(super) fn status(app: &App) -> String {
     }
     if app.queue.usage.paused {
         return if app.queue.playing {
-            "Usage held · armed for automatic resume"
+            "Usage hold · Auto-resume on"
         } else {
-            "Usage held · playback paused"
+            "Usage hold · Playback paused"
         }
         .into();
     }
@@ -2322,7 +2322,7 @@ pub(super) fn status(app: &App) -> String {
         return app.connections.message.clone();
     }
     if app.interventions.project_pending(app.project_id) {
-        return "Awaiting human · execution paused".into();
+        return "Waiting for input · Execution paused".into();
     }
     if app.queue.playing {
         return "Playing".into();
@@ -2485,18 +2485,18 @@ pub(super) fn footer(frame: &mut Frame, app: &mut App, area: Rect, geometry: &mu
 }
 
 const HELP: &str = concat!(
-    "CLEAN-UP\nShift+U Clean-up: delete all Done tasks in the active project, across owners. Herdr history is unchanged.\n\n",
-    "SCREENSHOTS\nAlt+Shift+Z Take Screenshot: native-resolution full-screen PNG into Screenshots/Armed.\nAlt+Shift+X Prompt Agent with Screenshots: image-only native input to the main-header owner, then archive that batch.\nAlt+Shift+C Clear Screenshots: move all Armed PNGs to Screenshots/Archived without sending or deleting.\nHyprland Lua registers and verifies these keys globally while the launcher-owned Foot dashboard runs, delivering Take/Prompt/Clear directly to that dashboard's private action socket without key synthesis or foreground changes. Startup waits up to five seconds off the render thread for that window to map. Registration failures are logged to the dashboard journal. Existing Alt+Shift bindings disable global registration; local TUI shortcuts remain available.\nPlain F10 retains checklist disclosure.\nRequires grim/Wayland for capture and this Screenshots connector in the selected OMP root.\nRejected input stays Armed; unconfirmed prompts are never retried automatically.\n\n",
-    "BOARD\nN New task · A Agents · E Edit task/connection · D Duplicate · Del Delete\nC / F8 Pick connection endpoints · Enter selects · Esc cancels\nSpace Project Play/Pause · R Refresh · V Kanban/Graph · Q / Esc Quit\nB / Shift+B or ‹ / › selects a managed agent or observed native identity\nSelecting an owner filters Kanban tasks and counters and centers its Graph lane\nGraph retains every project lane; selecting any task follows its owner\nNew managed tasks default to the selected managed agent and its exact model\nNative or unowned selections require explicitly choosing a named New Task owner\nThe initial owner stays first; remaining choices follow lane order\nShared model agent is not selectable; empty rosters require creating an agent\nExisting model-owned edits preserve ownership unless explicitly reassigned\nDuplicate preserves ownership; deleted owners reconcile without retargeting stale drafts\nTask numbers, IDs and persisted order do not change with selection\nB or selector arrows can change owners while picking a Connection destination\nFollowing a linked endpoint selects that exact task and its owner without execution\nConditional Connection sources remain routing barriers until resolved\nArrows move focus; Tab / Shift+Tab select tasks or columns\nPgUp/PgDn scroll inspector · Graph wheel zooms (50–300%) · blank drag pans · 0 resets\nG or the Lucide control beneath zoom switches Top to bottom / Left to right\nEach agent has an independent ordered lane; implicit arrows never cross owners\nLane labels show agent name and exact model; exterior tint continues beyond content\nCards, checklists, loops and explicit saved connections retain their behavior\nDrag managed cards/order arrows to reorder; native positions stay fixed\nNative cards and display-order arrows are read-only, not execution dependencies\nF6 Select/cycle saved connection · Enter edits selected route\nF7 Task/Routing inspector · J Review decision · Y Retry · X Cancel decision\n[ / ] Decision history · H Routing history · Alt+S Full application status\nHover usage bars/reset timers for provider, quota window and reset details\n",
-    "\nPLAYBACK\nPlay/Pause is project-wide; selecting an agent never plays it\nStartup restores recorded Play intent; explicit Pause stays paused\nPlay does not change owners, answer decisions or authorize uncertain replay\nTask Details shows each goal attempt, decision and next check\nAt limit 1, an ordinary paused FIFO head waits. A paused named owner's pending\ngoal retry or repair can yield the free slot to independent eligible work.\nPrerequisites and ordered route barriers still apply; no owner is substituted.\nAgent Pause holds only that owner in parallel mode; project Pause holds all new admission\nThe Linux backend best-effort inhibits idle lock/sleep while ordinary playback,\nqueue or orchestration/routing work remains active across any project\nQuota waits retain the inhibitor; Active/AFK and dashboard visibility do not affect it\nClosing the dashboard does not release it; pause/completion/failure/closure releases\nonly when no other project requests playback. Shutdown releases all owned handles\nUnavailable D-Bus logs diagnostics without altering playback; no forced unlock or timeout changes\n",
-    "\nHUMAN TASKS & DECISIONS\nDecisions / Alt+D reopens pending human tasks, dialogues and routing decisions\nLater / Esc closes without resolving; execution remains paused\nDone completes a human task; dialogue text answers only the current prompt\nRouting choices show destinations and require explicit confirmation\n",
-    "\nINSPECTOR\nF4 Focus inspector/board · Alt+1 Details · Alt+2 Connections · Alt+4 Activity\nArrows focus nearby tabs, links and actions without opening them. Enter opens the focused control. Tab switches tabs.\nPgUp/PgDn scroll · Home/End first/last · Esc returns\nAlt+Up/Down resize; or drag the centered grip on the top divider\nWhen the divider is focused, Up/Down resize; Left/Right move focus\nAlt+3 opens Context for the selected task; C opens it from full Task details. F2 refreshes a delegated read.\nClick task heading for full title; status for full diagnostics\n",
-    "\nPROJECTS\nShift+Left/Right Switch project · Alt+N or + New Workspace · Alt+R Rename\nNew Workspace creates immediately on the Editable source when configured, or on the sole source of a single-source installation. Paired creation requires the connected normal two-source Herdr viewer. Existing conversations stay in their original workspace. An unresolved create retries the same operation.\nHover or focus the selected project tab for its native source and editor capability. Editing requires a verified live connection to the exact owner; source alone grants no access.\nAlt+Delete Delete with confirmation · Alt+H Imported history\nCtrl+S Save project · Ctrl+O Load project · Esc cancels picker",
-    "\nRight-click a workspace tab, or press Menu / Shift+F10 for the focused or active workspace. Choose Set Workspace Goals (G) to edit optional plain text, up to 5000 characters. Enter adds a line; Ctrl+S saves, Esc cancels. Save an empty field to clear it.",
-    "\n\nGRAPH TASK OWNERSHIP\nDrag a task or any attached todo node to move the group. Click a todo without dragging to inspect it. Drop an inactive Default or Agentic Loop group in another named agent lane before, between or after its tasks to set its FIFO position and assign that agent and its exact model together. An empty lane accepts its first task. Within the original lane, drop on a task or FIFO arrow to reorder. Native observations, human tasks and active work cannot be reassigned. Esc cancels.",
-    "\n\nAGENTS & LIMITS\nA opens roster · N New · E Edit · Space Agent Play/Pause\nWhen both sources are configured, open the normal two-source Herdr viewer and select an Editable workspace to add an agent. Existing agents stay in their original workspace.\nD/Delete immediately removes the selected agent, including its active work; task and session history remain\nNew is disabled at capacity; backend rejects creation atomically; raise limit to add agents\nCapacity cannot be reduced below the existing roster count\nArrows move focus; Enter activates the focused button\nName, color and model are editable; HEX requires lowercase #rrggbb\nShift+Left/Right or ‹ / › on Color cycles the shared pastel palette\nNamed same-model identities retain independent conversations",
-    "\n\nFORMS\nOne scrollable body; fixed header and footer remain reachable on resize\n↑↓←→ Focus · Enter Activate · Tab / Shift+Tab Fields · Ctrl+S Save · Esc Cancel\nCtrl+C Copy selection · Ctrl+V Paste · mouse Select/text · wheel Scroll\nDefault / Agentic Loop / Prompt User to Complete Task / Ask User preserve draft fields\n? / F1 opens this help. Existing playback, routing and validation semantics remain authoritative.",
-    "\n\nMULTILINE EDITORS\nDrag a field's centered bottom-border grip down to expand or up to shrink.\nAlt+Up/Down in a field, or Up/Down on its focused grip, resizes one row at a time.\nCtrl+E maximizes/retracts without changing text, cursor, selection or validation.\nDescriptions, prompts, checklist content/instructions, routing criteria, reconciliation evidence, JSON drafts and read-only Information boxes share this presentation control.\nSingle-line Title, name, path and scalar fields have no grips. Disabled fields stay disabled.\nPreferred heights survive polls and temporary window shrinkage; rendering stays inside the footer-safe body. Retracting a task or Connection field restores its previous body viewport.\nThe centered inspector top-border grip and Alt+Up/Down continue to resize the whole inspector without changing board selection."
+    "CLEAN-UP\nShift+U deletes all Done tasks in the active project, across all owners. Herdr history stays intact.\n\n",
+    "SCREENSHOTS\nAlt+Shift+Z Take Screenshot: save a full-screen PNG at native resolution in Screenshots/Armed.\nAlt+Shift+X Prompt Agent with Screenshots: send only the Armed images to the owner selected in the main header, then archive that batch.\nAlt+Shift+C Clear Screenshots: move all Armed PNGs to Screenshots/Archived without sending or deleting them.\nCapture requires grim and Wayland. The selected OMP root needs the Screenshots connector.\nRejected images stay Armed. Trackr never retries an unconfirmed prompt automatically.\nWhen the launcher starts the Foot dashboard, Hyprland Lua registers and checks these global shortcuts. It sends actions through the dashboard's private socket without simulating keystrokes or switching windows. Trackr waits up to five seconds for the window to appear without blocking the display. Check the dashboard journal for registration errors. Existing Alt+Shift bindings disable global registration, but the shortcuts still work inside Trackr.\nF10 still expands or collapses the checklist.\n\n",
+    "BOARD\nN New task · A Agents · E Edit task/connection · D Duplicate · Del Delete\nC / F8 Pick connection endpoints · Enter selects · Esc cancels\nSpace Project Play/Pause · R Refresh · V Kanban/Graph · Q / Esc Quit\nArrows move focus. Tab / Shift+Tab selects tasks or columns. PgUp/PgDn scrolls the inspector.\nB / Shift+B or ‹ / › switches between managed agents and observed native owners.\nChoosing an owner filters Kanban tasks and counts. Graph centers that owner's lane but keeps all project lanes visible. Selecting a task also selects its owner.\nThe initial owner appears first, then the others in lane order. Changing owners doesn't change task numbers, IDs or saved order.\nNew managed tasks use the selected managed agent and its exact model. If the selection is native or has no owner, choose a named agent in New Task. You can't select the shared model agent. If the roster is empty, create an agent first.\nEdits keep the current model owner unless you reassign the task. Duplicates keep their owner. Deleting an owner doesn't reassign open drafts.\nWhile choosing a Connection destination, use B or the selector arrows to switch owners. Following a link selects its task and owner without starting work. A conditional Connection blocks routing at its source until resolved.\nGraph: scroll to zoom (50–300%), drag empty space to pan, or press 0 to reset. G or the button below zoom switches between top-to-bottom and left-to-right layouts.\nEach agent has a separate ordered lane labeled with its name and exact model. The lane tint extends beyond the cards. Automatic arrows stay within one lane. Switching layouts doesn't change cards, checklists, loops or saved connections.\nDrag managed cards or order arrows to reorder tasks. Native cards stay in place. Native cards and display-order arrows are read-only and don't set execution dependencies.\nF6 Select/cycle saved connection · Enter edits the selected route\nF7 Task/Routing inspector · J Review decision · Y Retry · X Cancel decision\n[ / ] Decision history · H Routing history · Alt+S Full application status\nHover over usage bars or timers for provider, quota window and reset details.\n",
+    "\nPLAYBACK\nPlay/Pause applies to the whole project. Selecting an agent doesn't start it. Trackr restores the last Play/Pause setting at startup.\nPlay doesn't change owners, answer decisions or authorize repeating an action whose outcome is unknown. Task Details shows each goal attempt, decision and next check.\nWith one execution slot, a paused task at the front of the FIFO queue normally waits there. If a paused named agent has a pending goal retry or repair, independent work can use the free slot. Prerequisites and routing order still apply. Trackr never substitutes another owner.\nIn parallel mode, Agent Pause affects only that agent. Project Pause prevents all new work from starting.\nOn Linux, Trackr asks the system to prevent idle lock and sleep while playback, queue work, orchestration or routing is active in any project. This includes quota waits, even in AFK mode or with the dashboard hidden or closed.\nPausing, finishing, failing or closing a project releases the request only if no other project needs playback. Shutting down the backend releases all its requests. If D-Bus is unavailable, Trackr logs the problem and playback continues. Trackr never forces an unlock or changes timeouts.\n",
+    "\nHUMAN TASKS & DECISIONS\nUse Decisions or Alt+D to reopen pending human tasks, dialogues and routing decisions.\nLater or Esc closes the prompt without answering. Execution stays paused.\nDone completes a human task. A dialogue answer applies only to the current prompt.\nReview the destination and confirm your routing choice.\n",
+    "\nINSPECTOR\nF4 Focus inspector/board · Alt+1 Details · Alt+2 Connections · Alt+4 Activity\nArrows move between tabs, links and actions without opening them. Enter opens the focused control. Tab switches tabs.\nPgUp/PgDn scroll · Home/End first/last · Esc returns\nResize with Alt+Up/Down or drag the grip in the middle of the top divider.\nWhen the divider has focus, Up/Down resizes it and Left/Right moves focus.\nAlt+3 opens Context for the selected task. In Task Details, press C. F2 refreshes a delegated read.\nClick the task heading for the full title or the status for diagnostics.\n",
+    "\nPROJECTS\nShift+Left/Right Switch project · Alt+N or + New Workspace · Alt+R Rename\nNew Workspace creates a workspace immediately on the Editable source, or on the only source if you have just one. You don't need an open Herdr viewer to create an empty workspace. Existing conversations stay where they are. If creation is unconfirmed, retrying uses the same request.\nHover over or focus the selected project tab to see its native source and whether you can edit it. Editing requires a verified live connection to the owner. The source alone doesn't grant access.\nAlt+Delete Delete with confirmation · Alt+H Imported history\nCtrl+S Save project · Ctrl+O Load project · Esc cancels the picker",
+    "\nRight-click a workspace tab or press Menu / Shift+F10 for the focused or active workspace. Choose Set Workspace Goals (G) to enter up to 10,000 characters of plain text. Enter adds a line. Ctrl+S saves. Esc cancels. Save a blank field to clear your goals.",
+    "\n\nGRAPH TASK OWNERSHIP\nDrag a task or an attached todo to move the group. Click a todo to inspect it. Esc cancels a drag.\nTo reassign an inactive Default or Agentic Loop task, drop the group in another named agent's lane. This also sets the task's model to that agent's exact model. Drop before, between or after tasks to set the FIFO position. You can also drop into an empty lane.\nTo reorder within the same lane, drop on a task or FIFO arrow. You can't reassign native observations, human tasks or active work.",
+    "\n\nAGENTS & LIMITS\nA opens the roster · N New · E Edit · Space Agent Play/Pause\nIf both sources are configured, open the two-source Herdr viewer and select an Editable workspace to add an agent. Existing agents stay in their original workspace.\nD/Delete immediately removes the selected agent and its active work. Task and session history remain.\nAt capacity, New is disabled and the server rejects new agents. Raise the limit to add more. You can't set it below the current roster size.\nArrows move focus. Enter activates the focused button.\nEdit the name, color or model. Use lowercase #rrggbb for HEX.\nOn Color, Shift+Left/Right or ‹ / › cycles through the shared pastel palette.\nNamed agents keep separate conversations even when they use the same model.",
+    "\n\nFORMS\nScroll through fields. The header and footer stay in place when you resize the window.\n↑↓←→ Focus · Enter Activate · Tab / Shift+Tab Fields · Ctrl+S Save · Esc Cancel\nCtrl+C Copy selection · Ctrl+V Paste · Drag to select text · Wheel to scroll\nSwitching between Default, Agentic Loop, Prompt User to Complete Task and Ask User keeps your draft fields.\n? / F1 opens this help. Playback, routing and validation rules still apply.",
+    "\n\nMULTILINE EDITORS\nDrag the grip at the bottom of a field down to expand it or up to shrink it.\nResize one row at a time with Alt+Up/Down in the field or Up/Down on its grip.\nCtrl+E expands the field or restores its size without changing text, cursor, selection or validation.\nYou can resize descriptions, prompts, checklist items and instructions, routing criteria, reconciliation evidence, JSON drafts and read-only Information boxes. Single-line fields have no grip. Resizing doesn't enable disabled fields.\nTrackr remembers field heights across refreshes and temporary window changes. Fields stay above the footer. Restoring a task or Connection field also restores your scroll position.\nTo resize the whole inspector without changing the selected task, drag its top grip or use Alt+Up/Down."
 );
 
 #[cfg(test)]

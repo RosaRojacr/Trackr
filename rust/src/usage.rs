@@ -1,6 +1,6 @@
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -16,12 +16,12 @@ const POLL_MS: u64 = 60_000;
 const RETRY_MS: u64 = 15_000;
 const MAX_AGE_MS: u64 = 90_000;
 const CLOCK_SKEW_MS: u64 = 5_000;
-const CHECKING: &str = "Checking provider quota before dispatch.";
+const CHECKING: &str = "Checking provider quota before starting work.";
 const INCOMPLETE: &str =
-    "Quota reports are incomplete or invalid; previous observations are retained.";
-const STALE: &str = "Provider quota observations are stale; waiting for a fresh report.";
+    "Quota reports are incomplete or invalid. Trackr kept the previous readings.";
+const STALE: &str = "Provider quota data is out of date. Waiting for a new report.";
 const NO_QUOTAS: &str =
-    "No supported 5-hour or weekly guard windows are reported by the authenticated providers.";
+    "None of your signed-in providers report a supported 5-hour or weekly quota.";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(schemars::JsonSchema))]
@@ -100,6 +100,15 @@ pub struct UsageWindow {
 }
 
 impl UsageWindow {
+    /// Codex's 30-day plan observation is not a dashboard subscription meter.
+    /// Keep it for plan reconciliation; separately scoped quotas still display.
+    pub fn is_codex_monthly_plan(&self) -> bool {
+        self.window == UsageWindowKind::Other
+            && self.provider == "openai-codex"
+            && self.duration_ms == Some(30 * 86_400_000)
+            && CODEX_SCOPES.contains(&self.scope)
+    }
+
     /// Elapsed share of a reported reset interval, never a guessed duration.
     pub fn elapsed_fraction(&self, now: u64) -> Option<f64> {
         if self
@@ -130,11 +139,12 @@ pub struct UsageStatus {
 #[derive(Clone)]
 pub struct UsageGuard {
     receiver: watch::Receiver<UsageStatus>,
+    pub(crate) resources: crate::resources::Gate,
 }
 
 impl UsageGuard {
     pub fn from_receiver(receiver: watch::Receiver<UsageStatus>) -> Self {
-        Self { receiver }
+        Self { receiver, resources: Default::default() }
     }
 
     /// Explicit injection for tests or execution without a production monitor.
@@ -201,7 +211,7 @@ impl UsageMonitor {
     pub fn start(database: PathBuf, workdir: PathBuf) -> Self {
         let mut status = load(&database).unwrap_or_else(|_| UsageStatus {
             paused: true,
-            error: Some("Could not load persisted usage policy; dispatch is held.".into()),
+            error: Some("Trackr couldn't load the saved usage policy. New work is on hold.".into()),
             ..UsageStatus::default()
         });
         if status.policy.enabled {
@@ -424,7 +434,7 @@ fn publish_sample(
     apply_sample(status, result, now);
     if save_observations(database, status).is_err() {
         status.paused = status.policy.enabled;
-        status.error = Some("Could not persist quota observations; dispatch is held.".into());
+        status.error = Some("Trackr couldn't save the quota readings. New work is on hold if usage limits are enabled.".into());
         schedule(status, now, true);
     }
     sender.send_replace(status.clone());
@@ -484,6 +494,7 @@ async fn fetch_usage(workdir: &Path, stop: watch::Receiver<bool>) -> Result<Samp
 
 struct Sample {
     windows: Vec<UsageWindow>,
+    codex_plans: Vec<std::ops::Range<usize>>,
     incomplete: bool,
     stale: bool,
 }
@@ -598,6 +609,103 @@ fn same_window(left: &UsageWindow, right: &UsageWindow) -> bool {
         && left.window == right.window
 }
 
+fn scope_fingerprint(dimensions: [&str; 5]) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"trackr-usage-scope-v1\0");
+    for dimension in dimensions {
+        digest.update((dimension.len() as u64).to_le_bytes());
+        digest.update(dimension.as_bytes());
+    }
+    format!("{:x}", digest.finalize())
+}
+
+// Codex names the plan's slots "primary" and "secondary", not "5h" and
+// "weekly". A subscription change can give a slot a different interval or
+// promote the former secondary interval to primary. Additional meters (and
+// any scoped/tier-specific variants) are independent, not plan slots.
+const CODEX_SLOTS: [&str; 2] = ["openai-codex:primary", "openai-codex:secondary"];
+static CODEX_SCOPES: LazyLock<[String; 2]> = LazyLock::new(|| {
+    CODEX_SLOTS.map(|id| scope_fingerprint(["openai-codex", id, "", "", ""]))
+});
+
+fn observation_fresh(window: &UsageWindow, now: u64, requested_at: u64) -> bool {
+    window.observed_at_ms <= now.saturating_add(CLOCK_SKEW_MS)
+        && window.observed_at_ms.saturating_add(MAX_AGE_MS) >= now
+        && window.observed_at_ms.saturating_add(CLOCK_SKEW_MS) >= requested_at
+        && window.reset_at_ms.is_none_or(|reset| reset > now)
+}
+
+fn complete_codex_plan(
+    limits: &[Value],
+    windows: &[UsageWindow],
+    now: u64,
+    requested_at: u64,
+) -> bool {
+    for (index, id) in CODEX_SLOTS.iter().enumerate() {
+        let declared = limits
+            .iter()
+            .filter(|limit| limit["id"].as_str() == Some(*id))
+            .count();
+        let mut observed = windows.iter().filter(|w| w.scope == CODEX_SCOPES[index]);
+        match (declared, observed.next()) {
+            (1, Some(window))
+                if window.duration_ms.is_some()
+                    && observation_fresh(window, now, requested_at)
+                    && observed.next().is_none() => {}
+            (0, None) if index == 1 => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn retire_replaced_codex_slots(previous: &mut Vec<UsageWindow>, sample: &Sample) {
+    for range in &sample.codex_plans {
+        let plan = &sample.windows[range.clone()];
+        let Some(primary) = plan.iter().find(|w| w.scope == CODEX_SCOPES[0]) else {
+            continue;
+        };
+        let secondary = plan.iter().find(|w| w.scope == CODEX_SCOPES[1]);
+        let same_account =
+            |w: &UsageWindow| w.provider == primary.provider && w.account == primary.account;
+        // A plan snapshot belongs to one seat in one report. Never reconcile
+        // conflicting reports or one seat's secondary against another's primary.
+        if secondary.is_some_and(|w| !same_account(w))
+            || sample.windows[..range.start]
+                .iter()
+                .chain(&sample.windows[range.end..])
+                .any(same_account)
+        {
+            continue;
+        }
+        let primary_changed = previous.iter().any(|w| {
+            same_account(w)
+                && w.scope == primary.scope
+                && w.window != primary.window
+                && w.observed_at_ms < primary.observed_at_ms
+        });
+        previous.retain(|old| {
+            if !same_account(old) || old.observed_at_ms >= primary.observed_at_ms {
+                return true;
+            }
+            if old.scope == primary.scope {
+                return old.window == primary.window;
+            }
+            if old.scope == CODEX_SCOPES[1] {
+                return match secondary {
+                    Some(new) => old.window == new.window,
+                    None => {
+                        !(primary_changed
+                            && old.window == primary.window
+                            && old.duration_ms == primary.duration_ms)
+                    }
+                };
+            }
+            true
+        });
+    }
+}
+
 fn parse_usage(bytes: &[u8], now: u64, requested_at: u64) -> Result<Sample, &'static str> {
     let value: Value = serde_json::from_slice(bytes)
         .map_err(|_| "Oh My Pi returned invalid usage JSON; quota dispatch is held.")?;
@@ -606,11 +714,13 @@ fn parse_usage(bytes: &[u8], now: u64, requested_at: u64) -> Result<Sample, &'st
     // OMP filters providers without usage endpoints out of this list. Any
     // remaining account is an actual coverage gap, not an unsupported quota.
     let unreported = value["accountsWithoutUsage"].as_array().ok_or(INCOMPLETE)?;
+    let stale_envelope = generated > now.saturating_add(CLOCK_SKEW_MS)
+        || generated.saturating_add(MAX_AGE_MS) < now;
     let mut sample = Sample {
         windows: Vec::new(),
+        codex_plans: Vec::new(),
         incomplete: !unreported.is_empty(),
-        stale: generated > now.saturating_add(CLOCK_SKEW_MS)
-            || generated.saturating_add(MAX_AGE_MS) < now,
+        stale: stale_envelope,
     };
     for report in reports {
         let Some(limits) = report["limits"].as_array() else {
@@ -628,6 +738,7 @@ fn parse_usage(bytes: &[u8], now: u64, requested_at: u64) -> Result<Sample, &'st
             sample.incomplete = true;
             continue;
         }
+        let start = sample.windows.len();
         for limit in limits {
             let kind = match quota_kind(limit) {
                 Ok(Some(kind)) => kind,
@@ -679,19 +790,13 @@ fn parse_usage(bytes: &[u8], now: u64, requested_at: u64) -> Result<Sample, &'st
                 }
                 let account = format!("{:x}", digest.finalize());
                 let bucket = limit["id"].as_str().filter(|id| !id.is_empty())?;
-                let mut digest = Sha256::new();
-                digest.update(b"trackr-usage-scope-v1\0");
-                for identity in [
+                let scope = scope_fingerprint([
                     provider,
                     bucket,
                     limit["scope"]["modelId"].as_str().unwrap_or(""),
                     limit["scope"]["tier"].as_str().unwrap_or(""),
                     limit["scope"]["sharedGroup"].as_str().unwrap_or(""),
-                ] {
-                    digest.update((identity.len() as u64).to_le_bytes());
-                    digest.update(identity.as_bytes());
-                }
-                let scope = format!("{:x}", digest.finalize());
+                ]);
                 let observed = report["fetchedAt"].as_u64()?;
                 let reset = &limit["window"]["resetsAt"];
                 let reset = if reset.is_null() {
@@ -726,15 +831,18 @@ fn parse_usage(bytes: &[u8], now: u64, requested_at: u64) -> Result<Sample, &'st
                 sample.incomplete |= kind != UsageWindowKind::Other;
                 continue;
             }
-            if kind != UsageWindowKind::Other
-                && (window.observed_at_ms > now.saturating_add(CLOCK_SKEW_MS)
-                    || window.observed_at_ms.saturating_add(MAX_AGE_MS) < now
-                    || window.observed_at_ms.saturating_add(CLOCK_SKEW_MS) < requested_at
-                    || window.reset_at_ms.is_some_and(|reset| reset <= now))
-            {
+            if kind != UsageWindowKind::Other && !observation_fresh(&window, now, requested_at) {
                 sample.stale = true;
             }
             sample.windows.push(window);
+        }
+        if !stale_envelope
+            && report["provider"] == "openai-codex"
+            && report["metadata"]["planType"].as_str().is_some_and(|plan| !plan.is_empty())
+            && (report["status"].is_null() || report["status"] == "ok")
+            && complete_codex_plan(limits, &sample.windows[start..], now, requested_at)
+        {
+            sample.codex_plans.push(start..sample.windows.len());
         }
     }
     Ok(sample)
@@ -780,6 +888,9 @@ fn apply_sample(status: &mut UsageStatus, result: Result<Sample, String>, now: u
             retry = true;
         }
         Ok(mut sample) => {
+            // A missing account still holds dispatch, but does not invalidate a
+            // separately authenticated seat's complete, fresh plan snapshot.
+            retire_replaced_codex_slots(&mut status.windows, &sample);
             let mut retained = Vec::new();
             for old in &status.windows {
                 let replacement = sample.windows.iter().position(|new| same_window(old, new));
@@ -884,6 +995,98 @@ mod tests {
             now,
         )
         .map_err(str::to_owned)
+    }
+
+    fn codex_plan(account: &str, now: u64, slots: &[(UsageWindowKind, f64)]) -> Value {
+        let mut plan = report(account, now, &slots.iter()
+            .map(|&(kind, used)| (kind, used, Some(now + 60_000)))
+            .collect::<Vec<_>>());
+        plan["metadata"]["planType"] = json!("reported-plan");
+        for (slot, limit) in plan["limits"].as_array_mut().unwrap().iter_mut().enumerate() {
+            limit["id"] = json!(CODEX_SLOTS[slot]);
+            if slots[slot].0 == UsageWindowKind::Other {
+                limit["window"]["id"] = json!("30d");
+                limit["window"]["durationMs"] = json!(2_592_000_000u64);
+                limit["scope"]["windowId"] = json!("30d");
+            }
+        }
+        plan
+    }
+
+    #[test]
+    fn fresh_codex_plan_retires_replaced_slots_even_after_stale_rows_were_persisted() {
+        use UsageWindowKind::{FiveHour, Other, Weekly};
+        let mut status = UsageStatus::default();
+        apply_sample(&mut status, sample(vec![
+            codex_plan("a", NOW, &[(FiveHour, 100.0), (Weekly, 16.0)]),
+            codex_plan("b", NOW, &[(Weekly, 58.0)]),
+        ], NOW), NOW);
+        let current = |now| sample(vec![
+            codex_plan("a", now, &[(Weekly, 7.0)]),
+            codex_plan("b", now, &[(Other, 0.0)]),
+        ], now);
+        // The old monitor stored both current and superseded slot observations.
+        status.windows.extend(current(NOW + 1).unwrap().windows);
+        assert!(status.paused);
+        apply_sample(&mut status, current(NOW + 2), NOW + 2);
+        assert!(!status.paused);
+        assert!(status.error.is_none());
+        assert_eq!(status.windows.len(), 2);
+        assert_eq!(status.windows[0].window, Weekly);
+        assert_eq!(status.windows[1].window, Other);
+        assert!(status.windows.iter().all(|w| w.observed_at_ms == NOW + 2));
+    }
+
+    #[test]
+    fn codex_slot_retirement_requires_fresh_unambiguous_same_account_evidence() {
+        use UsageWindowKind::{FiveHour, Other, Weekly};
+        let mut blocked = UsageStatus::default();
+        apply_sample(&mut blocked, sample(vec![
+            codex_plan("a", NOW, &[(FiveHour, 100.0), (Weekly, 99.0)]),
+        ], NOW), NOW);
+        let later = NOW + MAX_AGE_MS + 1;
+        let mut malformed = codex_plan("a", later, &[(Other, 0.0)]);
+        malformed["limits"][0]["amount"] = json!(null);
+        let mut ambiguous = codex_plan("a", later, &[(Weekly, 3.0), (Other, 0.0)]);
+        ambiguous["limits"][1]["id"] = json!(CODEX_SLOTS[0]);
+        for report in [
+            codex_plan("other-account", later, &[(Weekly, 0.0)]),
+            codex_plan("a", NOW + 1, &[(Other, 0.0)]),
+            malformed, ambiguous,
+        ] {
+            let mut status = blocked.clone();
+            apply_sample(&mut status, sample(vec![report], later), later);
+            assert!(status.paused);
+            assert!(status.windows.iter().any(|w| w.window == FiveHour && w.blocking));
+        }
+        // The secondary going missing by itself is not a plan change.
+        let mut status = blocked;
+        apply_sample(&mut status, sample(vec![codex_plan("a", later, &[(FiveHour, 1.0)])], later), later);
+        assert!(status.paused);
+        assert!(status.windows.iter().any(|w| w.window == Weekly && w.blocking));
+    }
+
+    #[test]
+    fn a_changed_codex_plan_does_not_clear_independent_coverage_holds() {
+        use UsageWindowKind::{FiveHour, Weekly};
+        let mut status = UsageStatus::default();
+        let mut original = codex_plan("a", NOW, &[(FiveHour, 100.0), (Weekly, 99.0)]);
+        let mut tier = original["limits"][1].clone();
+        tier["scope"]["tier"] = json!("separate-meter");
+        original["limits"].as_array_mut().unwrap().push(tier);
+        apply_sample(&mut status, sample(vec![original], NOW), NOW);
+        let now = NOW + 1;
+        let bytes = serde_json::to_vec(&json!({
+            "generatedAt": now, "reports": [codex_plan("a", now, &[(Weekly, 3.0)])],
+            "accountsWithoutUsage": [{"provider":"openai-codex","accountId":"missing-account"}]
+        })).unwrap();
+        apply_sample(&mut status, parse_usage(&bytes, now, now).map_err(str::to_owned), now);
+        assert_eq!(status.windows.len(), 2);
+        assert_eq!(status.windows[0].observed_at_ms, now);
+        assert_eq!(status.windows[1].observed_at_ms, NOW);
+        assert!(status.windows[1].blocking);
+        assert!(status.paused);
+        assert_eq!(status.error.as_deref(), Some(INCOMPLETE));
     }
 
     #[test]

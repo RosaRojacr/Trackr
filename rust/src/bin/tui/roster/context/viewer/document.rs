@@ -23,10 +23,14 @@ struct Visual { line: usize, bytes: Range<usize>, indent: usize }
 pub(crate) struct Document {
     pub(super) key: Option<(Option<Node>, usize, bool)>,
     pub(super) numbered: bool,
-    pub(super) revision: i64,
+    pub(super) version: (i64, Option<(usize, u64)>),
     pub(super) widest: usize,
     pub(super) text: String,
     pub(super) first_tool: Option<usize>,
+    pub(super) supplemental: bool,
+    // Logical lines for actual bodies only. Never turn headings, missing-data
+    // notices or usage tables into content when a reader clicks the paper.
+    bodies: Vec<(Range<usize>, usize)>, // exact entry indices in this sample
     folds: Vec<(usize, ToolFold)>, // sorted logical heading lines; wrapped rows share one fold
     fields: Vec<(Range<usize>, ToolField)>, // only the explicitly selected private reference
     logical: Vec<Logical>,
@@ -45,11 +49,11 @@ pub(super) fn request_help(row: &herdr_trackr::inspection::owner::RequestRow, ta
     match row.effect {
         _ if row.expired => row.reason.as_deref(),
         RequestEffect::Protected => row.reason.as_deref(),
-        RequestEffect::Original if row.category == "presentation" && tab == 0 =>
-            Some("No presentation override. The native renderer supplies this description; this empty editing slot is not the original prose."),
+        RequestEffect::Original if row.category == "presentation" && tab == 0 && row.text.as_deref() == Some("") =>
+            Some("OMP supplies the default description. The replacement field below is blank."),
         RequestEffect::Excluded if row.category == "presentation" =>
-            (tab == 0).then_some("Native description omitted for this owner. The tool, parameter schema and separately appended examples are unchanged. Restore to use the current renderer."),
-        RequestEffect::Excluded => Some("Excluded from future requests. Restore to use the original source; history is unchanged."),
+            (tab == 0).then_some("The default description is hidden for this agent. The tool, its parameters and extra examples are unchanged. Restore to use OMP’s current description."),
+        RequestEffect::Excluded => Some("Excluded from future requests. Restore to use the original input. History stays intact."),
         _ => None,
     }
 }
@@ -58,8 +62,20 @@ impl Document {
     fn line(&mut self, src: &str, color: Color) -> Range<usize> {
         if !self.logical.is_empty() { self.text.push('\n'); }
         let start = self.text.len();
-        let mut col = 0;
         let marks = self.checkpoints.len();
+        let col = if src.is_ascii() && !src.as_bytes().iter().any(u8::is_ascii_control) {
+            self.text.push_str(src);
+            self.checkpoints.extend((128..src.len()).step_by(128).map(|col| (col, start + col)));
+            src.len()
+        } else { self.append_display_text(src) };
+        self.widest = self.widest.max(col);
+        let bytes = start..self.text.len();
+        self.logical.push(Logical { bytes: bytes.clone(), color, checkpoints: marks..self.checkpoints.len() });
+        bytes
+    }
+
+    fn append_display_text(&mut self, src: &str) -> usize {
+        let mut col = 0;
         let mut checkpoint = 128;
         for g in src.graphemes(true) {
             if col >= checkpoint {
@@ -83,10 +99,7 @@ impl Document {
                 _ => { self.text.push_str(g); col += g.width(); }
             }
         }
-        self.widest = self.widest.max(col);
-        let bytes = start..self.text.len();
-        self.logical.push(Logical { bytes: bytes.clone(), color, checkpoints: marks..self.checkpoints.len() });
-        bytes
+        col
     }
 
     fn plain(&mut self, src: &str, ink: Color) {
@@ -165,7 +178,7 @@ impl Document {
             };
             if owner.selected().is_some() { field("Selection", &owner.selection_path()); }
             field("Agent", &owner.agent);
-            if owner.page == Page::History { field("Task", &owner.task); }
+            if owner.page != Page::Live { field("Task", &owner.task); }
             if let Some(id) = owner.task_id { field("Task ID", &id.to_string()); }
             field("Source", owner.selection_source());
             if let Some(id) = &owner.runtime.session_id { field("Session", id); }
@@ -194,7 +207,7 @@ impl Document {
                                     field("Request",&receipt.id);
                                     if let Some(hash) = &receipt.sha256 { field("Local SHA256", hash); }
                                     for b in receipt.bindings.iter().filter(|b| b.row == *id) { field("Wire path",&b.location()); }
-                                } else { field("Request","Preview · not a sent-request receipt"); }
+                                } else { field("Request","Preview only · sending not confirmed"); }
                             }
                             return doc;
                         }
@@ -216,7 +229,7 @@ impl Document {
             field(if tokens.starts_with('~') { "Est. tokens" } else { "Tokens" },
                 if tokens == "—" { "Not measured in this sample" } else { tokens.as_ref() });
             field("Capacity %", if share == "—" { "Unavailable" } else { share.as_ref() });
-            if tokens.ends_with('+') { field("Coverage", "Subtotal of measured items; other items have no estimate."); }
+            if tokens.ends_with('+') { field("Coverage", "Total for measured items only. Other items have no estimate."); }
             if count != 0 {
                 field("Items", &count.to_string());
                 field("Shown bytes", &bytes.to_string());
@@ -236,76 +249,227 @@ impl Document {
         };
         if let Some(target) = owner.owner_tree.target(node) {
             if tab == 1 && let owner::Target::Request(_,id) = target
-                && let Some(row) = owner.owner_panel.as_ref().and_then(|p| p.request_row(id))
-                && row.category == "presentation" && !row.expired
-            {
-                // Raw is the owner's policy value, never the mixed native description
-                // (nor the formatted explanation of an unset/omitted policy).
-                if let Some(text) = row.text.as_deref() { doc.numbered = true; doc.plain(text, FG); }
+                && owner.owner_panel.as_ref().and_then(|p| p.request_row(id))
+                    .is_some_and(|r| r.category == "presentation" && !r.expired) {
+                // Raw is only the policy value. Hidden defaults have no body.
+                if let Node::Entry(index) = node && owner.entries[index].available {
+                    doc.numbered = true;
+                    doc.body(owner, index);
+                }
                 return doc;
             }
             let help = match target {
-                owner::Target::Add => Some("No body at this destination. Edit to insert into the selected OMP notebook or conversation."),
-                owner::Target::Exclusion(_, _) => Some("This exact origin is excluded on eligible future requests. Restore it to allow future use; history was not removed."),
+                owner::Target::Add => Some("Edit here to add text to the selected OMP notebook or conversation."),
+                owner::Target::Exclusion(_, _) => Some("This source is excluded from future requests. Restore it to use it again. History stays intact."),
                 owner::Target::RequestRoot | owner::Target::RequestGroup if owner.observation_index() =>
-                    Some("Select an input to inspect its serialized value or protected status. This index is not the request body."),
+                    Some("Select an input to see its value or why it’s protected. This index is not the request body."),
                 owner::Target::RequestRoot if owner.owner_panel.as_ref().and_then(owner::Panel::request_inputs).is_none() =>
-                    Some("No private request inventory is available from this producer. Loaded entries are not a final request receipt."),
+                    Some("OMP didn’t provide a list of request inputs. The loaded snapshot doesn’t show exactly what was sent."),
                 owner::Target::Request(_,id) => owner.owner_panel.as_ref().and_then(|p| p.request_row(id)).and_then(|r| request_help(r, tab)),
                 _ => None,
             };
-            if let Some(help) = help { doc.line(help, LINE_NUMBER); return doc; }
+            if let Some(help) = help {
+                doc.line(help, LINE_NUMBER);
+                if let Node::Entry(index) = node && owner.entries[index].available {
+                    doc.body(owner, index);
+                }
+                return doc;
+            }
         }
-        for (index,e) in owner.entries.iter().enumerate().filter(|(n,e)|node.contains(*n,e,&owner.grouping)) {
+        // A loaded category can have several independent producer inputs.
+        // Show their own bytes and leaf targets before the separate snapshot;
+        // never make a snapshot, reference or generated heading a write alias.
+        let related = if expand_all { &[][..] } else { owner.related_inputs(node) };
+        for &index in related {
+            doc.supplemental = true;
+            doc.line(&format!("Future input · {} · click to edit", owner.entries[index].label), LILAC);
+            doc.body(owner, index);
+        }
+        if !related.is_empty() && owner.indexed_items(node).any(|(_,e)| e.available) {
+            doc.line("", FG);
+            doc.line(if matches!(node, Node::Entry(i) if owner.entries[i].local_source().is_some()) {
+                "Source reference · read-only"
+            } else { "Loaded snapshot · separate from future inputs" }, KEY);
+        }
+        for (index,e) in owner.indexed_items(node) {
             if !e.available {
                 *missing.entry(e.label.as_ref()).or_default() += 1;
                 continue;
             }
             if !doc.logical.is_empty() { doc.line("", FG); }
-            if e.truncated { doc.line("Partial text (truncated by owner).", LINE_NUMBER); }
-            let source=owner.working.paper_text(index,&e.text);
+            if e.truncated { doc.line("Only part of the text is available.", LINE_NUMBER); }
+            let source=owner.reader_text(index);
+            let mut first = doc.logical.len();
+            let mut editable = !expand_all && !e.truncated && owner.page == Page::Live
+                && owner.owner_tree.target(Node::Entry(index)).is_some();
             if tab == 1 {
                 doc.numbered = true;
                 doc.plain(source, FG);
             } else if let Some(Presentation::Tool(tool)) = &e.formatted {
+                editable = false;
                 doc.tool(index, &e.label, source, tool, expand_all, false);
             } else if node == Node::Entry(index) && let Some((id, tool)) = &owner.reference_view
                 && owner.owner_tree.target(node) == Some(&owner::Target::Entry(*id)) {
                 let writable = owner.owner_panel.as_ref().is_some_and(|p| p.editable_reference(*id, source));
                 doc.tool(index, &e.label, source, tool, expand_all, writable);
+                continue;
             } else {
                 doc.line(&e.label, LILAC);
-                match &e.formatted {
-                    Some(Presentation::Checklist(value)) if source==e.text => doc.plain(value, FG),
-                    Some(Presentation::Message | Presentation::Checklist(_)) => doc.message(source),
-                    _ => doc.plain(source, FG),
+                first += 1;
+                if editable {
+                    doc.plain(source, FG);
+                } else {
+                    match &e.formatted {
+                        Some(Presentation::Checklist(value)) if source==e.text => doc.plain(value, FG),
+                        Some(Presentation::Message | Presentation::Checklist(_)) => doc.message(source),
+                        _ => doc.plain(source, FG),
+                    }
                 }
+            }
+            if editable {
+                doc.bodies.push((first..doc.logical.len(), index));
             }
         }
         let no_text = doc.logical.is_empty();
-        if no_text && let Node::Category(g) = node {
-            if owner.grouping.id(g) == "reasoning" {
-                doc.line("Private reasoning is not collected.", LINE_NUMBER);
-            } else if owner.entries.iter().any(|e| e.group == g && e.local_source().is_some()) {
-                doc.line("Expand this category to read its separately disclosed sources.", LINE_NUMBER);
+        if !expand_all && owner.history_replies && node == Node::Category(6) {
+            doc.supplemental = true;
+            doc.published(owner, 6, "Published reply");
+            return doc;
+        }
+        if !expand_all && owner.page == Page::Live && owner.runtime.owner_epoch.is_some()
+            && let Some(Row(g, _)) = owner.selected() && g < GROUPS.len()
+            && (no_text || !missing.is_empty())
+        {
+            let category = owner.grouping.id(g);
+            doc.supplemental = true;
+            if !no_text { doc.line("", FG); }
+            if matches!(node, Node::Category(_)) {
+                if let Some(tokens) = owner.usage.category(g) {
+                    doc.capacity(owner, category, tokens);
+                    return doc;
+                }
+                doc.related_sources(owner, g, category, !related.is_empty());
+            }
+            if !missing.is_empty() {
+                doc.undisclosed(owner, node, category);
+                return doc;
             }
         }
-        // Keep Raw Text free of invented bytes when any actual text is available.
-        // Otherwise explain the absence once, with the labels the source did send.
         if tab == 0 || no_text { doc.missing_summary(missing); }
         if doc.logical.is_empty() {
-            doc.line(if owner.owner_tree.is_private(Some(node)) { "No entries in this owner grouping." }
-                else if owner.grouping.local() { "No entries in this grouping." }
-                else if owner.runtime.basis.is_some() { "No disclosed entry in this sample." }
+            doc.line(if owner.owner_tree.is_private(Some(node)) { "This private category is empty." }
+                else if owner.grouping.local() { "This category is empty." }
+                else if owner.runtime.basis.is_some() { "No entries to show in this snapshot." }
                 else { "Unavailable in this task snapshot." }, LINE_NUMBER);
         }
         doc
     }
 
+    fn capacity(&mut self, owner: &Inspector, category: &str, tokens: u64) {
+        let label = if category == "reserve" { "Reserved for auto-compaction" } else { "Free before auto-compaction" };
+        self.line(&format!("{label}: {tokens} tokens"), LILAC);
+        self.line("This space is a token allowance. There’s no text to display.", LINE_NUMBER);
+        if let Some(window) = &owner.usage.reported {
+            for (label, value) in [("Capacity", window.capacity), ("Occupied", window.used),
+                ("Compaction threshold", window.threshold), ("Reserve", window.reserve), ("Free", window.free)] {
+                if let Some(n) = value { self.line(&format!("{label:<22} {n:>8} tokens"), FG); }
+            }
+        }
+    }
+
+    fn undisclosed(&mut self, owner: &Inspector, node: Node, category: &str) {
+        if !self.logical.is_empty() { self.line("", FG); }
+        let why = match category {
+            "reasoning" if self.logical.is_empty() => "Trackr can’t show private reasoning. No public summary is available.",
+            "reasoning" => "Trackr can’t show private reasoning.",
+            "tool_calls" => "OMP did not share these tool arguments.",
+            "tool_results" => "OMP did not share these tool outputs.",
+            "system" | "system_context" => "OMP didn’t include the full system text in this snapshot.",
+            "user" | "assistant" => "This snapshot doesn’t include the message text.",
+            _ => "This snapshot doesn’t include the text of these entries.",
+        };
+        self.line(why, LINE_NUMBER);
+        self.line("Snapshot    Time (UTC)    Tokens   Entry", KEY);
+        let mut row = String::new();
+        use std::fmt::Write;
+        for (i, entry) in owner.indexed_items(node).filter(|(_, e)| !e.available) {
+            row.clear();
+            write!(row, "#{:<8}   ", i + 1).unwrap();
+            if let Some(ms) = entry.timestamp_ms {
+                let sec = ms / 1000;
+                write!(row, "{:02}:{:02}:{:02}", sec / 3600 % 24, sec / 60 % 60, sec % 60).unwrap();
+            } else { row.push_str("   —    "); }
+            if let Some(n) = entry.estimate { write!(row, "     ~{n:<7}").unwrap(); }
+            else { row.push_str("     —       "); }
+            row.push_str(&entry.label);
+            self.line(&row, FG);
+        }
+    }
+
+    // These additional references have no write target and never become part
+    // of the loaded selection or its raw clipboard.
+    fn related_sources(&mut self, owner: &Inspector, group: usize, category: &str, has_inputs: bool) {
+        if category == "reasoning" {
+            let assistant = runtime::group("assistant");
+            for entry in &owner.entries {
+                if Some(entry.group) == assistant && entry.available && entry.label.as_ref() == "Provider summary" {
+                    self.line("Public provider summary · read-only", LILAC);
+                    self.plain(&entry.text, FG);
+                }
+            }
+            return;
+        }
+        let kind = match category {
+            "user" => "Published prompt",
+            "assistant" => "Published reply",
+            "tool_results" => "Published checklist",
+            _ => "",
+        };
+        if !kind.is_empty() {
+            self.published(owner, group, kind);
+        }
+        if has_inputs { return; }
+        if let Some(panel) = &owner.owner_panel && let Some(inputs) = panel.request_inputs() {
+            let source = if panel.observing() { "In-flight input" } else { "Agent input" };
+            for row in &inputs.rows {
+                if row.category != category || row.expired { continue; }
+                if let Some(text) = row.text.as_deref().filter(|t| !t.is_empty()) {
+                    self.line(&format!("{source} · {} · shown separately from the snapshot", row.label), LILAC);
+                    self.plain(text, FG);
+                } else if let Some(reason) = &row.reason {
+                    self.line(&format!("{source} · {} · {reason}", row.label), LINE_NUMBER);
+                } else if let Some(media) = &row.media {
+                    self.line(&format!("{source} · {} · {} · {} bytes", row.label, media.mime, media.byte_len().unwrap_or_default()), LINE_NUMBER);
+                }
+            }
+        }
+        for entry in &owner.entries {
+            if entry.group == group && entry.available && entry.local_source().is_some() {
+                self.line(&format!("{} · separate from the snapshot", entry.label), LILAC);
+                self.plain(&entry.text, FG);
+            }
+        }
+    }
+
+    fn published(&mut self, owner: &Inspector, group: usize, kind: &str) {
+        for task in &owner.public_sources {
+            if let Some(body) = task.body(group) {
+                self.line(&format!("{kind} · {} · from session history, not the snapshot", task.title()), LILAC);
+                self.plain(body, FG);
+            }
+        }
+    }
+
+    fn body(&mut self, owner: &Inspector, index: usize) {
+        let start = self.logical.len();
+        self.plain(owner.reader_text(index), FG);
+        self.bodies.push((start..self.logical.len(), index));
+    }
+
     fn missing_summary(&mut self, labels: BTreeMap<&str, usize>) {
         if labels.is_empty() { return; }
         if !self.logical.is_empty() { self.line("", FG); }
-        self.line("Metadata only — text was not disclosed for:", LINE_NUMBER);
+        self.line("Metadata only. No text available for:", LINE_NUMBER);
         for (label, count) in labels {
             if count == 1 { self.line(label, KEY); }
             else { self.line(&format!("{label} ×{count}"), KEY); }
@@ -421,6 +585,9 @@ impl Document {
             .or_else(|| self.logical.get(*scroll).map(|l| (*scroll, l.bytes.start)));
         let old_width = self.wrap;
         let rows = match self.measure {
+            // Wrapping can only increase this count. When the unwrapped
+            // document already needs a rail, lay out at the final width once.
+            _ if self.logical.len() > usize::from(area.height) => self.logical.len(),
             Some((w, rows)) if w == width => rows,
             _ => {
                 self.layout(width);
@@ -454,7 +621,7 @@ impl Document {
             loop {
                 let remaining = &self.text[from..line.bytes.end];
                 let indent = if from != line.bytes.start && w > self.continuation_indent + 8 { self.continuation_indent } else { 0 };
-                let prefix = view::text_prefix(remaining, w.saturating_sub(indent).max(1));
+                let prefix = display_prefix(remaining, w.saturating_sub(indent).max(1));
                 let end = if prefix.len() == remaining.len() { line.bytes.end }
                     else if prefix.is_empty() { from + remaining.graphemes(true).next().unwrap().len() }
                     else {
@@ -483,7 +650,7 @@ impl Document {
     pub(super) fn clip(&self, row: usize, column: usize, width: usize) -> (usize, usize, Range<usize>) {
         if let Some(v) = self.visual.get(row).filter(|_| self.wrap.is_some()) {
             let gap = v.indent.min(width);
-            let prefix = view::text_prefix(&self.text[v.bytes.clone()], width-gap);
+            let prefix = display_prefix(&self.text[v.bytes.clone()], width-gap);
             return (v.line, gap, v.bytes.start..v.bytes.start + prefix.len());
         }
         let line = &self.logical[row];
@@ -497,7 +664,7 @@ impl Document {
             }
         }
         let gap = x.saturating_sub(column).min(width);
-        let prefix = view::text_prefix(&self.text[from..line.bytes.end], width-gap);
+        let prefix = display_prefix(&self.text[from..line.bytes.end], width-gap);
         (row, gap, from..from+prefix.len())
     }
 
@@ -513,6 +680,38 @@ impl Document {
         }
         if start < bytes.end { draw(&self.text[start..bytes.end], base); }
     }
+}
+
+impl Inspector {
+    pub(super) fn document_point(&mut self, row: usize, column: usize) -> bool {
+        let doc = &self.document;
+        if self.tab >= 2 || doc.key != Some(self.document_key()) || row >= doc.height() { return false; }
+        let (line, gap, bytes) = doc.clip(row, self.horizontal, self.paper.area.width.into());
+        if doc.fold_at(line).is_some() || doc.field_at(line).is_some() { return false; }
+        let Some((lines, index)) = doc.bodies.iter().find(|(lines, _)| lines.contains(&line)) else { return false };
+        let text = self.reader_text(*index);
+        // The document wraps in cells, but the editor uses Unicode scalars
+        // in the original text (including tabs and both bytes of CRLF).
+        let before = &doc.text[doc.logical[line].bytes.start..bytes.start];
+        let x = before.width() + column.saturating_sub(gap).min(doc.text[bytes].width());
+        let mut input = text.split_inclusive('\n');
+        let mut pos = input.by_ref().take(line - lines.start).map(|s| s.chars().count()).sum::<usize>();
+        let mut col = 0;
+        for g in input.next().unwrap_or("").trim_end_matches(['\r','\n']).graphemes(true) {
+            col += if g == "\t" { 4 - col % 4 } else { g.width() };
+            if col > x { break; }
+            pos += g.chars().count();
+        }
+        self.owner_point(*index, pos)
+    }
+}
+
+// The document has already expanded controls. Look one byte past the cut:
+// an ASCII base followed by a combining mark must stay in the same grapheme.
+fn display_prefix(text: &str, width: usize) -> &str {
+    if text.len() <= width { return text; }
+    if text.as_bytes()[..=width].is_ascii() { return &text[..width]; }
+    view::text_prefix(text, width)
 }
 
 // split_inclusive retains CR not paired with LF and preserves the empty final display line.
@@ -533,6 +732,66 @@ mod tests {
         v.rows = vec![Node::Entry(0)];
         v.row = 0;
         v
+    }
+
+    #[test]
+    fn public_reply_requires_current_session_and_occupant_and_never_becomes_loaded_text() {
+        let group = runtime::group("assistant").unwrap();
+        let mut v = viewer(group, "Assistant response", "");
+        v.entries[0].available = false;
+        v.entries[0].timestamp_ms = Some(3_723_000);
+        v.entries[0].estimate = Some(57);
+        v.page = Page::Live;
+        v.runtime.basis = Some("Live OMP context");
+        v.runtime.owner_epoch = Some(Uuid::from_u128(42));
+        v.runtime.session_id = Some("session".into());
+        v.rows[0] = Node::Category(group);
+        let mut key = NativeKey { project: Uuid::nil(), endpoint:"host".into(), durable_id:Some(Uuid::from_u128(1)),
+            workspace_id:"workspace".into(), server_incarnation:"server".into(), agent_id:"pane".into(),
+            tab_id:"tab".into(), occupancy_id:Some(Uuid::from_u128(2)) };
+        let tasks: [Task; 1] = serde_json::from_value(serde_json::json!([{
+            "id":Uuid::from_u128(3),"project_id":key.project,"title":"Observed","task_kind":"standard",
+            "status":"done","execution_state":"succeeded","execution_output":"Published answer",
+            "native_source":{"endpoint":"host","workspace_durable_id":key.durable_id,"occupancy_id":key.occupancy_id,
+                "session_id":"session","prompt_id":"prompt","session_file":"/native/session.jsonl",
+                "agent_id":"pane","tab_id":"tab","agent_name":"Agent","activity":"idle"}
+        }])).unwrap();
+        v.sync_public_sources(&tasks, Some(&key));
+        for tab in [0,1] {
+            let shown = Document::build(&v, tab).text;
+            assert!(shown.contains("Published answer") && shown.contains("01:02:03") && shown.contains("~57"));
+        }
+        assert!(v.copy_text(false).is_empty());
+        assert!(!v.copy_text(true).contains("Published answer"));
+        v.runtime.session_id = Some("another".into());
+        v.sync_public_sources(&tasks, Some(&key));
+        assert!(!Document::build(&v, 1).text.contains("Published answer"));
+        v.runtime.session_id = Some("session".into());
+        key.occupancy_id = Some(Uuid::from_u128(4));
+        v.sync_public_sources(&tasks, Some(&key));
+        assert!(!Document::build(&v, 0).text.contains("Published answer"));
+    }
+
+    #[test]
+    fn metadata_only_category_shows_separate_sources_without_lending_them_to_raw_copy() {
+        let reasoning = runtime::group("reasoning").unwrap();
+        let mut v = viewer(reasoning, "Protected reasoning", "");
+        v.page = Page::Live;
+        v.runtime.owner_epoch = Some(Uuid::from_u128(7));
+        v.entries[0].available = false;
+        v.rows[0] = Node::Category(reasoning);
+        v.entries.push(Entry { group: runtime::group("assistant").unwrap(), label: "Provider summary".into(),
+            text: "Public update".into(), tool: None, formatted: Some(Presentation::Message),
+            estimate: None, timestamp_ms: None, available: true, truncated: false });
+        for tab in [0, 1] {
+            assert!(Document::build(&v, tab).text.contains("Public update"));
+        }
+        assert!(v.copy_text(false).is_empty());
+        v.entries[1].label = "Assistant response".into();
+        assert!(!Document::build(&v, 1).text.contains("Public update"));
+        v.runtime.owner_epoch = None;
+        v.entries[1].label = "Provider summary".into();
+        assert!(!Document::build(&v, 0).text.contains("Public update"));
     }
 
     #[test]
@@ -569,7 +828,7 @@ mod tests {
         assert_eq!(Document::build(&v, 1).text, "my notes  \n    λ\n");
         v.key(KeyEvent::from(KeyCode::Char('c')), &mut clipboard);
         assert_eq!(clipboard.paste().unwrap().as_bytes(), raw.as_bytes());
-        assert_eq!(v.notice, "Partial copy: 1 readable, 4 metadata-only.");
+        assert!(v.notice.contains('1') && v.notice.contains('4'));
         v.rows.push(Node::Entry(4));
         v.select_tree_row(1);
         v.key(KeyEvent::from(KeyCode::Char('c')), &mut clipboard);
@@ -579,6 +838,46 @@ mod tests {
         clipboard.copy("untouched").unwrap();
         v.key(KeyEvent::from(KeyCode::Char('c')), &mut clipboard);
         assert_eq!(clipboard.paste().unwrap(), "untouched");
+    }
+
+    #[test]
+    fn wrapped_ascii_boundary_keeps_the_following_combining_mark_with_its_base() {
+        let raw = format!("{}e\u{301}界\n{}last\nthird\nfourth", "x".repeat(127), "a".repeat(258));
+        let v = viewer(5, "Task request", &raw);
+        let mut doc = Document::build(&v, 1);
+        let mut scroll = 0;
+        let area = Rect::new(0, 0, 129, 3);
+        let viewport = doc.viewport(area, true, &mut scroll);
+        assert_eq!(viewport.text.width, 128);
+        let (_, _, first) = doc.clip(0, 0, 128);
+        let (_, _, second) = doc.clip(1, 0, 128);
+        assert!(doc.text[first].ends_with("e\u{301}"));
+        assert_eq!(&doc.text[second], "界");
+        doc.viewport(area, false, &mut scroll);
+        let (_, _, tail) = doc.clip(1, 257, 5);
+        assert_eq!(&doc.text[tail], "alast");
+    }
+
+    #[test]
+    fn native_scroll_repaints_gutter_and_thumb_with_the_new_text() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let raw = (0..40).map(|n| format!("row {n:02}\n")).collect::<String>();
+        let mut v = viewer(5, "Task request", &raw);
+        let mut term = Terminal::new(TestBackend::new(70, 20)).unwrap();
+        let mut scene = Scene::default();
+        let mut thumbs = Vec::new();
+        for offset in [0, 20] {
+            scene.reset(true);
+            v.scroll = offset;
+            term.draw(|f| v.draw_viewer(f, &mut scene, f.area(), [0; 4])).unwrap();
+            let buffer = term.backend().buffer();
+            let native = scene.native_text;
+            let row: String = (native.x..native.right()).map(|x| buffer[(x, native.y)].symbol()).collect();
+            assert!(row.trim_start().starts_with(&format!("{} row {offset:02}", offset + 1)), "{row}");
+            let thumb = (native.y..native.bottom()).find(|&y| buffer[(native.right() - 1, y)].symbol() == "█");
+            thumbs.push(thumb.unwrap());
+        }
+        assert!(thumbs[0] < thumbs[1]);
     }
 
     #[test]

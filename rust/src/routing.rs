@@ -374,11 +374,11 @@ impl Configuration {
         if !(1..=1000).contains(&self.max_traversals) || !(1..=1000).contains(&self.timeout_seconds)
         {
             return Err(invalid(
-                "max_traversals must be 1..1000 and timeout_seconds 1..1000",
+                "Set max_traversals and timeout_seconds to values between 1 and 1000.",
             ));
         }
         if self.options.is_empty() || self.options.len() > MAX_CONNECTIONS_PER_SIDE {
-            return Err(invalid("connection requires 1..5 destination choices"));
+            return Err(invalid("Choose between 1 and 5 destinations for this Connection."));
         }
         let mut ids = BTreeSet::new();
         let mut targets = BTreeSet::new();
@@ -471,7 +471,7 @@ impl Configuration {
             let model = self
                 .model
                 .as_deref()
-                .ok_or_else(|| invalid("select a credential-available provider/model"))?;
+                .ok_or_else(|| invalid("Choose a provider and model available with your credentials."))?;
             bounded_text(model, 500, "model")?;
             if !model
                 .split_once('/')
@@ -656,7 +656,7 @@ fn check_degrees(arrows: impl IntoIterator<Item = (Uuid, Uuid)>) -> Result<()> {
         for (direction, count) in [("outgoing", outgoing), ("incoming", incoming)] {
             if count > MAX_CONNECTIONS_PER_SIDE {
                 return Err(invalid(format!(
-                    "{node} exceeds five {direction} authored arrows; ordinary FIFO links do not count"
+                    "Task {node} has more than five {direction} arrows. Ordinary FIFO links don't count toward this limit."
                 )));
             }
         }
@@ -691,7 +691,7 @@ fn source_busy_in(db: &Db, project_id: Uuid, source: &BoardRef) -> Result<()> {
     store::require_managed_task(&task).map_err(|e| conflict(e.to_string()))?;
     if task.execution_state == ExecutionState::Running {
         return Err(conflict(
-            "source attempt is active; finish or cancel it before editing the connection",
+            "Finish or cancel the source task's current run before editing this Connection.",
         ));
     }
     if decisions_db_in(db, project_id)?
@@ -699,7 +699,7 @@ fn source_busy_in(db: &Db, project_id: Uuid, source: &BoardRef) -> Result<()> {
         .any(|d| d.source == *source && blocking(d))
     {
         return Err(conflict(
-            "source has an unresolved routing receipt; resolve or reconcile it before editing",
+            "Review and resolve the source task's pending routing decision before editing this Connection.",
         ));
     }
     Ok(())
@@ -707,7 +707,7 @@ fn source_busy_in(db: &Db, project_id: Uuid, source: &BoardRef) -> Result<()> {
 
 fn native_replay_required() -> ExecutionError {
     conflict(
-        "Native prompt observations are read-only. Set replay_native_tasks:true to create managed copies of their saved prompts, or duplicate the prompts and connect those copies; the original sessions remain untouched.",
+        "Native prompt observations are read-only. Set replay_native_tasks:true to create managed copies of the saved prompts, or duplicate the prompts and connect the copies. The original sessions won't change.",
     )
 }
 
@@ -781,7 +781,7 @@ fn approve_single(
     if input.configuration.kind == Kind::PreCoded {
         if !input.approve_code {
             return Err(invalid(
-                "generated code requires explicit approval before activation; it has local process authority, not a sandbox",
+                "Approve the generated code before activating it. It runs with the local process's permissions, not in a sandbox.",
             ));
         }
         let generation = generation_db_in(
@@ -795,7 +795,7 @@ fn approve_single(
             || &generation.configuration != authored.unwrap_or(&input.configuration)
         {
             return Err(conflict(
-                "generation must have succeeded for this exact configuration; regenerate changed conditions/options",
+                "Generate code successfully for this configuration before saving. If you changed any conditions or options, generate it again.",
             ));
         }
         let code = generation
@@ -938,7 +938,7 @@ pub(crate) fn save_with_replays_in(
         .transpose()?;
     if old.as_ref().map(|c| c.revision) != input.expected_revision {
         return Err(conflict(
-            "connection revision changed; reload before saving",
+            "This Connection changed. Reload it before saving.",
         ));
     }
     if old
@@ -959,7 +959,7 @@ pub(crate) fn save_with_replays_in(
         Some(existing.as_str()) != id.as_ref().map(|id| id.hyphenated().to_string()).as_deref()
     }) {
         return Err(conflict(
-            "this source already has a shared connection group; edit that group",
+            "This source already has a shared Connection group. Edit that group instead.",
         ));
     }
     validate_capacity_db_in(&tx, project_id, id, &input.configuration)?;
@@ -1090,7 +1090,7 @@ pub(crate) fn protect_task_decisions_db(db: &Db, project_id: Uuid, id: Uuid) -> 
         .any(|decision| blocking(decision) && decision_references_task(decision, id))
     {
         return Err(conflict(
-            "task belongs to an unresolved routing decision; resolve or reconcile it first",
+            "Resolve the pending routing decision for this task first.",
         ));
     }
     Ok(())
@@ -1158,7 +1158,7 @@ fn remove_task_endpoints_db(
                 params![project_id.to_string(), task_id.to_string()], |row| row.get::<_, bool>(0),
             )?
         {
-            return Err(conflict(format!("Done cleanup would edit the live Connection from active task {task_id}; finish its attempt first.")));
+            return Err(conflict(format!("Done cleanup would change the Connection from task {task_id}. Wait for that task to finish first.")));
         }
         if source_removed || configuration.options.is_empty() {
             db.execute(
@@ -1258,7 +1258,7 @@ pub(crate) fn afk_delete_task_connections_db_in(
         )?;
         decision.status = "cancelled".into();
         decision.error = Some(
-            "Task deleted while the user is AFK; no connection answer or continuation was selected. Dependent tasks require an explicit start.".into(),
+            "The task was deleted while the user was AFK. No Connection answer or next step was selected. Start dependent tasks manually.".into(),
         );
         persist_decision(db, &decision, None)?;
         for id in blocked {
@@ -1910,7 +1910,7 @@ fn resolve_evaluation(
     let traversing = choice != "normal" && !human_condition;
     if traversing && c.traversals >= c.configuration.max_traversals {
         return Err(conflict(
-            "connection cumulative max_traversals exhausted; no normal fallback was selected",
+            "This Connection has reached its total traversal limit (max_traversals). Trackr didn't select normal continuation.",
         ));
     }
         if tx.query_row(
@@ -1920,7 +1920,7 @@ fn resolve_evaluation(
             |row| row.get::<_, bool>(0),
         )? {
             return Err(conflict(
-                "ordinary owners must drain before resolving a connection",
+                "Wait for running tasks to finish before resolving this Connection.",
             ));
         }
     let BoardRef::Task { task_id } = d.source;
@@ -2024,7 +2024,7 @@ fn resolve_evaluation(
             |r| r.get(0),
         )?;
         if doing && same_owner {
-            return Err(conflict("another ordinary task owns the queue"));
+            return Err(conflict("Another task is using the queue."));
         }
         let reset_ids = {
             let mut s = tx.prepare(
@@ -2140,7 +2140,7 @@ pub fn retry_in(
     evidence: Option<&str>,
 ) -> Result<Decision> {
     bounded_text(
-        evidence.ok_or_else(|| invalid("retry requires explicit reconciliation evidence"))?,
+        evidence.ok_or_else(|| invalid("Provide reconciliation evidence before retrying."))?,
         5000,
         "reconciliation evidence",
     )?;
@@ -2149,12 +2149,12 @@ pub fn retry_in(
     let mut decision = decision_db_in(&db, project_id, id)?;
     if !matches!(decision.status.as_str(), "failed" | "interrupted") {
         return Err(conflict(
-            "only failed/interrupted decisions can be retried; cancelled receipts are terminal",
+            "You can retry only failed or interrupted decisions. Cancelled decisions are final.",
         ));
     }
     if decision.context.get("context_error").is_some() {
         return Err(conflict(
-            "oversized evidence cannot be evaluated; cancel and reconfigure the source/policy deliberately",
+            "The evidence is too large to evaluate. Cancel the decision and adjust the source or policy.",
         ));
     }
     let connection = connection_db_in(
@@ -2213,7 +2213,7 @@ pub fn recover_in(path: &Path, project_id: Uuid) -> Result<()> {
                 project_id,
                 decision.id,
                 "interrupted",
-                "Backend restarted; reconcile model/code effects before retrying",
+                "The backend restarted. Check what the model or code changed before retrying.",
             )?;
         }
     }

@@ -9,8 +9,8 @@ use trackr_agent_tools::{ApiClient, parse_id, print_json};
 
 #[derive(Debug, Parser)]
 #[command(
-    about = "Resolve a prompt-user-to-complete-task question by its exact canonical question UUID",
-    after_help = "Use trackr-question list/show to find the QUESTION_ID (not the task ID). Uses TASK_TRACKER_API_URL (default http://127.0.0.1:8000); TASK_TRACKER_PROJECT_ID is ignored. Responses are preserved verbatim. The canonical broker validates the source and exact waiting attempt; the first answer wins, identical replay succeeds, and conflicting or cancelled answers fail. No automatic retries: inspect trackr-question show QUESTION_ID after an uncertain outcome.\n\nThe obsolete text-only ask user answer command has been removed. Use trackr-question answer QUESTION_ID JSON_SOURCE for structured OMP answers, including multi-select, free text, notes and chat."
+    about = "Answer a Prompt User to Complete Task question by UUID",
+    after_help = "Use trackr-question list or trackr-question show to find the QUESTION_ID, not the task ID. This command uses TASK_TRACKER_API_URL (default http://127.0.0.1:8000) and ignores TASK_TRACKER_PROJECT_ID.\n\nTrackr checks the question source and waiting attempt, then saves your response verbatim. The first answer wins. Repeating the same answer is safe. A different answer or a cancelled question returns an error. There's no automatic retry. If you're unsure whether the answer was saved, run trackr-question show QUESTION_ID.\n\nFor OMP questions, use trackr-question answer QUESTION_ID JSON_SOURCE. It supports multi-select, free text, notes and chat and replaces the old text-only Ask User command."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -19,19 +19,19 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Finish the exact prompt-user-to-complete-task question successfully.
+    /// Mark the task as finished.
     Finish {
         #[arg(value_name = "QUESTION_ID", value_parser = parse_id)]
         question_id: String,
-        /// Literal response; omission sends null, without a fabricated answer.
+        /// Response to send verbatim. Omit it to send null.
         #[arg(long)]
         response: Option<String>,
     },
-    /// Mark the exact prompt-user-to-complete-task question as unable to complete.
+    /// Report that you couldn't complete the task.
     CannotComplete {
         #[arg(value_name = "QUESTION_ID", value_parser = parse_id)]
         question_id: String,
-        /// Literal response; omission sends null, without a fabricated answer.
+        /// Response to send verbatim. Omit it to send null.
         #[arg(long)]
         response: Option<String>,
     },

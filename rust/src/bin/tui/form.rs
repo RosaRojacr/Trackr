@@ -139,49 +139,49 @@ fn task_preference_copy(kind: TaskKind, value: u8) -> (&'static str, &'static st
         _ => "Strongly Favor",
     };
     let description = match (kind, value) {
-        (TaskKind::AgenticLoop, 0) => "Let the Orchestrator decide when loops are appropriate.",
+        (TaskKind::AgenticLoop, 0) => "Let the Orchestrator decide when to use Agentic Loops.",
         (TaskKind::AgenticLoop, 1) => "Never generate Agentic Loops.",
         (TaskKind::AgenticLoop, 2) => {
-            "Use Agentic Loops only for work that clearly requires repeated attempts or monitoring."
+            "Use Agentic Loops only when the task needs repeated attempts or monitoring."
         }
         (TaskKind::AgenticLoop, 3) => {
-            "Use Agentic Loops when progress should repeat until observable completion."
+            "Use Agentic Loops for work that repeats until a clear condition is met."
         }
         (TaskKind::AgenticLoop, 4) => {
-            "Prefer Agentic Loops for iterative, monitoring, or convergence work."
+            "Prefer Agentic Loops for monitoring, retries, or refining a result."
         }
         (TaskKind::AgenticLoop, _) => {
-            "Strongly favor Agentic Loops whenever an observable end condition can govern repetition."
+            "Strongly favor Agentic Loops whenever there's a clear way to tell when to stop."
         }
         (TaskKind::PromptUserToCompleteTask, 0) => {
-            "Let the Orchestrator decide when human tasks are appropriate."
+            "Let the Orchestrator decide when to ask a person to do the work."
         }
-        (TaskKind::PromptUserToCompleteTask, 1) => "Never generate Prompt User to Complete Tasks.",
+        (TaskKind::PromptUserToCompleteTask, 1) => "Never use Prompt User to Complete Task.",
         (TaskKind::PromptUserToCompleteTask, 2) => {
-            "Use Prompt User to Complete Tasks only when automation cannot safely perform or confirm the work."
+            "Ask a person to step in only if automation can't safely do or verify the work."
         }
         (TaskKind::PromptUserToCompleteTask, 3) => {
-            "Use Prompt User to Complete Tasks when human action or judgment is a meaningful dependency."
+            "Ask a person to complete a step when it depends on their action or judgment."
         }
         (TaskKind::PromptUserToCompleteTask, 4) => {
-            "Prefer Prompt User to Complete Tasks for approvals, physical actions, and subjective review."
+            "Prefer human tasks for approvals, physical actions, and subjective reviews."
         }
         (TaskKind::PromptUserToCompleteTask, _) => {
-            "Strongly favor Prompt User to Complete Tasks whenever a step requires human action or judgment."
+            "Strongly favor human tasks for any step that needs a person's action or judgment."
         }
-        (TaskKind::AskUser, 0) => "Let the Orchestrator decide when questions are appropriate.",
-        (TaskKind::AskUser, 1) => "Never generate Ask Users.",
+        (TaskKind::AskUser, 0) => "Let the Orchestrator decide when to ask questions.",
+        (TaskKind::AskUser, 1) => "Never use Ask User.",
         (TaskKind::AskUser, 2) => {
-            "Use Ask Users only when essential information cannot be planned in advance."
+            "Use Ask User only for essential details that can't be known in advance."
         }
         (TaskKind::AskUser, 3) => {
-            "Use Ask Users when adaptive clarification would materially improve later work."
+            "Use Ask User when an answer would help plan the next steps."
         }
         (TaskKind::AskUser, 4) => {
-            "Prefer Ask Users for ambiguous requirements and decisions needing follow-up."
+            "Prefer Ask User for unclear requirements or decisions that need follow-up."
         }
         (TaskKind::AskUser, _) => {
-            "Strongly favor Ask Users whenever adaptive human input could guide the plan."
+            "Strongly favor Ask User whenever a person's answers could shape the plan."
         }
         (TaskKind::Standard, _) => unreachable!("Default tasks have no preference slider"),
     };
@@ -262,7 +262,7 @@ pub struct Form {
     pub selected_phase: usize,
     pub workspace: Option<String>,
     pub inherited_context: String,
-    project_ready: bool,
+    pub(super) project_ready: bool,
     pub tabs: HashMap<String, Option<String>>,
     pub agents: HashMap<String, Option<String>>,
     pub model: Option<String>,
@@ -280,7 +280,6 @@ pub struct Form {
     pub scroll: u16,
     pub follow_focus: bool,
     pub error: String,
-    pub notice: String,
     pub uncertain: bool,
 }
 
@@ -492,7 +491,6 @@ impl Form {
             scroll: 0,
             follow_focus: true,
             error: String::new(),
-            notice: String::new(),
             uncertain: false,
         };
         (form.image_dimensions, form.image_positions_notice) =
@@ -1154,25 +1152,25 @@ impl Form {
                     .any(|choice| choice.id == *id && choice.available)
             })
         {
-            return Some("A prerequisite is unavailable. Remove it explicitly or refresh.");
+            return Some("A prerequisite is unavailable. Refresh or remove it.");
         }
         if self.uses_managed_agent()
             && self.managed_agent_id.is_none()
             && !self.preserve_existing_ownership
         {
-            return Some("Select a named agent; create one in Agents if the roster is empty.");
+            return Some("Select a named agent. If there are none, create one in Agents.");
         }
         if self.uses_managed_agent()
             && let Some(id) = self.managed_agent_id
         {
             let Some(agent) = self.managed_agents.iter().find(|agent| agent.id == id) else {
                 return Some(
-                    "The assigned roster agent is unavailable. Select an available agent.",
+                    "The assigned agent is unavailable. Choose another agent.",
                 );
             };
             if self.model.as_deref() != Some(agent.model.as_str()) {
                 return Some(
-                    "The selected agent requires its exact model. Select the agent again.",
+                    "The model doesn't match the agent. Select the agent again.",
                 );
             }
         }
@@ -1183,11 +1181,11 @@ impl Form {
                 GoalsBase::Ready(_) => {}
             }
             if goals.input.text.chars().count() > Self::maximum(Field::WorkspaceGoals) {
-                return Some("Workspace Goals exceed 10000 characters.");
+                return Some("Workspace Goals can have up to 10,000 characters.");
             }
         }
         if self.is_list_maker() && !self.images.is_empty() {
-            Some("Orchestration does not accept images. Remove the image tokens or use a task.")
+            Some("Orchestration doesn't support images. Remove the image markers or create a task.")
         } else if self.description.expanded_len() > Self::maximum(Field::Description) {
             Some("Description exceeds 5000 characters, including image markers.")
         } else if self.has_task_tabs() && self.title.text.trim().is_empty() {
@@ -1201,7 +1199,7 @@ impl Form {
             && (self.verification_command.text.trim().is_empty()
                 || self.verification_command.text.chars().count() > 2_000)
         {
-            Some("A verification command of at most 2000 characters is required.")
+            Some("Enter a verification command of up to 2,000 characters.")
         } else if self.task_kind == TaskKind::AgenticLoop
             && self.loop_pattern == AgenticLoopPattern::VerifyRepair
             && !(5..=300).contains(&self.verification_timeout_seconds)
@@ -1216,13 +1214,13 @@ impl Form {
             && self.loop_pattern == AgenticLoopPattern::EscalationFallback
             && !(1..self.max_iterations).contains(&self.escalate_after_iterations)
         {
-            Some("Escalation must occur between iteration 1 and the iteration limit minus 1.")
+            Some("Set the escalation threshold to at least 1 and below the iteration limit.")
         } else if self.has_checklist() && self.model.is_none() {
             Some("An owning OMP model is required.")
         } else if self.is_list_maker() && self.model.is_none() {
             Some("An Orchestrator model is required.")
         } else if self.requires_context() && !self.project_ready {
-            Some("The selected project needs a ready workspace binding and working directory.")
+            Some("Connect the project to a workspace with a working directory.")
         } else if self.requires_target() && self.tab_id().is_none() {
             Some("Select an existing tab for Ask User.")
         } else if self.requires_target()
@@ -1256,7 +1254,7 @@ impl Form {
 
     fn subagent_issue(&self) -> Option<(Option<usize>, &'static str)> {
         if self.children.is_empty() || self.children.len() > MAX_SUBAGENTS {
-            return Some((None, "A subagent plan needs 1–16 children; select None to remove the plan."));
+            return Some((None, "Add 1–16 subagents or select None to remove the plan."));
         }
         for (index, child) in self.children.iter().enumerate() {
             if let Err(error) = SubagentDefinition::validate_fields(
@@ -1265,7 +1263,7 @@ impl Form {
                 return Some((Some(index), error));
             }
             if self.children[..index].iter().any(|other| other.name.text == child.name.text) {
-                return Some((Some(index), "Each child needs a unique case-sensitive name."));
+                return Some((Some(index), "Give each child a unique name. Names are case-sensitive."));
             }
         }
         None
@@ -1291,19 +1289,19 @@ impl Form {
         for phase in &self.todo_phases {
             count = count.saturating_add(phase.items.len());
             if phase.items.is_empty() || count > MAX_TODO_ITEMS {
-                return Some("Each phase needs at least one item, with at most 4096 items total.");
+                return Some("Each phase needs at least one item. The whole list can have up to 4,096.");
             }
             let title = phase.title.text.trim();
             if title.is_empty() || title.len() > MAX_TODO_PHASE_BYTES || title.contains('\0') {
                 return Some(
-                    "Phase titles must be nonempty, NUL-free and at most 4096 UTF-8 bytes.",
+                    "Enter a phase title of up to 4,096 UTF-8 bytes, without NUL characters.",
                 );
             }
             if !titles.insert(title) {
-                return Some("Phase titles must be unique after trimming for native targeting.");
+                return Some("Use unique phase titles. Leading and trailing whitespace doesn't count.");
             }
             if phase.id.is_nil() || !ids.insert(phase.id) {
-                return Some("Todo phase/item IDs must be unique nonnil UUIDs.");
+                return Some("Each phase and item needs a unique, nonzero UUID.");
             }
             for item in &phase.items {
                 let content = item.content.text.trim();
@@ -1312,23 +1310,23 @@ impl Form {
                     || content.contains('\0')
                 {
                     return Some(
-                        "Item content must be nonempty, NUL-free and at most 32768 UTF-8 bytes.",
+                        "Enter item text of up to 32,768 UTF-8 bytes, without NUL characters.",
                     );
                 }
                 if !contents.insert(content) {
                     return Some(
-                        "Item content must be unique across the plan after trimming for native targeting.",
+                        "Use unique text for each item in the plan. Leading and trailing whitespace doesn't count.",
                     );
                 }
                 if item.id.is_nil() || !ids.insert(item.id) {
-                    return Some("Todo phase/item IDs must be unique nonnil UUIDs.");
+                    return Some("Each phase and item needs a unique, nonzero UUID.");
                 }
                 if item.assigned {
                     if item.instructions.text.trim().is_empty()
                         || item.instructions.text.chars().count() > 5_000
                     {
                         return Some(
-                            "Assigned items need nonempty instructions of at most 5000 Unicode characters.",
+                            "Add instructions for each assigned item (up to 5,000 Unicode characters).",
                         );
                     }
                     if !item.model.as_deref().is_some_and(|model| {
@@ -1336,7 +1334,7 @@ impl Form {
                             !provider.is_empty() && !name.is_empty()
                         }) && !model.chars().any(char::is_whitespace)
                     }) {
-                        return Some("Assigned items need an exact provider/model selector.");
+                        return Some("Choose a model for each assigned item in provider/model format.");
                     }
                 }
             }
@@ -1407,7 +1405,7 @@ impl Form {
                         self.prerequisites_edited = true;
                         self.error.clear();
                     } else {
-                        self.error = "At most 64 available prerequisites may be selected.".into();
+                        self.error = "Select up to 64 available prerequisites.".into();
                     }
                 }
             }
@@ -1481,7 +1479,7 @@ impl Form {
         if let Some(paths) = paths {
             if self.is_list_maker() || self.context_only {
                 self.error =
-                    "This editor does not accept image attachments. Use a task Description.".into();
+                    "To attach images, add them to a task's Description.".into();
                 return;
             }
             self.focus = Field::Description;
@@ -1572,7 +1570,7 @@ impl Form {
             Field::TodoRemoveItem => {
                 if let Some(phase) = self.todo_phases.get_mut(self.selected_phase) {
                     if phase.items.len() <= 1 {
-                        self.error = "A phase needs at least one item. Remove the phase to remove its last item.".into();
+                        self.error = "Each phase needs an item. Delete the phase to remove its last item.".into();
                         return;
                     }
                     phase.items.remove(phase.selected_item);
@@ -1966,6 +1964,25 @@ impl Form {
         choices
     }
 
+    fn empty_target_hint(&self) -> String {
+        if !self.project_ready {
+            return "Ask User needs a ready workspace connection.".into();
+        }
+        if let Some(tab) = self.hierarchy.tabs.iter().find(|tab| {
+            Some(&tab.workspace_id) == self.workspace.as_ref()
+                && self.hierarchy.agents.iter().any(|agent| {
+                    agent.workspace_id == tab.workspace_id && agent.tab_id == tab.id
+                })
+        }) {
+            return format!("Choose another tab. “{}” has an OMP agent.", tab.name);
+        }
+        if self.is_list_maker() {
+            "Start an OMP agent in this workspace or set Ask User to Disabled.".into()
+        } else {
+            "Start an OMP agent in this workspace to use Ask User.".into()
+        }
+    }
+
     pub fn selector(
         &self,
         field: Field,
@@ -2035,7 +2052,7 @@ impl Form {
                     .filter(|item| Some(&item.workspace_id) == self.workspace.as_ref())
                     .map(|item| (item.id.as_str(), item.name.as_str()))
                     .collect(),
-                "No Available Tabs",
+                "No tabs available",
             ),
             Field::Agent => (
                 self.agent_id(),
@@ -2048,7 +2065,11 @@ impl Form {
                     })
                     .map(|item| (item.id.as_str(), item.name.as_str()))
                     .collect(),
-                "No Available OMP Agents",
+                if self.tab_id().is_some() {
+                    "No OMP agents on this tab"
+                } else {
+                    "No OMP agent selected"
+                },
             ),
             Field::ManagedAgent => {
                 let index = self
@@ -2077,7 +2098,7 @@ impl Form {
                     ),
                     (None, None) => (
                         if self.preserve_existing_ownership {
-                            "Existing model ownership"
+                            "Keep current model owner"
                         } else {
                             "Select agent"
                         }
@@ -2123,7 +2144,7 @@ impl Form {
                     .unwrap_or_else(|| {
                         (
                             (if loading {
-                                "Discovering available models…"
+                                "Loading models…"
                             } else {
                                 "No available models"
                             })
@@ -2162,9 +2183,9 @@ impl Form {
                     .unwrap_or_else(|| {
                         (
                             (if loading {
-                                "Discovering credential-available models…"
+                                "Checking which models you can access…"
                             } else {
-                                "No credential-available models"
+                                "No models available with your credentials"
                             })
                             .into(),
                             String::new(),
@@ -2190,7 +2211,7 @@ impl Form {
                     .unwrap_or_else(|| {
                         (
                             (if loading {
-                                "Discovering available models…"
+                                "Loading models…"
                             } else {
                                 "No available models"
                             })
@@ -2232,7 +2253,7 @@ impl Form {
                     NativePlan::Checklist => ("Todo checklist", 2),
                     NativePlan::Subagents => ("Subagents", 3),
                 };
-                return (name.into(), "Choose one native plan. Switching retains both drafts; only the selected plan is saved. Children start on admission, not on save.".into(), index, 3);
+                return (name.into(), "Switching keeps both drafts. Only the selected plan is saved. Subagents start when the task runs, not when you save.".into(), index, 3);
             }
             Field::SubagentSelect => {
                 return self.children.get(self.selected_child).map(|child| (
@@ -2273,12 +2294,12 @@ impl Form {
             Field::TodoAssignment => {
                 return (
                     if self.todo_item().is_some_and(|item| item.assigned) {
-                        "Configured execution"
+                        "Specialist"
                     } else {
-                        "Owning OMP (execution: null)"
+                        "Owning OMP"
                     }
                     .into(),
-                    "Every item runs sequentially; select a specialist only to delegate that item."
+                    "Items run in order. Choosing a specialist delegates only this item."
                         .into(),
                     if self.todo_item().is_some_and(|item| item.assigned) {
                         2
@@ -2354,7 +2375,7 @@ impl Form {
                 };
                 return (
                     label,
-                    "Wait time between completed monitor observations.".into(),
+                    "How long to wait after each monitoring check.".into(),
                     index + 1,
                     LIMITS.len(),
                 );
@@ -2375,8 +2396,8 @@ impl Form {
             Field::EscalateAfterIterations => {
                 let total = self.max_iterations.saturating_sub(1).max(1);
                 return (
-                    format!("After {} iterations", self.escalate_after_iterations),
-                    "Dispatches one fallback child on the following iteration.".into(),
+                    format!("After iteration {}", self.escalate_after_iterations),
+                    "One fallback subagent starts on the next iteration.".into(),
                     usize::from(self.escalate_after_iterations),
                     usize::from(total),
                 );
@@ -2400,6 +2421,11 @@ impl Form {
             }
             _ => return (String::new(), String::new(), 0, 0),
         };
+        let detail = if field == Field::Agent && options.is_empty() {
+            self.empty_target_hint()
+        } else {
+            String::new()
+        };
         match selected {
             Some(selected) => options
                 .iter()
@@ -2415,12 +2441,20 @@ impl Form {
                 .unwrap_or_else(|| {
                     (
                         format!("{selected} (unavailable)"),
-                        String::new(),
+                        detail,
                         options.len() + 1,
                         options.len() + 1,
                     )
                 }),
-            None => (create.into(), String::new(), 0, options.len()),
+            None if !options.is_empty() => {
+                let prompt = if field == Field::Agent {
+                    "Select an OMP agent"
+                } else {
+                    "Select a tab"
+                };
+                (prompt.into(), detail, 0, options.len())
+            }
+            None => (create.into(), detail, 0, 0),
         }
     }
 }
@@ -2530,6 +2564,8 @@ mod tests {
         for (name, model, expected) in [
             ("Architecture", "openai-codex/gpt-6.2-astra", "Architecture (Astra)"),
             ("Engineering", "openai-codex/gpt-6-sol", "Engineering (Sol)"),
+            ("Engineering", "openai-codex/gpt-6-luna", "Engineering (Luna)"),
+            ("Engineering", "openai-codex/gpt-6.1-terra", "Engineering (Terra)"),
             ("Quality", "provider/custom", "Quality (provider/custom)"),
             ("Quality", "", "Quality"),
         ] {
@@ -3063,6 +3099,51 @@ mod tests {
             assert_eq!(form.description.text, "Unsaved details");
             assert_eq!(form.model.as_deref(), Some("provider/old"));
         }
+    }
+
+    #[test]
+    fn empty_ask_user_target_guides_without_redirecting_the_draft() {
+        let mut catalog = hierarchy();
+        let mut tab = catalog.tabs[0].clone();
+        tab.id = "second".into();
+        tab.name = "Planning".into();
+        catalog.tabs.push(tab);
+        catalog.agents[0].tab_id = "second".into();
+        let selected = project("w");
+        let mut form = Form::new_orchestrate(
+            selected.id,
+            uuid::Uuid::from_u128(2),
+            Some("provider/orchestrator"),
+            catalog.clone(),
+            &[],
+            UsagePolicy::default(),
+            TaskTypePreferences::default(),
+        );
+        form.inherit_project(Some(&selected));
+        form.goals.as_mut().unwrap().base = GoalsBase::Ready(1);
+        assert!(form.selector(Field::Agent, &[], false).1.contains("Planning"));
+        assert_eq!(form.tab_id(), Some("t"));
+        assert_eq!(form.agent_id(), None);
+        assert!(form.validation().is_some());
+
+        form.change(Field::Tab, true, &[]);
+        assert_eq!(form.agent_id(), Some("a"));
+        assert!(form.selector(Field::Agent, &[], false).1.is_empty());
+        assert_eq!(form.validation(), None);
+
+        catalog.agents[0].tab_id = "missing".into();
+        form.merge_hierarchy(catalog.clone());
+        let (label, hint, _, _) = form.selector(Field::Agent, &[], false);
+        assert!(label.contains("unavailable"));
+        assert!(hint.contains("Disabled"));
+        assert_eq!(form.agent_id(), Some("a"));
+        assert!(form.validation().is_some());
+
+        let mut task = Form::new(TaskKind::AskUser, None, None, catalog, &[]);
+        task.inherit_project(Some(&selected));
+        let hint = task.selector(Field::Agent, &[], false).1;
+        assert!(hint.contains("Start an OMP agent"));
+        assert!(!hint.contains("Disabled"));
     }
 
     #[test]

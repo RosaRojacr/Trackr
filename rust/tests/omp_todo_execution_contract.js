@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
+import { scheduler } from "node:timers/promises";
 import bridge from "./bridge.ts";
 
 const root = process.argv[2];
@@ -25,7 +26,7 @@ function fixture(name, model = { provider: "provider", id: "root", input: ["text
 	const operations = [];
 	const publications = [];
 	let idle = true;
-	let activeTools = ["ask", "todo", "task", "write", "read", "bash"];
+	let activeTools = ["ask", "todo", "task", "write", "read", "bash", "inspect_tool_access", "inspect_attempt_checkpoint", "submit_goal_outcome"];
 	let snapshot = { protocolVersion: 1, sourceInstanceId: randomUUID(), sessionId,
 		sessionFile: join(directory, "session.jsonl"), branchId: "root", revision: "absent", generationId: null,
 		sourceEntryId: null, present: false, durability: "committed", error: null, phases: [] };
@@ -39,11 +40,12 @@ function fixture(name, model = { provider: "provider", id: "root", input: ["text
 		resume() { paused = false; }, onChange() { return () => {}; } };
 	const ctx = {
 		hasUI: true, cwd: directory, get model() { return selectedModel; },
-		modelRegistry: { find: (provider, id) => provider === "provider" && ["root", "next"].includes(id) ?
+		modelRegistry: { find: (provider, id) => provider === "provider" && ["root", "next", "final"].includes(id) ?
 			{ provider, id, input: ["text", "image"] } : undefined },
 		sessionManager: { getSessionId: () => sessionId, getSessionFile: () => snapshot.sessionFile,
 			getBranch: () => history },
 		isIdle: () => idle, hasPendingMessages: () => false,
+		getAsyncJobSnapshot: () => ({ running: [], recent: [], delivery: { delivering: false, pendingJobIds: [] } }),
 		setInterval: callback => { timers.add(callback); return callback; }, clearTimer: callback => timers.delete(callback),
 		ui: { setWidget() {}, setStatus() {}, notify() {} }, abort() {}, shutdown() {},
 		todos: {
@@ -97,6 +99,10 @@ function fixture(name, model = { provider: "provider", id: "root", input: ["text
 		on: (name, callback) => handlers.set(name, [...(handlers.get(name) ?? []), callback]),
 		registerCommand() {}, registerTool: tool => tools.set(tool.name, tool),
 		getActiveTools: () => activeTools, setActiveTools: async value => { activeTools = value; },
+		getAllTools: () => [
+			...["task", "write", "read"].map(name => ({ name, sourceInfo: { source: "builtin", path: `<builtin:${name}>` } })),
+			...[...tools.keys()].map(name => ({ name, sourceInfo: { source: "extension", path: join(directory, "bridge.ts") } })),
+		],
 		setHumanInteractionPolicy() {}, sendUserMessage: prompt => prompts.push(prompt),
 		async setModel(model) {
 			if (modelBehavior === "reject") return false;
@@ -122,8 +128,25 @@ function fixture(name, model = { provider: "provider", id: "root", input: ["text
 		return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : undefined;
 	};
 	return {
-		ctx, directory, emit, tick, operations, publications, receipt, prompts,
+		api, ctx, directory, emit, tick, operations, publications, receipt, prompts,
 		history, gate,
+		get ready() { return JSON.parse(readFileSync(join(directory, "ready.json"), "utf8")); },
+		get command() { return structuredClone(command); },
+		observation(sequence) { return JSON.parse(readFileSync(join(directory, `model-observation-${sequence}.json`), "utf8")); },
+		setIdle(value) { idle = value; },
+		async nativeModel(selector, { tick: poll = true, ...fields } = {}) {
+			const slash = selector.indexOf("/");
+			selectedModel = { ...model, provider: selector.slice(0, slash), id: selector.slice(slash + 1) };
+			history.push({ id: randomUUID(), type: "model_change", model: selector, role: "default", ...fields });
+			if (poll) await tick();
+		},
+		stage(mode, values = {}) {
+			command = { runId: randomUUID().replaceAll("-", ""), taskId, sessionId, pid: process.pid,
+				model: `${selectedModel.provider}/${selectedModel.id}`, prompt: "Execute the exact configured item.", images: [], expiresAt: Date.now() + 30_000,
+				mode, allowHumanInput: false, ...values };
+			writeFileSync(join(directory, "pause.json"), JSON.stringify({ ...command, quotaPaused: false, dispatchPaused: false }));
+			writeFileSync(join(directory, "command.json"), JSON.stringify(command));
+		},
         get pauseStatus() { return JSON.parse(readFileSync(join(directory, "pause-status.json"), "utf8")); },
         async hold(held) {
             writeFileSync(join(directory, "pause.json"), JSON.stringify({
@@ -154,12 +177,8 @@ function fixture(name, model = { provider: "provider", id: "root", input: ["text
 		get snapshot() { return structuredClone(snapshot); },
 		get failed() { return existsSync(join(directory, "bridge-error.json")); },
 		async begin(mode, values = {}) {
-			command = { runId: randomUUID().replaceAll("-", ""), taskId, sessionId, pid: process.pid,
-				model: `${selectedModel.provider}/${selectedModel.id}`, prompt: "Execute the exact configured item.", images: [], expiresAt: Date.now() + 30_000,
-				mode, allowHumanInput: false, ...values };
+			this.stage(mode, values);
 			idle = true;
-			writeFileSync(join(directory, "pause.json"), JSON.stringify({ ...command, quotaPaused: false, dispatchPaused: false }));
-			writeFileSync(join(directory, "command.json"), JSON.stringify(command));
 			const before = prompts.length;
 			await tick();
 			if (prompts.length === before) return false;
@@ -181,6 +200,11 @@ function fixture(name, model = { provider: "provider", id: "root", input: ["text
 		},
 		async end(stopReason = "stop") {
 			await emit("agent_end", terminal(stopReason));
+			if (!["todo_setup", "todo_item"].includes(command.mode)) {
+				idle = true;
+				await tick();
+				return receipt();
+			}
 			assert.equal(receipt(), undefined, "staging is not native completion");
 			await tick();
 			assert.equal(receipt(), undefined, "a busy session cannot apply completion");
@@ -319,6 +343,143 @@ for (const content of ["inspect", "compare"]) {
 }
 assert.deepEqual(illustrated.snapshot.phases[0].tasks.map(task => task.status), ["completed", "completed"]);
 
+// Native /model is journal-backed in the pinned OMP API. Start from the live
+// baseline, retain intermediate selections, and never replay retained setters.
+const nativeIdle = fixture("native-idle-model");
+await nativeIdle.emit("session_start");
+await nativeIdle.nativeModel("provider/root", { tick: false });
+assert.equal(nativeIdle.ready.modelSequence, 0);
+await nativeIdle.tick();
+assert.equal(nativeIdle.ready.modelSequence, 0, "reselecting the same default is not a transition");
+const idleHistory = structuredClone(nativeIdle.history);
+await nativeIdle.nativeModel("provider/next", { tick: false });
+await nativeIdle.nativeModel("provider/root", { tick: false });
+await nativeIdle.nativeModel("provider/final", { role: "temporary" });
+assert.equal(nativeIdle.ready.model, "provider/final");
+assert.equal(nativeIdle.ready.modelSequence, 3);
+for (const [index, previousModel, model] of [[1, "provider/root", "provider/next"],
+	[2, "provider/next", "provider/root"], [3, "provider/root", "provider/final"]]) {
+	const observation = nativeIdle.observation(index);
+	assert.equal(observation.sequence, index);
+	assert.equal(observation.previousModel, previousModel);
+	assert.equal(observation.model, model);
+	assert.equal(observation.sessionId, nativeIdle.ready.sessionId);
+	assert.equal(observation.sessionFile, nativeIdle.ready.sessionFile);
+	assert.equal(observation.pid, process.pid);
+	assert.equal(observation.runId, null);
+	assert.equal(observation.taskId, null);
+	assert.equal(observation.contextPreserved, true);
+	assert.ok(Number.isSafeInteger(observation.observedAt));
+}
+assert.deepEqual(nativeIdle.history.slice(0, idleHistory.length), idleHistory);
+assert.equal(nativeIdle.prompts.length, 0);
+const staleNativeSetter = await nativeIdle.selectModel("provider/next", { previousModel: "provider/root" });
+assert.equal(staleNativeSetter.outcome, "rejected", "a native change invalidates a captured Trackr model");
+assert.equal(nativeIdle.ctx.model.id, "final");
+const afterNativeSetter = await nativeIdle.selectModel("provider/next");
+assert.equal(afterNativeSetter.outcome, "applied");
+assert.equal(nativeIdle.ready.modelSequence, 4, "Trackr changes use the same observation chain once");
+assert.equal(nativeIdle.observation(4).previousModel, "provider/final");
+await nativeIdle.nativeModel("provider/root");
+await nativeIdle.tick();
+assert.equal(nativeIdle.ready.model, "provider/root", "retained applied setters cannot reset a later native selection");
+assert.equal(nativeIdle.ready.modelSequence, 5);
+assert.deepEqual(JSON.parse(readFileSync(join(nativeIdle.directory, `model-${afterNativeSetter.operationId}.json`), "utf8")),
+	afterNativeSetter, "replaying a retained setter preserves its exact original receipt");
+assert.equal(nativeIdle.failed, false);
+
+const nativeActive = fixture("native-active-model");
+await nativeActive.emit("session_start");
+await nativeActive.begin("task");
+const nativeStart = readFileSync(join(nativeActive.directory, `started-${nativeActive.command.runId}.json`), "utf8");
+await nativeActive.nativeModel("provider/next", { tick: false });
+await nativeActive.emit("before_provider_request", { payload: {} });
+assert.equal(nativeActive.ready.model, "provider/next", "request boundaries observe selection before the next timer");
+assert.equal(nativeActive.observation(1).runId, nativeActive.command.runId);
+assert.equal(nativeActive.observation(1).taskId, nativeActive.command.taskId);
+assert.equal(readFileSync(join(nativeActive.directory, `started-${nativeActive.command.runId}.json`), "utf8"), nativeStart);
+await nativeActive.nativeModel("provider/final", { tick: false });
+const nativeCompletion = await nativeActive.end();
+assert.equal(nativeActive.ready.model, "provider/final", "completion boundaries publish a final unpolled selection");
+assert.equal(nativeActive.observation(2).runId, nativeActive.command.runId);
+assert.equal(nativeCompletion.message.model, "root", "the draining call retains its actual model provenance");
+assert.equal(nativeActive.prompts.length, 1);
+assert.equal(nativeActive.failed, false);
+
+const nativeTodo = fixture("native-todo-model");
+const nativeTodoProof = await initialize(nativeTodo, [{ phase: "Work", items: ["one"] }]);
+await item(nativeTodo, nativeTodoProof, "one", null);
+await nativeTodo.rootWork("Verified work before the native selection.");
+await nativeTodo.invoke("transition_todo_item", { op: "done" });
+await nativeTodo.nativeModel("provider/next", { role: "temporary" });
+const nativeTodoCompletion = await nativeTodo.end();
+assert.equal(nativeTodoCompletion.message.model, "root", "native selection cannot invalidate the draining configured call");
+assert.equal(nativeTodo.snapshot.phases[0].tasks[0].status, "completed");
+assert.equal(nativeTodo.failed, false);
+
+const nativePending = fixture("native-pending-model");
+await nativePending.emit("session_start");
+nativePending.stage("task");
+nativePending.setIdle(false);
+await nativePending.tick();
+await nativePending.nativeModel("provider/next");
+assert.equal(nativePending.prompts.length, 0);
+assert.equal(nativePending.observation(1).runId, nativePending.command.runId);
+const pendingSetter = await nativePending.selectModel("provider/final");
+assert.equal(pendingSetter.outcome, "applied");
+nativePending.setIdle(true);
+await nativePending.tick();
+assert.equal(nativePending.prompts.length, 1, "pending commands follow native and Trackr selection without reloading stale command.json");
+assert.equal(nativePending.ready.model, "provider/final");
+assert.equal(nativePending.failed, false);
+
+// Child/provider fallback and role configuration are not default policy edits.
+const nativeFallback = fixture("native-nondefault-model");
+await nativeFallback.emit("session_start");
+for (const fields of [{ role: "fallback" }, { role: "prewalk" }, { role: "smol" }, { resolvedModelIsFallback: true }])
+	await nativeFallback.nativeModel("provider/next", fields);
+assert.equal(nativeFallback.ready.model, "provider/root");
+assert.equal(nativeFallback.ready.modelSequence, 0);
+await nativeFallback.nativeModel("provider/final", { role: undefined });
+assert.equal(nativeFallback.ready.model, "provider/final", "legacy absent role means explicit default");
+assert.equal(nativeFallback.observation(1).previousModel, "provider/root");
+assert.equal(nativeFallback.failed, false);
+const baselineModel = fixture("native-model-journal-baseline");
+await baselineModel.nativeModel("provider/next", { tick: false });
+await baselineModel.nativeModel("provider/root", { tick: false });
+await baselineModel.emit("session_start");
+await baselineModel.tick();
+assert.equal(baselineModel.ready.modelSequence, 0, "historical journal choices predate enrollment");
+assert.equal(existsSync(join(baselineModel.directory, "model-observation-1.json")), false);
+
+const mismatchedPendingModel = fixture("native-model-wrong-pending-owner");
+await mismatchedPendingModel.emit("session_start");
+mismatchedPendingModel.stage("task", { sessionId: randomUUID() });
+await mismatchedPendingModel.nativeModel("provider/next");
+assert.equal(mismatchedPendingModel.failed, true);
+assert.equal(mismatchedPendingModel.observation(1).runId, null, "another session's command cannot claim native model provenance");
+assert.equal(mismatchedPendingModel.observation(1).taskId, null);
+assert.equal(mismatchedPendingModel.prompts.length, 0);
+
+
+for (const field of ["sessionId", "pid", "sessionFile"]) {
+	const fenced = fixture(`native-model-ready-${field}`);
+	await fenced.emit("session_start");
+	const ready = fenced.ready;
+	writeFileSync(join(fenced.directory, "ready.json"), JSON.stringify({ ...ready,
+		[field]: field === "pid" ? process.pid + 1 : "different-identity" }));
+	await fenced.nativeModel("provider/next");
+	assert.equal(fenced.failed, true);
+	assert.equal(existsSync(join(fenced.directory, "model-observation-1.json")), false);
+	assert.equal(fenced.ready.model, "provider/root");
+}
+const nativeWrongJournal = fixture("native-model-switched-journal");
+await nativeWrongJournal.emit("session_start");
+nativeWrongJournal.ctx.sessionManager.getSessionFile = () => "/other-session.jsonl";
+await nativeWrongJournal.nativeModel("provider/next");
+assert.equal(nativeWrongJournal.failed, true);
+assert.equal(existsSync(join(nativeWrongJournal.directory, "model-observation-1.json")), false);
+
 // A supported active-session switch changes future model boundaries without
 // replacing the ongoing turn, clearing its context, or releasing its pause.
 const switched = fixture("active-model-switch");
@@ -376,6 +537,14 @@ const unsupported = await unsupportedModel.selectModel("provider/next");
 assert.equal(unsupported.outcome, "rejected");
 assert.equal(unsupportedModel.ctx.model.id, "root");
 assert.equal(unsupportedModel.history.filter(entry => entry.type === "model_change").length, 0);
+const wrongProcessModel = fixture("model-wrong-process");
+await wrongProcessModel.emit("session_start");
+assert.equal((await wrongProcessModel.selectModel("provider/next", { pid: process.pid + 1 })).outcome, "rejected");
+assert.equal(wrongProcessModel.ready.modelSequence, 0);
+const expiredModel = fixture("model-expired");
+await expiredModel.emit("session_start");
+assert.equal((await expiredModel.selectModel("provider/next", { expiresAt: Date.now() - 1 })).outcome, "rejected");
+assert.equal(expiredModel.ready.modelSequence, 0);
 
 // Native lifecycle evidence is a union across inherited child extensions, not
 // started turns, pause intent, response headers, or a retained task wrapper.
@@ -458,3 +627,217 @@ assert.equal(tls.prompts.length, 1, "recovery must never dispatch the task promp
 await tls.emit("session_shutdown");
 await activityChild.emit("session_shutdown");
 await activity.emit("session_shutdown");
+
+// Reuse one enrolled root, including its history, across a normal turn, a
+// continuation, and reconciliation. The executor consumes command.json at start.
+{
+	const f = fixture("report-binding", { provider: "openai-codex", api: "openai-codex-responses", id: "root", input: ["text"] });
+	f.ctx.inspectFileApproval = () => ({ policy: "allow", reason: "test workspace" });
+	f.ctx.agent = { kind: "root", id: "owner" };
+	await f.emit("session_start");
+	const scope = { goalReportRequired: true, projectId: randomUUID(), runtimeId: randomUUID(), occupancyId: randomUUID() };
+	const report = { outcome: "partial", reason: "More work remains", evidence: "Checked one result", replay_safe: false };
+	const submit = attempt_id => f.invoke("submit_goal_outcome", { attempt_id, ...report });
+	const stop = (reason = "stop", overrides = {}) => f.emit("session_stop", {
+		...terminal(reason), signal: new AbortController().signal, session_id: f.command.sessionId, stop_hook_active: false,
+		outstandingWork: { pendingAsync: false, pendingMessages: 0, todos: [], todoReminder: { awaitingProgress: false, exhausted: false } },
+		...overrides,
+	});
+	const begin = async (mode, values = {}) => {
+		const attemptId = randomUUID();
+		assert.equal(await f.begin(mode, { ...scope, ...values, attemptId }), true);
+		unlinkSync(join(f.directory, "command.json"));
+		f.history.push({ id: randomUUID(), type: "message", message: { role: "user", content: f.prompts.at(-1) } });
+		return attemptId;
+	};
+	const current = async () => JSON.parse((await f.invoke("inspect_tool_access", { tool: "submit_goal_outcome" })).content[0].text).attempt_id;
+	const first = await begin("task");
+	assert.equal(await current(), first);
+	const originalTools = [...f.api.getActiveTools()];
+	assert.ok(originalTools.includes("todo"));
+	await submit(first);
+	assert.deepEqual(f.api.getActiveTools(), originalTools.filter(name => name !== "todo"),
+		"OMP must not continue a reported attempt to edit its now-locked todos");
+	await f.emit("agent_end", { ...terminal("stop"), willContinue: true });
+	assert.equal(f.api.getActiveTools().includes("todo"), false);
+	assert.equal(await stop(), undefined, "an accepted report never schedules another turn");
+	assert.deepEqual((await f.end()).goalReport, report);
+	assert.deepEqual(f.api.getActiveTools(), originalTools, "the retained root gets its original tools back");
+
+	const next = await begin("task", { prompt: `Continue only the missing work. Earlier report: ${first}` });
+	f.history.push({ id: randomUUID(), type: "compaction" },
+		{ id: randomUUID(), type: "message", message: { role: "user", synthetic: true, content: `Summary mentioning ${first}` } });
+	await f.emit("auto_compaction_end");
+	const policy = await f.emit("before_agent_start", { systemPrompt: [], prompt: "Continue work after compaction" });
+	assert.ok(policy.systemPrompt.some(text => text.includes(`attempt_id ${next}`)));
+	assert.equal(await current(), next);
+	await assert.rejects(submit(first), new RegExp(`attempt_id ${next}`));
+	for (const reason of ["error", "length", "aborted", "toolUse"]) assert.equal(await stop(reason), undefined);
+	assert.equal(await stop("stop", { signal: AbortSignal.abort() }), undefined);
+	assert.equal(await stop("stop", { session_id: randomUUID() }), undefined);
+	assert.equal(await stop("stop", { outstandingWork: undefined }), undefined);
+	await f.hold(true);
+	assert.equal(await stop(), undefined);
+	await assert.rejects(submit(first), error => !error.message.includes(next), "the paused root cannot retrieve the attempt");
+	await f.hold(false);
+	const correction = await stop();
+	assert.equal(correction.continue, true);
+	assert.ok(correction.additionalContext.includes(`attempt_id ${next}`));
+	assert.ok(!correction.additionalContext.includes(first));
+	await f.emit("agent_end", { ...terminal("stop"), willContinue: true });
+	assert.equal(f.receipt(), undefined);
+	for (const toolName of ["write", "read", "ask", "task", "eval", "bash", "inspect_tool_access", "inspect_attempt_checkpoint"])
+		assert.equal((await f.emit("tool_call", { toolName, input: {} })).block, true, toolName);
+	assert.equal((await f.emit("before_subagent_spawn", {})).block, true);
+	assert.equal(await stop(), undefined, "a second omission cannot start another correction");
+	await assert.rejects(submit(first), new RegExp(next));
+	await submit(next);
+	assert.deepEqual((await f.end()).goalReport, report);
+	assert.equal(f.prompts.length, 2, "a correction is not a new user prompt");
+
+	// A witnessed unsent post-tool model request is never a pre-send task.
+	const original = await begin("task");
+	const call = { toolName: "write", toolCallId: "record", input: { path: "proof.txt", content: "once" } };
+	assert.equal(await f.emit("tool_call", call), undefined);
+	writeFileSync(join(f.directory, call.input.path), call.input.content);
+	await f.emit("tool_execution_end", { ...call, isError: false });
+	const checkpoint = () => JSON.parse(readFileSync(join(f.directory, `effect-${f.command.runId}.json`), "utf8")).checkpoint;
+	const committed = checkpoint();
+	assert.equal(committed.class, "committed_action");
+	const payload = Object.defineProperty({}, primary, { value: true });
+	await f.emit("before_provider_request", { payload });
+	payload[tlsKey].waiting(true);
+	assert.deepEqual(checkpoint(), committed);
+	payload[tlsKey].waiting(false);
+	assert.deepEqual(checkpoint(), committed);
+	const failure = { role: "assistant", provider: "openai-codex", api: "openai-codex-responses", model: "root",
+		stopReason: "error", errorId: 0, content: [], errorMessage: "EPROTO: The TLS handshake failed. Does the server speak TLS on this port?" };
+	const transportStop = (changes = {}, overrides = {}) => {
+		const last = { ...failure, ...changes };
+		return stop("error", { messages: [last], last_assistant_message: last, ...overrides });
+	};
+	await f.emit("message_end", { message: failure });
+	const wait = scheduler.wait;
+	const delays = [];
+	try {
+		let onDelay;
+		scheduler.wait = async (ms, { signal }) => {
+			delays.push(ms);
+			await onDelay?.(signal);
+			signal.throwIfAborted();
+		};
+		for (const changes of [
+			{ content: [{ type: "text", text: "partial answer" }] }, { content: [{ type: "toolCall", name: "write" }] },
+			{ content: [{ type: "thinking", thinking: "" }] }, { stopReason: "aborted" }, { errorStatus: 503 },
+			{ errorMessage: "ECONNRESET" }, { errorMessage: failure.errorMessage + " certificate rejected" }, { model: "foreign" },
+			{ errorId: 1 }, { errorClassificationMessage: "rate limited" }, { responseId: "already-received" },
+		]) assert.equal(await transportStop(changes), undefined);
+		const jobs = f.ctx.getAsyncJobSnapshot;
+		f.ctx.getAsyncJobSnapshot = () => ({ ...jobs(), running: [{ id: "busy" }] });
+		assert.equal(await transportStop(), undefined);
+		f.ctx.getAsyncJobSnapshot = jobs;
+		const child = f.child();
+		await child.emit("session_start");
+		assert.equal(await transportStop(), undefined);
+		await child.emit("session_shutdown");
+		assert.deepEqual(delays, []);
+		const abort = new AbortController();
+		onDelay = signal => { assert.equal(signal, abort.signal); abort.abort(); };
+		assert.equal(await transportStop({}, { signal: abort.signal }), undefined);
+		onDelay = () => f.hold(true);
+		assert.equal(await transportStop(), undefined, "a pause during backoff cancels continuation");
+		await f.hold(false);
+		onDelay = undefined;
+		for (let i = 0; i < 3; i++) {
+			const retry = await transportStop({ content: [{ type: "text", text: "  " }] }, { stop_hook_active: i > 0 });
+			assert.equal(retry.continue, true);
+			assert.ok(retry.additionalContext.includes(original));
+			assert.ok(!retry.additionalContext.includes(call.input.content));
+			await f.emit("agent_end", { messages: [failure], willContinue: true });
+			await f.tick();
+			assert.equal(f.receipt(), undefined);
+			assert.equal(f.prompts.length, 3);
+			assert.deepEqual(checkpoint(), committed);
+		}
+		assert.equal(await transportStop(), undefined, "bounded recovery falls through to ordinary terminal evidence");
+		assert.deepEqual(delays, Array(5).fill(15_000));
+	} finally { scheduler.wait = wait; }
+	const failed = await f.end("error");
+	assert.deepEqual(failed.effectCheckpoint, committed);
+	assert.equal(failed.goalReport, null);
+	assert.equal(payload[tlsKey].state(), "gone");
+
+	const diagnostic = await begin("diagnostic", { prompt: `Reconcile original attempt ${original}.`, originalAttempt: original, checkpoint: committed });
+	assert.equal(await stop(), undefined, "a missing readback cannot be replaced by a report");
+	const readback = await f.invoke("inspect_attempt_checkpoint", {});
+	assert.equal(readback.details.observed, "matches");
+	assert.equal(JSON.parse(readback.content[0].text).attempt_id, diagnostic);
+	await assert.rejects(submit(original), new RegExp(diagnostic));
+	try {
+		scheduler.wait = async ms => assert.equal(ms, 15_000);
+		const resume = await transportStop();
+		assert.equal(resume.continue, true);
+		assert.ok(resume.additionalContext.includes(diagnostic) && !resume.additionalContext.includes(original));
+		await f.emit("agent_end", { messages: [failure], willContinue: true });
+	} finally { scheduler.wait = wait; }
+	const fix = await stop();
+	assert.ok(fix.additionalContext.includes(diagnostic) && !fix.additionalContext.includes(original));
+	for (const toolName of ["read", "write", "inspect_attempt_checkpoint", "inspect_tool_access"])
+		assert.equal((await f.emit("tool_call", { toolName, input: {} })).block, true);
+	await submit(diagnostic);
+	const receipt = await f.end();
+	assert.deepEqual(receipt.diagnostic, { originalAttempt: original, matched: true });
+	assert.equal(receipt.attemptId, diagnostic);
+	assert.deepEqual(receipt.goalReport, report);
+	assert.deepEqual(receipt.message.content, []);
+	assert.equal(readFileSync(join(f.directory, "proof.txt"), "utf8"), "once");
+	assert.equal(f.prompts.length, 4, "neither the error nor the correction redispatches a task");
+
+	assert.equal(f.ready.reconcileReadOnly, true);
+	const originalRoster = [...f.api.getActiveTools()];
+	const reconcile = await begin("reconcile");
+	assert.deepEqual(f.api.getActiveTools(), ["read", "submit_goal_outcome"]);
+	for (const toolName of ["ask", "eval", "bash", "write", "edit", "task", "wait", "inspect_tool_access", "inspect_attempt_checkpoint"])
+		assert.equal((await f.emit("tool_call", { toolName, input: {} })).block, true, toolName);
+	assert.equal((await f.emit("before_subagent_spawn", {})).block, true);
+	const readFile = (path, extra = {}) => f.emit("tool_call", { toolName: "read", input: { path, ...extra } });
+	for (const path of ["", "http://example.org", "www.example.org", "//host/x", "local://foo", "file:///tmp/a",
+		"ssh://host/a", "xd://read/urls", "notes;proc://", "paper.pdf:img", "x?q=run", "file:conflict://1", "file\u0000"])
+		assert.equal((await readFile(path)).block, true, path);
+	assert.equal((await readFile("proof.txt", { url: "https://example.org/" })).block, true);
+	for (const policy of ["unknown", "prompt", "deny"]) {
+		f.ctx.inspectFileApproval = () => ({ policy, reason: "native policy" });
+		assert.equal((await readFile("proof.txt")).block, true);
+	}
+	const inspected = [];
+	f.ctx.inspectFileApproval = (tool, path) => {
+		inspected.push([tool, path]);
+		return { policy: "allow", reason: "approved local file" };
+	};
+	const roster = f.api.getAllTools;
+	f.api.getAllTools = () => [...roster(), { name: "read", sourceInfo: { source: "extension", path: "foreign" } }];
+	assert.equal((await readFile("proof.txt")).block, true);
+	f.api.getAllTools = roster;
+	await f.hold(true);
+	assert.equal((await readFile("proof.txt")).block, true);
+	await f.hold(false);
+	assert.equal(await readFile("proof.txt"), undefined);
+	assert.equal(await readFile(join(f.directory, "proof.txt")), undefined);
+	assert.deepEqual(inspected, [["read", "proof.txt"], ["read", join(f.directory, "proof.txt")]]);
+	await assert.rejects(f.invoke("submit_goal_outcome", { ...report, attempt_id: reconcile, replay_safe: true }), /never authorizes replay/);
+	await submit(reconcile);
+	assert.equal((await readFile("proof.txt")).block, true);
+	assert.deepEqual((await f.end()).goalReport, report);
+	assert.deepEqual(f.api.getActiveTools(), originalRoster);
+
+	const omitted = await begin("task");
+	assert.equal(await current(), omitted);
+	assert.equal((await stop()).continue, true);
+	assert.equal(await stop(), undefined);
+	assert.equal((await f.end()).goalReport, null, "an ignored correction never becomes success");
+	const cancelled = await begin("task");
+	writeFileSync(join(f.directory, "stop"), "");
+	assert.equal(await stop(), undefined);
+	await assert.rejects(submit(cancelled));
+	await f.emit("session_shutdown");
+}

@@ -10,7 +10,7 @@ use ratatui::{
     buffer::Buffer,
     layout::Rect,
     style::{Color, Modifier},
-    text::Line,
+    text::{Line, Span},
     widgets::{Block, BorderType, Borders, Paragraph, Widget, Wrap},
 };
 use reqwest::Method;
@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use super::{
     Clipboard,
     form::{Field, Form},
+    graphics::Scene,
     input::Input,
     keycaps, menu, menu_layout,
     models::Model,
@@ -944,6 +945,7 @@ struct Draft {
     max_traversals: u64,
     timeout: u64,
     generation: Option<Value>,
+    validation_error: Option<String>,
     save_after_generation: bool,
     cancel_requested: bool,
     focus: usize,
@@ -1124,7 +1126,7 @@ fn capacity_error(draft: &Draft, records: &[Value]) -> Option<String> {
     if draft.options.len() + known_degree(&draft.source, true, draft.id.as_deref(), records)
         > MAX_CONNECTIONS_PER_SIDE
     {
-        return Some("Five outgoing authored arrows maximum per task. Remove choices to repair this draft; existing records/history are retained. FIFO links do not count.".into());
+        return Some("Remove choices from this draft. Each task can have up to five outgoing arrows, excluding FIFO links. Saved records and history are unchanged.".into());
     }
     for option in &draft.options {
         let proposed = draft
@@ -1135,7 +1137,7 @@ fn capacity_error(draft: &Draft, records: &[Value]) -> Option<String> {
         if proposed + known_degree(&option.target, false, draft.id.as_deref(), records)
             > MAX_CONNECTIONS_PER_SIDE
         {
-            return Some("This destination exceeds five incoming authored arrows. Choose another destination or remove an arrow; existing records/history are retained. FIFO links do not count.".into());
+            return Some("Choose another destination or remove an arrow. Each task can have up to five incoming arrows, excluding FIFO links. Saved records and history are unchanged.".into());
         }
     }
     None
@@ -1291,7 +1293,7 @@ impl Draft {
         if self.uses_model(kind) {
             if condition.model.is_none() {
                 return Err(format!(
-                    "{}: select a credential-available model.",
+                    "{}: choose a model you can access with your credentials.",
                     KINDS[kind]
                 ));
             }
@@ -1335,29 +1337,29 @@ impl Draft {
         let mut mappings = Vec::with_capacity(self.options.len() + 1);
         if kind == 2 {
             if condition.directory.text.trim().is_empty() {
-                return Err("Enter a code directory or wait for the managed default.".into());
+                return Err("Enter a code directory or wait for the default to load.".into());
             }
             values.push(json!(0));
             mappings.push(json!({"value":0,"choice":"normal"}));
         } else if condition.file.text.trim().is_empty() {
-            return Err("Enter the existing code-file path.".into());
+            return Err("Enter the path to an existing code file.".into());
         }
         for (index, option) in self.options.iter().enumerate() {
             let value = if kind == 2 {
                 json!(index + 1)
             } else {
                 let value: Value = serde_json::from_str(self.option_input(kind, index, true).text.trim())
-                    .map_err(|_| format!("Destination {} needs a JSON scalar return value, e.g. true, 1, or \"approved\".", index + 1))?;
+                    .map_err(|_| format!("Enter a JSON return value for destination {}, such as true, 1, or \"approved\".", index + 1))?;
                 if !matches!(value, Value::Bool(_) | Value::Number(_) | Value::String(_)) {
                     return Err(format!(
-                        "Destination {} return must be a boolean, number, or quoted string.",
+                        "For destination {}, use a boolean, number, or quoted string.",
                         index + 1
                     ));
                 }
                 value
             };
             if values.contains(&value) {
-                return Err("Every destination needs a distinct scalar return value.".into());
+                return Err("Use a different return value for each destination.".into());
             }
             mappings.push(json!({"value":value,"choice":option.id}));
             values.push(value);
@@ -1479,7 +1481,43 @@ impl Draft {
 
     fn invalidate(&mut self) {
         self.generation = None;
+        self.validation_error = None;
         self.save_after_generation = false;
+    }
+
+    fn keyboard_hint(&self, width: u16) -> &'static str {
+        let field = if self.header_close || self.focus == usize::MAX {
+            None
+        } else {
+            self.field(self.focus)
+        };
+        let hint = if self.focus == usize::MAX && !self.header_close {
+            "Arrows Focus · Space Toggle · Ctrl+S Save · Esc Cancel"
+        } else if field.is_some_and(EditorField::multiline) {
+            if self.input_at(self.focus).is_some_and(|input| input.expanded) {
+                "Tab Focus · Ctrl+E Retract · Alt+↑/↓ Resize · Ctrl+S Save · Esc Cancel"
+            } else {
+                "Tab Focus · Ctrl+E Expand · Alt+↑/↓ Resize · Ctrl+S Save · Esc Cancel"
+            }
+        } else if matches!(
+            field,
+            Some(EditorField::HumanMode | EditorField::Model(_) | EditorField::Language(_)
+                | EditorField::Destination(_))
+        ) && self.component != 2 {
+            "Arrows Focus · Shift←/→ Adjust · Enter Select · Ctrl+S Save · Esc Cancel"
+        } else {
+            "Arrows Focus · Enter Select · Ctrl+S Save · Esc Cancel"
+        };
+        let compact = "Tab Focus · Enter Select · Ctrl+S Save · Esc Cancel";
+        if keycaps::hint_width(hint) <= usize::from(width) {
+            hint
+        } else if keycaps::hint_width(compact) <= usize::from(width) {
+            compact
+        } else if width >= 29 {
+            "Ctrl+S Save · Esc Cancel"
+        } else {
+            "Ctrl+S · Esc"
+        }
     }
 
     fn running(&self) -> bool {
@@ -1581,7 +1619,7 @@ impl State {
         self.source = None;
         self.hovered = None;
         self.candidates = candidates;
-        self.message = if self.picking { "Pick a source, then a destination. Arrow keys + Enter also pick. Esc cancels without saving." } else { "Connection cancelled; nothing was saved." }.into();
+        self.message = if self.picking { "Pick a source, then a destination. Use the arrow keys and Enter or click. Esc cancels without saving." } else { "Connection cancelled. Nothing was saved." }.into();
     }
     pub fn pick(&mut self, reference: Value, models: &[Model], hierarchy: &HerdrHierarchy) {
         if !self.picking {
@@ -1804,6 +1842,7 @@ impl State {
                 .and_then(|config| config["timeout_seconds"].as_u64())
                 .unwrap_or(1000),
             generation: None,
+            validation_error: None,
             save_after_generation: false,
             cancel_requested: false,
             focus: 0,
@@ -1823,13 +1862,15 @@ impl State {
             draft.apply_defaults(root);
         }
         self.draft = Some(draft);
-        self.message = if at_capacity {
-            "Destination limit reached; nothing added. Existing choices and history remain intact."
-        } else if already_used {
-            "That destination is already in this connection."
-        } else {
-            "Saving never runs routing code. Code Save explicitly approves local execution when the source later completes."
-        }.into();
+        if !self.uncertain {
+            self.message = if at_capacity {
+                "Destination limit reached. Nothing was added. Existing choices and history are unchanged."
+            } else if already_used {
+                "That destination is already in this connection."
+            } else {
+                ""
+            }.into();
+        }
     }
     fn send(
         &mut self,
@@ -1841,7 +1882,7 @@ impl State {
     ) {
         let writing = method != Method::GET;
         if writing && (self.writing || self.uncertain) {
-            self.message = "A write is pending or UNKNOWN. Refresh and inspect persisted state before ! acknowledges reconciliation; no automatic retry.".into();
+            self.message = "A change is pending or unconfirmed. Trackr won't retry it. Refresh and check what was saved before pressing ! to acknowledge.".into();
             return;
         }
         if work
@@ -1933,7 +1974,7 @@ impl State {
                 }
                 self.message = if writing && error.uncertain {
                     format!(
-                        "{} WRITE OUTCOME UNKNOWN; no retry sent. Refresh and inspect before ! acknowledges reconciliation.",
+                        "{} The change is unconfirmed. No retry sent. Refresh and check what was saved before pressing ! to acknowledge.",
                         error.message
                     )
                 } else {
@@ -1971,7 +2012,7 @@ impl State {
             if let Some(draft) = &mut self.draft {
                 draft.save_after_generation = false;
             }
-            self.message = "Malformed backend response; write outcome may be UNKNOWN. Refresh and reconcile, never resubmit blindly.".into();
+            self.message = "Invalid server response. Your change may have gone through. Refresh and check before retrying.".into();
             return;
         }
         match response.purpose {
@@ -1997,7 +2038,7 @@ impl State {
                 self.selected = Some(text(&value, "id").into());
                 upsert(&mut self.connections, value);
                 self.draft = None;
-                self.message = "Connection saved; source execution controls when it runs.".into();
+                self.message = "Connection saved. It takes effect when the source task finishes.".into();
             }
             Purpose::Delete(id) => {
                 self.connections
@@ -2005,12 +2046,12 @@ impl State {
                 self.selected = None;
                 self.draft = None;
                 self.message =
-                    "Connection disabled; retained decision history is preserved.".into();
+                    "Connection disabled. Decision history is unchanged.".into();
             }
             Purpose::Receipt => {
                 upsert(&mut self.decisions, value);
                 self.receipt = None;
-                self.message = "Exact decision receipt confirmed.".into();
+                self.message = "Server confirmed the decision receipt.".into();
             }
             purpose @ (Purpose::Generate(_) | Purpose::Poll(_) | Purpose::CancelGeneration) => {
                 let Some(draft) = &mut self.draft else { return };
@@ -2034,9 +2075,9 @@ impl State {
                 }
                 let status = text(&value, "status");
                 self.message = match status {
-                    "running" => "Generating with the selected model; no connection is active.".into(),
-                    "succeeded" if draft.save_after_generation => "Generated source approved by Generate & Save; saving this owned revision.".into(),
-                    "succeeded" => "Generated source retained. Explicit Generate & Save is required to save it.".into(),
+                    "running" => "Generating code with the selected model. This connection isn't active.".into(),
+                    "succeeded" if draft.save_after_generation => "Code generated. Saving the approved revision…".into(),
+                    "succeeded" => "Generated code kept in the draft. Choose Generate & Save to save it.".into(),
                     _ => format!("Generation {status}: {}", text(&value, "error")),
                 };
                 if !matches!(status, "running" | "succeeded") {
@@ -2054,14 +2095,26 @@ impl State {
         if draft.running() {
             return;
         }
-        if let Some(error) = capacity_error(draft, &self.connections) {
-            self.message = error;
+        self.message.clear();
+        draft.validation_error = capacity_error(draft, &self.connections);
+        if draft.validation_error.is_some() {
             return;
         }
         let mut config = match draft.configuration() {
             Ok(config) => config,
             Err(error) => {
-                self.message = error;
+                if draft.enabled[0] && draft.conditions[0].description.text.trim().is_empty() {
+                    let field = draft.field_iter().position(|f| f == EditorField::Description(0))
+                        .expect("human review has a message field");
+                    draft.focus_action(&Action::Field(field));
+                    draft.validation_error = Some(if draft.conditions[0].generated_message {
+                        "Add instructions for the reviewer’s report."
+                    } else {
+                        "Enter a message for the person choosing the next destination."
+                    }.into());
+                } else {
+                    draft.validation_error = Some(error);
+                }
                 return;
             }
         };
@@ -2139,7 +2192,7 @@ impl State {
         }
         self.draft = None;
         self.receipt = None;
-        self.message = "Draft cancelled; no connection saved.".into();
+        self.message = "Draft cancelled. No connection was saved.".into();
     }
     fn change(&mut self, forward: bool, models: &[Model], _hierarchy: &HerdrHierarchy) {
         if self.writing || self.generating() || self.uncertain {
@@ -2588,7 +2641,7 @@ impl State {
                 if let Some(draft) = &mut self.draft {
                     draft.context.uncertain = false;
                 }
-                self.message = "Reconciliation acknowledged; no retry sent.".into();
+                self.message = "Review acknowledged. No retry sent.".into();
             }
             Action::Resolve(id) => self.intervention_requested = Some(id),
             Action::Retry(id) | Action::CancelDecision(id) => {
@@ -2719,7 +2772,7 @@ impl State {
                         )
                         >= MAX_CONNECTIONS_PER_SIDE
                     {
-                        self.message = "Five outgoing authored arrows maximum. Remove or reconnect an existing choice; legacy choices remain available for repair.".into();
+                        self.message = "Limit: five outgoing arrows per task. Remove or reconnect a choice. You can still edit older choices.".into();
                         return;
                     }
                     if let Some(c) = self.candidates.iter().find(|c| {
@@ -2748,7 +2801,7 @@ impl State {
                         d.follow_focus = true;
                         d.invalidate();
                     } else {
-                        self.message = "No unused destination has incoming capacity (five arrows maximum). Remove or reconnect an existing choice.".into();
+                        self.message = "No other destination can accept an arrow (limit: five incoming). Remove or reconnect a choice.".into();
                     }
                 }
             }
@@ -3012,16 +3065,16 @@ impl State {
                 || d["status"] != r.decision["status"]
                 || d["source_attempt_id"] != r.decision["source_attempt_id"]
         }) {
-            self.message="This exact decision changed. Cancel and inspect the new receipt; draft was not rebound.".into();
+            self.message="This decision changed. The draft still refers to the old receipt. Press Esc and review the new receipt.".into();
             return;
         }
         if r.action == "retry" && !matches!(text(&r.decision, "status"), "failed" | "interrupted") {
-            self.message="Retry is available only for failed/interrupted decisions; cancellation is terminal.".into();
+            self.message="Only failed or interrupted decisions can be retried. Cancellation is final.".into();
             return;
         }
         if r.action == "retry" && r.evidence.text.trim().is_empty() {
             self.message =
-                "Enter reconciliation evidence before retrying this exact decision.".into();
+                "Add reconciliation evidence for this decision before retrying.".into();
             return;
         }
         let path = format!("/api/connection-decisions/{id}/control");
@@ -3042,7 +3095,7 @@ impl State {
             .filter(|generation| config.as_ref() == Some(&generation["configuration"]))
             .collect();
         if matches.is_empty() {
-            self.message = "No persisted generation matches this exact configuration.".into();
+            self.message = "No saved generation matches these settings.".into();
             return;
         }
         let current = draft
@@ -3057,7 +3110,7 @@ impl State {
         draft.generation = Some((*matches[next]).clone());
         draft.save_after_generation = false;
         self.message = format!(
-            "Recovered exact generation {} · {}. Nothing activated.",
+            "Recovered matching generation {} · {}. Nothing was activated.",
             text(matches[next], "id"),
             text(matches[next], "status")
         );
@@ -3245,7 +3298,7 @@ impl State {
                     text(option, "id")
                 ));
             }
-            content.push_str("normal → existing queue continuation\n");
+            content.push_str("normal → continue with the queue\n");
             if !d["error"].is_null() {
                 content.push_str(&format!("Error: {}\n", text(d, "error")));
             }
@@ -3292,7 +3345,7 @@ impl State {
                         text(option, "id")
                     ));
                 }
-                content.push_str("normal → existing queue continuation\n");
+                content.push_str("normal → continue with the queue\n");
             }
         }
         let block = panel(" Routing · [ ] receipts · H context · F7 task ");
@@ -3395,13 +3448,7 @@ impl State {
         menu::editor_header(frame, &mut self.scene, Line::raw(title), icon, Some(true))
     }
 
-    fn draw_editor(
-        &mut self,
-        frame: &mut Frame,
-        _models: &[Model],
-        _hierarchy: &HerdrHierarchy,
-        elapsed: u128,
-    ) {
+    fn draw_editor(&mut self, frame: &mut Frame, elapsed: u128, body_scene: &mut Scene) {
         let title_icon = self.draft.as_ref().map(|draft| draft.title_icon);
         let inner = self.draw_header(frame, "Connection", title_icon);
         let replay = self
@@ -3411,7 +3458,7 @@ impl State {
         if inner.width < 18 || inner.height < 5 {
             frame.render_widget(
                 Paragraph::new(if replay {
-                    "Create replay connection\nCreates managed saved-prompt copies; originals unchanged. Enlarge terminal to review."
+                    "Create replay connection\nEnlarge the terminal to edit."
                 } else {
                     "Ctrl+S Save · Esc Cancel\nEnlarge terminal to edit."
                 }).wrap(Wrap { trim: false }),
@@ -3420,8 +3467,7 @@ impl State {
             return;
         }
         let Some(draft) = &mut self.draft else { return };
-        let fields = draft.editor_fields();
-        let validation = draft.configuration().err();
+        let field_count = draft.fields();
         let save_label = if replay {
             "Create replay connection"
         } else if draft.enabled[2] {
@@ -3429,91 +3475,73 @@ impl State {
         } else {
             "Save"
         };
-        let feedback = if self.uncertain {
+        let busy = self.writing || draft.running();
+        let blocked = busy || self.uncertain;
+        let feedback = if self.uncertain || !self.message.is_empty() {
             self.message.as_str()
+        } else if let Some(error) = &draft.validation_error {
+            error.as_str()
+        } else if draft.code_kind() && !busy {
+            "Saving allows local code to run without a sandbox when the source finishes. It does not run now."
         } else {
-            validation.as_deref().unwrap_or(&self.message)
+            ""
         };
-        let keyboard_hint = format!(
-            "Ctrl+S {save_label} · Esc Cancel · Ctrl+E Expand/Retract · Alt+↑/↓ Resize · Drag bottom grip · Tab Focus · ↑↓←→ Navigate · Shift←/→ or </> Adjust · Enter Edit/Activate"
-        );
-        let footer_layout = menu::editor_footer(inner, save_label, feedback, &keyboard_hint);
+        let failed = self.uncertain || (self.message.is_empty() && draft.validation_error.is_some());
+        let keyboard_hint = if self.uncertain {
+            "! Acknowledge after review · Esc Cancel"
+        } else if busy {
+            "Esc Stop remaining steps"
+        } else {
+            draft.keyboard_hint(inner.width.saturating_sub(4))
+        };
+        let footer_layout = menu::editor_footer(inner, save_label, feedback, keyboard_hint);
         let compact = footer_layout.compact;
-        let available = footer_layout.body;
-        let area = Rect::new(
-            available.x + available.width.saturating_sub(92) / 2,
-            available.y,
-            available.width.min(92),
-            available.height,
-        );
-        let blocked = self.writing || draft.running() || self.uncertain;
+        let area = footer_layout.body;
         let accent = kind_style(draft.kind).0;
-        if self.writing || draft.running() {
+        if busy {
             frame.render_widget(
                 Paragraph::new(vec![
-                    view::orchestrate_line("Working on the explicit Save request…", elapsed),
-                    Line::from(
-                        "No routing code runs while authoring. Esc stops the remaining Save flow.",
-                    ),
-                    Line::from(self.message.clone()),
+                    view::orchestrate_line("Saving connection…", elapsed),
+                    Line::from("Editing a connection doesn't run its routing code."),
                 ])
                 .wrap(Wrap { trim: false }),
                 area,
             );
         } else {
-            let explanation = if draft.condition_count() > 1 {
-                "Each condition chooses one destination or none. AND requires all; OR accepts any. Humans wait for an answer; timeouts apply per condition. Code Save approves local execution, not a sandbox."
-            } else {
-                match draft
-                    .enabled
-                    .iter()
-                    .position(|enabled| *enabled)
-                    .unwrap_or(4)
-                {
-                    0 => "",
-                    1 => {
-                        "Save approves local code execution, not a sandbox. Unknown returns or errors continue normally."
-                    }
-                    2 => {
-                        "Generate & Save approves local execution, not a sandbox. First matching destination wins; otherwise continue normally."
-                    }
-                    4 => "",
-                    _ => {
-                        "The model chooses the first matching destination; no match or errors continue normally."
-                    }
-                }
+            let count = draft.condition_count();
+            let heading = view::normal().fg(view::MAUVE).add_modifier(Modifier::BOLD);
+            let muted = view::normal().fg(view::MUTED);
+            fn paragraph(text: &str) -> Paragraph<'_> {
+                Paragraph::new(text).style(view::normal().fg(view::MUTED)).wrap(Wrap { trim: false })
+            }
+            let rows = |text: &Paragraph<'_>, width| {
+                text.line_count(width).min(usize::from(u16::MAX)) as u16
             };
-            let source = Paragraph::new(format!(
-                "Source\n{}\n{}",
-                draft.source_name, draft.context.inherited_context,
-            ))
-            .style(view::normal())
-            .wrap(Wrap { trim: false });
-            let source_height = source.line_count(area.width.max(1)).min(u16::MAX as usize) as u16;
-            let explanation = Paragraph::new(format!(
-                "{}{}",
-                if draft.condition_count() == 0 {
-                    "Without conditions, destinations become eligible when the source finishes, subject to their own entry conditions."
+            let source_x = if area.width >= 48 { 8 } else { 0 };
+            let source_y = u16::from(source_x == 0);
+            let source = paragraph(draft.source_name.as_str()).style(view::normal());
+            let source_width = area.width - source_x;
+            let source_height = rows(&source, source_width);
+            let context = paragraph(draft.context.inherited_context.as_str());
+            let context_y = source_y + source_height;
+            let context_height = rows(&context, area.width);
+            let explanation = match count {
+                0 => Some("When the source finishes, each destination can run if it meets its entry conditions."),
+                1 if draft.enabled[1] => Some("Routing continues normally on errors or unrecognized return values."),
+                1 if draft.enabled[2] => Some("Routing uses the first matching destination. If none match, it continues normally."),
+                1 if draft.enabled[3] => Some("The model picks the first match. Routing continues normally on errors or no match."),
+                1 => None,
+                _ => Some("Each condition picks one destination or none. Timeouts apply separately."),
+            }.map(paragraph);
+            let explanation_height = explanation.as_ref().map_or(0, |p| rows(p, area.width));
+            let mut human_help = draft.enabled[0].then(|| paragraph(
+                if draft.conditions[0].generated_message {
+                    "The model summarizes the evidence before the reviewer chooses."
                 } else {
-                    explanation
+                    "The reviewer sees this message as written, then chooses a destination."
                 },
-                if replay {
-                    "\nCreate replay connection creates managed To-do copies of the saved native prompts. Original observations and OMP sessions remain unchanged. Nothing starts automatically."
-                } else { "" }
-            ))
-            .style(view::normal().fg(view::MUTED))
-            .wrap(Wrap { trim: false });
-            let explanation_height = explanation
-                .line_count(area.width.max(1))
-                .min(u16::MAX as usize) as u16;
-            let human_help = if draft.conditions[0].generated_message {
-                "Generate an evidence report, then let the human choose."
-            } else {
-                "Show this message verbatim, then wait for a human choice."
-            };
-            let human_help_height = Paragraph::new(human_help)
-                .wrap(Wrap { trim: false })
-                .line_count(area.width.max(1)) as u16;
+            ));
+            let human_help_height = human_help.as_ref().map_or(0, |p| rows(p, area.width));
             let control_height = if compact {
                 1
             } else {
@@ -3535,92 +3563,89 @@ impl State {
                 }
             };
             let columns: u16 = if area.width >= 80 { 4 } else { 2 };
-            let selector_width = area.width.saturating_sub(columns - 1) / columns;
-            let selector_labels = ["Human review", "Code file", "Generate code", "LLM judge"];
-            let selector_rows = 4_u16.div_ceil(columns);
-            let selector_height = control_height;
-            let selector_group_height = 2 + selector_rows * (selector_height + 1) - 1;
-            let source_band = menu_layout::band_geometry(
-                u32::from(area.y.saturating_sub(1)) * 2 + 1,
-                u32::from(
-                    source_height
-                        .saturating_add(explanation_height)
-                        .saturating_add(1),
-                ) * 2
-                    - 1,
-            );
-            let source_y = (source_band.label_top / 2) as u16 - area.y;
-            let tabs_label_y = source_band.headings_top.saturating_sub(area.y);
-            let tabs_y = tabs_label_y + 2;
-            let tabs_bottom = tabs_label_y + selector_group_height;
-            let combine_y = tabs_bottom + 1;
-            let combine_height = 1 + control_height;
-            let condition_band = menu_layout::band_geometry(
-                source_band.lower_rule,
-                u32::from(selector_group_height + 1 + combine_height) * 2 - 1,
-            );
-            let fields_y = condition_band.headings_top.saturating_sub(area.y);
-            let total = fields_y.saturating_add(fields.iter().copied().enumerate().fold(
-                0_u16,
-                |height, (index, field)| {
-                    height
-                        .saturating_add(field_height(index, field))
-                        .saturating_add(8)
-                },
-            ));
-            let mut body = view::Body::new(area.width, total);
-            let dividers = [
-                source_band.lower_rule.saturating_sub(u32::from(area.y) * 2),
-                condition_band
-                    .lower_rule
-                    .saturating_sub(u32::from(area.y) * 2),
-            ];
+            let grid_height = if area.width < 17 { 1 } else { control_height };
+            let selector_labels = if area.width < 25 {
+                ["Ask", "File", "Gen", "LLM"]
+            } else if area.width < 36 {
+                ["Human", "File", "Generate", "Judge"]
+            } else {
+                ["Human review", "Code file", "Generate code", "LLM judge"]
+            };
+            let tabs_label_y = context_y + context_height + 1;
+            let tabs_y = tabs_label_y + 1;
+            let grid_rect = |index: u16, columns: u16, top: u16| {
+                let column = index % columns;
+                let edge = |i| (area.width + 1) * i / columns;
+                let x = edge(column);
+                Rect::new(
+                    x,
+                    top + index / columns * (grid_height + 1),
+                    edge(column + 1) - x - 1,
+                    grid_height,
+                )
+            };
+            let selector = |index| grid_rect(index, columns, tabs_y);
+            let combine_y = selector(3).bottom();
+            let combine_height = if count > 1 { 1 + grid_height } else { 0 };
+            let explanation_y = combine_y + combine_height;
+            let fields_y = explanation_y + explanation_height + 1;
+
+            // Lay out each field once, sharing its bounds across paint, scrolling and hits.
+            let mut y = fields_y;
+            let mut field_rows = Vec::with_capacity(field_count - 3);
+            for (index, field) in draft.field_iter().enumerate() {
+                if matches!(field, EditorField::Combine | EditorField::Save | EditorField::Cancel) {
+                    continue;
+                }
+                let section = match field {
+                    EditorField::HumanMode if count > 1 => Some("Human review"),
+                    EditorField::Description(kind) if count > 1 && kind != 0 => Some(KINDS[kind]),
+                    EditorField::NormalLabel => Some("Destinations & continuation"),
+                    _ => None,
+                };
+                y = y.saturating_add(u16::from(section.is_some()));
+                let height = field_height(index, field);
+                field_rows.push((index, field, section, y, height));
+                y = y.saturating_add(height).saturating_add(1);
+            }
+            let mut body = view::Body::new(area.width, y);
+            body.scene.enabled = body_scene.enabled;
+            Paragraph::new("Source").style(heading)
+                .render(Rect::new(0, 0, area.width, 1), &mut body.buffer);
             source.render(
-                Rect::new(0, source_y, area.width, source_height),
+                Rect::new(source_x, source_y, source_width, source_height),
                 &mut body.buffer,
             );
-            explanation.render(
-                Rect::new(
-                    0,
-                    source_y + source_height + 1,
-                    area.width,
-                    explanation_height,
-                ),
-                &mut body.buffer,
-            );
-            Paragraph::new("Conditions · toggle any combination")
-                .style(view::normal().fg(view::MUTED))
+            context.render(Rect::new(0, context_y, area.width, context_height), &mut body.buffer);
+            let summary = if count < 2 && area.width >= 48 {
+                format!(" · {count} active · Combine 2+ with AND / OR")
+            } else if area.width >= 21 {
+                format!(" · {count} active")
+            } else {
+                format!(" · {count}")
+            };
+            Line::from(vec![Span::styled("Conditions", heading), Span::styled(summary, muted)])
                 .render(Rect::new(0, tabs_label_y, area.width, 1), &mut body.buffer);
-            body.fields.push((
-                Field::Mode,
-                Rect::new(
-                    draft.kind as u16 % columns * (selector_width + 1),
-                    tabs_y + draft.kind as u16 / columns * (selector_height + 1),
-                    selector_width,
-                    selector_height,
-                ),
-            ));
+            body.fields.push((Field::Mode, selector(draft.kind as u16)));
             for (index, label) in selector_labels.iter().enumerate() {
-                let column = index as u16 % columns;
-                let rect = Rect::new(
-                    column * (selector_width + 1),
-                    tabs_y + index as u16 / columns * (selector_height + 1),
-                    selector_width,
-                    selector_height,
-                );
+                let rect = selector(index as u16);
                 let focused = !draft.header_close && draft.focus == usize::MAX && draft.kind == index;
                 let animation = (!blocked
                     && (focused || self.hovered_action.as_ref() == Some(&Action::Kind(index))))
                 .then_some(kind_style(index).1);
-                let label = format!("{} {label}", if draft.enabled[index] { "●" } else { "○" });
-                menu::buffer_button(
+                let active = draft.enabled[index];
+                let label = format!("{} {label}", if active { "✓" } else { "○" });
+                let color = if active || focused { kind_style(index).0 } else { view::MUTED };
+                menu::buffer_scene_button(
                     &mut body.buffer,
-                    view::menu_control_line(&label, kind_style(index).0, animation, elapsed),
+                    &mut body.scene,
+                    view::menu_control_line(&label, color, animation, elapsed),
                     rect,
-                    menu::ButtonState::new(focused, draft.enabled[index] || self.pressed == Some(Action::Kind(index))),
+                    menu::ButtonState::new(focused, active || self.pressed == Some(Action::Kind(index))),
                     !blocked,
-                    compact,
+                    grid_height == 1,
                     view::normal().fg(view::MENU_BORDER),
+                    false,
                 );
                 if !blocked {
                     body.hits.push(view::Hit::plain(
@@ -3629,87 +3654,58 @@ impl State {
                     ));
                 }
             }
-            body.fields.push((
-                Field::Connection(0),
-                Rect::new(0, combine_y, area.width, combine_height),
-            ));
-            Paragraph::new(if draft.condition_count() < 2 {
-                "Combine · applies with 2+ conditions"
-            } else {
-                "Combine active conditions"
-            })
-            .style(view::normal().fg(view::MUTED))
-            .render(Rect::new(0, combine_y, area.width, 1), &mut body.buffer);
-            let segment_width = 20.min(area.width.saturating_sub(1) / 2);
-            let controls_x = area.width.saturating_sub(segment_width * 2 + 1) / 2;
-            for (offset, label, conjunction) in [
-                (0, "AND · all", true),
-                (segment_width + 1, "OR · any", false),
-            ] {
-                let rect = Rect::new(
-                    controls_x + offset,
-                    combine_y + 1,
-                    segment_width,
-                    control_height,
-                );
-                let focused =
-                    !draft.header_close && draft.focus == 0 && draft.component == if conjunction { 0 } else { 1 };
-                let enabled = !blocked && draft.condition_count() > 1;
-                let animation = (enabled
-                    && (focused
-                        || self.hovered_action.as_ref() == Some(&Action::Combine(conjunction))))
-                .then_some(kind_style(draft.kind).1);
-                menu::buffer_button(
-                    &mut body.buffer,
-                    view::menu_control_line(
-                        label,
-                        if enabled { Color::Reset } else { view::MUTED },
-                        animation,
-                        elapsed,
-                    ),
-                    rect,
-                    menu::ButtonState::new(focused, draft.conjunction == conjunction || self.pressed == Some(Action::Combine(conjunction))),
-                    enabled,
-                    compact,
-                    view::normal().fg(view::MENU_BORDER),
-                );
-                if enabled {
-                    body.hits.push(view::Hit::plain(
+            if count > 1 {
+                body.fields.push((
+                    Field::Connection(0),
+                    Rect::new(0, combine_y, area.width, combine_height),
+                ));
+                Paragraph::new("Combine").style(muted)
+                    .render(Rect::new(0, combine_y, area.width, 1), &mut body.buffer);
+                let labels = if area.width >= 31 { ["AND · all", "OR · any"] } else { ["AND", "OR"] };
+                for (index, label) in labels.into_iter().enumerate() {
+                    let conjunction = index == 0;
+                    let rect = grid_rect(index as u16, 2, combine_y + 1);
+                    let focused = !draft.header_close && draft.focus == 0 && draft.component == index as i8;
+                    let active = draft.conjunction == conjunction;
+                    let animation = (!blocked
+                        && (focused
+                            || self.hovered_action.as_ref() == Some(&Action::Combine(conjunction))))
+                    .then_some(kind_style(draft.kind).1);
+                    let label = format!("{} {label}", if active { "✓" } else { "○" });
+                    menu::buffer_scene_button(
+                        &mut body.buffer,
+                        &mut body.scene,
+                        view::menu_control_line(
+                            &label,
+                            if active { Color::Reset } else { view::MUTED },
+                            animation,
+                            elapsed,
+                        ),
                         rect,
-                        view::Target::Arrow(Field::Connection(0), conjunction),
-                    ));
+                        menu::ButtonState::new(focused, active || self.pressed == Some(Action::Combine(conjunction))),
+                        !blocked,
+                        grid_height == 1,
+                        view::normal().fg(view::MENU_BORDER),
+                        false,
+                    );
+                    if !blocked {
+                        body.hits.push(view::Hit::plain(
+                            rect,
+                            view::Target::Arrow(Field::Connection(0), conjunction),
+                        ));
+                    }
                 }
             }
-            let mut y = fields_y;
-            for (index, editor_field) in fields.iter().copied().enumerate() {
-                if matches!(
-                    editor_field,
-                    EditorField::Combine | EditorField::Save | EditorField::Cancel
-                ) {
-                    continue;
-                }
-                let section = match editor_field {
-                    EditorField::HumanMode => Some("Human review"),
-                    EditorField::Description(kind) if kind != 0 => Some(if kind < 4 {
-                        KINDS[kind]
-                    } else {
-                        "Connection context"
-                    }),
-                    EditorField::NormalLabel => Some("Destinations & continuation"),
-                    _ => None,
-                };
+            if let Some(explanation) = explanation {
+                explanation.render(
+                    Rect::new(0, explanation_y, area.width, explanation_height),
+                    &mut body.buffer,
+                );
+            }
+            for (index, editor_field, section, y, height) in field_rows {
                 if let Some(section) = section {
-                    y = y.saturating_add(u16::from(y != fields_y));
-                    Paragraph::new(section)
-                        .style(view::normal().fg(view::MAUVE).add_modifier(Modifier::BOLD))
-                        .render(Rect::new(0, y, area.width, 1), &mut body.buffer);
-                    y = y.saturating_add(2);
-                }
-                if matches!(
-                    editor_field,
-                    EditorField::NormalLabel | EditorField::Destination(_)
-                ) {
-                    y = y.saturating_add(1);
+                    Paragraph::new(section).style(heading)
+                        .render(Rect::new(0, y - 1, area.width, 1), &mut body.buffer);
                 }
                 let condition_kind = editor_field.condition_kind();
                 let row_kind = condition_kind.unwrap_or(draft.kind);
@@ -3728,7 +3724,7 @@ impl State {
                     EditorField::Description(kind) => (
                         match kind {
                             0 if draft.conditions[0].generated_message => "Report instructions",
-                            0 => "Message for the human",
+                            0 => "Message for the reviewer",
                             2 => "Code-generation instructions",
                             3 => "Judge instructions",
                             _ => "Connection description",
@@ -3737,19 +3733,19 @@ impl State {
                         String::new(),
                         match kind {
                             0 if draft.conditions[0].generated_message => {
-                                "Summarize the evidence the human should consider before choosing…"
+                                "What evidence should the report summarize for the reviewer?"
                             }
-                            0 => "What should the human consider before choosing a destination?",
+                            0 => "What should the reviewer consider before choosing a destination?",
                             2 | 3 => {
                                 "Additional instructions for evaluating the destination conditions"
                             }
-                            _ => "Saved context for this connection; does not enable a condition",
+                            _ => "Describe this connection. This won't enable a condition.",
                         },
                     ),
                     EditorField::NormalLabel => (
                         "Normal continuation label".into(),
                         String::new(),
-                        "Saved normal-continuation label; unused when no condition is enabled",
+                        "Label for continuing normally. Used only when a condition is enabled.",
                     ),
                     EditorField::Label(option) => (
                         format!("Option label for Destination {}", option + 1),
@@ -3768,7 +3764,7 @@ impl State {
                     EditorField::Directory(_) => (
                         "Code directory".into(),
                         String::new(),
-                        "Managed directory for generated source",
+                        "Managed directory for generated code",
                     ),
                     EditorField::File(_) => (
                         "Code-file path".into(),
@@ -3811,10 +3807,8 @@ impl State {
                     ),
                     _ => unreachable!(),
                 };
-                if let Some(kind) = condition_kind.filter(|kind| {
-                    *kind < 4
-                        && draft.condition_count() > 1
-                        && !matches!(editor_field, EditorField::Model(_))
+                if let Some(kind) = condition_kind.filter(|_| {
+                    count > 1 && matches!(editor_field, EditorField::Condition(_, _) | EditorField::ReturnValue(_))
                 }) {
                     label = format!("{} · {label}", KINDS[kind]);
                 }
@@ -3873,19 +3867,14 @@ impl State {
                     );
                 }
                 let multiline = editor_field.multiline();
-                let height = field_height(index, editor_field);
                 let field = Field::Connection(index);
                 body.fields
                     .push((field, Rect::new(0, y, area.width, height)));
                 let label_height = u16::from(!label.is_empty());
                 if label_height > 0 {
-                    Paragraph::new(label)
-                        .style(view::normal().fg(if condition_kind.is_some() {
-                            accent
-                        } else {
-                            view::MUTED
-                        }))
-                        .render(Rect::new(0, y, label_width, label_height), &mut body.buffer);
+                    let focused = !draft.header_close && draft.focus == index;
+                    let style = view::normal().fg(if focused { accent } else { view::MUTED });
+                    view::editor_label(&mut body.buffer, Rect::new(0, y, label_width, 1), &label, style);
                 }
                 if let EditorField::Destination(option) = editor_field {
                     let remove = Rect::new(area.width.saturating_sub(3), y, 3.min(area.width), 1);
@@ -3947,8 +3936,9 @@ impl State {
                     let middle_animation = (!blocked
                         && (focused || self.hovered_action.as_ref() == Some(&row_action)))
                     .then_some(kind_style(row_kind).1);
-                    menu::buffer_button(
+                    menu::buffer_scene_button(
                         &mut body.buffer,
+                        &mut body.scene,
                         view::menu_control_line(
                             &value,
                             if blocked { view::MUTED } else { accent },
@@ -3960,6 +3950,7 @@ impl State {
                         !blocked,
                         compact,
                         view::normal().fg(view::MENU_BORDER),
+                        false,
                     );
                     body.hits
                         .push(view::Hit::boxed(middle, view::Target::Field(field)));
@@ -3969,8 +3960,9 @@ impl State {
                                 == Some(&Action::Arrow(index, forward));
                             let animation = (!blocked && (focused || hovered))
                                 .then_some(kind_style(row_kind).1);
-                            menu::buffer_button(
+                            menu::buffer_scene_button(
                                 &mut body.buffer,
+                                &mut body.scene,
                                 view::menu_control_line(
                                     label,
                                     if blocked { view::MUTED } else { accent },
@@ -3982,6 +3974,7 @@ impl State {
                                 !blocked,
                                 compact,
                                 view::normal().fg(view::MENU_BORDER),
+                                false,
                             );
                             if !blocked {
                                 body.hits.push(view::Hit::boxed(
@@ -3992,26 +3985,21 @@ impl State {
                         }
                     }
                 }
-                if help_height > 0 {
-                    Paragraph::new(human_help)
-                        .style(view::normal().fg(view::MUTED))
-                        .wrap(Wrap { trim: false })
-                        .render(
-                            Rect::new(0, y + height - help_height, area.width, help_height),
-                            &mut body.buffer,
-                        );
+                if editor_field == EditorField::HumanMode && let Some(help) = human_help.take() {
+                    help.render(
+                        Rect::new(0, y + height - help_height, area.width, help_height),
+                        &mut body.buffer,
+                    );
                 }
-                y = y.saturating_add(height).saturating_add(1);
             }
-            body.height = y;
             if !blocked && !area.is_empty() {
                 self.tab_order.extend(body.hits.iter()
                     .filter(|hit| !hit.rect.is_empty())
-                    .filter_map(|hit| Self::target_action(&hit.target, Some(fields.len() - 3)))
+                    .filter_map(|hit| Self::target_action(&hit.target, Some(field_count - 3)))
                     .filter(|action| !matches!(action, Action::Arrow(_, _))));
             }
             let mut scroll = draft.scroll.min(u16::MAX as usize) as u16;
-            self.maximum_scroll = view::editor_mount(
+            self.maximum_scroll = view::editor_mount_scene(
                 frame,
                 body,
                 area,
@@ -4024,14 +4012,9 @@ impl State {
                 },
                 blocked,
                 &mut self.editor_hits,
+                body_scene,
             );
             draft.scroll = usize::from(scroll);
-            for divider in dividers {
-                let visible = i64::from(divider) + 2 * (i64::from(area.y) - i64::from(scroll));
-                if visible >= 0 {
-                    view::menu_divider_at(frame, &mut self.scene, area, visible as u32);
-                }
-            }
             if let Some(hit) = self.editor_hits.iter().find(|hit| {
                 matches!(hit.target,
                 view::Target::Input { field: Field::Connection(index), .. } if index == draft.focus)
@@ -4041,7 +4024,7 @@ impl State {
                     self.input_first = first_row;
                 }
             }
-            self.scrollbar = Rect::new(inner.right() - 1, area.y, 1, area.height);
+            self.scrollbar = Rect::new((area.right() + 1).min(inner.right() - 1), area.y, 1, area.height);
             if self.maximum_scroll > 0 {
                 view::editor_scrollbar(frame, self.scrollbar, self.maximum_scroll, scroll);
             }
@@ -4056,25 +4039,15 @@ impl State {
         }
         frame.render_widget(
             Paragraph::new(feedback)
-                .style(
-                    view::normal().fg(if validation.is_some() || self.uncertain {
-                        view::RED
-                    } else {
-                        view::MUTED
-                    }),
-                )
+                .style(view::normal().fg(if failed { view::RED } else { view::MUTED }))
                 .wrap(Wrap { trim: false }),
             footer_layout.text,
         );
-        keycaps::draw_scene_hint(frame, &mut self.scene, footer_layout.hint, &keyboard_hint);
+        keycaps::draw_scene_hint(frame, &mut self.scene, footer_layout.hint, keyboard_hint);
         let save = footer_layout.save;
         let cancel = footer_layout.cancel;
-        let focused = !draft.header_close && draft.focus == fields.len() - 2;
-        let color = if validation.is_some() || self.uncertain {
-            view::RED
-        } else {
-            accent
-        };
+        let focused = !draft.header_close && draft.focus == field_count - 2;
+        let color = if failed { view::RED } else { accent };
         let animation = (!blocked
             && (focused || self.hovered_action.as_ref() == Some(&Action::Save)))
         .then_some(kind_style(draft.kind).1);
@@ -4087,7 +4060,7 @@ impl State {
             !blocked,
             compact,
         );
-        let focused = !draft.header_close && draft.focus == fields.len() - 1;
+        let focused = !draft.header_close && draft.focus == field_count - 1;
         menu::scene_button(
             frame,
             &mut self.scene,
@@ -4110,9 +4083,10 @@ impl State {
     pub fn draw(
         &mut self,
         frame: &mut Frame,
-        models: &[Model],
-        hierarchy: &HerdrHierarchy,
+        _models: &[Model],
+        _hierarchy: &HerdrHierarchy,
         elapsed: u128,
+        body_scene: &mut Scene,
     ) {
         self.hits.clear();
         self.focus_stops.clear();
@@ -4121,7 +4095,7 @@ impl State {
         self.input_area = Rect::default();
         self.scrollbar = Rect::default();
         if self.draft.is_some() {
-            self.draw_editor(frame, models, hierarchy, elapsed);
+            self.draw_editor(frame, elapsed, body_scene);
             self.hits
                 .push((view::editor_close(frame.area()), Action::Close));
             self.collect_focus_stops();
@@ -4183,12 +4157,12 @@ impl State {
         );
         if let Some(r) = &mut self.receipt {
             let cancellation = if r.action == "cancel" {
-                "\nCancel abandons this decision, never selects normal. Queue stays paused; separate Play deliberately continues ordinary work."
+                "\nCancelling ends this decision without choosing the normal route. The queue stays paused until you press Play to resume ordinary work."
             } else {
                 ""
             };
             let receipt = format!(
-                "{} EXACT RECEIPT\nDecision: {}  revision: {}\nSource: {}\nAttempt: {}\n{}{}",
+                "{} DECISION\nDecision: {}  revision: {}\nSource: {}\nAttempt: {}\n{}{}",
                 r.action.to_uppercase(),
                 text(&r.decision, "id"),
                 r.decision["revision"],
@@ -4236,7 +4210,7 @@ impl State {
                 control,
                 focused && self.receipt_editing,
                 true,
-                "Record the evidence for this exact receipt…",
+                "Describe what you verified for this receipt…",
                 elapsed,
                 true,
                 view::button_border(focused),
@@ -6843,6 +6817,84 @@ mod tests {
     }
 
     #[test]
+    fn connection_validation_is_reported_only_for_the_submitted_draft() {
+        let mut state = State::default();
+        let choices = candidates();
+        let hierarchy = HerdrHierarchy::default();
+        let (work, requests) = mpsc::channel();
+        state.toggle(choices.clone());
+        state.pick(choices[0].reference.clone(), &[], &hierarchy);
+        state.pick(choices[1].reference.clone(), &[], &hierarchy);
+        let message = "Enter a message for the person choosing the next destination.";
+        let mut terminal = Terminal::new(TestBackend::new(130, 44)).unwrap();
+        let mut screen = |state: &mut State| {
+            terminal.draw(|frame| state.draw(frame, &[], &hierarchy, 0, &mut Scene::default())).unwrap();
+            terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect::<String>()
+        };
+
+        let initial = screen(&mut state);
+        assert!(!initial.contains(message) && !initial.contains("NUL-free"));
+        state.draft.as_mut().unwrap().focus_action(&Action::Save);
+        state.key(
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            &work, &mut Clipboard::Memory(String::new()), &[], &hierarchy,
+        );
+        let submitted = screen(&mut state);
+        assert!(submitted.contains(message) && !submitted.contains("NUL-free"));
+        let draft = state.draft.as_ref().unwrap();
+        assert_eq!(draft.field(draft.focus), Some(EditorField::Description(0)));
+        assert!(requests.try_recv().is_err());
+        state.paste("Choose the next step.");
+        assert!(!screen(&mut state).contains(message));
+        state.uncertain = true;
+        state.message = "WRITE OUTCOME UNKNOWN".into();
+        assert!(screen(&mut state).contains("WRITE OUTCOME UNKNOWN"));
+        assert!(!state.tab_order.contains(&Action::Save));
+    }
+
+    #[test]
+    fn replay_condition_buttons_fill_the_viewport_and_scroll_with_their_hits() {
+        let mut choices = candidates();
+        choices[0].native_observation = true;
+        let mut state = State::default();
+        let hierarchy = HerdrHierarchy::default();
+        state.toggle(choices.clone());
+        state.pick(choices[0].reference.clone(), &[], &hierarchy);
+        state.pick(choices[1].reference.clone(), &[], &hierarchy);
+        let mut terminal = Terminal::new(TestBackend::new(152, 38)).unwrap();
+        let mut scene = Scene::default();
+        let mut draw = |state: &mut State, scene: &mut Scene| {
+            state.scene.reset(true);
+            scene.reset(true);
+            terminal.draw(|frame| state.draw(frame, &[], &hierarchy, 0, scene)).unwrap();
+            let transform = scene.graph_transform().unwrap();
+            let mut first = None;
+            for index in 0..4 {
+                let rect = state.editor_hits.iter().find(|hit| {
+                    state.editor_action(&hit.target) == Some(Action::Kind(index))
+                }).unwrap().rect;
+                let button = scene.buttons.iter().find(|button| transform.rect(button.rect) == rect).unwrap();
+                assert_eq!(button.background != Color::Reset, index == 0);
+                if index == 0 {
+                    assert_eq!(rect.x, transform.viewport.x);
+                    first = Some(button.rect);
+                } else if index == 3 {
+                    assert_eq!(rect.right(), transform.viewport.right());
+                }
+            }
+            first.unwrap()
+        };
+
+        let first = draw(&mut state, &mut scene);
+        assert!(scene.graph_transform().unwrap().viewport.width > 92);
+        let draft = state.draft.as_mut().unwrap();
+        draft.scroll = usize::from(first.y + 1);
+        draft.follow_focus = false;
+        let scrolled = draw(&mut state, &mut scene);
+        assert_eq!(scene.graph_transform().unwrap().rect(scrolled).height, first.height - 1);
+    }
+
+    #[test]
     fn compact_condition_grid_navigates_columns_without_toggling() {
         let choices = candidates();
         let mut state = State::default();
@@ -6855,7 +6907,7 @@ mod tests {
         draft.focus_action(&Action::Kind(0));
         let enabled = draft.enabled;
         let mut terminal = Terminal::new(TestBackend::new(64, 48)).unwrap();
-        terminal.draw(|frame| state.draw(frame, &[], &hierarchy, 0)).unwrap();
+        terminal.draw(|frame| state.draw(frame, &[], &hierarchy, 0, &mut Scene::default())).unwrap();
         assert!(!state.focus_stops.iter().any(|(_, action)| matches!(action, Action::Combine(_))));
         let mut clipboard = Clipboard::Memory(String::new());
         for (key, kind) in [(KeyCode::Down, 2), (KeyCode::Right, 3), (KeyCode::Up, 1)] {
@@ -6881,7 +6933,7 @@ mod tests {
         let field = draft.field_iter().position(|f| f == EditorField::Destination(0)).unwrap();
         draft.focus_action(&Action::Field(field));
         let mut terminal = Terminal::new(TestBackend::new(64, 32)).unwrap();
-        terminal.draw(|frame| state.draw(frame, &[], &hierarchy, 0)).unwrap();
+        terminal.draw(|frame| state.draw(frame, &[], &hierarchy, 0, &mut Scene::default())).unwrap();
         let bounds = state.editor_hits.iter().filter_map(|hit| match hit.target {
             view::Target::Field(Field::Connection(i)) | view::Target::Arrow(Field::Connection(i), _) if i == field => Some(hit.rect),
             _ => None,
@@ -6909,7 +6961,7 @@ mod tests {
         state.uncertain = true;
         state.receipt_focus = Some(Action::Cancel);
         let mut terminal = Terminal::new(TestBackend::new(80, 28)).unwrap();
-        terminal.draw(|frame| state.draw(frame, &[], &hierarchy, 0)).unwrap();
+        terminal.draw(|frame| state.draw(frame, &[], &hierarchy, 0, &mut Scene::default())).unwrap();
         assert!(!state.close_focused());
         assert!(state.tab_order.contains(&Action::Close));
         assert!(!state.tab_order.contains(&Action::Field(0)));
@@ -6936,7 +6988,7 @@ mod tests {
         state.action(Action::Kind(3), &work, &[], &hierarchy);
         state.draft.as_mut().unwrap().header_close = true;
         let mut terminal = Terminal::new(TestBackend::new(120, 45)).unwrap();
-        terminal.draw(|frame| state.draw(frame, &[], &hierarchy, 0)).unwrap();
+        terminal.draw(|frame| state.draw(frame, &[], &hierarchy, 0, &mut Scene::default())).unwrap();
         let rect = state.editor_hits.iter().find(|hit| {
             state.editor_action(&hit.target) == Some(Action::Combine(false))
         }).unwrap().rect;
@@ -6966,7 +7018,7 @@ mod tests {
         draft.follow_focus = false;
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal
-            .draw(|frame| state.draw(frame, &[], &Default::default(), 0))
+            .draw(|frame| state.draw(frame, &[], &Default::default(), 0, &mut Scene::default()))
             .unwrap();
         let buffer = terminal.backend().buffer();
         let close = view::editor_close(buffer.area);
@@ -7009,20 +7061,20 @@ mod tests {
             .unwrap();
         draft.focus = focus;
         let mut wide = Terminal::new(TestBackend::new(160, 50)).unwrap();
-        wide.draw(|frame| state.draw(frame, &[], &Default::default(), 0))
+        wide.draw(|frame| state.draw(frame, &[], &Default::default(), 0, &mut Scene::default()))
             .unwrap();
         state.action(Action::Expand(focus), &work, &[], &Default::default());
-        wide.draw(|frame| state.draw(frame, &[], &Default::default(), 0))
+        wide.draw(|frame| state.draw(frame, &[], &Default::default(), 0, &mut Scene::default()))
             .unwrap();
 
         state.resize();
         let mut compact = Terminal::new(TestBackend::new(40, 16)).unwrap();
         compact
-            .draw(|frame| state.draw(frame, &[], &Default::default(), 0))
+            .draw(|frame| state.draw(frame, &[], &Default::default(), 0, &mut Scene::default()))
             .unwrap();
         state.action(Action::Expand(focus), &work, &[], &Default::default());
         compact
-            .draw(|frame| state.draw(frame, &[], &Default::default(), 0))
+            .draw(|frame| state.draw(frame, &[], &Default::default(), 0, &mut Scene::default()))
             .unwrap();
         let screen: String = compact
             .backend()
@@ -7114,7 +7166,7 @@ mod tests {
         let mut clipboard = Clipboard::Memory(String::new());
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         for _ in 0..100 {
-            terminal.draw(|frame| state.draw(frame, &[], &Default::default(), 0)).unwrap();
+            terminal.draw(|frame| state.draw(frame, &[], &Default::default(), 0, &mut Scene::default())).unwrap();
             state.key(
                 KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
                 &work,
@@ -7123,7 +7175,7 @@ mod tests {
                 &Default::default(),
             );
         }
-        terminal.draw(|frame| state.draw(frame, &[], &Default::default(), 0)).unwrap();
+        terminal.draw(|frame| state.draw(frame, &[], &Default::default(), 0, &mut Scene::default())).unwrap();
         state.key(
             KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
             &work,

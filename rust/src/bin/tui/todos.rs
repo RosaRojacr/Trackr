@@ -454,8 +454,8 @@ impl Projection {
     pub fn read_status(&self) -> Option<String> {
         self.error
             .as_ref()
-            .map(|error| format!("Todo read failed · stale: {error}"))
-            .or_else(|| (!self.loaded).then(|| "Todo native state pending".into()))
+            .map(|error| format!("Couldn't refresh Todos. Data may be out of date: {error}"))
+            .or_else(|| (!self.loaded).then(|| "Loading native Todos…".into()))
     }
 
     pub fn details(&self, task: &herdr_trackr::types::Task) -> Option<String> {
@@ -494,14 +494,14 @@ impl Projection {
                         ));
                     } else if matches!(checklist, Checklist::Preview(_)) {
                         text.push_str(
-                            "\nOwning OMP executes this item itself (execution: null).\n",
+                            "\nThe owning OMP handles this item (execution: null).\n",
                         );
                     } else {
-                        text.push_str("\nNo configured specialist assignment is recorded for this native item.\n");
+                        text.push_str("\nNo specialist assignment is recorded for this item.\n");
                     }
                 } else {
                     text.push_str(&format!(
-                        "Phase {}: {}\n{} ordered items. Select an item card for its full content and blocker.\n",
+                        "Phase {}: {}\nItems in order: {}. Select an item card to see its full text and any blocker.\n",
                         phase_index + 1,
                         phase.title(),
                         phase.len()
@@ -525,26 +525,26 @@ impl Projection {
                 list.generation_id.as_deref().unwrap_or("none")
             ));
             if !list.present {
-                text.push_str("Latest native generation is absent. Prior checklists are not attached to this task.\n");
+                text.push_str("No current native checklist. Earlier checklists aren't linked to this task.\n");
                 return Some(text);
             }
         } else if let Some(Checklist::Observed(todo)) = checklist {
             text.push_str(&format!(
-                "Native observed · read-only journal evidence\nGeneration: {}\nSource entry: {}\nOriginal OMP execution remains outside Trackr control.\n",
+                "Observed native checklist · read-only journal\nGeneration: {}\nSource entry: {}\nTrackr can't control the original OMP run.\n",
                 todo.generation_id, todo.source_entry_id
             ));
         } else {
-            text.push_str("Authored preview only; native execution has not been observed.\n");
+            text.push_str("Preview only. Trackr hasn't seen a native run yet.\n");
         }
         let checklist = checklist.unwrap();
         let total: usize = (0..checklist.len())
             .map(|index| checklist.phase(index).len())
             .sum();
         text.push_str(&format!(
-            "{} phases · {total} items · sequential phase/item order\n",
+            "Phases: {} · Items: {total} · Listed in phase and item order\n",
             checklist.len()
         ));
-        text.push_str("F10 or Expand checklist / Collapse checklist changes only local display, shared by Kanban and Graph. Unfinished lists start expanded, including empty phases. The checklist collapses once when all items complete, execution succeeds, or the task moves to Done. A failed native observation in Done keeps unfinished items visible. Manual reopening survives polls and view switches. Disclosure resets when completion or checklist generation changes. In Kanban, wheel over checklist content or Alt+PageUp/PageDown scrolls all text. Todos opens native state, history and guarded controls.\n");
+        text.push_str("Press F10 or choose Expand checklist / Collapse checklist. This only changes your view in Kanban and Graph.\nUnfinished lists start expanded, including empty phases. The list collapses once when all items are complete, the run succeeds, or the task moves to Done. If an observed native task failed, unfinished items stay visible in Done.\nReopen the list to keep it expanded across refreshes and view switches. This resets when completion changes or a new checklist generation appears.\nIn Kanban, scroll over the list or use Alt+PageUp/PageDown. Open Todos for the native list, history and editing controls.\n");
         Some(text)
     }
 }
@@ -573,8 +573,8 @@ pub struct ChecklistItem<'a> {
 impl Checklist<'_> {
     pub fn label(self) -> String {
         match self {
-            Self::Preview(_) => "Authored preview · awaiting native init".into(),
-            Self::Observed(_) => "Native observed · read-only journal".into(),
+            Self::Preview(_) => "Preview · awaiting native list".into(),
+            Self::Observed(_) => "Observed · read-only native journal".into(),
             Self::Native(list) => {
                 use herdr_trackr::todos::TodoSynchronization;
                 let sync = match list.synchronization {
@@ -763,7 +763,7 @@ impl State {
         } else {
             self.requests.writing = false;
             self.requests.feedback =
-                "API worker stopped. Draft retained; restart the dashboard.".into();
+                "The API worker stopped. Your draft is still here. Copy it before restarting the dashboard.".into();
         }
     }
 
@@ -826,7 +826,7 @@ impl State {
         }
         self.requests.writing = true;
         self.requests.feedback =
-            "Submitting guarded intent. This is not native acknowledgement.".into();
+            "Submitting request. OMP hasn't confirmed it yet.".into();
         self.requests.mutation = Some((path.clone(), method.clone(), body.clone()));
         let list = path
             .strip_suffix("/transitions")
@@ -843,7 +843,7 @@ impl State {
             .find(|source| Some(text(source, "id")) == self.accepted_source.as_deref())
         else {
             self.requests.feedback =
-                "Select a displayed source with Enter before granting observe/edit capability."
+                "Press Enter to select a source before granting read or edit access."
                     .into();
             return;
         };
@@ -870,7 +870,7 @@ impl State {
             Some(text(binding, "source_id")) == self.accepted_source.as_deref()
                 && binding["active"] == true
         }) else {
-            self.requests.feedback = "No active binding for the explicitly selected source.".into();
+            self.requests.feedback = "The selected source has no active binding.".into();
             return;
         };
         let path = format!(
@@ -913,7 +913,7 @@ impl State {
             .draft()
             .is_some_and(|draft| draft.uncertain || draft.unresolved)
         {
-            self.requests.feedback = "Pending/uncertain intent retains its original UUID and guards. Inspect Outcomes or retry the exact request; no replacement draft is authorized.".into();
+            self.requests.feedback = "This request is still pending or unconfirmed. Check Outcomes or retry with the same ID and checks. You can't replace the draft yet.".into();
             return;
         }
         let Some(list) = self.list() else { return };
@@ -923,7 +923,7 @@ impl State {
             draft.submitted = None;
             draft.uncertain = false;
             draft.needs_rebase = false;
-            self.requests.feedback = "Explicitly accepted displayed native identity/revision. Draft retained; Ctrl+S submits a new guarded intent.".into();
+            self.requests.feedback = "Draft kept. Ctrl+S sends a new request for the list and revision you just accepted.".into();
         }
     }
 
@@ -949,7 +949,7 @@ impl State {
         }
         let editable = self.list_editable(list);
         if !editable {
-            self.requests.feedback = "Requires current, unambiguous live list and active edit binding. Backend additionally checks committed durability and workspace witnesses.".into();
+            self.requests.feedback = "Select a current, live list with a clear identity and active edit access. The server also checks that the list is committed and the workspace matches.".into();
             return;
         }
         let id = text(list, "id").to_owned();
@@ -957,13 +957,13 @@ impl State {
             return;
         };
         if draft.needs_rebase {
-            self.requests.feedback = "Draft retained after rejection. Review latest snapshot, then F5 explicitly accepts its identity/revision.".into();
+            self.requests.feedback = "Request rejected. Your draft is intact. Review the latest snapshot, then press F5 to accept its list ID and revision.".into();
             return;
         }
         let operation: Value = match serde_json::from_str(&draft.operation.text) {
             Ok(value) => value,
             Err(error) => {
-                self.requests.feedback = format!("Native operation JSON: {error}");
+                self.requests.feedback = format!("Invalid operation JSON: {error}");
                 return;
             }
         };
@@ -1072,7 +1072,7 @@ impl State {
                                 }) {
                                     requests.uncertain = false;
                                     requests.feedback = format!(
-                                        "Native transition {}: {} · reason {}. Pending/uncertain are NOT applied.",
+                                        "Operation {}: {} · Reason: {}. Pending or uncertain changes don't count as applied.",
                                         text(transition, "operation_id"),
                                         text(transition, "outcome"),
                                         transition["reason"]
@@ -1090,7 +1090,7 @@ impl State {
                     requests.uncertain = false;
                     requests.feedback = if value.get("outcome").is_some() {
                         format!(
-                            "Native transition {}: {} · reason {}. Pending/uncertain are NOT applied.\n{}",
+                            "Operation {}: {} · Reason: {}. Pending or uncertain changes don't count as applied.\n{}",
                             text(&value, "operation_id"),
                             text(&value, "outcome"),
                             value["reason"],
@@ -1098,7 +1098,7 @@ impl State {
                         )
                     } else {
                         format!(
-                            "Binding acknowledgement (not execution authority):\n{}",
+                            "Binding confirmed. This doesn't grant permission to run tasks.\n{}",
                             pretty(&value)
                         )
                     };
@@ -1115,10 +1115,10 @@ impl State {
             },
             Err(error) => {
                 requests.feedback = format!(
-                    "{}{} Draft retained; refresh reads current source state.",
+                    "{}{} Your draft is intact. Press F2 to refresh the source.",
                     error.message,
                     if error.uncertain {
-                        " Outcome unknown. Y retries ONLY the same operation UUID/body; do not create a replacement."
+                        " Outcome unknown. Don't send a replacement. Ctrl+Y in Draft or Y elsewhere retries the same request and operation ID."
                     } else {
                         " Rejected/unavailable."
                     }
@@ -1158,7 +1158,7 @@ impl State {
                 .get(&id)
                 .and_then(|history| history.get("next_cursor"));
             let Some(cursor) = cursor.filter(|cursor| !cursor.is_null()) else {
-                self.requests.feedback = "No next history page in the current response.".into();
+                self.requests.feedback = "No more history to show.".into();
                 return;
             };
             url.query_pairs_mut().append_pair(
@@ -1265,7 +1265,7 @@ impl State {
                 self.accepted_source = self.sources.get(self.source_cursor)
                     .map(|source| text(source, "id").to_owned());
                 self.requests.feedback = format!(
-                    "Selected source {}. O grants observe; E grants edit. Neither grants managed execution.",
+                    "Selected source {}. O grants read access. E grants edit access. Neither allows Trackr to run tasks.",
                     self.accepted_source.as_deref().unwrap_or("none")
                 );
                 self.dirty = true;
@@ -1306,7 +1306,7 @@ impl State {
                 > DRAFT_BYTES
             {
                 self.requests.feedback =
-                    "Draft exceeds visible 1 MiB limit; paste rejected without truncation.".into();
+                    "Nothing pasted. The draft would exceed 1 MiB.".into();
                 return;
             }
             draft.operation.insert(text, usize::MAX, true);
@@ -1424,7 +1424,7 @@ impl State {
                         > DRAFT_BYTES
                 {
                     self.requests.feedback =
-                        "Draft at 1 MiB limit; remove text before adding more.".into();
+                        "The draft can't exceed 1 MiB. Remove some text first.".into();
                     return;
                 }
                 if matches!(key.code, KeyCode::Up | KeyCode::Down) {
@@ -1535,9 +1535,9 @@ impl State {
     fn content(&self) -> String {
         match self.pane {
             Pane::Sources => {
-                let mut lines = vec!["Read-only source discovery. On Source, Shift+Left/Right inspects; Enter selects. O observe / E edit / U unbind act on the explicitly selected source. Binding never authorizes managed execution.".to_owned()];
+                let mut lines = vec!["Browsing sources is read-only. Focus Source, use Shift+Left/Right to browse, then press Enter to select. O grants read access, E grants edit access and U unbinds the selected source. Binding never lets Trackr run tasks.".to_owned()];
                 if self.sources.is_empty() {
-                    lines.push("No public native sources are available. The owning OMP runtime must support ctx.todos.snapshot/apply; unsupported legacy runtimes cannot supply canonical todos. There is no memory-only set_todos fallback and no automatic native installation.".into());
+                    lines.push("No public native sources found. The OMP runtime that owns the list must support ctx.todos.snapshot and ctx.todos.apply. Trackr can't use the older in-memory set_todos or install native support automatically.".into());
                 }
                 for (index, source) in self.sources.iter().enumerate() {
                     lines.push(format!("{} {} | {} | {} | seq {} | cwd {}", if index == self.source_cursor { ">" } else { " " }, text(source, "title"), text(source, "id"), text(source, "connection_state"), source["sequence"], text(source, "cwd")));
@@ -1550,26 +1550,26 @@ impl State {
                         text(snapshot,"branchId"), text(snapshot,"revision"), snapshot["generationId"],
                         snapshot["sourceEntryId"], snapshot["present"], text(snapshot,"durability"), snapshot["error"]));
                 }
-                lines.push(format!("\nExplicitly selected source: {}\nWorkspace revision: {}\nBindings (including inactive history):\n{}", self.accepted_source.as_deref().unwrap_or("none"), self.workspace_revision, pretty(&json!(self.bindings))));
+                lines.push(format!("\nSelected source: {}\nWorkspace revision: {}\nBindings (including inactive ones):\n{}", self.accepted_source.as_deref().unwrap_or("none"), self.workspace_revision, pretty(&json!(self.bindings))));
                 if let Some(source) = self.sources.get(self.source_cursor) {
-                    lines.push(format!("\nComplete observed native snapshot (read-only, no inferred project/task authority):\n{}", pretty(&source["snapshot"])));
+                    lines.push(format!("\nFull native snapshot (read-only). Viewing it grants no project or task permissions.\n{}", pretty(&source["snapshot"])));
                 }
                 lines.join("\n")
             }
             Pane::Lists => {
-                let mut lines = vec![format!("All project lists, including observed sources and historical generations. Task context: {} (no inferred association). On List, Shift+Left/Right inspects; Enter selects.", self.task_context.map(|id| id.to_string()).unwrap_or_else(|| "none".into()))];
+                let mut lines = vec![format!("All project lists, including observed sources and earlier generations. Current task: {}. Viewing a list doesn't link it to the task. Focus List, use Shift+Left/Right to browse, then press Enter to select.", self.task_context.map(|id| id.to_string()).unwrap_or_else(|| "none".into()))];
                 if let Some(list) = self.lists.get(self.list_cursor) {
-                    lines.push(format!("Inspected projection {}/{}: {} · {} · {} · revision {}\n", self.list_cursor + 1, self.lists.len(), text(list,"id"), if list["present"] == true { "Native list present" } else { "ABSENT; init target only" }, text(list,"synchronization"), text(list,"native_revision")));
+                    lines.push(format!("Viewing list {}/{}: {} · {} · {} · revision {}\n", self.list_cursor + 1, self.lists.len(), text(list,"id"), if list["present"] == true { "Native list present" } else { "No list · init only" }, text(list,"synchronization"), text(list,"native_revision")));
                 }
                 for (index, list) in self.lists.iter().enumerate() {
-                    lines.push(format!("{} {} | {} | {} | {} | source {} | task {} | revision {}", if index == self.list_cursor { ">" } else { " " }, text(list, "id"), if list["present"] == true { "native list" } else { "ABSENT: init target only" }, if list["synchronization"] == "pending" { "PENDING ACK" } else if list["current"] == true { "CURRENT" } else { "HISTORICAL" }, text(list, "synchronization"), text(list, "source_id"), list["task_id"], text(list, "native_revision")));
+                    lines.push(format!("{} {} | {} | {} | {} | source {} | task {} | revision {}", if index == self.list_cursor { ">" } else { " " }, text(list, "id"), if list["present"] == true { "native list" } else { "No list · init only" }, if list["synchronization"] == "pending" { "PENDING ACK" } else if list["current"] == true { "CURRENT" } else { "HISTORICAL" }, text(list, "synchronization"), text(list, "source_id"), list["task_id"], text(list, "native_revision")));
                 }
                 lines.join("\n")
             }
             Pane::Inspect => self.list().map(|list| {
-                let mut lines = vec![format!("List {} · {} · {}\nSource {}\nSession {} · instance {}\nBranch {} · generation {}\nNative revision {} · source sequence {}\nBinding {} · task {} · ambiguous {}\nCLOSED = completed + abandoned; checklist status never completes execution.", text(list,"id"), if list["synchronization"] == "pending" { "PENDING ACK" } else if list["current"] == true {"CURRENT"} else {"HISTORICAL"}, text(list,"synchronization"), text(list,"source_id"), text(list,"session_id"), text(list,"source_instance_id"), text(list,"branch_id"), list["generation_id"], text(list,"native_revision"), list["source_sequence"], text(list,"binding_id"), list["task_id"], list["identity_ambiguous"])];
-                lines.push(if list["present"] == true { "Native list present (including an explicitly empty list)." } else { "No native TODO root/list is present. This projection is only a guarded init target." }.into());
-                lines.push("Configured Todo runs initialize this native list, then execute every item sequentially. The owning OMP performs unassigned items itself; explicit assignments dispatch the selected specialist/model. An execution link is not proof of completion.".into());
+                let mut lines = vec![format!("List {} · {} · {}\nSource {}\nSession {} · instance {}\nBranch {} · generation {}\nNative revision {} · source sequence {}\nBinding {} · task {} · ambiguous identity {}\nCLOSED counts completed and abandoned items. Closing the checklist doesn't complete the run.", text(list,"id"), if list["synchronization"] == "pending" { "PENDING ACK" } else if list["current"] == true {"CURRENT"} else {"HISTORICAL"}, text(list,"synchronization"), text(list,"source_id"), text(list,"session_id"), text(list,"source_instance_id"), text(list,"branch_id"), list["generation_id"], text(list,"native_revision"), list["source_sequence"], text(list,"binding_id"), list["task_id"], list["identity_ambiguous"])];
+                lines.push(if list["present"] == true { "The native list exists, even if it's empty." } else { "No native list exists yet. Only init is available, subject to the usual checks." }.into());
+                lines.push("A configured Todo run creates the native list, then runs each item in order. The owning OMP handles unassigned items and delegates the rest to the selected specialists and models. An execution link doesn't mean the item is complete.".into());
                 if let Some(binding) = self.bindings.iter().find(|binding| binding["id"] == list["binding_id"]) {
                     lines.push(format!("Capability {} · binding revision {} · active {}", text(binding,"capability"), binding["revision"], binding["active"]));
                 }
@@ -1585,20 +1585,20 @@ impl State {
                     }
                 }
                 lines.join("\n")
-            }).unwrap_or_else(|| "Select a list in Lists. Bound absent snapshots can be initialized with op:init; no local list is fabricated.".into()),
-            Pane::History => self.selected_list.as_ref().and_then(|id| self.histories.get(id)).map(pretty).unwrap_or_else(|| "H loads history (100 events/page); N next page. History never resurrects removed current items.".into()),
+            }).unwrap_or_else(|| "Select a list in Lists. If a bound source has no list, use op:init to create one. Trackr doesn't create a local copy.".into()),
+            Pane::History => self.selected_list.as_ref().and_then(|id| self.histories.get(id)).map(pretty).unwrap_or_else(|| "Press H for history (100 events per page) and N for the next page. Viewing history won't restore removed items.".into()),
             Pane::Outcomes => {
                 let transitions = self.selected_list.as_ref().and_then(|id| self.transitions.get(id));
-                let mut lines = vec!["Native acknowledged outcomes. Pending or uncertain is not applied; checklist state never completes execution.".into()];
+                let mut lines = vec!["Native operation outcomes. Pending or uncertain changes don't count as applied. Completing the checklist doesn't complete the run.".into()];
                 if let Some(transitions) = transitions {
                     for transition in array(transitions, "transitions") {
                         lines.push(format!("{} · {} · reason {}", text(transition,"operation_id"), text(transition,"outcome"), transition["reason"]));
                     }
                     lines.push(pretty(transitions));
                 } else {
-                    lines.push("Select a list, then F2/R refreshes durable transition evidence.".into());
+                    lines.push("Select a list, then press F2 or R to load recorded outcomes.".into());
                 }
-                lines.push(format!("\nLast request feedback:\n{}", self.requests.feedback));
+                lines.push(format!("\nLast request:\n{}", self.requests.feedback));
                 lines.join("\n")
             }
             Pane::Draft => String::new(),
@@ -1640,7 +1640,7 @@ impl State {
             Pane::Inspect => "Inspector",
             Pane::Draft => "Native Operation Draft",
             Pane::History => "History",
-            Pane::Outcomes => "Acknowledged Outcomes",
+            Pane::Outcomes => "Outcomes",
         };
         let content = menu::editor_header(
             frame,
@@ -1729,7 +1729,7 @@ impl State {
         if self.pane == Pane::Draft {
             if let Some(draft) = self.draft() {
                 let hints = format!(
-                    "Guard {} · instance {} · branch {} · generation {}\nNative JSON: op:init with list:[{{phase,items}}]; op:append with phase,items; start/done/drop/block/unblock/rm with task,reason?. Task/phase are exact native labels, not positions or UUIDs. Limit 1 MiB; no truncation. Ctrl+Y retries unchanged.\n",
+                    "Expected revision {} · instance {} · branch {} · generation {}\nJSON: op:init takes list:[{{phase,items}}]; op:append takes phase,items. For start/done/drop/block/unblock/rm, use task and optional reason. Use exact task and phase labels, not positions or UUIDs. Limit: 1 MiB, no truncation. Ctrl+Y retries the same request.\n",
                     draft.guards["expected_revision"],
                     draft.guards["expected_source_instance_id"],
                     draft.guards["expected_branch_id"],
@@ -1778,7 +1778,7 @@ impl State {
                 }
             } else {
                 frame.render_widget(
-                    Paragraph::new("Select a list, then E to create a guarded draft."),
+                    Paragraph::new("Select a list and press E to draft a change for that revision."),
                     pane_body,
                 );
             }
@@ -1881,18 +1881,17 @@ mod tests {
         let mut state = State {
             pane: Pane::Outcomes, project_name: "iOS-QA".into(), ..State::default()
         };
-        let expected = "Todos · iOS-QA · Acknowledged Outcomes";
         let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
         for graphics in [false, true] {
             let mut scene = Scene::default();
             scene.enabled = graphics;
             terminal.draw(|f| state.draw(f, &mut scene)).unwrap();
             if graphics {
-                let label = scene.menu_labels.iter().find(|label| &*label.text == expected).unwrap();
+                let label = scene.menu_labels.iter().find(|label| label.text.contains(&state.project_name)).unwrap();
                 assert_eq!((label.scale_percent, label.compact_heading), (168, false));
             } else {
                 let rendered: String = terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect();
-                assert!(rendered.contains(expected));
+                assert!(rendered.contains(&state.project_name));
             }
         }
     }

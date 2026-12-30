@@ -8,7 +8,7 @@ impl Intent {
     pub(super) fn origin_scoped(self) -> bool { matches!(self, Self::Exclude | Self::Restore) }
 }
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Control { Choice(Intent), Live, Name, Body, Effect, Rename, Destination(usize), Raw, Formatted }
+pub(super) enum Control { Choice(Intent), Live, Name, Body, Effect, Rename, Destination(usize), Raw }
 
 pub(super) struct Form {
     pub(super) revision: u64,
@@ -21,6 +21,7 @@ pub(super) struct Form {
     pub(super) effect: Effect,
     pub(super) name: Option<Editor>,
     pub(super) name_focus: bool,
+    pub(super) name_hits: Vec<view::Hit>,
     pub(super) field: Option<viewer::FieldEdit>,
 }
 
@@ -57,10 +58,10 @@ impl Form {
     pub(super) fn saved_effect(&self) -> &'static str {
         match self.intent {
             Intent::Rename if matches!(self.target, Target::BuiltinCategory(_)) => "Display name saved · no provider change.",
-            Intent::Category | Intent::Move | Intent::Rename => "Organization saved · no provider change.",
+            Intent::Category | Intent::Move | Intent::Rename => "Layout saved. Requests stay the same.",
             Intent::Entry | Intent::Body | Intent::ToolField if self.effect == Effect::Reference => "Saved as a private reference · not sent to the provider.",
-            Intent::Delete => "Removed from this owner · no live OMP message was edited.",
-            _ => "Saved future-request policy · provider use is not yet confirmed.",
+            Intent::Delete => "Removed for this agent. Live OMP messages are unchanged.",
+            _ => "Saved for future requests. Provider use is still unconfirmed.",
         }
     }
     fn name(&self) -> Option<&str> { Some(&self.name.as_ref()?.input.text) }
@@ -102,6 +103,7 @@ impl Form {
             (ToolField, Target::Entry(id)) => Change::EditEntry { id: *id,
                 text: self.field.as_ref()?.replaced(&editor?.input.text), effect: Effect::Reference },
             (Delete, Target::Note(id)) => return Some(Operation::Remove { id: *id }),
+            (Delete, Target::Category(id)) => Change::DeleteSubtree { id: *id },
             (Delete, t) => Change::Delete { id: t.node()? },
             (Note, _) => return Some(Operation::Add { text: text()? }),
             (PolicyBody, Target::Note(id)) => return Some(Operation::Replace { id: *id, text: text()? }),
@@ -150,6 +152,10 @@ impl Form {
             }
             (Intent::PolicyBody, Target::Note(id)) if doc.notes.iter().any(|n| n.id == *id && Some(n.text.as_str()) == text) => self.target.clone(),
             (Intent::Move, t) if t.present(doc) && t.parent(&doc.authored) == self.destination() => t.clone(),
+            (Intent::Delete, Target::Category(id)) => {
+                if !old.authored.confirms_subtree_removal(*id, &doc.authored) { return None; }
+                self.target.parent(&old.authored).map_or(Target::Root, Target::Category)
+            }
             (Intent::Delete, t) if !t.present(doc) => t.parent(&old.authored).map_or(Target::Root, Target::Category),
             (Intent::Exclude, Target::Origin(s,o)) => {
                 let t = Target::Exclusion(s.clone(),o.clone()); if !t.present(doc) { return None; } t
@@ -183,10 +189,10 @@ impl Panel {
     pub(in super::super) fn paper_tool_field(&mut self, id: Uuid, source: &str, field: &viewer::ToolField) {
         let target = Target::Entry(id);
         if !self.editable_reference(id, source) {
-            self.message = "Field is read-only: refresh the selected private reference.".into(); return;
+            self.message = "This field is read-only. Refresh the private reference.".into(); return;
         }
         let Some(field) = viewer::FieldEdit::capture(source, field) else {
-            self.message = "Field is missing, ambiguous or has the wrong JSON type. No change made.".into(); return;
+            self.message = "The field is missing, matches more than once or has the wrong JSON type. Nothing changed.".into(); return;
         };
         self.begin_form(target, Intent::ToolField);
         self.formatted = false;
@@ -194,6 +200,8 @@ impl Panel {
         self.form.as_mut().unwrap().field = Some(field);
     }
     pub(in super::super) fn paper_command(&mut self, target: Target, command: Command) {
+        if (command == Command::Write || command == Command::Edit && !matches!(target, Target::Entry(_)))
+            && self.resume_draft(&target) { return; }
         match self.plan(&target, command) {
             Ok(Plan::Live) => self.begin_live(match &target { Target::Live(id) => Some(id), _ => None }, matches!(command, Command::Delete)),
             Ok(Plan::Request(action)) => self.begin_request(&target, action),
@@ -202,9 +210,13 @@ impl Panel {
         }
     }
     fn plan(&self, target: &Target, command: Command) -> Result<Plan, &'static str> {
-        if self.paper_active() { return Err("Save or cancel the open change first."); }
-        let doc = self.doc.as_ref().ok_or("Read-only: no current private binding for this selection.")?;
-        if self.target.is_none() { return Err("Read-only: refresh the selected owner before authoring."); }
+        if self.paper_active() && !self.can_blur() { return Err("Save or cancel the open change first."); }
+        if command == Command::Delete && (self.parked_text(target).is_some()
+            || matches!(target, Target::Category(id) if self.edited_descendant(*id))) {
+            return Err("Save or discard this edit before deleting its source.");
+        }
+        let doc = self.doc.as_ref().ok_or("Read-only. Trackr can’t verify which entry to edit.")?;
+        if self.target.is_none() { return Err("Read-only. Refresh this agent’s context before editing."); }
         let intent = match (command, target) {
             (Command::New | Command::Browse, _) => Intent::Choose,
             (Command::Edit | Command::Write, Target::Add)
@@ -213,40 +225,38 @@ impl Panel {
                 if remove && self.observing() { return Err(OBSERVED_READ_ONLY); }
                 let id = match target { Target::Live(id) => id.as_str(), _ => "add" };
                 return self.guarded_live(id,remove).filter(|live| matches!(target, Target::Add) || live.entries.iter().any(|entry| entry.id == id))
-                    .map(|_| Plan::Live).ok_or("Read-only: no verified live target guard.");
+                    .map(|_| Plan::Live).ok_or("Read-only. Trackr couldn’t verify the live entry.");
             }
             (Command::Edit | Command::Write | Command::Delete, Target::Request(_, id)) => {
                 if self.observing() { return Err(OBSERVED_READ_ONLY); }
-                let row = self.request_row(id).ok_or("Read-only: no current request inventory.")?;
+                let row = self.request_row(id).ok_or("Read-only. No current list of request inputs is available.")?;
                 let action = match command {
                     Command::Delete => RequestAction::Exclude,
                     _ if row.effect == RequestEffect::Excluded => RequestAction::Restore,
                     _ => RequestAction::Replace,
                 };
                 return self.can_request(target,action).then_some(Plan::Request(action))
-                    .ok_or("No grant for this action on the selected request input.");
+                    .ok_or("This action isn’t allowed for the selected input.");
             }
             (Command::NewSubcategory, Target::Category(_)) => Intent::Category,
-            (Command::Edit | Command::Write, Target::Entry(_)) => Intent::Body,
+            (Command::Edit, Target::Entry(_)) => Intent::Rename,
+            (Command::Write, Target::Entry(_)) => Intent::Body,
             (Command::Edit | Command::Write, Target::BuiltinCategory(_) | Target::Category(_)) => Intent::Rename,
             (Command::Edit | Command::Write, Target::Note(_)) => Intent::PolicyBody,
             (Command::Move, Target::Entry(_) | Target::Category(_)) => Intent::Move,
-            (Command::Delete, Target::Category(id)) if doc.authored.categories.iter().any(|c| c.parent_id == Some(*id)) || doc.authored.entries.iter().any(|e| e.parent_id == Some(*id)) => {
-                return Err("Category is not empty. Move or remove its children first.");
-            }
             (Command::Delete, Target::Note(_) | Target::Category(_) | Target::Entry(_)) => Intent::Delete,
             (Command::Delete, Target::Origin(s,o)) if !s.is_empty() && !o.is_empty() && !doc.exclusions.iter().any(|e| &e.session_id == s && &e.origin_id == o) => Intent::Exclude,
             (Command::Edit | Command::Write | Command::Delete, Target::Exclusion(s,o)) if !s.is_empty() && !o.is_empty() => Intent::Restore,
-            _ => return Err("Read-only selection."),
+            _ => return Err("This selection is read-only."),
         };
         if intent.origin_scoped() && self.observing() { return Err(OBSERVED_READ_ONLY); }
         if self.stored_locked() || intent.origin_scoped() && self.locked() {
-            return Err("Read-only: refresh the selected owner before authoring.");
+            return Err("Read-only. Refresh this agent’s context before editing.");
         }
         // New is independent of the source row; only authored destinations need
         // to remain bound when opening the chooser.
         if (intent != Intent::Choose || matches!(target, Target::Category(_) | Target::Entry(_))) && !target.present(doc) {
-            return Err("Read-only: no current private binding for this selection.");
+            return Err("Read-only. Trackr can’t verify which entry to edit.");
         }
         Ok(Plan::Stored(intent))
     }
@@ -264,18 +274,19 @@ impl Panel {
     }
     fn begin_live(&mut self, id: Option<&str>, remove: bool) {
         let Some(live) = self.guarded_live(id.unwrap_or("add"),remove) else {
-            self.message = "No verified OMP target available.".into(); return;
+            self.message = "No verified OMP entry is available.".into(); return;
         };
-        let Some(target) = LiveTarget::new(live, id) else { self.message = "Read-only: target guard unavailable.".into(); return };
+        let Some(target) = LiveTarget::new(live, id) else { self.message = "Read-only. Trackr couldn’t verify the entry.".into(); return };
         let saved = if let Some(id) = id {
             let Some(entry) = live.entries.iter().find(|e| e.id == id) else { return }; Some(entry.text.as_str())
         } else { None };
         self.editor = (!remove).then(|| Editor::new(Uuid::nil(), saved, MAX_LIVE_BYTES));
         self.mode = if remove { Mode::RemoveLive(target) } else { Mode::Edit(target) };
         self.form = None;
+        self.focus = None;
         self.message.clear(); self.hits.clear(); self.controls.clear();
     }
-    fn begin_form(&mut self, target: Target, intent: Intent) {
+    pub(super) fn begin_form(&mut self, target: Target, intent: Intent) {
         let Some(doc) = self.doc.as_ref() else { return };
         let target = match (intent, &target) {
             (Intent::Choose, Target::Category(_)) => target,
@@ -284,7 +295,7 @@ impl Panel {
         };
         let parent = match target { Target::Category(id) => Some(id), _ => target.parent(&doc.authored) };
         let mut form = Form { intent, revision: doc.revision, scope: doc.live_scope.clone(), parent,
-            index: 0, destinations: Vec::new(), effect: Effect::Reference, target, name: None, name_focus: false, field: None };
+            index: 0, destinations: Vec::new(), effect: Effect::Reference, target, name: None, name_focus: false, name_hits: Vec::new(), field: None };
         let mut body = None;
         match intent {
             Intent::Category | Intent::Entry | Intent::Rename => {
@@ -322,6 +333,7 @@ impl Panel {
             _ => {}
         }
         self.mode = Mode::Stored; self.form = Some(form); self.editor = body;
+        self.focus = None;
         self.message.clear(); self.hits.clear(); self.controls.clear();
     }
     pub(super) fn name_focus(&self) -> bool { self.form.as_ref().is_some_and(|f| f.name_focus) }
@@ -338,7 +350,7 @@ impl Panel {
     fn choose(&mut self, ctl: Control) {
         if self.writing() || self.conflict_open() { return; }
         if ctl != Control::Live && self.paper_locked() { return; }
-        if matches!(ctl, Control::Raw | Control::Formatted) { self.formatted = ctl == Control::Formatted; return; }
+        if ctl == Control::Raw { self.formatted = false; return; }
         let Some(form) = self.form.as_mut() else { return };
         match ctl {
             Control::Choice(i) if form.intent == Intent::Choose => { let target = form.target.clone(); self.begin_form(target,i); }
@@ -350,7 +362,7 @@ impl Panel {
             Control::Rename if form.intent == Intent::Body => {
                 if self.editor.as_ref().is_some_and(|e| e.generation != 0) || self.doc.as_ref().is_some_and(|d|
                     d.authored.entries.iter().any(|e| form.target == Target::Entry(e.id) && e.effect != form.effect)) {
-                    self.message = "Save or discard body/effect changes before renaming.".into(); return;
+                    self.message = "Save or discard your changes to the text or how it’s used before renaming.".into(); return;
                 }
                 let target = form.target.clone(); self.begin_form(target, Intent::Rename);
             }

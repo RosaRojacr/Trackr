@@ -11,7 +11,7 @@ struct PublicEntry {
     text: String,
 }
 
-pub(super) struct Public {
+pub(in super::super) struct Public {
     id: Uuid,
     id_text: [u8; uuid::fmt::Hyphenated::LENGTH],
     native_title: Option<String>,
@@ -20,7 +20,7 @@ pub(super) struct Public {
 }
 
 impl Public {
-    pub(super) fn new(t: &Task) -> Self {
+    pub(in super::super) fn new(t: &Task) -> Self {
         let mut entries = Vec::new();
         search_source::visit_public_task(t, |group, tool, label, text| {
             entries.push(PublicEntry { group, tool, label, text: text.into() });
@@ -31,11 +31,14 @@ impl Public {
             todo: t.native_source.as_ref().and_then(|s| s.todo.as_ref()).map(|d|
                 (d.generation_id.clone(), d.source_entry_id.clone())), entries }
     }
-    fn title(&self) -> &str {
+    pub(in super::super) fn title(&self) -> &str {
         self.native_title.as_deref().or_else(|| self.entries.first()
             .filter(|e| e.label == "Task title").map(|e| e.text.as_str())).unwrap_or("")
     }
-    pub(super) fn unchanged(&self, t: &Task) -> bool {
+    pub(in super::super) fn body(&self, group: usize) -> Option<&str> {
+        self.entries.iter().find(|e| e.group == group).map(|e| e.text.as_str())
+    }
+    pub(in super::super) fn unchanged(&self, t: &Task) -> bool {
         let field = |label| self.entries.iter().find(|e| e.label == label).map(|e| e.text.as_str());
         self.id == t.id && self.title() == t.title && self.native_title.is_some() == t.native_source.is_some()
             && field("Task request") == t.description.as_deref().filter(|s| !s.is_empty())
@@ -71,7 +74,7 @@ impl Source {
             Self::Current(i, part) => {
                 let e = &view.entries[i];
                 match part { Part::Tool => &view.tools[e.tool.unwrap()], Part::Label => &e.label,
-                    Part::Text => view.working.paper_text(i, &e.text) }
+                    Part::Text => view.reader_text(i) }
             }
             Self::Public(t,i,part) => {
                 let e = &tasks[t].entries[i];

@@ -28,6 +28,7 @@ type TodoSourceRegistration = {
 // this exact pending observation is transient; storage and transport errors aren't.
 const confirmationRace = "Todo state changed during persistence confirmation.";
 const pendingStatus = "Trackr todos: Waiting to confirm the saved list.";
+const unsupportedStatus = "Trackr todo sync is unavailable in this OMP build. Use Trackr’s bundled OMP to sync native todos.";
 const confirmationGraceMs = 10_000;
 class TodoNetworkError extends Error {}
 
@@ -38,19 +39,19 @@ class TodoTransportError extends Error {
 /** Check transport limits, never cut a canonical list down to fit them. */
 function todoSnapshotPayload(snapshot: TodoSnapshot): string {
 	if (snapshot.protocolVersion !== 1 || !snapshot.sourceInstanceId || !snapshot.sessionId ||
-		!Array.isArray(snapshot.phases)) throw new Error("Unsupported native todo snapshot protocol.");
-	if (snapshot.phases.length > 256) throw new Error("Native todo snapshot exceeds Trackr's 256-phase limit; nothing was truncated.");
+		!Array.isArray(snapshot.phases)) throw new Error("Trackr doesn't support this OMP todo snapshot format.");
+	if (snapshot.phases.length > 256) throw new Error("The OMP todo list exceeds Trackr's limit of 256 phases. Nothing was truncated.");
 	let items = 0;
 	for (const phase of snapshot.phases) {
-		if (Buffer.byteLength(phase.name, "utf8") > 4096) throw new Error("Native todo phase title exceeds Trackr's 4096-byte limit; nothing was truncated.");
+		if (Buffer.byteLength(phase.name, "utf8") > 4096) throw new Error("A phase title exceeds Trackr's limit of 4,096 bytes. Nothing was truncated.");
 		items += phase.tasks.length;
 		for (const task of phase.tasks) {
-			if (Buffer.byteLength(task.content, "utf8") > 32768) throw new Error("Native todo item exceeds Trackr's 32768-byte limit; nothing was truncated.");
+			if (Buffer.byteLength(task.content, "utf8") > 32768) throw new Error("A todo item exceeds Trackr's limit of 32,768 bytes. Nothing was truncated.");
 		}
 	}
-	if (items > 4096) throw new Error("Native todo snapshot exceeds Trackr's 4096-item limit; nothing was truncated.");
+	if (items > 4096) throw new Error("The OMP todo list exceeds Trackr's limit of 4,096 items. Nothing was truncated.");
 	const serialized = JSON.stringify(snapshot);
-	if (Buffer.byteLength(serialized, "utf8") > 1048576) throw new Error("Native todo snapshot exceeds Trackr's 1048576-byte limit; nothing was truncated.");
+	if (Buffer.byteLength(serialized, "utf8") > 1048576) throw new Error("The todo snapshot exceeds Trackr's limit of 1,048,576 bytes. Nothing was truncated.");
 	return serialized;
 }
 
@@ -65,7 +66,7 @@ export function installTodos(pi: TodoExtensionAPI, options: TodoBridgeOptions): 
 	const apiUrl = () => options.apiUrl.replace(/\/$/, "");
 	const existing = registry.controllers.get(pi);
 	if (existing) {
-		if (existing.apiUrl !== apiUrl()) throw new Error("This OMP todo bridge already belongs to another Trackr endpoint.");
+		if (existing.apiUrl !== apiUrl()) throw new Error("This OMP session already syncs todos with another Trackr server.");
 		return existing;
 	}
 	let source: TodoSourceRegistration | undefined;
@@ -78,7 +79,7 @@ export function installTodos(pi: TodoExtensionAPI, options: TodoBridgeOptions): 
 	let dirty = false;
 	let stopped = false;
 	let epoch = 0;
-	let status = "Trackr todos: Not synchronized";
+	let status = "Trackr todos: Not synced";
 	let failure: string | undefined;
 	let delegated = false;
 	let pending: { source: TodoSourceRegistration; branch: string; since: number } | undefined;
@@ -94,13 +95,13 @@ export function installTodos(pi: TodoExtensionAPI, options: TodoBridgeOptions): 
 	};
 	const offline = (ctx: TodoExtensionContext) => {
 		pending = undefined;
-		status = "Trackr todos: Offline; native todos remain available.";
+		status = "Trackr todos: Offline. You can still use todos in OMP.";
 		failure = status;
 		ctx.ui.setStatus("trackr-todos", undefined);
 	};
 	const failed = (ctx: TodoExtensionContext, error: unknown) => {
 		pending = undefined;
-		show(ctx, `Trackr todos: Not synchronized — ${error instanceof Error ? error.message : String(error)}`, true);
+		show(ctx, `Trackr todos: Sync failed — ${error instanceof Error ? error.message : String(error)}`, true);
 	};
 	const active = (registration: TodoSourceRegistration, version: number) =>
 		!stopped && epoch === version && source === registration &&
@@ -109,7 +110,7 @@ export function installTodos(pi: TodoExtensionAPI, options: TodoBridgeOptions): 
 		latest?.sessionManager.getSessionId() === registration.session &&
 		registration.ctx.sessionManager.getSessionId() === registration.session;
 	const nextSequence = (registration: TodoSourceRegistration) => {
-		if (registration.sequence >= Number.MAX_SAFE_INTEGER) throw new Error("Todo source sequence exhausted; restart this extension to enroll a fresh source.");
+		if (registration.sequence >= Number.MAX_SAFE_INTEGER) throw new Error("This todo source reached its update limit. Restart the extension to register a new source.");
 		return ++registration.sequence;
 	};
 	const post = async <T>(registration: TodoSourceRegistration, path: string, body: string, closing = false): Promise<T> => {
@@ -155,7 +156,7 @@ export function installTodos(pi: TodoExtensionAPI, options: TodoBridgeOptions): 
 		try {
 			await post(registration, `/${registration.id}/close`, JSON.stringify({ publication_token: registration.token }), true);
 		} catch (error) {
-			if (!(error instanceof TodoNetworkError && options.nativeOffline?.(true))) failed(registration.ctx, new Error(`Could not retire the old source; its lease expires within 45 seconds. ${error instanceof Error ? error.message : String(error)}`));
+			if (!(error instanceof TodoNetworkError && options.nativeOffline?.(true))) failed(registration.ctx, new Error(`Couldn't disconnect the previous todo source. Its registration expires within 45 seconds. ${error instanceof Error ? error.message : String(error)}`));
 		}
 		// Keep ownership while final evidence/close drains; duplicate connectors
 		// must wait for this serialized retirement before claiming a new source.
@@ -165,7 +166,7 @@ export function installTodos(pi: TodoExtensionAPI, options: TodoBridgeOptions): 
 		const send = async () => {
 			try {
 				const accepted = await post<{ id: string; sequence: number }>(registration, "", registration.publication!);
-				if (accepted.id !== registration.id || accepted.sequence !== registration.sequence) throw new Error("Trackr acknowledged a different todo source or publication sequence.");
+				if (accepted.id !== registration.id || accepted.sequence !== registration.sequence) throw new Error("Trackr confirmed a different todo source or update number.");
 				registration.publication = undefined;
 				registration.heartbeatAt = Date.now();
 			} catch (error) {
@@ -201,6 +202,19 @@ export function installTodos(pi: TodoExtensionAPI, options: TodoBridgeOptions): 
 		const ctx = latest;
 		const version = epoch;
 		if (!ctx || stopped || !ctx.hasUI) return;
+		const capability = ctx.todos;
+		if (!capability || typeof capability.snapshot !== "function" || typeof capability.apply !== "function") {
+			// An optional runtime feature, not a transport fault. Don't poll or
+			// alert, but never let a required publication pass its guard.
+			clearTimer();
+			if (source) await retire();
+			delegated = false;
+			pending = undefined;
+			if (status !== unsupportedStatus) ctx.ui.setStatus("trackr-todos", undefined);
+			status = unsupportedStatus;
+			failure = status;
+			return;
+		}
 		if (options.nativeOffline?.()) {
 			// Let the question connector probe for reconnection. Native todo
 			// tools and ordinary turn hooks need neither a snapshot nor HTTP.
@@ -208,17 +222,10 @@ export function installTodos(pi: TodoExtensionAPI, options: TodoBridgeOptions): 
 			offline(ctx);
 			return;
 		}
-		const capability = ctx.todos;
-		if (!capability || typeof capability.snapshot !== "function" || typeof capability.apply !== "function") {
-			await retire();
-			delegated = false;
-			show(ctx, "Trackr todos: Unsupported — this OMP runtime lacks native ctx.todos.snapshot/apply. No todo list was published.", true);
-			return;
-		}
 		const session = ctx.sessionManager.getSessionId();
 		let snapshot = await capability.snapshot();
 		if (stopped || version !== epoch || ctx.sessionManager.getSessionId() !== session) return;
-		if (snapshot.sessionId !== session) throw new Error("Native todo snapshot belongs to a different owning session.");
+		if (snapshot.sessionId !== session) throw new Error("This todo snapshot belongs to a different OMP session.");
 		const sourceKey = `${snapshot.sourceInstanceId}\u0000${snapshot.sessionId}`;
 		const endpoint = apiUrl();
 		if (source && (source.key !== sourceKey || source.apiUrl !== endpoint)) await retire();
@@ -226,7 +233,7 @@ export function installTodos(pi: TodoExtensionAPI, options: TodoBridgeOptions): 
 		if (endpoint !== apiUrl()) { dirty = true; return; }
 		const owner = registry.sources.get(sourceKey);
 		if (owner && owner !== controller) {
-			if (owner.apiUrl !== endpoint) throw new Error("This native todo source is already enrolled with a different Trackr endpoint.");
+			if (owner.apiUrl !== endpoint) throw new Error("This todo source is already registered with another Trackr server.");
 			clearTimer();
 			await owner.sync(ctx);
 			delegated = true;
@@ -256,7 +263,7 @@ export function installTodos(pi: TodoExtensionAPI, options: TodoBridgeOptions): 
 		if (!active(registration, version)) return;
 		if (!registration.command && Date.now() - registration.polledAt >= 2000) {
 			const result = await post<{ commands: TodoRequest[] }>(registration, `/${registration.id}/poll`, JSON.stringify({ publication_token: registration.token }));
-			if (!Array.isArray(result.commands) || result.commands.length > 1) throw new Error("Trackr returned an invalid native todo command batch.");
+			if (!Array.isArray(result.commands) || result.commands.length > 1) throw new Error("Trackr returned an invalid list of todo commands.");
 			registration.polledAt = Date.now();
 			registration.command = result.commands[0];
 		}
@@ -268,11 +275,11 @@ export function installTodos(pi: TodoExtensionAPI, options: TodoBridgeOptions): 
 			const current = await capability.snapshot();
 			if (!active(registration, version)) return;
 			if (current.sourceInstanceId !== registration.nativeInstance || current.sessionId !== registration.session) { dirty = true; return; }
-			if (command.sourceInstanceId !== current.sourceInstanceId || command.sessionId !== current.sessionId) throw new Error("Trackr returned a todo command for another native instance/session; it was not applied.");
+			if (command.sourceInstanceId !== current.sourceInstanceId || command.sessionId !== current.sessionId) throw new Error("This todo command belongs to a different OMP instance or session. It wasn't applied.");
 			const receipt: TodoReceipt = await capability.apply(command);
 			if (receipt.requestId !== command.requestId || receipt.snapshot.sourceInstanceId !== registration.nativeInstance ||
 				receipt.snapshot.sessionId !== registration.session || !["applied", "replayed", "rejected", "uncertain"].includes(receipt.outcome)) {
-				throw new Error("Native todo receipt does not identify this request and source; no foreign snapshot was published.");
+				throw new Error("The OMP response doesn't match this todo request or source. Trackr didn't receive the returned snapshot.");
 			}
 			todoSnapshotPayload(receipt.snapshot);
 			registration.acknowledgement = JSON.stringify({
@@ -289,10 +296,10 @@ export function installTodos(pi: TodoExtensionAPI, options: TodoBridgeOptions): 
 			}
 			// Still a failure for callers that require a committed snapshot.
 			show(ctx, now - pending.since < confirmationGraceMs ? pendingStatus :
-				"Trackr todos: Still unable to confirm the saved list.", true);
+				"Trackr todos: Still can't confirm whether the list was saved.", true);
 		} else {
 			pending = undefined;
-			show(ctx, snapshot.error ? `Trackr todos: Native ${snapshot.durability} — ${snapshot.error}` : `Trackr todos: Live (${snapshot.durability})`, snapshot.error !== null);
+			show(ctx, snapshot.error ? `Trackr todos: OMP reports ${snapshot.durability} — ${snapshot.error}` : `Trackr todos: Live (${snapshot.durability})`, snapshot.error !== null);
 		}
 	};
 	const controller: Controller = {
@@ -332,7 +339,7 @@ export function installTodos(pi: TodoExtensionAPI, options: TodoBridgeOptions): 
 				const pending = running;
 				try { await pending; } finally { if (running === pending) running = undefined; }
 			}
-			if (explicit) ctx.ui.notify(status, failure && status !== pendingStatus ? "error" : "info");
+			if (explicit) ctx.ui.notify(status, failure && status !== pendingStatus && status !== unsupportedStatus ? "error" : "info");
 		},
 	};
 	registry.controllers.set(pi, controller);
@@ -359,7 +366,7 @@ export function installTodos(pi: TodoExtensionAPI, options: TodoBridgeOptions): 
 		if (!delegated) ctx.ui.setStatus("trackr-todos", undefined);
 	});
 	pi.registerCommand("trackr-todos", {
-		description: "Synchronize this root session's canonical native todos with Trackr (no task dispatch)",
+		description: "Sync this root session's OMP todos with Trackr without starting any tasks",
 		handler: async (args, ctx) => {
 			if (args.trim()) { ctx.ui.notify("Usage: /trackr-todos (no arguments)", "error"); return; }
 			await controller.sync(ctx, true);

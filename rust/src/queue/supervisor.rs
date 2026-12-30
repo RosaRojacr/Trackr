@@ -80,7 +80,7 @@ impl Worker {
 
     pub(super) fn poll_supervisor(&mut self)->Result<(),QueueError> {
         if !self.supervisor_allowed(self.supervisor.as_ref().is_some_and(|r|r.observed_run)) { self.cancel_supervisor(); return Ok(()) }
-        if self.supervisor.is_some() { return Ok(()) }
+        if self.supervisor.is_some() || self.usage.resources.throttled() { return Ok(()) }
         let now=now_ms();
         let mut due=None;
         if self.active.is_empty() {
@@ -129,8 +129,10 @@ impl Worker {
                 return Ok(());
             }
             CheckAction::Failed { candidate_sha256, findings } => Reason::CheckFailed { candidate_sha256, findings },
+            CheckAction::Unconfigured | CheckAction::Assess if ticket.after_hold => Reason::AfterHold,
             CheckAction::Unconfigured | CheckAction::Assess => ticket.reason.clone(),
         };
+        if ticket.after_hold && !ledger::begin_reassessment(&self.database,&ticket,now)? { return Ok(()); }
         let (cancellation, receiver) = watch::channel(false);
         let assessment=self.executor.supervise_workspace(self.project_id,goals,reason,Cancellation(receiver));
         self.supervisor=Some(Review {ticket,cancellation,operation:Operation::Assessment,observed_run,handle:tokio::spawn(async move {assessment.await.map(Answer::Observation)})});
@@ -140,7 +142,7 @@ impl Worker {
     /// Restart does not transfer execution custody. An authenticated observation
     /// of the original live worker can still justify a read-only hourly check.
     pub(super) fn check_observed_run(&mut self,task:&Task,attempt:Uuid)->Result<(),QueueError> {
-        if self.supervisor.is_some() || !self.supervisor_allowed(true) {return Ok(())}
+        if self.supervisor.is_some() || self.usage.resources.throttled() || !self.supervisor_allowed(true) {return Ok(())}
         let now=now_ms();
         let due=match task.task_kind {
             TaskKind::Standard=>{
@@ -195,13 +197,13 @@ impl Worker {
             let (tasks,note) = match result {
                 Ok(Answer::Custody(why))=>{
                     ledger::uncertain_planner(&self.database,id,&why)?;
-                    self.state.error=Some(format!("Planner cleanup is unconfirmed; retain admissions until verified shutdown: {why}"));
+                    self.state.error=Some(format!("Trackr couldn't confirm planner cleanup. New work is on hold until shutdown is verified: {why}"));
                     return Ok(())
                 }
                 Ok(Answer::Plan(tasks,note)) if permitted => match tasks.into_iter().map(|t|store::prepare_task_in(&self.database,self.project_id,t)).collect::<Result<Vec<_>,_>>() {
                     Ok(tasks)=>(tasks,note), Err(e)=>(Vec::new(),e.to_string()),
                 },
-                Err(e)=>(Vec::new(),e), _=>(Vec::new(),"Planner was cancelled or its owner changed. No work was admitted.".into()),
+                Err(e)=>(Vec::new(),e), _=>(Vec::new(),"Planning was cancelled or the planner changed owners. No new work was queued.".into()),
             };
             if ledger::resolve_plan(&self.database,&ticket,id,&tasks,&note)? {
                 // Use only ordinary Play admission; the verified executor provisions
@@ -250,7 +252,7 @@ impl Worker {
                         return Ok(Answer::Custody(result.error.unwrap_or_else(||"Planner cleanup not confirmed.".into())))
                     }
                     if !result.success || result.generated_tasks.is_empty() || cancel.is_cancelled() {
-                        return Err(result.error.unwrap_or_else(||"Planner did not return a verified proposal and clean handoff.".into()))
+                        return Err(result.error.unwrap_or_else(||"Trackr couldn't verify the planner's proposal and handoff.".into()))
                     }
                     let tasks=result.generated_tasks;
                     // The judge must review the actual compiled proposal, not just
@@ -258,7 +260,7 @@ impl Worker {
                     let assessment=executor.supervise_workspace(project,goals,Reason::Plan{remaining,tasks:tasks.clone()},cancel.clone()).await?;
                     match assessment {
                         Outcome::Approve(note) if !cancel.is_cancelled()=>Ok(Answer::Plan(tasks,note)),
-                        Outcome::Hold(why)=>Err(why), _=>Err("Exact proposal did not receive no-replay approval.".into()),
+                        Outcome::Hold(why)=>Err(why), _=>Err("The reviewer didn't confirm that this proposal avoids repeating earlier work.".into()),
                     }
                 });
                 self.supervisor=Some(Review{ticket,cancellation,operation:Operation::Planner(id),observed_run:false,handle});
@@ -314,6 +316,36 @@ mod tests {
                 ExecutionResult::success("scoped proposal").with_generated_tasks(vec![task])
             })
         }
+    }
+
+    #[tokio::test]
+    async fn held_review_automatically_dispatches_one_remainder_and_requires_exact_approval() {
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("held.sqlite");
+        let project=crate::types::DEFAULT_PROJECT_ID;
+        store::test_initialize(&path).unwrap();
+        store::set_project_goals(&path,project,UpdateProjectGoals{goals:"Verify the artifact".into(),expected_revision:0}).unwrap();
+        let stamp=workspace_goals::snapshot(&path,project).unwrap().stamp;
+        workspace_goals::finish(&path,project,stamp,&WorkspaceGoalOutcome::Valid).unwrap();
+        let (tx,mut rx)=mpsc::unbounded_channel();
+        let queue=QueueRunner::new(path.clone(),Arc::new(ProgressProbe(tx)),UsageGuard::disabled());
+        queue.set_playing(true).await.unwrap();
+        let (reason,_,answer)=tokio::time::timeout(Duration::from_secs(3),rx.recv()).await.unwrap().unwrap();
+        assert!(matches!(reason,Reason::Empty));
+        answer.send(Outcome::Hold("The digest is unverified".into())).unwrap();
+        let (reason,_,answer)=tokio::time::timeout(Duration::from_secs(3),rx.recv()).await.unwrap().unwrap();
+        assert!(matches!(reason,Reason::AfterHold));
+        answer.send(Outcome::Repair{remaining:"Only verify the new digest".into(),model:"provider/model".into()}).unwrap();
+        let (reason,_,answer)=tokio::time::timeout(Duration::from_secs(3),rx.recv()).await.unwrap().unwrap();
+        assert!(matches!(reason,Reason::Plan{tasks,..} if tasks.len()==1 && tasks[0].title=="Verify the digest"));
+        assert!(store::list_in(&path,project).unwrap().is_empty());
+        answer.send(Outcome::Hold("Proposal lacks a readback target".into())).unwrap();
+        tokio::time::timeout(Duration::from_secs(3),async {
+            while ledger::planner_owned(&path,project).unwrap() {tokio::task::yield_now().await;}
+        }).await.unwrap();
+        assert!(ledger::candidate(&path,project,None,now_ms()).unwrap().is_none());
+        assert!(store::list_in(&path,project).unwrap().is_empty());
+        queue.shutdown().await.unwrap();
     }
 
     #[tokio::test]

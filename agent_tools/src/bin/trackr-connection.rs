@@ -7,9 +7,9 @@ use trackr_agent_tools::{ApiClient, parse_id, print_json, read_json};
 #[derive(Debug, Parser)]
 #[command(
     name = "trackr-connection",
-    about = "Author per-destination routing and inspect immutable decision receipts",
-    long_about = "Author per-destination routing and inspect immutable decision receipts.\n\nConnections may select any managed task in the same project, including a different agent. Singular cross-agent traversal resets/selects only the exact target, never skips or resets unrelated agent lanes; singular same-agent traversal retains queue routing. Unconditional and composite fanout always select exact targets, never intervals. A target with trigger_mode=connection_only has no FIFO admission or manual Doing: only a durable resolved selected Connection grants one attempt. Prerequisites, owner Pause, project Pause, quota and maintenance still gate dispatch; a blocked target retains its grant until eligible. Failure requires a new traversal. Saving/editing a Connection alone grants nothing. Judges and generation use separate operation-local agents and preserve retained task agents.",
-    after_help = "Kinds: human, linked_code, pre_coded, llm_judge, unconditional, composite. Zero enabled conditions use unconditional, model:null, code:null and human_message_mode:written; parent completion selects every exact destination with choice:all. One condition uses its existing singular kind. Multiple conditions use composite with composition:{operator:and|or,conditions:[...]}; 2-4 distinct Human/Linked/Precode/Judge entries, root description:\"\", model:null, code:null, written mode and no shared option criteria. Each child supplies kind, description, model, human_message_mode, code and criteria. Judge/Precode criteria map every stable option UUID to its text; Human/Linked use {}. AND intersects child selections; OR unions them. Human must actually answer before automation. Timeout applies per condition. Composite receipts use normal or canonical selection:N (decimal bitmask 1-31 in option order), with context.selected_options and context.condition_receipts. Fanout resets/selects only exact selected destinations, never intervals; each waits for its own prerequisites and admission gates. Save alone grants nothing.\n\nHuman description is a message or report instruction; pre_coded/llm_judge require per-destination criteria and allow empty description. Supply nonblank authored options[].label values, NUL-free and at most 1000 UTF-8 bytes. Optional normal_label names the literal normal choice; omitted/null persists as null and displays Continue normally. Non-null normal labels are trimmed and checked against the same limits. Omitted max_traversals defaults to 300; omitted timeout_seconds defaults to 1000 (maximum 1000). Preserve saved bounds.\n\nUse defaults for the managed code root; append a fresh draft UUID for new code.directory. Precode generation uses program entrypoint, values 1..N and 0 normal. For composites generate the Precode single-condition projection: shared source/options/labels/bounds, that condition's fields and its criteria in options[].condition, without composition. Poll to success, then Save its generation_id with approve_code=true. Linked code uses a plain file.path, may submit sha256=\"\", and maps distinct scalar values to destinations; an explicit normal mapping is not required. Linked-only Save uses generation_id=null and approve_code=true. Composite Save approves every enabled code condition and binds their source bundle. Saving never executes code.\n\nNo-match and runtime failures select none for that condition; singular no-match uses normal continuation. Authoring/generation failures, cancellation and ownership errors never authorize dispatch. Executable code has local process authority, not a sandbox."
+    about = "Set routing rules for each destination and inspect saved decision receipts",
+    long_about = "Set routing rules for each destination and inspect immutable decision receipts.\n\nA Connection can target any managed task in the same project, even on another agent. A single condition that routes across agents resets and selects only the target. It won't skip or reset unrelated lanes. A single condition within one agent follows queue routing. Unconditional and composite routes select only their destinations, never the tasks in between.\n\nWith trigger_mode=connection_only, a task can't start through FIFO or manual Doing. Each saved decision that selects it allows one attempt. The task keeps that permission while it waits for prerequisites, agent or project Play, quota or maintenance. After a failure, a Connection must select it again. Creating or editing a Connection doesn't let it run. Judges and code generation use separate temporary agents and leave task agents in place.",
+    after_help = "Kinds: human, linked_code, pre_coded, llm_judge, unconditional, composite.\n\nNo conditions: use unconditional, model:null, code:null and human_message_mode:written. When the parent finishes, choice:all selects every destination.\n\nOne condition: use its own kind. For 2–4 conditions, use composite with composition:{operator:and|or,conditions:[...]}. Choose distinct Human, Linked, Precode or Judge entries. Set the root description:\"\", model:null, code:null and written mode. Don't share option criteria. Each child supplies kind, description, model, human_message_mode, code and criteria. Judge and Precode map every stable option UUID to its criteria text. Human and Linked use {}.\n\nAND selects destinations chosen by every condition. OR selects those chosen by any condition. A Human condition needs an answer before automation can run. Each condition has its own timeout. Composite receipts use normal or selection:N (decimal bitmask 1–31 in option order), with context.selected_options and context.condition_receipts. Only selected destinations reset, not tasks in between. Each waits for its own prerequisites and permission to run. Saving alone doesn't start work.\n\nFor Human, description is a message or instructions for a report. pre_coded and llm_judge need criteria for each destination but allow an empty description. Provide nonblank options[].label values with no NUL characters, up to 1000 UTF-8 bytes each. normal_label names the literal normal choice. Omit it or use null to store null and display Continue normally. Other normal labels are trimmed and checked against the same limits. max_traversals defaults to 300. timeout_seconds defaults to 1000 (maximum 1000). Keep saved limits when editing.\n\nRun defaults to find the managed code root. For a new code.directory, append a fresh draft UUID. Precode generation uses the program entrypoint, values 1..N for destinations and 0 for normal. For a composite, generate just the Precode condition: use the shared source, options, labels and limits, include that condition's fields, put its criteria in options[].condition and omit composition. Poll until generation succeeds, then save its generation_id with approve_code=true.\n\nLinked code uses a plain file.path and accepts sha256=\"\". Map distinct scalar values to destinations. A normal mapping is optional. To save linked code alone, use generation_id=null and approve_code=true. Saving a composite approves every enabled code condition and binds their source bundle. Saving never runs code.\n\nIf nothing matches or a runtime error occurs, that condition selects nothing. With a single condition, no match continues normally. Configuration or generation errors, cancellation and ownership errors never authorize execution. Code runs with local process permissions, not in a sandbox."
 )]
 struct Arguments {
     #[command(subcommand)]
@@ -31,20 +31,20 @@ enum Command {
         id: String,
     },
     /// Save a new group using {expected_revision:null,configuration,generation_id,approve_code,replay_native_tasks?}.
-    /// Configuration inherits project workspace/cwd; omit workspace fields, including nulls.
+    /// The project supplies the workspace and working directory. Omit workspace fields entirely, even if null.
     /// JSON_SOURCE is a filename or - for stdin. Creating never executes a task.
     /// Choose 1–5 distinct destinations. Each task allows five incoming and five outgoing authored arrows.
     /// Ordinary FIFO links do not count. The server checks active capacity.
     /// Native prompt endpoints require replay_native_tasks:true (default false).
     /// Unconditional selects every destination; composite uses explicit and/or with 2–4 distinct condition kinds.
     /// Composite Judge/Pre-coded require criteria for every option UUID; Human/Linked Code require {}.
-    /// This creates one managed Standard To-do per distinct native endpoint from its exact
-    /// saved prompt/model, including offline/archived prompts. Originals remain immutable.
-    /// Tasks/connections commit together; failures compensate provisioned agents.
-    /// Read resulting endpoint IDs in the response and refresh tasks; do not retry uncertain Saves.
+    /// Trackr creates one managed Standard To-do for each distinct native endpoint, using its saved
+    /// prompt and model even for offline or archived prompts. The originals stay read-only.
+    /// Tasks and connections save together. If saving fails, Trackr cleans up newly created agents.
+    /// Check the returned endpoint IDs and refresh tasks. Don't retry a save if its outcome is unclear.
     Create { json_source: String },
     /// Revise the entire source decision using its expected_revision and explicit code approval.
-    /// Revisions replace their old arrow counts; duplicate destinations or over-cap graphs reject without mutation.
+    /// The new arrows replace the old ones in the count. Duplicate destinations or too many arrows leave the graph unchanged.
     /// Native destinations require replay_native_tasks:true and become new managed prompt copies.
     /// Preserve the saved source. Read returned references and refresh tasks; originals never execute.
     Update {
@@ -82,9 +82,9 @@ enum Command {
     /// Native prompt references are read-only during generation; no replay copies are created.
     /// Save additionally requires replay_native_tasks:true when native endpoints participate.
     Generate { json_source: String },
-    /// Discover persisted generation jobs, including a job whose creation response was lost.
+    /// List saved generation jobs, including any created without a reply reaching you.
     Generations,
-    /// Poll generation status and read actual source/digest; Save only a successful generation ID.
+    /// Check generation status, source and digest. Save only the ID of a successful job.
     Generation {
         #[arg(value_parser = parse_id)]
         id: String,
@@ -104,7 +104,7 @@ enum Command {
         id: String,
         json_source: String,
     },
-    /// Apply {action:"retry"|"cancel",evidence:string|null}; uncertainty requires reconciliation.
+    /// Apply {action:"retry"|"cancel",evidence:string|null}. If the outcome is unclear, reconcile it before proceeding.
     Control {
         #[arg(value_parser = parse_id)]
         id: String,

@@ -149,7 +149,7 @@ impl Screenshots {
         let result = process::command("grim", &["-t", "png", "-l", "6", temporary.to_str().ok_or_else(|| ScreenshotError::Unavailable("Screenshot directory is not UTF-8.".into()))?], None, Duration::from_secs(20)).await;
         if let Err(error) = result {
             let _ = fs::remove_file(&temporary);
-            return Err(ScreenshotError::Unavailable(format!("Full-screen capture failed ({error:?}). Requires grim and a Wayland screencopy-capable session; no screenshot was armed.")));
+            return Err(ScreenshotError::Unavailable(format!("Full-screen capture failed ({error:?}). Check that grim is installed and your Wayland session supports screencopy. No screenshot was armed.")));
         }
         let captured = (|| {
             let image = open_private(&temporary)?;
@@ -185,7 +185,7 @@ impl Screenshots {
         let pinned = Self { root };
         if let Some(pending) = pinned.pending()? {
             anyhow::ensure!(pinned.matching_receipt(&pending)?.is_some(),
-                "Screenshot prompt {} has an unconfirmed outcome; nothing was cleared. Resolve delivery before starting a new job.", pending.operation_id);
+                "Trackr couldn't confirm delivery of screenshot prompt {}. Nothing was cleared. Check delivery before starting a new job.", pending.operation_id);
         }
         let mut captures = Vec::new();
         for (directory, sidecars) in [(fd_path(&armed_fd), false), (fd_path(&archived_fd), false), (pinned.root, true)] {
@@ -230,7 +230,7 @@ impl Screenshots {
         let armed = names(&self.root.join("Armed"))?;
         if armed.is_empty() { return Err(ScreenshotError::Conflict("No screenshots are Armed.".into())); }
         if armed.len() > crate::types::MAX_TASK_IMAGES {
-            return Err(ScreenshotError::Conflict("A native prompt supports at most 20 screenshots. Clear or move excess images before prompting; all remain Armed.".into()));
+            return Err(ScreenshotError::Conflict("A native prompt can include up to 20 screenshots. All images remain Armed. Move or clear the extras before sending.".into()));
         }
         let processes = herdr.command(&["pane", "process-info", "--pane", pane_id]).await
             .map_err(|error| ScreenshotError::Unavailable(error.to_string()))?;
@@ -251,13 +251,13 @@ impl Screenshots {
             }
         }
         if capabilities.len() != 1 {
-            return Err(ScreenshotError::Conflict("Selected agent has no unique live Screenshots connector. Launch it with this Experimental connector; Armed images were not sent or archived.".into()));
+            return Err(ScreenshotError::Conflict("Trackr couldn't identify a single active Screenshots connector for this agent. Launch the agent with the Experimental connector. No Armed images were sent or archived.".into()));
         }
         if todo_window.is_some() && !capabilities[0].todo_screenshots {
-            return Err(ScreenshotError::Conflict("Selected Trace Helper lacks screenshot To-do support. Relaunch the owned Trace Helper with the updated connector; images remain Armed.".into()));
+            return Err(ScreenshotError::Conflict("This Trace Helper doesn't support To-do screenshots. Relaunch it with the updated connector. The images remain Armed.".into()));
         }
         if !herdr.empty_omp_prompt(pane_id).await.map_err(|error| ScreenshotError::Unavailable(error.to_string()))? {
-            return Err(ScreenshotError::Conflict("Selected agent composer is occupied or unavailable. Armed images were not sent or archived.".into()));
+            return Err(ScreenshotError::Conflict("The selected agent's composer is busy or unavailable. No Armed images were sent or archived.".into()));
         }
         let capability = capabilities.pop().unwrap();
         let mut images = Vec::with_capacity(armed.len());
@@ -311,7 +311,7 @@ impl Screenshots {
                     break;
                 }
                 if tokio::time::Instant::now() >= draft_deadline {
-                    return Err(crate::herdr::HerdrError::OperationUncertain("Could not confirm the exact screenshot command draft; no Enter was sent.".into()));
+                    return Err(crate::herdr::HerdrError::OperationUncertain("Trackr couldn't verify the screenshot command in the draft, so it didn't press Enter.".into()));
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
@@ -322,7 +322,7 @@ impl Screenshots {
         loop {
             if self.reconcile()? { return self.state(); }
             if tokio::time::Instant::now() >= deadline {
-                return Err(ScreenshotError::Unavailable(format!("Screenshot paste outcome is unconfirmed (operation {}). Armed images are retained; inspect Screenshots state before another action.{}", pending.operation_id, submission.err().map(|error| format!(" {error}")).unwrap_or_default())));
+                return Err(ScreenshotError::Unavailable(format!("Trackr couldn't confirm the screenshot paste (operation {}). The images remain Armed. Check Screenshots before taking another action.{}", pending.operation_id, submission.err().map(|error| format!(" {error}")).unwrap_or_default())));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -339,7 +339,7 @@ impl Screenshots {
     }
     fn require_available(&self) -> Result<()> {
         self.reconcile()?;
-        if self.pending()?.is_some() { return Err(ScreenshotError::Conflict("A screenshot prompt has an unconfirmed outcome. Armed images are retained; inspect the selected native agent and refresh Screenshots state, without replaying the prompt.".into())); }
+        if self.pending()?.is_some() { return Err(ScreenshotError::Conflict("Trackr couldn't confirm delivery of a screenshot prompt. The images remain Armed. Check the selected native agent and refresh Screenshots. Don't resend the prompt.".into())); }
         Ok(())
     }
     fn matching_receipt(&self, pending: &Pending) -> Result<Option<Receipt>> {

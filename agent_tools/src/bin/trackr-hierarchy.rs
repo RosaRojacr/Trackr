@@ -8,8 +8,8 @@ use trackr_agent_tools::{ApiClient, parse_id, print_json};
 
 #[derive(Debug, Parser)]
 #[command(
-    about = "Inspect Herdr hierarchy and manage native agents in verified project workspaces (excluding Trace Helper)",
-    after_help = "Creation requires the exact verified workspace and project cwd; --model is an exact credential-available selector, never a session default. Names are passed exactly; installed Herdr rejects duplicate live names globally, without suffixing or adopting an existing agent. Focus/rename/delete require explicit --project-id, --workspace-id, --tab-id and --expected-name; positional ID is an opaque native pane ID, not a managed UUID. native_mutable controls direct live rename only. Delete queue-resolves exact owned managed/shared slots, cancels/drains owned work and closes the exact witnessed pane, or confirms a historically witnessed pane genuinely absent with a fresh authenticated snapshot in the same scope. Unknown ownership, foreign/changed scopes and unreachable/unknown outcomes reject, never implying absence or success. Tasks, results and conversations remain; endpoint/workspace/pane/tab/session-file tombstones exclude deleted owners from the roster and restoration without hiding a reused pane's different journal. Historical guards come from scoped native_source; required agent_deleted marks deleted projections. Final-pane deletion keeps one empty no-focus Terminal tab to preserve the workspace. No unrelated pane/workspace closes or automatic mutation retry. Native model/color/playback are not editable."
+    about = "Inspect Herdr workspaces and manage native agents in verified project workspaces (excluding Trace Helper)",
+    after_help = "Create uses the verified workspace and the project's working directory. For --model, copy an available selector exactly. There's no session default. Herdr uses names as given and rejects duplicate live names across all projects. It won't add a suffix or reuse an existing agent.\n\nFor focus, rename and delete, supply --project-id, --workspace-id, --tab-id and --expected-name. Use the native pane ID as the positional ID, not a managed UUID. native_mutable applies only to renaming a live pane. You can't edit the native model, color or playback.\n\nBefore deleting a managed or shared pane, Trackr checks its owner with the queue, cancels that owner's work and waits for cleanup. It closes only the verified pane. For a historical pane, a fresh authenticated snapshot of the same scope must confirm it's gone. Unknown ownership, a different or changed scope, an unreachable target or an uncertain result all fail the check. Trackr won't retry automatically or close unrelated panes or workspaces.\n\nTasks, results and conversations remain. Trackr records the deleted endpoint, workspace, pane, tab and session file to keep that owner out of the roster and prevent restoration. A new journal on a reused pane stays visible. For historical checks, use the scoped native_source and its required agent_deleted flag. Deleting the last pane leaves an empty Terminal tab without taking focus, so the workspace stays open."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -18,14 +18,14 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// List the addressed workspace hierarchy. Without project scope, read the historical primary.
-    /// Native Context pickers require context_eligible:true on the exact selected occupation.
-    /// Bare Herdr agents stay listed with false; missing on older backends means false.
-    /// Named managed owners use separate roster rules. This hint grants no access.
+    /// Show the workspace hierarchy. Without a project, use the original primary source.
+    /// Native Context pickers require context_eligible:true for the selected pane occupant.
+    /// Bare Herdr agents appear with false. Treat a missing field on older backends as false.
+    /// Named managed agents follow separate roster rules. This flag doesn't grant access.
     List(SourceScope),
-    /// List the addressed workspace. Without project scope, list the historical primary's workspaces.
+    /// Show the selected workspace. Without a project, list workspaces on the original primary source.
     Spaces(SourceScope),
-    /// Create a tab in an exact verified project-bound workspace using its configured cwd.
+    /// Create a tab in the project's verified workspace, using its configured working directory.
     CreateTab {
         #[command(flatten)]
         scope: SourceScope,
@@ -33,16 +33,16 @@ enum Command {
         workspace_id: String,
         name: String,
     },
-    /// Create an agent in a free pane of a verified project-bound workspace using project cwd.
-    /// Paired sources require the connected normal two-source Herdr viewer and an Editable workspace. This bare native launch does not enroll an editor owner.
+    /// Create an agent in a free pane of the project's verified workspace, using the project's working directory.
+    /// With paired sources, connect both in the standard Herdr viewer and choose an Editable workspace. This native launch doesn't register an editor owner.
     CreateAgent {
         #[command(flatten)]
         scope: SourceScope,
         #[arg(value_name = "PANE_ID")]
         pane_id: String,
-        /// Nonempty, exactly trimmed name; up to 512 Unicode characters, no controls.
+        /// Name: 1–512 Unicode characters, no control characters or leading or trailing whitespace.
         name: String,
-        /// Exact credential-available provider/model selector from trackr-models.
+        /// Copy an available provider/model selector exactly from trackr-models.
         #[arg(long, value_name = "PROVIDER/MODEL")]
         model: String,
     },
@@ -54,8 +54,8 @@ enum Command {
         #[arg(long)]
         expected_occupancy_id: uuid::Uuid,
     },
-    /// Rename an exact live native pane in place; no model/color/playback or session change.
-    /// Requires Herdr to verify the same live occupancy at mutation; otherwise rejects.
+    /// Rename a live native pane without changing its model, color, playback or session.
+    /// Herdr must verify that the same agent still occupies the pane when you rename it.
     /// Graph-header right-click Rename uses these same guards in the compact Rename Agent dialog.
     RenameAgent {
         #[command(flatten)]
@@ -63,15 +63,15 @@ enum Command {
         /// Exact occupancy_id UUID from the originally selected hierarchy row.
         #[arg(long)]
         expected_occupancy_id: uuid::Uuid,
-        /// Nonempty, exactly trimmed new name; up to 512 Unicode characters, no controls.
+        /// New name: 1–512 Unicode characters, no control characters or leading or trailing whitespace.
         name: String,
     },
-    /// Force-delete an exact native/owned managed/shared pane; cancel/drain owned work and preserve history.
+    /// Force-delete the selected native, managed or shared pane. Cancel its work and wait for cleanup. History is kept.
     /// Herdr must verify the same occupant or returned idle shell before closing.
     /// Graph-header right-click Delete and Delete on a selected live native lane use these same guards.
-    /// A final-pane deletion first keeps one empty no-focus Terminal tab, preserving its workspace/project.
-    /// Retained shared-worker tasks cannot recreate it on Play, restart or import.
-    /// Explicit task Todo/Doing requeue, assignment or model change authorizes replacement.
+    /// Deleting the last pane leaves an empty Terminal tab without taking focus, preserving the workspace and project.
+    /// For retained tasks, Play, restart and import can't recreate a deleted shared worker.
+    /// To allow a replacement, requeue a task as Todo or Doing, assign it or change its model.
     DeleteAgent {
         #[command(flatten)]
         target: NativeTarget,
@@ -100,7 +100,7 @@ struct NativeTarget {
     workspace_id: String,
     #[arg(long)]
     tab_id: String,
-    /// Exact witnessed native name; stale guards reject rather than retarget.
+    /// Copy the original native name exactly. If it has changed, the command fails rather than targeting another agent.
     #[arg(long)]
     expected_name: String,
 }

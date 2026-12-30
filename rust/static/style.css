@@ -94,108 +94,110 @@ p { line-height: 1.5; overflow-wrap: anywhere; }.muted, small { color: var(--mut
 .quota-reset.quota-reset-unknown { background: none; border-style: dashed; }
 #usage-error { flex-basis: 100%; }.usage-window:focus-visible { outline: 2px solid var(--menu-selected-border); outline-offset: 3px; }
 #decisions.has-pending { color: #f9e2af; background: #312a20; }
-#intervention-dialog { --menu-surface-padding: 0px; --kind: var(--accent); color: var(--toolbar-ink); background: var(--toolbar-bg); border: 1px solid var(--kind); border-radius: 7px; padding: 0; box-shadow: 0 28px 100px #0009; font: inherit; width: min(1008px, calc(100vw - 2rem)); max-width: calc(100vw - 2rem); max-height: calc(100dvh - 2rem); overflow: hidden; }
-#intervention-dialog::backdrop, #workspace-goals-dialog[data-review="true"]::backdrop { background: #090a0de6; backdrop-filter: grayscale(1) brightness(.45); }
-#intervention-dialog[open] { display: flex; flex-direction: column; }
-#intervention-dialog[data-kind="dialogue"] { --kind: var(--accent); }
-#intervention-dialog[data-kind="prompt_user_to_complete_task"] { --kind: #a6e3a1; }
-#intervention-dialog button { font: inherit; }
-#intervention-dialog .intervention-close { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; width: 2.5rem; height: 2.5rem; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; color: var(--toolbar-ink); }
-#intervention-dialog .intervention-close:hover:not(:disabled) { background: transparent; color: var(--accent); }
-#intervention-dialog .intervention-close .outline-icon { width: 1.25rem; height: 1.25rem; stroke-width: 1.8; }
-.intervention-status { color: var(--muted); }
-#intervention-form { display: flex; flex-direction: column; min-height: 0; flex: 0 1 auto; }
-.intervention-content-heading { padding: .25rem 2rem 0; flex: 0 0 auto; max-height: 28dvh; overflow-y: auto; }
-.intervention-body { padding: 0 2rem .25rem; overflow-y: auto; min-height: 0; flex: 1 1 auto; overscroll-behavior: contain; }
-.intervention-body, .intervention-content-heading { scrollbar-gutter: stable; }
-#intervention-dialog, .intervention-body, .intervention-content-heading, #intervention-dialog textarea, .intervention-info { scrollbar-width: auto; scrollbar-color: var(--muted) var(--control-bg); }
-@supports selector(::-webkit-scrollbar) {
-  #intervention-dialog, .intervention-body, .intervention-content-heading, #intervention-dialog textarea, .intervention-info { scrollbar-color: auto; }
-  :is(#intervention-dialog, .intervention-body, .intervention-content-heading, #intervention-dialog textarea, .intervention-info)::-webkit-scrollbar { width: 15px; height: 15px; background: var(--control-bg); }
-  :is(#intervention-dialog, .intervention-body, .intervention-content-heading, #intervention-dialog textarea, .intervention-info)::-webkit-scrollbar-track { background: var(--control-bg); border-left: 1px solid var(--control-line); }
-  :is(#intervention-dialog, .intervention-body, .intervention-content-heading, #intervention-dialog textarea, .intervention-info)::-webkit-scrollbar-thumb { background: var(--muted); border: 3px solid var(--control-bg); border-radius: 4px; }
-  :is(#intervention-dialog, .intervention-body, .intervention-content-heading, #intervention-dialog textarea, .intervention-info)::-webkit-scrollbar-thumb:hover { background: var(--toolbar-ink); }
-  :is(#intervention-dialog, .intervention-body, .intervention-content-heading, #intervention-dialog textarea, .intervention-info)::-webkit-scrollbar-corner { background: var(--control-bg); }
+/* Shared questions: grow to the prompt, not to the monitor. Keep the editor
+   and actions in view while long instructions or answer lists scroll. */
+#intervention-dialog {
+  --menu-surface-padding: 0px;
+  --kind: var(--menu-lilac);
+  width: min(58rem, 100vw - 2 * var(--menu-margin));
+  max-width: none;
+  max-height: min(52rem, 100dvh - 2 * var(--menu-margin));
+  inset: 0;
+  margin: auto;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--menu-border);
+  border-radius: 5px;
+  background: var(--menu-panel);
+  color: var(--toolbar-ink);
+  box-shadow: 0 12px 80px #0009;
+  font: inherit;
+  line-height: 1.5;
 }
-.intervention-eyebrow { color: var(--muted); font-size: .85rem; line-height: 1.5; margin-top: 0; margin-bottom: 1rem; overflow-wrap: anywhere; }
-#intervention-title, #intervention-question { font: inherit; line-height: 1.6; margin-top: 0; margin-bottom: .75rem; overflow-wrap: anywhere; white-space: pre-wrap; }
-.intervention-info { margin: .5rem 0 1rem; padding: .75rem; border: 1px solid var(--menu-border); border-radius: 4px; }
-.intervention-info #intervention-instructions { margin: 0; line-height: 1.55; }
-#intervention-help { margin-top: .3rem; margin-bottom: 1rem; }#intervention-help:empty, #intervention-message:empty, #intervention-error:empty, #intervention-instructions:empty { display: none; }
-#intervention-instructions { line-height: 1.65; margin-top: .4rem; }
+#intervention-dialog::backdrop, #workspace-goals-dialog[data-review="true"]::backdrop { background: #090a0de6; backdrop-filter: grayscale(1) brightness(.45); }
+#intervention-dialog[open], #intervention-form, .intervention-panes { display: flex; flex-direction: column; }
+#intervention-form, .intervention-panes { min-height: 0; }
+#intervention-dialog[data-kind="prompt_user_to_complete_task"] { --kind: var(--menu-green); }
+#intervention-dialog .menu-header { min-height: 0; flex-wrap: nowrap; }
+#intervention-heading { font-size: 1.65rem; color: var(--kind); }
+#intervention-heading:focus { outline: none; }
+#intervention-heading .menu-title-text { display: flex; align-items: center; gap: .7em; }
+.intervention-project { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.intervention-kind, .ask-recommended { flex: none; padding: .12em .5em; border: 1px solid var(--menu-divider); border-radius: 4px; font-size: .8rem; line-height: 1.4; }
+#intervention-dialog .editor-close .outline-icon { width: 1rem; height: 1rem; stroke-width: 2; }
+#intervention-workspace-goals { margin: var(--menu-divider-gap) var(--menu-inset) 0; }
+.intervention-panes { overflow-y: auto; overscroll-behavior: contain; }
+.intervention-content-heading { flex: none; max-height: min(14rem, 23dvh); padding: .85rem var(--menu-inset) .5rem; overflow-y: auto; }
+#intervention-eyebrow { color: var(--muted); font-size: .85rem; margin: 0 0 var(--menu-gap); }
+#intervention-title, #intervention-question, #intervention-questions legend { margin: 0; font-size: 1.15rem; font-weight: bold; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+#intervention-title, #intervention-questions legend { color: var(--kind); }
+.intervention-body { min-height: 0; padding: 0 var(--menu-inset) var(--menu-divider-gap); overflow-y: auto; }
+.intervention-body:has(#intervention-info:not([hidden]), #intervention-questions:not(:empty)) { min-height: 3lh; }
+.intervention-panes, .intervention-body, .intervention-content-heading, #intervention-response, .ask-preview { scrollbar-color: var(--muted) var(--control-bg); }
+#intervention-info { padding: .75rem; border: 1px solid var(--menu-divider); border-radius: 4px; background: var(--menu-field); line-height: 1.6; overflow-wrap: anywhere; user-select: text; }
+#intervention-info:focus-visible { outline: 1px solid var(--menu-selected-border); outline-offset: -1px; }
+#intervention-help, #intervention-message { margin: 0 0 var(--menu-divider-gap); }
+#intervention-help:empty, #intervention-message:empty, #intervention-error:empty { display: none; }
 .preserve-lines, .route-preview { white-space: pre-wrap; }.route-preview { border-left: 3px solid var(--accent); padding: .5rem .75rem; background: #211f29; }
-#intervention-choice { border: 0; padding: 0; margin: .3rem 0 .6rem; min-width: 0; }#intervention-choice legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-.intervention-choice-card { display: flex; align-items: center; gap: .8rem; padding: .85rem 1rem; margin: .65rem 0; border: 1px solid var(--menu-border); border-radius: 4px; background: var(--control-bg); font: inherit; line-height: 1.5; cursor: pointer; scroll-margin-block: .5rem; }
-.intervention-choice-card:hover:not(:has(input:disabled)) { background: var(--control-hover-bg); }
-.intervention-choice-card:has(input:checked, input:focus) { border-color: var(--menu-selected-border); }
-.intervention-choice-card:has(input:checked:not(:disabled)) { background: var(--menu-selected); color: #fff; }
-.intervention-choice-card:has(input:checked:not(:disabled)):hover { background: var(--menu-selected); }
-#intervention-dialog #intervention-selector button[aria-current="true"]:not(:disabled):not([aria-disabled="true"]) { background: var(--menu-selected); color: #fff; border-color: var(--menu-selected-border); outline: 1px solid var(--menu-selected-border); outline-offset: 1px; }
-.intervention-choice-card:has(input:focus), #intervention-selector button:focus { outline: 2px solid var(--focus-ring); outline-offset: 3px; }
+#intervention-choice, #intervention-questions fieldset, #intervention-composer { border: 0; padding: 0; margin: 0; min-width: 0; }
+#intervention-choice legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+#intervention-questions fieldset + fieldset { margin-top: 1rem; }
+#intervention-questions legend { width: 100%; padding: 0 0 var(--menu-gap); }
+.ask-position { display: block; padding-block: var(--menu-gap); border-top: 1px solid var(--menu-divider); color: var(--menu-cyan); font-size: .85rem; font-weight: normal; }
+.ask-header, .ask-guidance { margin: 0 0 var(--menu-gap); }
+.ask-guidance { font-size: .85rem; }
+.intervention-choice-card {
+  display: flex; align-items: center; gap: .75rem;
+  padding: .6rem .75rem; margin: var(--menu-gap) 0 0;
+  border: 1px solid var(--menu-border); border-radius: 4px;
+  background: var(--menu-field); font: inherit; cursor: pointer; scroll-margin-block: .5rem;
+}
+.intervention-choice-card:hover:not(:has(input:disabled, input:checked, input:focus)) { background: var(--control-hover-bg); }
+.intervention-choice-card:has(input:focus) { background: var(--menu-focus-bg); outline: 2px solid var(--menu-selected-border); outline-offset: -2px; }
+.intervention-choice-card:has(input:checked) { background: var(--menu-selected); color: #fff; }
 .intervention-choice-card:has(input:disabled) { opacity: .55; cursor: not-allowed; }
-.intervention-choice-card input { width: 1.15rem; height: 1.15rem; margin: 0; flex: 0 0 auto; accent-color: var(--accent); }
-.intervention-choice-card strong, #intervention-selector strong { font-weight: 400; overflow-wrap: anywhere; }
+.intervention-choice-card input { margin: 0; }
+.intervention-choice-card strong, #intervention-selector strong { overflow-wrap: anywhere; }
 .intervention-choice-card .choice-destination { margin-left: auto; color: var(--muted); text-align: right; overflow-wrap: anywhere; }
 .intervention-choice-card:has(input:checked) :is(.ask-description, .choice-destination), #intervention-selector button[aria-current="true"] small { color: inherit; }
+.ask-option-content { min-width: 0; flex: 1; }
+.ask-recommended { display: inline-block; margin-inline-start: .7em; background: var(--menu-field); color: var(--menu-green); }
+.ask-description { display: block; margin-top: .25rem; color: var(--muted); overflow-wrap: anywhere; }
+#intervention-questions .ask-preview, #intervention-source { font: inherit; max-height: min(20rem, 32dvh); }
+.ask-preview { margin: .5rem 0 0; border-color: var(--menu-divider); background: var(--menu-field); user-select: text; }
 .intervention-next { display: flex; align-items: baseline; gap: .8rem; padding: .8rem 1rem; border: 1px solid var(--line); border-radius: 4px; background: var(--control-bg); }.intervention-next > span { color: var(--muted); }.intervention-next p { margin: 0; white-space: pre-wrap; }
-#intervention-selector { display: grid; gap: .65rem; padding: .5rem 0; }#intervention-selector button { display: grid; gap: .4rem; width: 100%; text-align: left; padding: .85rem 1rem; scroll-margin-block: .5rem; }#intervention-selector small { font: inherit; }
-#intervention-selector-label { padding: 0; border: 0; margin-top: .5rem; margin-bottom: 1rem; }#intervention-selector-label > summary { font: inherit; }
-#intervention-questions fieldset { border: 0; padding: 0; margin: 1.25rem 0; min-width: 0; }#intervention-questions legend { font: inherit; line-height: 1.5; padding: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-#intervention-questions .intervention-choice-card { align-items: center; }
-.ask-option-content { display: block; min-width: 0; flex: 1; }
-.ask-option-content strong, .ask-description { display: block; }
-.ask-description { color: var(--muted); margin-top: .35rem; overflow-wrap: anywhere; }
-.ask-recommended { display: inline-block; margin-top: .4rem; padding: .1rem .5rem; border: 1px solid var(--control-line); border-radius: 4px; color: inherit; }
-.ask-header { color: var(--muted); margin: .6rem 0; }
-#intervention-questions .ask-preview, #intervention-source { font: inherit; max-height: 24rem; }
-#intervention-questions fieldset + fieldset { border-top: 1px solid var(--kind); padding-top: 1.5rem; }
-.intervention-details { margin-top: .75rem; margin-bottom: 0; border: 0; padding: 0; }.intervention-details summary { color: var(--muted); }
-#intervention-dialog label { font: inherit; }
-#intervention-composer { margin: 1.2rem 2rem; padding: 0; border: 0; min-width: 0; flex: 0 0 auto; }
-#intervention-response-label { color: var(--muted); padding: 0 0 .5rem; }.intervention-compose-row { display: flex; align-items: flex-end; gap: .75rem; }.intervention-compose-row textarea { min-height: 5rem; max-height: 16dvh; }
-.intervention-footer { display: flex; flex-direction: column; gap: .8rem; padding: 1rem 0; margin: 0 2rem; border-top: 1px solid var(--kind); flex: 0 0 auto; }
-.intervention-actions { display: flex; justify-content: flex-end; gap: 12px; width: 100%; align-items: center; }
-#intervention-dialog .intervention-footer button, #workspace-goals-dialog[data-choosing="true"] .dialog-actions button { display: inline-flex; align-items: center; justify-content: center; text-align: center; min-width: 0; min-height: 44px; width: 160px; border: 1px solid var(--button-border); border-radius: 4px; background: transparent; box-shadow: none; }
-#intervention-dialog .intervention-footer button:hover:not(:disabled), #workspace-goals-dialog[data-choosing="true"] .dialog-actions button:hover:not(:disabled) { background: var(--control-hover-bg); }
-#intervention-dialog #intervention-later { color: #fff; }
-#intervention-dialog #intervention-submit { color: #a6e3a1; width: 130px; }
-#intervention-dialog .intervention-primary .control-label { --hover-ink-low: #a6e3a1; --hover-ink-high: color-mix(in srgb, var(--hover-ink-low) 65%, #fff); }
-#intervention-dialog #intervention-submit:disabled { color: #9399b2; }
-/* Task completion retains its viewport layout; Ask User uses readable controls. */
-#intervention-dialog[data-kind="prompt_user_to_complete_task"] { --menu-surface-padding: 20px; --intervention-panel-height: 88dvh; width: 92vw; max-width: calc(100vw - 1rem); height: var(--intervention-panel-height); max-height: calc(100dvh - 1rem); margin: auto; inset: 0; padding: var(--menu-surface-padding); font-size: 14px; line-height: 1.5; }
-#intervention-dialog:is([data-kind="prompt_user_to_complete_task"], [data-kind="dialogue"]) .intervention-close { width: 24px; height: 24px; min-height: 24px; }
-#intervention-dialog:is([data-kind="prompt_user_to_complete_task"], [data-kind="dialogue"]) .intervention-close:focus-visible { outline: 1px solid var(--menu-selected-border); outline-offset: 2px; }
-#intervention-heading:focus { outline: none; }
-#intervention-dialog[data-kind="prompt_user_to_complete_task"] #intervention-instructions { line-height: 1.5; }
-#intervention-dialog:is([data-kind="prompt_user_to_complete_task"], [data-kind="dialogue"]) #intervention-form { flex: 1 1 auto; }
-#intervention-dialog:is([data-kind="prompt_user_to_complete_task"], [data-kind="dialogue"]) .intervention-content-heading { padding: 22px 0 0; max-height: min(120px, 22dvh); }
-#intervention-dialog:is([data-kind="prompt_user_to_complete_task"], [data-kind="dialogue"]) #intervention-title { margin: 0 0 12px; line-height: 1.4; padding: 0; border: 0; }
-#intervention-dialog[data-kind="prompt_user_to_complete_task"] #intervention-title { color: var(--kind); font-weight: bold; }
-#intervention-dialog:is([data-kind="prompt_user_to_complete_task"], [data-kind="dialogue"]) .intervention-body { padding: 0; flex: 1 1 auto; }
-#intervention-dialog[data-kind="prompt_user_to_complete_task"] .intervention-info { height: calc(var(--intervention-panel-height) * .29); overflow: auto; margin: 0; padding: 12px; border: 1px solid var(--menu-border); user-select: text; }
-#intervention-dialog:is([data-kind="prompt_user_to_complete_task"], [data-kind="dialogue"]) :is(.intervention-content-heading, .intervention-body) { scrollbar-gutter: auto; }
-#intervention-dialog[data-kind="prompt_user_to_complete_task"] #intervention-composer { margin: 16px 0 20px; }
-#intervention-dialog[data-kind="prompt_user_to_complete_task"] #intervention-response { height: calc(var(--intervention-panel-height) * .17); min-height: 3rem; max-height: none; resize: none; }
-#intervention-dialog:is([data-kind="prompt_user_to_complete_task"], [data-kind="dialogue"]) textarea { border-color: var(--menu-border); background: transparent; }
-#intervention-dialog:is([data-kind="prompt_user_to_complete_task"], [data-kind="dialogue"]) textarea:focus { border-color: var(--menu-selected-border); outline: 1px solid var(--menu-selected-border); outline-offset: 0; }
-#intervention-dialog #intervention-response-label { color: var(--toolbar-ink); }
-#intervention-dialog:is([data-kind="prompt_user_to_complete_task"], [data-kind="dialogue"]) .intervention-footer { border-top: 1px solid var(--line); padding: 12px 0 0; margin: 0; }
-#intervention-dialog:is([data-kind="prompt_user_to_complete_task"], [data-kind="dialogue"]) .intervention-status { display: none; }
-@media (max-width: 700px) { #intervention-dialog { width: calc(100vw - 1rem); max-width: none; max-height: calc(100dvh - 1rem); }.intervention-content-heading { padding: .25rem 1rem 0; }.intervention-body { padding: 0 1rem .25rem; }#intervention-composer { margin: .75rem 1rem 1rem; }.intervention-footer { margin: 0 1rem; padding: .75rem 0; }.intervention-footer button { overflow-wrap: anywhere; }.intervention-choice-card { padding: .75rem; gap: .6rem; } }
-@media (max-height: 600px) { #intervention-dialog { max-height: calc(100dvh - .5rem); }.intervention-content-heading { padding-top: .3rem; max-height: 28dvh; }#intervention-title, #intervention-question { margin-bottom: .4rem; }.intervention-eyebrow { margin-bottom: .4rem; }.intervention-footer { padding-top: .4rem; padding-bottom: .4rem; }#intervention-composer { margin-top: .5rem; margin-bottom: .5rem; }.intervention-compose-row textarea { min-height: 3rem; } }
-@media (max-height: 420px) { #intervention-dialog { overflow-y: auto; }#intervention-dialog #intervention-form { flex: 0 0 auto; }.intervention-body { flex: 0 0 auto; max-height: 45dvh; }.intervention-footer { position: sticky; bottom: 0; background: var(--toolbar-bg); } }
-@media (max-width: 700px) { #intervention-dialog[data-kind="prompt_user_to_complete_task"] { --menu-surface-padding: 16px; } }
-@media (max-height: 600px) { #intervention-dialog[data-kind="prompt_user_to_complete_task"] { overflow: hidden; }#intervention-dialog[data-kind="prompt_user_to_complete_task"] #intervention-form { flex: 1 1 auto; }#intervention-dialog[data-kind="prompt_user_to_complete_task"] .intervention-body { flex: 1 1 auto; min-height: 0; max-height: none; }#intervention-dialog[data-kind="prompt_user_to_complete_task"] .intervention-content-heading { padding-top: 8px; max-height: 22dvh; }#intervention-dialog[data-kind="prompt_user_to_complete_task"] #intervention-composer { margin: 8px 0; } }
-@media (max-height: 420px) { #intervention-dialog[data-kind="prompt_user_to_complete_task"] #intervention-form { overflow-y: auto; }#intervention-dialog[data-kind="prompt_user_to_complete_task"] .intervention-body { flex: 0 0 auto; }#intervention-dialog[data-kind="prompt_user_to_complete_task"] .intervention-footer { z-index: 1; } }
-#intervention-dialog[data-kind="dialogue"] { --menu-surface-padding: 20px; --intervention-panel-height: 94dvh; width: 92vw; max-width: calc(100vw - 1rem); height: var(--intervention-panel-height); max-height: calc(100dvh - 1rem); margin: auto; inset: 0; padding: var(--menu-surface-padding); font: inherit; line-height: 1.5; overflow: hidden; }
-#intervention-dialog[data-kind="dialogue"] #intervention-form { flex: 1 1 auto; overflow: hidden; }
-#intervention-dialog[data-kind="dialogue"] .intervention-body { min-height: 0; max-height: none; }
-#intervention-dialog[data-kind="dialogue"] #intervention-questions fieldset { margin: 0 0 1.25rem; }
-#intervention-dialog[data-kind="dialogue"] #intervention-questions .ask-preview { white-space: pre-wrap; overflow-wrap: anywhere; }
-#intervention-dialog[data-kind="dialogue"] #intervention-composer { margin: 16px 0 20px; }
-#intervention-dialog[data-kind="dialogue"] #intervention-response { height: calc(var(--intervention-panel-height) * .17); min-height: 3rem; max-height: 24dvh; }
-#intervention-dialog[data-kind="dialogue"] .intervention-footer { position: static; }
-@media (max-width: 700px) { #intervention-dialog[data-kind="dialogue"] { --menu-surface-padding: 16px; } }
+#intervention-selector { display: grid; gap: var(--menu-gap); padding: .5rem 0; }
+#intervention-selector button { display: grid; gap: .4rem; width: 100%; text-align: left; padding: .75rem; scroll-margin-block: .5rem; }
+#intervention-selector button:focus { background: var(--menu-focus-bg); outline: 2px solid var(--menu-selected-border); }
+#intervention-selector button[aria-current="true"] { background: var(--menu-selected); color: #fff; }
+#intervention-selector-label { padding: 0; border: 0; margin: 0 0 var(--menu-divider-gap); }
+.intervention-details { margin: .75rem 0 0; border: 0; padding: 0; }.intervention-details summary { color: var(--muted); }
+#intervention-composer { flex: none; margin: var(--menu-gap) var(--menu-inset) var(--menu-divider-gap); }
+#intervention-response-label { padding: 0 0 var(--menu-heading-control-gap); white-space: normal; overflow-wrap: anywhere; }
+#intervention-response { display: block; height: clamp(6rem, 16dvh, 10rem); min-height: 0; background: var(--menu-field); }
+#intervention-response:focus { outline: 1px solid var(--menu-selected-border); outline-offset: 0; }
+#intervention-status { flex: 1 1 auto; font-size: .85rem; overflow-wrap: anywhere; }
+.intervention-actions { display: flex; gap: var(--menu-gap); max-width: 100%; }
+#intervention-dialog .intervention-actions { --menu-control-height: 2.4rem; }
+.intervention-actions button { width: 10rem; overflow-wrap: anywhere; }
+#intervention-submit { color: var(--menu-green); }
+#intervention-submit .control-label { --hover-ink-low: var(--menu-green); --hover-ink-high: color-mix(in srgb, var(--hover-ink-low) 65%, #fff); }
+#intervention-submit:disabled { color: var(--muted); }
+#workspace-goals-dialog[data-choosing="true"] .dialog-actions button { display: inline-flex; align-items: center; justify-content: center; text-align: center; min-width: 0; min-height: 44px; width: 160px; border: 1px solid var(--button-border); border-radius: 4px; background: transparent; box-shadow: none; }
+#workspace-goals-dialog[data-choosing="true"] .dialog-actions button:hover:not(:disabled) { background: var(--control-hover-bg); }
+@media (max-width: 36rem) {
+  #intervention-dialog { --menu-inset: 10px; font-size: .875rem; }
+  #intervention-heading { font-size: 1.35rem; }
+  #intervention-title, #intervention-question, #intervention-questions legend { font-size: 1rem; }
+  .intervention-actions { width: 100%; }
+  .intervention-actions button { flex: 1; width: auto; }
+}
+@media (max-height: 32rem) {
+  #intervention-dialog { --menu-divider-gap: 4px; overflow-y: auto; }
+  #intervention-form { min-height: 9rem; }
+  .intervention-content-heading, .intervention-body { flex: none; max-height: none; overflow: visible; }
+  .intervention-content-heading { padding-block: var(--menu-gap); }
+}
 .workspace-options { display: flex; align-items: flex-start; flex-wrap: wrap; gap: .6rem 1rem; }.workspace-options > label { margin: .65rem 0; }
 .workspace-layout { display: flex; flex-direction: column; gap: .7rem; min-width: 0; height: var(--workspace-height, auto); }.board-panel { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; min-height: 0; }.board-panel > :not(.graph-viewport) { flex: 0 0 auto; }.section-heading h2 { margin-right: auto; }
 #board-help { font-size: .8rem; }.graph-scroll { overflow: auto; min-height: 390px; max-height: 76vh; border: 1px solid var(--line); border-radius: 6px; background: #131217; isolation: isolate; overscroll-behavior: contain; touch-action: pan-x pan-y; }
@@ -344,8 +346,7 @@ p { line-height: 1.5; overflow-wrap: anywhere; }.muted, small { color: var(--mut
 #graph-navigation :is(.header-value, .control-icon, .control-label) { left: 0; }
 #graph-navigation .control-icon { flex-shrink: 0; }
 #graph-direction, :where(#graph-navigation) .cleanup-control { color: var(--toolbar-ink); min-height: 26px; }
-/* The clean-up control stays inside the shared column header bounds. */
-#done-cleanup { position: sticky; float: right; z-index: 5; top: 0; display: inline-flex; align-items: center; justify-content: center; gap: .5rem; height: var(--toolbar-control-height); white-space: nowrap; pointer-events: auto; }
+#done-cleanup { position: absolute; right: 0; bottom: 0; z-index: 5; display: inline-flex; align-items: center; justify-content: center; gap: .5rem; height: var(--toolbar-control-height); white-space: nowrap; pointer-events: auto; }
 .compact-cleanup #done-cleanup { width: var(--toolbar-control-height); }
 .compact-cleanup #done-cleanup .control-label { display: none; }
 .cleanup-control:is(:hover, :focus-visible):not(:disabled) .control-icon { stroke: color-mix(in srgb, var(--hover-ink-low) calc(100% - var(--control-sweep)), var(--hover-ink-high) var(--control-sweep)); }
@@ -554,11 +555,11 @@ p { line-height: 1.5; overflow-wrap: anywhere; }.muted, small { color: var(--mut
 .menu-header > .menu-title { display: inline-flex; align-items: center; flex: 1 1 auto; min-width: 0; gap: .3em; margin: 0; font: inherit; font-size: 240%; line-height: 1.1; color: var(--menu-lilac); }
 .menu-title > .menu-title-text { display: block; min-width: 0; overflow-wrap: anywhere; font-size: 70%; }
 .menu-title > .menu-title-icon { display: block; flex: 0 0 1em; width: 1em; height: 1em; }
-.editor-dialog .editor-close { display: inline-flex; align-items: center; justify-content: center; width: 26px; min-height: 26px; padding: 0; border: 0; background: transparent; color: #e4e2ed; }
+.editor-dialog .editor-close, #intervention-dialog .editor-close { display: inline-flex; align-items: center; justify-content: center; width: 26px; min-height: 26px; padding: 0; border: 0; background: transparent; color: #e4e2ed; }
 .editor-close .outline-icon { width: 14px; height: 14px; stroke-width: 7; }
 :is(#task-dialog, #connection-dialog, #roster-dialog) .editor-body { padding: 8px var(--menu-inset) 12px; overflow: auto; min-height: 0; flex: 1 1 auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
-:is(#task-dialog, #connection-dialog, #roster-dialog, #context-dialog) .dialog-actions { flex: 0 0 auto; position: static; margin: 0 var(--menu-inset); padding: 8px 0; border-top: 1px solid var(--menu-divider); background: transparent; justify-content: flex-end; gap: var(--menu-gap); }
-:is(#task-dialog, #connection-dialog, #roster-dialog) .dialog-actions button:not(.standard-toolbar-button) { min-height: var(--menu-control-height); min-width: 78px; padding: 5px 10px; border: 1px solid var(--button-border); background: transparent; }
+:is(#task-dialog, #connection-dialog, #roster-dialog, #context-dialog, #intervention-dialog) .dialog-actions { flex: 0 0 auto; position: static; margin: 0 var(--menu-inset); padding: var(--menu-divider-gap) 0; border-top: 1px solid var(--menu-divider); background: transparent; justify-content: flex-end; gap: var(--menu-gap); }
+:is(#task-dialog, #connection-dialog, #roster-dialog, #intervention-dialog) .dialog-actions button:not(.standard-toolbar-button) { min-height: var(--menu-control-height); min-width: 78px; padding: 5px 10px; border: 1px solid var(--button-border); background: transparent; }
 @media (min-width: 768px) and (min-height: 360px) {
   :is(#task-dialog, #connection-dialog) .dialog-actions { column-gap: 14px; }
   :is(#task-dialog, #connection-dialog) .dialog-actions button[type="submit"] { min-width: 160px; }
@@ -998,11 +999,6 @@ body textarea:has(+ .multiline-tools .multiline-grip:is(:focus, [data-resizing="
 .multiline-resizing, .multiline-resizing * { cursor: ns-resize !important; user-select: none !important; }
 :is(body, dialog) .multiline-toggle { display: inline-flex; align-items: center; justify-content: center; gap: .3em; min-height: 26px; padding: 2px 6px; border: 1px solid var(--button-border); background: var(--menu-field); font: inherit; font-size: 12px; line-height: 1.5; }
 body textarea[data-multiline-sized="true"] { height: var(--multiline-height) !important; min-height: 0 !important; max-height: none !important; resize: none !important; }
-.intervention-compose-row { flex-wrap: wrap; }
-.intervention-compose-row > textarea { flex: 1 1 100%; }
-.intervention-compose-row > .multiline-tools { flex: 1 1 100%; }
-#intervention-dialog:has(textarea[data-multiline-expanded]) #intervention-composer { flex-shrink: 1; min-height: 0; }
-#intervention-dialog:has(#intervention-response[data-multiline-expanded]) .intervention-body { flex: 1 1 auto; min-height: 0; }
 #main-footer { position: sticky; bottom: 0; z-index: 8; display: grid; gap: 4px; margin-top: var(--menu-divider-gap); padding: 0 0 4px; border-top: 1px solid var(--menu-divider); background: var(--toolbar-bg); font-size: 12px; }
 #main-hotkeys, #main-footer #screenshots-controls { display: flex; flex-wrap: nowrap; align-items: center; gap: var(--menu-gap); min-width: 0; overflow-x: auto; padding: 2px; margin: 0; }
 #main-footer :is(#main-hotkeys, #screenshots-controls) button { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; min-height: 28px; padding: 2px 6px; gap: .3em; white-space: nowrap; font: inherit; background: transparent; }

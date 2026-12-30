@@ -37,7 +37,11 @@ impl Paper {
         true
     }
 
-    pub(super) fn clear_content(&mut self) {
+    pub(in super::super) fn local_scroll(&self, index: usize, scroll: usize) -> usize {
+        self.sections.iter().find(|s| s.index == index).map_or(0, |s| scroll.saturating_sub(s.start))
+    }
+
+    pub(in super::super) fn clear_content(&mut self) {
         self.key = None; self.measure = None; self.sections.clear(); self.drag = None;
         self.click = None; self.read_selection = None;
     }
@@ -101,7 +105,8 @@ impl Inspector {
                 let was_editing=self.paper.key.and_then(|k| k.4).is_some_and(|(i,_)| i==index);
                 let editing=version.is_some_and(|(i,_)| i==index);
                 if !same_page || s.index!=index || was_editing || editing {
-                    let src=self.working.paper_text(index,&e.text);
+                    let src = self.owner_tree.draft(self.owner_panel.as_ref(), index)
+                        .unwrap_or_else(|| self.working.paper_text(index,&e.text));
                     s.projection.build(src, columns, formatted, None);
                 }
                 s.index=index; s.start=self.paper.rows;
@@ -172,7 +177,8 @@ impl Inspector {
                 };
                 let sel=pose.filter(|p|p.0==s.index).and_then(|p|p.2).or_else(||
                     self.paper.read_selection.filter(|p| p.0==s.index).map(|(_,a,b)|(a.min(b),a.max(b))));
-                let src=self.working.paper_text(s.index,&self.entries[s.index].text);
+                let src = self.owner_tree.draft(self.owner_panel.as_ref(), s.index)
+                    .unwrap_or_else(|| self.working.paper_text(s.index,&self.entries[s.index].text));
                 s.projection.slice(local,src,sel,self.horizontal,width)
             });
         if let Some(g)=gutter {
@@ -212,7 +218,7 @@ impl Inspector {
         if a == b { return None; }
         let entry=self.entries.get(i)?;
         if !entry.available || entry.truncated || self.paper.key?.0!=*self.rows.get(self.row)? {return None;}
-        let value=self.working.paper_text(i, &entry.text);
+        let value=self.reader_text(i);
         let mut chars=value.char_indices();
         let first=chars.nth(a).map_or(value.len(),|p|p.0);
         let end=chars.nth(b-a-1).map_or(value.len(),|p|p.0);
@@ -258,27 +264,42 @@ impl Inspector {
     pub(in super::super) fn paper_mouse(&mut self,m:MouseEvent)->bool {
         if self.working.modal() || (self.working.active && !self.working.inline()) {return false;}
         let left=MouseButton::Left;
-        if m.kind==MouseEventKind::Up(left) {self.paper.drag=None;}
+        if m.kind == MouseEventKind::Up(left) { self.paper.drag = None; }
         if self.paper.rails.mouse(m,&mut self.horizontal,&mut self.scroll) { self.paper.follow = false; return true; }
         let a=self.paper.area;
-        if self.paper.key.is_none() || !view::contains(a,m.column,m.row) {return false;}
+        if !view::contains(a,m.column,m.row) {return false;}
+        let click = m.kind == MouseEventKind::Down(left) && m.modifiers.is_empty();
+        if self.paper.key.is_none() {
+            if !click || self.hit_at(m.column, m.row) != Some(Hit::Body) { return false; }
+            let row = self.scroll + usize::from(m.row-a.y);
+            if self.page == Page::Live && self.document_point(row, usize::from(m.column-a.x)) {
+                self.focus = 2;
+                self.notice.clear();
+                return true;
+            }
+            if row < self.document.height() { self.show_read_only(m); }
+            return false;
+        }
         match m.kind {
             MouseEventKind::ScrollLeft|MouseEventKind::ScrollRight => {self.pan(m.kind==MouseEventKind::ScrollRight);return true;}
             MouseEventKind::ScrollUp|MouseEventKind::ScrollDown => {self.scroll=if m.kind==MouseEventKind::ScrollDown {(self.scroll+3).min(self.max_scroll)} else {self.scroll.saturating_sub(3)};return true;}
             MouseEventKind::Down(MouseButton::Left)|MouseEventKind::Drag(MouseButton::Left)=>{}, _=>return false,
         }
-        let Some((s,row))=self.paper.section(self.scroll+usize::from(m.row-a.y)) else {return true;};
+        let Some((s,row))=self.paper.section(self.scroll+usize::from(m.row-a.y)) else {
+            if self.working.inline() && m.kind == MouseEventKind::Down(left) { self.working.blur(); }
+            return true;
+        };
         let index=s.index; let pos=s.projection.hit(row,self.horizontal+usize::from(m.column-a.x)); let bounds=s.projection.bounds(row);
         let dragging=m.kind==MouseEventKind::Drag(left);
         if dragging && self.paper.drag!=Some(index) {return true;}
         let now=Instant::now();
         let line=!dragging && self.tab==1 && self.paper.click.is_some_and(|(t,i,x,y)|i==index && x==m.column && y==m.row && now.duration_since(t)<Duration::from_millis(500));
-        if self.page == Page::Live && self.return_view.is_none() && !dragging && m.modifiers.is_empty()
-            && self.owner_point(index, pos) {
+        if self.page == Page::Live && click && self.owner_point(index, pos) {
             self.focus = 2;
             return true;
         }
-        if self.runtime.basis.is_some() || self.return_view.is_some() {
+        if self.page != Page::History || self.runtime.basis.is_some() || self.return_view.is_some() {
+            if click { self.show_read_only(m); }
             self.focus=2;
             let anchor = self.paper.read_selection.filter(|p| p.0 == index && (dragging || m.modifiers.contains(KeyModifiers::SHIFT)))
                 .map_or(pos, |(_,anchor,_)| anchor);
@@ -291,9 +312,15 @@ impl Inspector {
         }
         if self.working.paper_entry()!=Some(index) {
             if dragging || self.working.active && !self.working.leave_inline() {return true;}
-            self.working.launch(working::Command::Write,Some(self.grouping.id(self.entries[index].group)),Some(index),Some(&self.entries),self.tab);
+            self.working.resume_snapshot(index, self.tab);
+            if !self.working.inline() {
+                self.working.launch(working::Command::Write,Some(self.grouping.id(self.entries[index].group)),Some(index),Some(&self.entries),self.tab);
+            }
         }
-        let Some(input)=self.working.paper_input() else {return true;};
+        let Some(input)=self.working.paper_input() else {
+            if click { self.show_read_only(m); }
+            return true;
+        };
         if line {input.place_text_position(bounds.1,Some(bounds.0));self.paper.click=None;self.paper.drag=None;}
         else {
             let (caret,anchor)=input.text_position(); let extend=dragging || m.modifiers.contains(KeyModifiers::SHIFT);
@@ -308,6 +335,46 @@ impl Inspector {
 mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn clicking_between_sibling_entries_keeps_both_edits_visible_until_discard() {
+        let mut v = Inspector::new(Owner::Managed(Uuid::nil(), Uuid::nil()), "owner".into());
+        v.task_id = Some(Uuid::nil());
+        for label in ["Task title", "Task request"] {
+            v.entries.push(Entry { group: 5, label: label.into(), text: "original".into(), tool: None,
+                formatted: None, estimate: None, available: true, truncated: false, timestamp_ms: None });
+        }
+        v.rebuild();
+        v.row = v.rows.iter().position(|n| *n == Node::Category(5)).unwrap();
+        v.set_tab(1);
+        let mut term = Terminal::new(TestBackend::new(140, 48)).unwrap();
+        let mut draw = |v: &mut Inspector| { term.draw(|f| v.draw(f, &mut Scene::default())).unwrap(); };
+        draw(&mut v);
+        let area = v.paper.area;
+        let click = |row| MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: area.x,
+            row: area.y + row, modifiers: KeyModifiers::NONE };
+        let mut clip = Clipboard::Memory(String::new());
+        for (index, text) in ["first\n", "second\n"].into_iter().enumerate() {
+            let row = v.paper.sections[index].start;
+            v.mouse(click(row as u16), &mut clip);
+            v.paste(text);
+            draw(&mut v);
+        }
+        assert_eq!(v.copy_text(false).as_ref(), "first\noriginal\n\nsecond\noriginal");
+        let gap = v.paper.sections[1].start - 1;
+        v.mouse(click(gap as u16), &mut clip);
+        v.paste("ignored");
+        assert!(!v.working.paper_focused());
+        assert_eq!(v.working.paper_text(1, ""), "second\noriginal");
+        v.mouse(click(0), &mut clip);
+        assert!(v.working.can_save_text());
+        v.working.save_text();
+        v.working.discard_all();
+        draw(&mut v);
+        assert_eq!(v.copy_text(false).as_ref(), "first\noriginal\n\noriginal");
+        assert_eq!(v.paper.sections[1].projection.logical_count(), 1);
+        assert!(v.entries.iter().all(|e| e.text == "original"));
+    }
 
     #[test]
     fn click_edits_the_pictured_entry_without_replacing_the_category_page() {

@@ -6,8 +6,8 @@ use trackr_agent_tools::{ApiClient, print_json};
 #[derive(Parser)]
 #[command(
     name = "trackr-image",
-    about = "Import explicit local image files as ordered OMP image content blocks",
-    after_help = "Uses TASK_TRACKER_API_URL (intentional default http://127.0.0.1:8000). TASK_TRACKER_PROJECT_ID is ignored; project selectors are not accepted. FILE paths refer to the backend host, not a remote CLI host. Use absolute paths, ~/ paths (intentional backend HOME expansion) or local file:// URLs; relative paths reject. Imports are atomic: 1..20 regular files, PNG/JPEG/GIF/WebP magic, 10 MiB each and 32 MiB decoded total. Exact bytes are returned as {images:[{type:\"image\",data:\"BASE64\",mimeType:\"...\"}]}. No URL fetching, writes, task creation, model execution or receipts."
+    about = "Import local images as OMP image blocks in the order given",
+    after_help = "Uses TASK_TRACKER_API_URL (default http://127.0.0.1:8000). TASK_TRACKER_PROJECT_ID is ignored. Project selectors aren't accepted.\n\nFILE refers to the backend host, which may differ from the CLI host. Use an absolute path, a ~/ path (expanded using the backend's HOME) or a local file:// URL. Relative paths aren't supported.\n\nImport 1–20 regular files. The file signature must match PNG, JPEG, GIF or WebP. Limits: 10 MiB each and 32 MiB decoded in total. Either all files import or none do. The result contains the original bytes: {images:[{type:\"image\",data:\"BASE64\",mimeType:\"...\"}]}. This command doesn't fetch URLs, write files, create tasks, run models or issue receipts."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -16,7 +16,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Read image files on the backend host; return one {images:[...]} envelope.
+    /// Read image files on the backend host and return one {images:[...]} object.
     Import {
         #[arg(value_name = "FILE", required = true, num_args = 1..=20)]
         files: Vec<String>,

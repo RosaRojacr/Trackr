@@ -9,7 +9,8 @@ mod catalog;
 mod passage;
 #[cfg(test)]
 mod tests;
-use catalog::{Public, Source};
+pub(super) use catalog::Public;
+use catalog::Source;
 
 struct FieldMatches {
     source: Source,

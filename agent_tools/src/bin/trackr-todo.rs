@@ -6,8 +6,8 @@ use trackr_agent_tools::{ApiClient, ApiError, parse_id, print_json, read_json};
 #[derive(Debug, Parser)]
 #[command(
     name = "trackr-todo",
-    about = "Inspect native OMP todos, explicitly bind sources, and submit guarded native operations",
-    after_help = "Uses TASK_TRACKER_API_URL (default http://127.0.0.1:8000). Every project command requires --project-id; TASK_TRACKER_PROJECT_ID and backend selection are ignored. Sources are global and read-only here: no publication tokens or enrollment authority are accepted or synthesized. Full backend JSON is printed, including HTTP rejection JSON; transport/HTTP failures exit unsuccessfully. An HTTP success or pending transition is NOT native acknowledgement. Inspect outcome and transitions until a committed native receipt arrives. No automatic retries, guard refreshes, operation UUID generation, or optimistic completion. Keep the exact operation JSON, UUID and guards; after rejection/staleness refresh sources, bindings and lists explicitly before deciding on a new request. On uncertainty inspect transitions/history before replaying the identical UUID/body. Closed means completed + abandoned, not successful execution."
+    about = "Inspect native OMP todos, link sources to projects and submit native operations",
+    after_help = "Uses TASK_TRACKER_API_URL (default http://127.0.0.1:8000). For project commands, always pass --project-id. The CLI ignores TASK_TRACKER_PROJECT_ID and the backend's selected project. Sources are global and read-only here. The CLI doesn't accept or generate publication tokens or enrollment credentials.\n\nThe CLI prints the full backend JSON, including HTTP errors, and exits with an error on HTTP or transport failures. Neither HTTP success nor a pending transition confirms a native change. Check outcome and transitions until you see a committed native receipt. Closed includes both completed and abandoned items. It doesn't mean they all succeeded.\n\nKeep the exact operation JSON, UUID and guards. The CLI doesn't retry, refresh guards, generate UUIDs or mark work complete on its own. After a rejection or stale request, refresh sources, bindings and lists before deciding what to submit. If the result is unclear, inspect transitions and history before resending the identical UUID and body."
 )]
 struct Arguments {
     #[command(subcommand)]
@@ -16,13 +16,13 @@ struct Arguments {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// List public native source snapshots and live/stale/offline freshness globally.
+    /// List public snapshots for all native sources and show which are live, stale or offline.
     Sources,
     /// List explicit source bindings for one project, including capability and revision.
     Bindings(ProjectArguments),
-    /// Create only: sends expected_revision:null; explicitly accept an observed source.
+    /// Create a binding for a source you've inspected. Sends expected_revision:null and never updates a binding.
     BindingCreate(BindingArguments),
-    /// Update only: require the exact observed todo binding revision (not workspace revision).
+    /// Update an existing binding using the todo binding revision you read, not the workspace revision.
     BindingUpdate {
         #[command(flatten)]
         binding: BindingArguments,
@@ -40,28 +40,28 @@ enum Command {
         #[arg(long, value_parser = parse_id)]
         operation_id: String,
     },
-    /// List full current and historical projections; preserves phases, items and blockers.
-    /// Persisted creation order is oldest first. Ordinary task graphs use the last exact task_id
-    /// match, even if absent or historical; never match by title/shared agent.
-    /// Native evidence overrides authored preview without rewriting task_kind or adding tasks.
-    /// Grouped children show containment/order, not parallel work. Preserve present, current,
-    /// synchronization and identity_ambiguous; closed includes abandoned, not execution success.
-    /// Kanban and Graph use compact title chevrons for nonempty checklists: right when collapsed,
-    /// down when expanded. Ordinary tasks reserve no slot. F10 remains a keyboard-only TUI shortcut.
-    /// Graph mouse disclosure preserves the viewport anchor, including Loop-owned lists,
-    /// so repeated collapse/expand clicks stay on the same control at fractional zoom.
-    /// Standard parents with checklist items use teal #2dd4bf in both views and their inspector.
-    /// Native initialization updates that accent without changing task_kind. Collapse/completion
-    /// retain teal; an absent or empty latest projection restores the ordinary palette.
-    /// Graph paths join actual first/last item boundaries, clear phase borders, and omit a final
-    /// outgoing checklist shaft when no next task exists.
-    /// Ordinary Graph stacks parents and every checklist item vertically; scroll to later steps.
-    /// Zoom and viewport height never wrap items into horizontal columns.
-    /// Active, unfinished lists open automatically; inactive or finished lists start collapsed.
-    /// Overrides survive polls/view switches until activity, completion or generation changes.
-    /// Full tree-indented steps remain readable by scrolling; disclosure never edits native state.
+    /// List current and historical checklists, including phases, items and blockers, oldest first.
+    ///
+    /// For ordinary tasks, Graph uses the last exact task_id match, even if it's historical or marked
+    /// absent. Never match by title or shared agent. Native data takes precedence over the saved preview
+    /// without changing task_kind or adding tasks. Grouping shows nesting and order, not parallel work.
+    /// Keep present, current, synchronization and identity_ambiguous. Closed includes abandoned items
+    /// and doesn't imply success.
+    ///
+    /// In Kanban and Graph, a chevron beside the title points right when collapsed and down when expanded.
+    /// Tasks without checklist items reserve no space for it. F10 toggles a checklist in the TUI only.
+    /// Clicking the chevron in Graph keeps it under the pointer, even for Loop checklists at fractional zoom.
+    /// Active unfinished lists open automatically. Others start collapsed. Your choice survives refreshes
+    /// and view switches until activity, completion or generation changes. Expanding a list doesn't edit it.
+    ///
+    /// Standard tasks with checklist items turn teal (#2dd4bf) in both views and the inspector.
+    /// Native initialization updates the color without changing task_kind. The color stays after
+    /// collapse or completion and resets when the latest list is empty or absent.
+    /// Graph connects the first and last item edges without crossing phase borders. There's no outgoing
+    /// line after the final task. In ordinary Graph, parents and indented steps stack vertically.
+    /// Scroll to see all steps. Zoom and window height never split them into columns.
     Lists(ProjectArguments),
-    /// Read one bounded immutable history page; no automatic pagination or item resurrection.
+    /// Read one page of immutable history. This won't fetch more pages or restore items.
     History {
         #[command(flatten)]
         list: ListArguments,
@@ -72,11 +72,11 @@ enum Command {
         #[arg(long)]
         cursor: Option<u64>,
     },
-    /// Read durable pending/applied/replayed/rejected/uncertain transition evidence.
+    /// Show saved transitions and their status: pending, applied, replayed, rejected or uncertain.
     Transitions(ListArguments),
     /// Submit one native operation, not a local status edit; requires an explicit edit binding.
     #[command(
-        after_help = "Pass exactly one of --operation-json JSON or --operation-file FILE (- reads stdin). Native operations are init, start, done, rm, drop, block, unblock, append. The operation object is passed through without trimming text, remapping statuses, or dropping fields; Rust/native validation is authoritative. All guards and a caller-retained operation UUID are required. --expected-generation-id-json takes the observed generation as a JSON string (including quotes) or explicit null; omission is forbidden. Only a current, live, committed, unambiguous list in a ready matching workspace is writable. One unresolved transition per source. Backend outcome may be pending, rejected or uncertain; no success message substitutes for a native receipt."
+        after_help = "Choose exactly one: --operation-json JSON or --operation-file FILE (- reads stdin). Native operations: init, start, done, rm, drop, block, unblock, append. The CLI passes the object unchanged to Rust and the native runtime for validation. It doesn't trim text, remap statuses or drop fields.\n\nSupply all guards and keep the operation UUID. For --expected-generation-id-json, copy the observed generation as a quoted JSON string or explicit null. This flag is required.\n\nYou can edit only the current, live, committed list in its matching ready workspace, and only if its identity is unambiguous. Each source can have only one unresolved transition. The backend may report pending, rejected or uncertain. Only a native receipt confirms the change."
     )]
     Transition {
         #[command(flatten)]

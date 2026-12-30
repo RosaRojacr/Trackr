@@ -114,9 +114,9 @@ impl FieldEdit {
                 b'"' | b'\\' | 8 | 9 | 10 | 12 | 13 => 2, 0..=31 => 6, _ => 1,
             }).sum::<usize>()
         };
-        let problem = if outside + size > limit { Some("Descriptor byte limit exceeded · shorten the field before saving") }
+        let problem = if outside + size > limit { Some("Tool definition too large. Shorten this field before saving.") }
             else if self.encoding == Encoding::Name && (text.trim().is_empty() || text.chars().any(char::is_control)) {
-                Some("Tool name must be nonblank and contain no controls")
+                Some("Enter a tool name without control characters. It can’t be blank.")
             } else if self.encoding == Encoding::Object && (!text.trim_start_matches(JSON_SPACE).starts_with('{') || serde_json::from_str::<Unique>(text).is_err()) {
                 Some("Parameters must be one JSON object with unique keys")
             } else { None };

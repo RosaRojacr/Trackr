@@ -18,50 +18,47 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Show the current queue state.
-    /// A managed completion or cleanup hold can block admission without clearing Play intent.
-    /// With Play armed and no eligible work, idle_wait identifies the observed task,
-    /// named owner (if recorded), stage, first-observed time and next readback.
-    /// Inspect trackr-task goal-attempts TASK_UUID in the same project; neither read grants admission.
-    /// A missing outcome may schedule read-only reconciliation. Check the linked
-    /// attempt and effect checkpoint before considering any further action.
+    /// A completion or cleanup hold can prevent new work while Play is on.
+    /// If nothing can run, idle_wait shows the task, named owner (if recorded),
+    /// stage, when the wait was first seen and when Trackr will check again.
+    /// Run trackr-task goal-attempts TASK_UUID in the same project for details.
+    /// Neither command lets work start. A missing outcome may trigger a read-only
+    /// check. Inspect the linked attempt and effect checkpoint before taking action.
     Show,
-    /// Arm playback, resuming automatically after any quota hold clears.
-    /// A maintenance hold also blocks new admission: Play arms intent without
-    /// bypassing the hold. Existing active turns are not paused by maintenance.
-    /// Play is not retry permission: it does not release a waiting or escalated goal,
-    /// change owners, answer a decision or authorize replay of uncertain effects.
-    /// Startup restores recorded intent; explicit Pause stays paused.
+    /// Turn on playback. Work resumes automatically when quota allows.
+    /// During maintenance, Play saves your choice but won't start new work.
+    /// Active turns can finish. Play doesn't release a waiting or escalated goal,
+    /// change owners, answer a decision or authorize a retry when the result is unknown.
+    /// Trackr remembers Play and Pause across restarts.
     ///
-    /// On Linux the backend best-effort inhibits idle lock and sleep while any
-    /// ordinary QueueState.playing is true (including quota waits), or any
-    /// orchestration/routing work is active and unpaused, across all workspaces
-    /// regardless of Active/AFK
-    /// or dashboard visibility. D-Bus failures log backend diagnostics without
-    /// changing playback. No system timeout changes or forced unlock; explicit
-    /// user lock remains allowed.
+    /// On Linux, Trackr tries to prevent idle lock and sleep while QueueState.playing
+    /// is true in any workspace (including quota waits) or while orchestration or
+    /// routing is active and unpaused. This applies in Active and AFK modes, even
+    /// with the dashboard closed. The backend logs D-Bus errors without changing
+    /// playback. Trackr won't change system timeouts, unlock your screen or prevent
+    /// you from locking it manually.
     ///
-    /// Pause, cancel, terminal completion, failure or project closure releases
-    /// handles only when no other project/scope requests playback; backend
-    /// shutdown releases them too.
+    /// After Pause, cancellation, completion, failure or project closure, Trackr
+    /// releases the lock and sleep inhibitors only if no other work requests playback.
+    /// Shutting down the backend releases them all.
     Play,
     /// Pause playback, preventing automatic resumption after a quota reset.
     ///
-    /// Pause also holds an active agent's continuation. For an upgrade that must
-    /// let current work finish, use trackr-promote's admission-only maintenance
-    /// handoff rather than Pause.
+    /// Pause also prevents an active agent from continuing. For upgrades that must
+    /// let current work finish, use an admission-only maintenance hold instead.
+    /// The legacy trackr-promote handoff uses this kind of hold and can publish to GitHub.
     ///
-    /// On Linux this releases best-effort idle-lock/sleep inhibition only when no
-    /// project/scope in this backend still requests playback: ordinary playing
-    /// or active unpaused orchestration/routing work. Cancel, terminal completion, failure
-    /// and project closure have the same aggregate release boundary; backend
-    /// shutdown releases all handles. Active/AFK and dashboard visibility do not
-    /// affect inhibition. D-Bus failures log backend diagnostics without changing
-    /// playback. No system timeout changes or forced unlock; explicit user lock
-    /// remains allowed.
+    /// On Linux, Trackr stops trying to prevent idle lock and sleep only when
+    /// playback is off and no orchestration or routing is active and unpaused
+    /// anywhere on this backend. This also applies after cancellation, completion,
+    /// failure or project closure. Shutting down the backend releases all inhibitors.
+    /// Active/AFK mode and dashboard visibility don't affect this behavior.
+    /// The backend logs D-Bus errors without changing playback. Trackr won't change
+    /// system timeouts, unlock your screen or prevent you from locking it manually.
     Pause,
     /// Show backend-wide quota usage and the automatic reset schedule.
     Usage,
-    /// Persist usage guard settings; does not change manual Play/Pause intent.
+    /// Save usage guard settings without changing Play or Pause.
     UsagePolicy {
         #[arg(long, action = clap::ArgAction::Set, required = true)]
         enabled: bool,

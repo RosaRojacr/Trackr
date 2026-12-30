@@ -162,7 +162,7 @@ impl App {
                 self.focus_sync.pending = Some(pane);
                 self.send(Work::NativeAgent(project_id, request));
             } else {
-                self.message = "Selected in Trackr only: Herdr supplied no verified occupancy; no focus was sent.".into();
+                self.message = "Selected in Trackr only. Herdr could not verify the agent in this pane, so Trackr did not request focus.".into();
                 if self.roster.active {
                     self.roster.feedback(&self.message);
                 }
@@ -199,7 +199,7 @@ impl App {
                 Ok(hierarchy)
             } else {
                 Err(super::network::Failure {
-                    message: "Herdr did not confirm the originally selected occupancy. No retry was made.".into(),
+                    message: "Herdr did not confirm focus on the selected agent. Trackr did not retry.".into(),
                     uncertain: true,
                 })
             }
@@ -208,7 +208,7 @@ impl App {
             Ok(hierarchy) => self.accept_hierarchy(hierarchy, true),
             Err(error) => {
                 self.focus_sync.observed = None;
-                self.message = format!("Agent focus failed: {}", error.message);
+                self.message = format!("Agent focus: {}", error.message);
                 if self.roster.active {
                     self.roster.feedback(&self.message);
                 }

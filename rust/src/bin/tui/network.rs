@@ -19,7 +19,7 @@ use reqwest::{Method, blocking::Client};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use super::{form::Form, models::Model};
+use super::{form::Form, models::Catalog};
 use herdr_trackr::project_saves::{
     ArchivedProjectHistory, LoadedProject, ProjectSaveList, SavedProject,
 };
@@ -126,7 +126,7 @@ pub enum Update {
     Deleted(String, Result<(), String>),
     Cleaned(uuid::Uuid, u64, Result<herdr_trackr::types::CleanupCompletedResponse, Failure>),
     ProjectNativeSource(uuid::Uuid, u64, Result<ProjectNativeSource, String>),
-    Models(uuid::Uuid, u64, Result<Vec<Model>, String>),
+    Models(uuid::Uuid, u64, Result<Catalog, String>),
     Connection(super::connection::Response),
     Todo(super::todos::Response),
     Screenshot { release: bool, message: Option<String> },
@@ -318,8 +318,7 @@ pub fn worker(base: String) -> anyhow::Result<(Sender<Work>, Sender<Update>, Rec
             if catalog_updates.send(Update::ProjectNativeSource(id, serial, source)).is_err() {
                 break;
             }
-            let models = catalog_api.get::<super::models::Catalog>("/api/models")
-                .map(|catalog| catalog.models).map_err(|e| e.message);
+            let models = catalog_api.get::<Catalog>("/api/models").map_err(|e| e.message);
             if catalog_updates.send(Update::Models(id, serial, models)).is_err() {
                 break;
             }
@@ -459,7 +458,7 @@ pub fn worker(base: String) -> anyhow::Result<(Sender<Work>, Sender<Update>, Rec
                 Work::UserPresence(mode) => Update::UserPresence(
                     api.request(Method::PUT, "/api/presence", Some(json!({"mode": mode})), false)
                         .map_err(|error| if error.uncertain {
-                            format!("{} Mode change outcome unknown; refresh before trying again.", error.message)
+                            format!("{} Mode change not confirmed. Refresh before trying again.", error.message)
                         } else { error.message }),
                 ),
                 Work::Screenshot(action, local, forward) => api.screenshot(action, local, forward),
@@ -491,7 +490,7 @@ pub fn worker(base: String) -> anyhow::Result<(Sender<Work>, Sender<Update>, Rec
                         false,
                     ).map_err(|error| {
                         if error.uncertain {
-                            format!("{} Import outcome unknown; refresh projects before retrying to avoid duplicate imports.", error.message)
+                            format!("{} The project may already be imported. Refresh Projects before trying again to avoid duplicates.", error.message)
                         } else {
                             error.message
                         }
@@ -608,7 +607,7 @@ pub fn worker(base: String) -> anyhow::Result<(Sender<Work>, Sender<Update>, Rec
                     )
                     .map_err(|error| {
                         if error.uncertain {
-                            "Duplicate outcome unknown; refresh before trying again.".into()
+                            "The task may already have been duplicated. Refresh before trying again.".into()
                         } else {
                             error.message
                         }
@@ -628,7 +627,7 @@ pub fn worker(base: String) -> anyhow::Result<(Sender<Work>, Sender<Update>, Rec
                     )
                     .map_err(|error| {
                         if error.uncertain {
-                            format!("Status outcome unknown: {} Review refreshed task and queue state before another move. No retry was made.", error.message)
+                            format!("Status change not confirmed: {} Trackr did not retry. Check the task and queue after the refresh before moving another task.", error.message)
                         } else {
                             error.message
                         }
@@ -665,7 +664,7 @@ pub fn worker(base: String) -> anyhow::Result<(Sender<Work>, Sender<Update>, Rec
                 Work::Delete(id) => {
                     let result = api.delete(&format!("/api/tasks/{id}")).map_err(|error| {
                         if error.uncertain {
-                            "Delete outcome unknown; refresh the board before trying again.".into()
+                            "The task may already be deleted. Refresh the board before trying again.".into()
                         } else {
                             error.message
                         }
@@ -702,9 +701,10 @@ pub fn worker(base: String) -> anyhow::Result<(Sender<Work>, Sender<Update>, Rec
                 Work::Save(mut form) => {
                     let result = api.save(&mut form).map_err(|error| {
                         if error.uncertain {
-                            format!("{} Outcome unknown; cancel and refresh before making another save. Confirmed creations are retained.", error.message)
-                        } else if form.notice.is_empty() { error.message }
-                        else { format!("{} {} Already-created items are retained for retry.", error.message, form.notice) }
+                            format!("{} Save not confirmed. Cancel and refresh before saving again. Anything already created will be kept.", error.message)
+                        } else {
+                            error.message
+                        }
                     });
                     Update::Saved(form, result)
                 }
@@ -712,16 +712,11 @@ pub fn worker(base: String) -> anyhow::Result<(Sender<Work>, Sender<Update>, Rec
                     let result = api.generate_list(&mut form).map_err(|error| {
                         if error.uncertain {
                             format!(
-                                "{} Outcome unknown; cancel and refresh before creating another list.",
+                                "{} The list may already exist. Cancel and refresh before creating another.",
                                 error.message
                             )
-                        } else if form.notice.is_empty() {
-                            error.message
                         } else {
-                            format!(
-                                "{} {} Already-created hierarchy items are retained for retry.",
-                                error.message, form.notice
-                            )
+                            error.message
                         }
                     });
                     Update::ListGenerated(form, result)
@@ -780,7 +775,7 @@ impl Api {
         let release = matches!(local, LocalScreenshot::Ready(_));
         let message = match forward(action) {
             Ok(true) => Some("Screenshot action sent to the active Trace Helper window.".into()),
-            Err(error) => Some(format!("Screenshot routing rejected: {error:#}")),
+            Err(error) => Some(format!("Could not forward the screenshot action: {error:#}")),
             Ok(false) => match local {
                 LocalScreenshot::Suppressed => None,
                 LocalScreenshot::Unavailable(message) => Some(message.into()),
@@ -809,7 +804,7 @@ impl Api {
                 state.directory,
             ),
             Err(error) => format!("Screenshots: {}{}", error.message, if error.uncertain {
-                " Read Screenshots state before another prompt; no retry was made."
+                " Trackr did not retry. Check Screenshots before sending another prompt."
             } else { "" }),
         }
     }
@@ -861,7 +856,7 @@ impl Api {
             return Ok(current);
         }
         let body = serde_json::to_value(answer).map_err(|error| Failure {
-            message: format!("Cannot encode answer: {error}"),
+            message: format!("Could not prepare your answer: {error}"),
             uncertain: false,
         })?;
         match self.request(Method::POST, &format!("{path}/answer"), Some(body), false) {
@@ -924,7 +919,7 @@ impl Api {
     ) -> Result<herdr_trackr::types::CleanupCompletedResponse, Failure> {
         if self.project_id != Some(project) {
             return Err(Failure {
-                message: "Clean-up project changed; no tasks were deleted.".into(),
+                message: "The selected project changed. Clean-up did not delete any tasks.".into(),
                 uncertain: false,
             });
         }
@@ -1030,15 +1025,15 @@ impl Api {
         }
         let response = request.send().map_err(|error| Failure {
             message: if error.is_timeout() {
-                "The backend did not respond in time.".into()
+                "The Trackr server did not respond in time.".into()
             } else {
-                "Could not reach the backend.".into()
+                "Could not reach the Trackr server.".into()
             },
             uncertain: writing && !error.is_connect(),
         })?;
         let status = response.status();
         let bytes = response.bytes().map_err(|_| Failure {
-            message: "Could not read the backend response.".into(),
+            message: "Could not read the response from the Trackr server.".into(),
             uncertain: writing,
         })?;
         if !status.is_success() {
@@ -1052,7 +1047,7 @@ impl Api {
                         .or_else(|| value.get("message").and_then(Value::as_str))
                 })
                 .map(str::to_owned)
-                .unwrap_or_else(|| format!("The backend rejected the request ({status})."));
+                .unwrap_or_else(|| format!("The Trackr server returned an error ({status})."));
             return Err(Failure {
                 message,
                 // A received planner rejection confirms no generated tasks, but admission
@@ -1061,7 +1056,7 @@ impl Api {
             });
         }
         serde_json::from_slice(&bytes).map_err(|_| Failure {
-            message: "The backend returned an invalid response.".into(),
+            message: "The Trackr server returned an invalid response.".into(),
             uncertain: writing,
         })
     }
@@ -1069,7 +1064,7 @@ impl Api {
     fn require_project_scope(&self, path: &str) -> Result<(), Failure> {
         if self.project_id.is_none() && Self::project_scoped_path(path) {
             return Err(Failure {
-                message: "Wait for workspace creation to be confirmed, or select an existing workspace before submitting work.".into(),
+                message: "Wait for the new workspace to be confirmed or select an existing workspace before submitting work.".into(),
                 uncertain: false,
             });
         }
@@ -1090,7 +1085,7 @@ impl Api {
             ))
             .send()
             .map_err(|error| Failure {
-                message: "Could not complete deletion.".into(),
+                message: "Could not confirm the deletion.".into(),
                 uncertain: !error.is_connect(),
             })?;
         if response.status().is_success() {
@@ -1102,7 +1097,7 @@ impl Api {
             .pointer("/detail/message")
             .and_then(Value::as_str)
             .or_else(|| payload.get("detail").and_then(Value::as_str))
-            .unwrap_or("The backend rejected deletion.")
+            .unwrap_or("The Trackr server did not confirm the deletion.")
             .to_owned();
         Err(Failure {
             message,
@@ -1114,7 +1109,7 @@ impl Api {
         if form.uncertain {
             return Err(Failure {
                 message:
-                    "A previous save has an unknown outcome. Cancel and refresh before saving again."
+                    "The last save was not confirmed. Cancel and refresh before saving again."
                         .into(),
                 uncertain: true,
             });
@@ -1129,7 +1124,7 @@ impl Api {
     fn generate_list(&self, form: &mut Form) -> Result<TaskList, Failure> {
         if form.uncertain {
             return Err(Failure {
-                message: "A previous list request has an unknown outcome. Cancel and refresh before creating another list.".into(),
+                message: "The list may already exist. Cancel and refresh before creating another.".into(),
                 uncertain: true,
             });
         }
@@ -1189,7 +1184,7 @@ impl Api {
             }),
             TaskKind::AskUser => {
                 let agent_id = form.agent_id().ok_or_else(|| Failure {
-                    message: "A Ask User agent is required.".into(),
+                    message: "Select an agent for Ask User.".into(),
                     uncertain: false,
                 })?;
                 let agent_name = form
@@ -1199,7 +1194,7 @@ impl Api {
                     .find(|agent| agent.id == agent_id)
                     .map(|agent| agent.name.clone())
                     .ok_or_else(|| Failure {
-                        message: "The selected Ask User agent is unavailable.".into(),
+                        message: "The selected Ask User agent is unavailable. Choose another agent.".into(),
                         uncertain: false,
                     })?;
                 Some(TaskConfig::AskUser {
@@ -1273,12 +1268,12 @@ impl Api {
             return Err(Failure { message: "No Orchestrate draft is open.".into(), uncertain: false });
         };
         if self.project_id != Some(draft.project_id) {
-            return Err(Failure { message: "Workspace changed. Your goals draft was not submitted.".into(), uncertain: false });
+            return Err(Failure { message: "The workspace changed. Trackr did not submit your goals draft.".into(), uncertain: false });
         }
         self.prepare_context(form)?;
         let ask_user_target = if form.requires_target() {
             let agent_id = form.agent_id().ok_or_else(|| Failure {
-                message: "An Ask User target is required.".into(),
+                message: "Select an agent for Ask User.".into(),
                 uncertain: false,
             })?;
             let agent = form
@@ -1287,7 +1282,7 @@ impl Api {
                 .iter()
                 .find(|agent| agent.id == agent_id)
                 .ok_or_else(|| Failure {
-                    message: "The selected Ask User target is unavailable.".into(),
+                    message: "The selected Ask User agent is unavailable. Choose another agent.".into(),
                     uncertain: false,
                 })?;
             Some(json!({
@@ -1300,7 +1295,7 @@ impl Api {
         };
         let goals = form.goals.as_mut().expect("Orchestrate draft checked above");
         let super::form::GoalsBase::Ready(revision) = goals.base else {
-            return Err(Failure { message: "Read current workspace goals before orchestrating.".into(), uncertain: false });
+            return Err(Failure { message: "Load the current workspace goals before using Orchestrate.".into(), uncertain: false });
         };
         // The response returns tasks, not a new goals revision. Even a planning
         // failure can follow a successful goals write. Never silently rebase.
@@ -1318,7 +1313,7 @@ impl Api {
             })),
             false,
         ).map_err(|mut error| {
-            error.message.push_str(" Draft kept. Copy it before reopening Orchestrate to read the current goals.");
+            error.message.push_str(" Your draft is still here. Copy it before reopening Orchestrate to check the current goals.");
             error
         })
     }
@@ -1326,7 +1321,7 @@ impl Api {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{form::Field, input::Input};
+    use super::super::{form::Field, input::Input, models::Model};
     use super::*;
     use std::{
         io::{Read, Write},

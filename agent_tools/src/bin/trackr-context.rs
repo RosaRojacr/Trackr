@@ -1,3 +1,5 @@
+#[path = "trackr-context/inputs.rs"]
+mod inputs;
 #[path = "trackr-context/preset.rs"]
 mod preset;
 
@@ -22,30 +24,33 @@ struct Arguments {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// List, read or change real model inputs for yourself or one exact agent.
+    Inputs(inputs::Args),
     /// Save or load private presets for one explicitly pinned agent. No HTTP, fallback, or retry.
     #[command(subcommand)]
     Preset(preset::Command),
     /// Inspect or edit current OMP context through the selected owner's Unix socket.
     /// TRACKR_CONTEXT_TRUSTED_LOCAL_SOCKET explicitly trusts all processes of the backend's
     /// non-root login for owner operations only. Unset: use the separate operator socket.
-    /// Read the exact owner first. live.snapshot.entries describes loaded context; live.entries lists editable targets.
-    /// live.leaf_bindings names exact pairs {entry_index,target_id} in this one sample; no match by name or text.
-    /// Missing support leaves the native projection read-only. A standalone OMP destination can have no loaded leaf.
+    /// Read the selected owner first. live.snapshot.entries shows loaded context. live.entries lists editable targets.
+    /// Use the {entry_index,target_id} pairs in live.leaf_bindings from this read only. Don't match by name or text.
+    /// Without this support, the native view is read-only. A standalone OMP destination may have no loaded leaf.
     /// Optional live.snapshot.local_sources distinguishes current_file (separately authorized file text)
     /// from bundled_template (literal OMP package text). Neither is a loaded span, history, or write target.
-    /// Omission means no reference disclosed. No caller-supplied path or public task read.
+    /// If the field is missing, no reference was shared. You can't supply a path or use a public task read.
     /// `authored` is separate SQLite-owned text, not a live/file/draft selector.
-    /// Native builtin/custom definitions are read-only. The TUI formats them; this command returns the disclosed raw string.
-    /// Editing a tool field on an operator-selected authored reference uses the same guarded edit_entry, not a registry write.
-    /// For durable edits from a live selection, copy its live_scope to expected_scope to pin session and epoch.
+    /// The loaded definitions are snapshots. Use `inputs` for editable future request rows;
+    /// editing an authored reference doesn't update the registry.
+    /// For saved edits based on a live selection, copy live_scope to expected_scope to pin the session and epoch.
     /// Authored category and entry changes can save while OMP is busy. Live text still requires an idle sample.
-    /// For guarded CRUD use op "author", expected_revision from this owner's read, and a "change" object with "action":
-    /// create_category, create_entry, rename, move, edit_entry, delete or import. parent_id:null selects root.
+    /// To edit authored context, send op "author", expected_revision from this owner's read and a "change" object with "action":
+    /// create_category, create_entry, rename, move, edit_entry, delete, delete_subtree or import. parent_id:null selects root.
     /// Rename a built-in category's display label with op "rename_builtin_category", its stable "category"
     /// ID and "name", plus expected_revision (and expected_scope for a live selection). Read .category_names
     /// for saved overrides. These labels do not alter provider inputs or travel in preset archives.
     /// "reference" stays private to the operator; "next_request" contributes its exact body as a policy note.
-    /// Read .authored to export; import appends with fresh IDs. Nonempty category deletion is refused.
+    /// Read .authored to export; import appends with fresh IDs. Ordinary delete refuses nonempty categories.
+    /// delete_subtree takes a category id and removes that category and all its descendants in one revision.
     /// `revision` guards stored owner edits; `policy_revision` tracks effective notes/exclusions. OMP edits use the live stamp.
     /// For a conditional read, send op "read_since" with the returned session_id, stamp and live_scope.epoch.
     /// live_unchanged is meaningful only for that exact session, authority epoch and stamp.
@@ -53,17 +58,18 @@ enum Command {
     /// compare its fence and category_stamp to distinguish unrelated changes from a conflict.
     /// For `save_live`, send that session_id and stamp: text to add, id + text to replace, or id to remove.
     /// Omit expected_revision. Never resend an unconfirmed save without reading current context.
-    /// `live.request_inputs` is optional private producer data for this exact owner. A protected row is not an edit grant.
+    /// `live.request_inputs` may include private inputs for this owner. Seeing a protected row doesn't let you edit it.
     /// On read/read_since, `request_observation` can instead show the active turn's last locally serialized request inputs.
     /// This read-only receipt for `live_scope` is neither an idle live snapshot nor proof the provider received the request.
-    /// It has no stamp; never use its rows or revision to edit. Read again after the turn becomes idle.
+    /// It has no stamp; never use its rows or revision to edit. Only live.request_inputs can be writable.
     /// For `edit_request_input`, copy live_scope to expected_scope and supply session_id and stamp from this read (no expected_revision).
     /// `request_edit` takes revision, row id, action (replace/exclude/restore). Replace requires either text or exact media {mime,data}
     /// (canonical base64, PNG/JPEG/GIF/WebP, at most 1 MiB decoded). The operation changes future input, not source history.
-    /// Check the new owner sample and changed revision; an unconfirmed edit must not be replayed.
+    /// Read the owner again and check the new revision. Don't repeat an unconfirmed edit.
     /// `list_presets` lists ContextPresets/*.zip; `save_preset` and `load_preset` take
-    /// name (without .zip), session_id, stamp and expected_revision from one current read. Load replaces history as well as context;
-    /// no confirmation, model turn or tool replay. No public HTTP or MCP access.
+    /// name (without .zip), session_id, stamp and expected_revision from one current read.
+    /// Loading replaces both context and conversation history without asking for confirmation.
+    /// It doesn't start a model turn or replay tools. These operations aren't available over public HTTP or MCP.
     /// Category archives have separate list_category_presets / save_category_preset / load_category_preset
     /// operations; `trackr-context preset --help` provides typed commands for both scopes.
     /// Future-request policy (notes/exclusions) is separate. Source is a JSON file or "-" for stdin.
@@ -81,10 +87,10 @@ enum Command {
         #[arg(long)] disclosed_entries: bool,
         /// Also permit durable working copies for this selection; requires --disclosed-entries.
         #[arg(long, requires = "disclosed_entries")] draft: bool,
-        /// New file in a private 0700 directory, both supplied as an absolute path.
+        /// Absolute path for a new file in a private directory (mode 0700).
         #[arg(long)] grant_file: PathBuf,
     },
-    /// Read the exact target delegated through this private file; no selected-project default.
+    /// Read only the target authorized by this private file. The selected project isn't used as a default.
     Inspect {
         #[arg(long)] grant_file: PathBuf,
     },
@@ -167,6 +173,7 @@ fn execute(command: Command) -> Result<Value> {
     // The credential transport builds its own origin-pinned, no-redirect client.
     let client = ApiClient::from_env;
     match command {
+        Command::Inputs(args) => inputs::execute(args),
         Command::Preset(command) => preset::execute(command),
         Command::Owner { json_source } => {
             let request = read_owner(&json_source)?;

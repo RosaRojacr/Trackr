@@ -776,7 +776,7 @@ fn binding_ready(db: &Connection, binding: &TodoBinding, source: &TodoSource) ->
     let project = ready(db, binding.project_id)?;
     if witness(&project)? != binding.workspace || source.cwd != binding.workspace.cwd {
         return Err(conflict(
-            "Todo binding workspace witnesses changed; explicitly accept the source again",
+            "The workspace linked to this Todo list changed. Review and accept the source again.",
         ));
     }
     Ok(())
@@ -836,7 +836,7 @@ pub(crate) fn require_no_pending_db(db: &Connection, project: Uuid) -> Result<()
         [project.to_string()], |r| r.get(0))?;
     if busy {
         return Err(conflict(
-            "Resolve pending or delivered-uncertain native todo edits before rebinding or deleting the project",
+            "Resolve pending Todo edits and check any edits with unconfirmed delivery before relinking or deleting the project.",
         ));
     }
     Ok(())
@@ -881,7 +881,7 @@ pub fn recover(path: &Path) -> Result<()> {
         let mut transition: TodoTransition = decode(&raw)?;
         transition.outcome = TodoOutcome::Uncertain;
         transition.reason =
-            Some("Backend restarted after native delivery; awaiting exact source receipt".into());
+            Some("The backend restarted after sending the edit. Waiting for confirmation from the original source.".into());
         transition.updated_at_ms = now_ms();
         save_transition(&tx, &transition, None)?;
         let source = source_db(&tx, transition.source_id)?;
@@ -1381,7 +1381,7 @@ pub fn bind(path: &Path, project: Uuid, input: BindTodoSource) -> Result<TodoBin
     let workspace = ready(&tx, project)?;
     if workspace.workspace_binding.revision != input.expected_workspace_revision {
         return Err(conflict(
-            "Workspace revision changed; explicitly review the native source again",
+            "The workspace changed. Review the native source again.",
         ));
     }
     let source = source_db(&tx, input.source_id)?;
@@ -1396,7 +1396,7 @@ pub fn bind(path: &Path, project: Uuid, input: BindTodoSource) -> Result<TodoBin
     let witnesses = witness(&workspace)?;
     if witnesses.cwd != source.cwd {
         return Err(conflict(
-            "Native source cwd must exactly match the configured project cwd",
+            "The native source and the project must use the same working directory.",
         ));
     }
     if let Some(owner) = active_binding(&tx, source.id)? {
@@ -1416,7 +1416,7 @@ pub fn bind(path: &Path, project: Uuid, input: BindTodoSource) -> Result<TodoBin
         .any(|transition| transition.project_id != project)
     {
         return Err(conflict(
-            "Native source has unresolved effects owned by another project; binding cannot reroute them",
+            "Another project has unresolved changes on this source. Linking it here won't transfer those changes.",
         ));
     }
     let previous: Option<TodoBinding> = tx
@@ -1574,23 +1574,23 @@ pub fn transitions(path: &Path, project: Uuid, list: Uuid) -> Result<TodoTransit
 fn transition_guard(db: &Connection, transition: &TodoTransition) -> Result<()> {
     let source = source_db(db, transition.source_id)?;
     if source.connection_state != TodoConnectionState::Live {
-        return Err(conflict("Native source lease is not live"));
+        return Err(conflict("The native source is no longer connected."));
     }
     let binding = binding_db(db, transition.project_id, transition.binding_id)?;
     binding_ready(db, &binding, &source)?;
     if binding.capability != TodoCapability::Edit {
-        return Err(conflict("Explicit edit capability is required"));
+        return Err(conflict("You need explicit permission to edit this Todo list."));
     }
     let list = list_db(db, transition.project_id, transition.list_id)?;
     if !list.current || list.identity_ambiguous {
         return Err(conflict(
-            "Native list is historical or has ambiguous identity",
+            "This native list is historical or Trackr can't verify its identity.",
         ));
     }
     let request = &transition.request;
     let snapshot = &source.snapshot;
     if snapshot.durability != TodoDurability::Committed || snapshot.error.is_some() {
-        return Err(conflict("Native snapshot is not committed and writable"));
+        return Err(conflict("The native list must be saved and writable before you can edit it."));
     }
     if list.source_instance_id != request.source_instance_id
         || list.branch_id != request.branch_id
@@ -1603,7 +1603,7 @@ fn transition_guard(db: &Connection, transition: &TodoTransition) -> Result<()> 
         || snapshot.revision != request.expected_revision
     {
         return Err(conflict(
-            "Native source instance, branch, generation or revision changed; refresh the operation guards",
+            "The native session, branch, generation or revision changed. Refresh the list before editing.",
         ));
     }
     if managed_owner(db, &source)?.is_some_and(|owner| owner.project_id != transition.project_id) {
@@ -1670,7 +1670,7 @@ pub fn transition(
     transition_guard(&tx, &transition)?;
     if !source_transitions(&tx, list.source_id)?.is_empty() {
         return Err(conflict(
-            "Native source already has an unresolved transition",
+            "Resolve the pending change on this native source first.",
         ));
     }
     save_transition(&tx, &transition, Some(&request_json))?;
@@ -1835,7 +1835,7 @@ pub fn receipt(path: &Path, id: Uuid, input: TodoReceiptInput) -> Result<TodoTra
             && input.receipt.outcome != TodoOutcome::Uncertain
         {
             Some(
-                "Native effect reported without committed snapshot; awaiting committed receipt"
+                "The native source reported a change. Trackr is waiting for confirmation that the list was saved."
                     .into(),
             )
         } else {
@@ -2245,7 +2245,7 @@ fn replay_guard(db: &Connection, transition: &TodoTransition) -> Result<()> {
         || source.snapshot.durability != TodoDurability::Committed
     {
         return Err(conflict(
-            "Exact native replay requires a live committed source and active edit capability",
+            "To replay the edit, reconnect to the original source and verify that the list is saved and editing is enabled.",
         ));
     }
     let request = &transition.request;
@@ -2266,7 +2266,7 @@ fn replay_guard(db: &Connection, transition: &TodoTransition) -> Result<()> {
             && receipt_generation != Some(&source.snapshot.generation_id))
     {
         return Err(conflict(
-            "Native replay cannot move to another instance, branch or unproved generation",
+            "You can't replay an edit in another session, on another branch or in an unverified generation.",
         ));
     }
     Ok(())

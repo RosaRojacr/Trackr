@@ -13,7 +13,7 @@ const apiUrl = __TRACKR_API_URL_JSON__;
 const dashboardUnit = __TRACKR_DASHBOARD_UNIT_JSON__;
 const statePath = `${config}.extension.json`;
 const shellQuote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
-const recoveryHint = `To disable Trackr integration, run ${shellQuote(launcher)} --config ${shellQuote(config)} extension disable and restart OMP, or launch omp --no-extensions. Inspect any committed or uncertain task first; never replay it automatically.`;
+const recoveryHint = `Check any task that ran or may have run. Never retry it automatically. To disable the Trackr extension, run ${shellQuote(launcher)} --config ${shellQuote(config)} extension disable and restart OMP. To start OMP without extensions, run omp --no-extensions.`;
 
 function extensionEnabled(): boolean {
 	try {
@@ -50,7 +50,7 @@ export default async function trackr(pi: ExtensionAPI) {
 	try {
 		if (!extensionEnabled()) return;
 	} catch (error) {
-		console.error(`Trackr extension not loaded: invalid state at ${statePath}: ${error instanceof Error ? error.message : String(error)}. ${recoveryHint}`);
+		console.error(`Trackr couldn't load the extension. Invalid settings in ${statePath}: ${error instanceof Error ? error.message : String(error)}. ${recoveryHint}`);
 		return;
 	}
 	if (!hasManagedBridge()) {
@@ -75,17 +75,17 @@ export default async function trackr(pi: ExtensionAPI) {
 		installExternalSubagents(pi, statePath, todos);
 	}
 	pi.registerCommand("trackr", {
-		description: "Open Trackr, show next-launch status, or disable for the next launch",
+		description: "Open Trackr, check whether the extension will load next time, or disable it on restart",
 		handler: async (args, ctx) => {
 			const action = args.trim();
 			if (action && action !== "status" && action !== "disable") {
-				ctx.ui.notify("Usage: /trackr [status|disable]. Disable applies only after restarting OMP.", "error");
+				ctx.ui.notify("Usage: /trackr [status|disable]. Restart OMP for /trackr disable to take effect.", "error");
 				return;
 			}
 			try {
 				const result = await pi.exec(launcher, ["--config", config, ...(action ? ["extension", action] : [])], { timeout: action ? 5000 : 130000 });
 				if (result.killed) {
-					ctx.ui.notify(`Trackr command timed out. Inspect its status before retrying. ${recoveryHint}`, "error");
+					ctx.ui.notify(`The Trackr command timed out. Check its status before trying again. ${recoveryHint}`, "error");
 					return;
 				}
 				if (result.code !== 0) {
@@ -94,7 +94,7 @@ export default async function trackr(pi: ExtensionAPI) {
 				}
 				ctx.ui.notify(result.stdout.trim() || "Trackr dashboard is ready.", "info");
 			} catch (error) {
-				ctx.ui.notify(`Unable to launch Trackr: ${error instanceof Error ? error.message : String(error)}. ${recoveryHint}`, "error");
+				ctx.ui.notify(`Couldn't run the Trackr command: ${error instanceof Error ? error.message : String(error)}. ${recoveryHint}`, "error");
 			}
 		},
 	});

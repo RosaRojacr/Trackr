@@ -5400,7 +5400,7 @@
  	it("returns the submitted form data as JSON and each field's question and answer", async () => {
 --- a/packages/tui/CHANGELOG.md
 +++ b/packages/tui/CHANGELOG.md
-@@ -1,6 +1,10 @@
+@@ -1,6 +1,14 @@
  # Changelog
  
  ## [Unreleased]
@@ -5408,6 +5408,10 @@
 +### Added
 +
 +- Retained physical-bottom widgets through ANSI and native fullscreen rendering, authored Ask custom-input restrictions, and exact blocked Todo state with its blocker.
++
++### Fixed
++
++- Keep the input next to the latest transcript after output or slash-command notifications shrink with a physical-bottom widget; preserve native scrollback and the final widget band.
  
  ## [18.22.1] - 2026-11-17
  
@@ -5534,7 +5538,24 @@
  		const transientFloor = this.#syncTransientFloor(transientRows);
  		// Billable chrome excludes user-driven transient rows above their resting height and every
  		// billed row (those count at their current height below). Eligible chrome also excludes
-@@ -592,7 +602,14 @@
+@@ -538,8 +548,15 @@
+ 		// them, and replaying those rows would duplicate them while clearing
+ 		// history would lose them. Replays position themselves. Without native
+ 		// history the live viewport is the whole document and shrinks in place.
++		// A physical-bottom band pads the frame below the status line even when
++		// the input is not bottom-reaching. That padding is not an input anchor:
++		// filling its slack here would move the empty tail above the editor on
++		// the next paint. Keep it below the input unless completeScrollback
++		// explicitly requests the bottom-pinned input and its blank seam.
+ 		const filledHistoryRows =
+-			history?.kind === "replay" || !(history !== undefined || this.ui.hasProviderHistory())
++			(bottom.length > 0 && !completeScrollback) ||
++			history?.kind === "replay" ||
++			!(history !== undefined || this.ui.hasProviderHistory())
+ 				? undefined
+ 				: this.ui.getFilledHistoryRows();
+ 		// Once settled chrome has retired rows, shrinking it cannot pull those
+@@ -592,7 +609,14 @@
  			this.#retiredHeaderStart = Math.max(0, history.rows.length - visibleHeaderRows);
  		}
  		const painted = this.#paintHoverBand(mutable, spans);
@@ -5550,7 +5571,7 @@
  	}
  
  	/**
-@@ -647,6 +664,7 @@
+@@ -647,6 +671,7 @@
  				dock.push(...(this.#nativeDock ?? roots.slice(transcriptIndex + 1).filter(root => !tail.includes(root))));
  			}
  		}
@@ -5558,7 +5579,7 @@
  		const previous = this.#nativeSurface;
  		const nextMain = sameItems(previous.main, main) ? previous.main : main;
  		const nextDock = sameItems(previous.dock, dock) ? previous.dock : dock;
-@@ -654,6 +672,10 @@
+@@ -654,6 +679,10 @@
  			this.#nativeSurface = { main: nextMain, dock: nextDock };
  		}
  		return this.#nativeSurface;
@@ -5569,7 +5590,7 @@
  	}
  
  	/**
-@@ -825,7 +847,9 @@
+@@ -825,7 +854,9 @@
  	renderResizeFrame(viewport: ViewportSize): readonly string[] {
  		if (!this.#started || this.#stopped) return [];
  		const width = Math.max(1, viewport.columns);
@@ -5580,7 +5601,7 @@
  		const tail = this.#runtimeMounted
  			? this.#renderResizeTail(width, rows)
  			: this.#renderRoots([this.#bootstrapInputGap, this.editor, this.#statusHost], width);
-@@ -840,7 +864,8 @@
+@@ -840,7 +871,8 @@
  			header = this.#header.render(width);
  		}
  		const rendered = [...header, ...tail];
@@ -5590,7 +5611,7 @@
  	}
  
  	/** Replays committed presentation without changing logical retirement state. */
-@@ -1212,6 +1237,18 @@
+@@ -1212,6 +1244,18 @@
  		this.editor.composerFacts = component;
  	}
  
@@ -5609,7 +5630,7 @@
  	#disposeStartupStatus(): void {
  		this.#startupStatus?.dispose();
  		this.#startupStatus = undefined;
-@@ -1232,6 +1269,7 @@
+@@ -1232,6 +1276,7 @@
  		this.#billedChromeContracted = false;
  		this.#transientFloor = undefined;
  		this.ui.removeChild(this.#statusHost);
@@ -5617,7 +5638,7 @@
  		if (this.#runtimeMounted) {
  			for (const child of this.#runtimeChildren) this.ui.removeChild(child);
  		} else {
-@@ -1242,6 +1280,7 @@
+@@ -1242,6 +1287,7 @@
  		this.#runtimeChildren = children;
  		for (const child of children) this.ui.addChild(child);
  		this.ui.addChild(this.#statusHost);
@@ -5792,12 +5813,131 @@
  	it("single-question, single-select: Space does not submit the highlighted answer", () => {
 --- a/packages/tui/test/composer-inline-shrink.test.ts
 +++ b/packages/tui/test/composer-inline-shrink.test.ts
-@@ -1227,3 +1227,89 @@
+@@ -4,6 +4,7 @@
+ import { COMPOSER_DEFAULTS, Composer } from "@oh-my-pi/pi-tui/prompt/composer";
+ import { EditorTopGap, setEditorGapComposerShape } from "@oh-my-pi/pi-tui/prompt/editor-top-gap";
+ import { TranscriptContainer } from "@oh-my-pi/pi-tui/chrome/transcript-container";
++import { StatusNotice } from "@oh-my-pi/pi-tui/chrome/status-notice";
+ import { initTheme } from "@oh-my-pi/pi-tui/theme";
+ import { type Component, Container, getKeybindings, setKeybindings, Text } from "@oh-my-pi/pi-tui";
+ import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
+@@ -1227,3 +1228,200 @@
  		h.composer.stop();
  	});
  });
 +
 +describe("composer physical bottom slot", () => {
++	for (const completeScrollback of [false, true]) {
++		it(`preserves input anchoring when a transcript collapses with a physical bottom band (completeScrollback: ${completeScrollback})`, async () => {
++			const h = makeHarness();
++			let toolRows = 24;
++			const tool = {
++				isTranscriptBlockFinalized: () => false,
++				render: () => Array.from({ length: toolRows }, (_, i) => `Tool row ${i}`),
++			};
++			h.transcript.addChild(tool);
++			h.composer.setPreferences({ completeScrollback });
++			h.composer.setRuntimeChildren([h.transcript, h.hud, h.editor, new Text("NATIVE STATUS", 0, 0)]);
++			h.composer.setBottomComponent({ render: () => ["PRESENCE", ""] });
++			try {
++				await h.scheduler.settle(h.terminal);
++				expect(h.composer.ui.hasProviderHistory()).toBe(true);
++				toolRows = 1;
++				// Repeated paints must not reinterpret the band's trailing padding
++				// as a bottom-pinned editor and migrate it above the input.
++				for (let frame = 0; frame < 3; frame++) {
++					h.composer.ui.requestRender();
++					await h.scheduler.settle(h.terminal);
++					const view = h.terminal.getViewport().map(row => Bun.stripANSI(row).trimEnd());
++					const editor = view.indexOf("EDITOR");
++					const newest = view.indexOf("Tool row 0");
++					expect(newest).toBeGreaterThanOrEqual(0);
++					expect(view.slice(-2)).toEqual(["PRESENCE", ""]);
++					expect(view[editor + 1]).toBe("NATIVE STATUS");
++					if (completeScrollback) {
++						// Preserve the opt-in tradeoff: immediate retirement keeps
++						// input pinned and leaves the contracted rows above it.
++						expect(editor).toBe(ROWS - 4);
++						expect(editor - newest).toBeGreaterThan(1);
++					} else {
++						expect(editor).toBe(newest + 1);
++						expect(blankBand(h.terminal)).toBeLessThanOrEqual(1);
++						expect(view.slice(editor + 2, -2).every(row => row === "")).toBe(true);
++					}
++					const transcript = h.terminal
++						.getScrollBuffer()
++						.map(row => Bun.stripANSI(row).trimEnd())
++						.filter(row => row.startsWith(TRANSCRIPT_PREFIX));
++					expect(transcript).toEqual(
++						Array.from({ length: TRANSCRIPT_ROWS }, (_, i) => `${TRANSCRIPT_PREFIX}${i}`),
++					);
++					expect(
++						h.terminal.getScrollBuffer().filter(row => Bun.stripANSI(row).trimEnd().startsWith("Tool row ")),
++					).toHaveLength(1);
++				}
++			} finally {
++				h.composer.stop();
++			}
++		});
++	}
++
++	for (const physicalBottom of [false, true]) {
++		it(`shrinks a slash-command notification without adding blank scrollback (physical bottom: ${physicalBottom})`, async () => {
++			const h = makeHarness();
++			const notice = new StatusNotice(Array.from({ length: 24 }, (_, i) => `Notify row ${i}`).join("\n"));
++			h.transcript.addChild(notice);
++			if (physicalBottom) h.composer.setBottomComponent({ render: () => ["PRESENCE", ""] });
++			try {
++				await h.scheduler.settle(h.terminal);
++				const history = () =>
++					h.terminal
++						.getScrollBuffer()
++						.slice(0, h.terminal.getBufferPosition().baseY)
++						.map(row => Bun.stripANSI(row).trimEnd());
++				const before = history();
++				expect(before.length).toBeGreaterThan(0);
++				// showStatus reuses the last StatusNotice for consecutive notices.
++				notice.setMessage("Trackr dashboard opened");
++				for (let frame = 0; frame < 3; frame++) {
++					h.composer.ui.requestRender();
++					await h.scheduler.settle(h.terminal);
++					const view = h.terminal.getViewport().map(row => Bun.stripANSI(row).trim());
++					const newest = view.indexOf("Trackr dashboard opened");
++					expect(newest).toBeGreaterThanOrEqual(0);
++					expect(history()).toEqual(before);
++					if (physicalBottom) {
++						expect(view.indexOf("EDITOR")).toBe(newest + 1);
++						expect(view.slice(-2)).toEqual(["PRESENCE", ""]);
++					} else {
++						// Without a bottom band, keep the established native
++						// history/input anchoring rather than changing its policy.
++						expect(view.indexOf("EDITOR")).toBe(ROWS - 1);
++					}
++				}
++				if (physicalBottom) {
++					h.terminal.resize(COLUMNS, ROWS + 5);
++					await h.scheduler.advance(h.terminal, 300);
++					const view = h.terminal.getViewport().map(row => Bun.stripANSI(row).trim());
++					expect(view.indexOf("EDITOR")).toBe(view.indexOf("Trackr dashboard opened") + 1);
++					expect(view.slice(-2)).toEqual(["PRESENCE", ""]);
++					expect(
++						h.terminal
++							.getScrollBuffer()
++							.map(row => Bun.stripANSI(row).trimEnd())
++							.filter(row => row.startsWith(TRANSCRIPT_PREFIX)),
++					).toEqual(Array.from({ length: TRANSCRIPT_ROWS }, (_, i) => `${TRANSCRIPT_PREFIX}${i}`));
++					const resize = h.composer
++						.renderResizeFrame({ columns: COLUMNS - 10, rows: ROWS })
++						.map(row => Bun.stripANSI(row).trim());
++					expect(resize.indexOf("EDITOR")).toBe(resize.indexOf("Trackr dashboard opened") + 1);
++					expect(resize.slice(-2)).toEqual(["PRESENCE", ""]);
++				}
++			} finally {
++				h.composer.stop();
++			}
++		});
++	}
++
 +	it("keeps native editor/status ahead of the final band through chrome growth, shrink and resize", async () => {
 +		const expectFinalBand = (view: string[]) => {
 +			expect(view.slice(-2)).toEqual(["PRESENCE", ""]);

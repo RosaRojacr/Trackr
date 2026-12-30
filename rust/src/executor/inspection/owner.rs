@@ -29,6 +29,7 @@ struct Live {
     owner: OwnerKey,
     occupancy: Uuid,
     request_inputs: bool,
+    journal_tip: bool,
     credential: Option<Lease>,
     restored: bool,
     stop: watch::Sender<bool>,
@@ -176,7 +177,7 @@ pub(super) fn supervise(executor: &VerifiedOmpExecutor, agent: &SpaceAgent, read
     let (stop, mut stopped) = watch::channel(false);
     let mut shutdown = executor.provisioning_stop.subscribe();
     let seat = Arc::new(Live { executor: executor.clone(), db, agent: agent.clone(), project: id.project, runtime: id.id,
-        request_inputs: inputs, credential, restored,
+        request_inputs: inputs, journal_tip: ready["tipEditCapability"] == "trackr.journal-tip/1", credential, restored,
         owner, occupancy, stop, state: StdMutex::new(State::default()) });
     seats.insert(id.id, seat.clone());
     tokio::spawn(async move {
@@ -223,9 +224,9 @@ pub(super) fn release(db: DatabaseId, runtime: Uuid) {
         }
 }
 
-// Backend startup deliberately retires every question registration. Anchor the
-// key to its first generation; sign only the current live generation of the same
-// kernel-authenticated root, session, native occupation and journal.
+// The receipt identifies this bridge incarnation, which can change on reload.
+// Sign only the current live question generation of the same kernel-authenticated
+// root, session, native occupation and journal.
 fn enrollment_anchor(ready: &Value) -> Option<Uuid> {
     Uuid::parse_str(ready["contextEnrollmentId"].as_str()?).ok().filter(|id| !id.is_nil())
 }
@@ -268,7 +269,7 @@ impl Live {
         let instance = ready_instance(&self.agent, &ready)?;
         (!self.restored || (ready["contextReconnectCapability"] == reconnect::VERSION
             && (ready["requestInputsCapability"] == "trackr.request-input/1") == self.request_inputs
-            && self.credential.as_ref().is_some_and(|key| enrollment_anchor(&ready) == Some(key.enrollment) && key.current()))).then_some(instance)
+            && self.credential.as_ref().is_some_and(|key| enrollment_anchor(&ready) == Some(key.receipt_enrollment) && key.current()))).then_some(instance)
     }
     fn current(&self, instance: Uuid) -> bool {
         !*self.executor.provisioning_stop.borrow()
@@ -525,6 +526,7 @@ async fn private_sample(stream: &mut UnixStream, proof: OwnerProof, origins: Vec
         let mut save = Save { v: VERSION, op: "save_live", session_id: session, stamp: &live.stamp, id: None, text: None, request_edit: None };
         let limit = match access {
             Access::Save { id, text, .. } => {
+                if id == Some("message_tip") && !seat.journal_tip { return Err(OFFLINE); }
                 if !live.edit_guards.iter().any(|g| g.id == id.unwrap_or("add")) || id == Some("add") { return Err(REFUSED); }
                 save.id = id; save.text = text;
                 LIMIT
@@ -584,6 +586,13 @@ async fn private_sample(stream: &mut UnixStream, proof: OwnerProof, origins: Vec
             state.last_stamp = None;
             live.stamp = crate::inspection::owner::readonly_stamp(&bound);
         }
+    }
+    // Retained roots with an append-only model observer cannot follow a sibling
+    // journal edit. Preserve the snapshot and independent request-input grants.
+    if !seat.journal_tip && live.bound_protocol() {
+        live.entries.retain(|e| e.id != "message_tip");
+        live.edit_guards.retain(|g| g.id != "message_tip");
+        live.leaf_bindings.retain(|b| b.target_id != "message_tip");
     }
     let current = SampledLive { scope: Some(proof.scope()), context: Some(live), ..Default::default() };
     Ok(Some((proof, origins, current)))
@@ -1049,6 +1058,47 @@ mod tests {
         assert!(loaded.current());
         loaded.retire();
         assert!(!loaded.current() && !reconnect::present(&db,runtime));
+    }
+
+    #[test]
+    fn reconnect_after_bridge_reload_requires_the_sealed_root_and_journal() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("runtime");
+        DirBuilder::new().mode(0o700).create(&directory).unwrap();
+        let db = temp.path().join("board.sqlite");
+        let conn = Connection::open(&db).unwrap();
+        crate::questions::initialize(&conn).unwrap();
+        let mut agent = roster_root(&directory, Uuid::new_v4(), Uuid::new_v4(), Task::slot_key(None,None,None));
+        agent.runtime.as_mut().unwrap().occupancy_id = Some(Uuid::new_v4());
+        let original = Uuid::new_v4();
+        let reloaded = Uuid::new_v4();
+        let launch = LaunchKey::generate().unwrap();
+        drop(Lease::open(&db, &agent, original, true, Some((&launch, (1, 1)))).unwrap());
+
+        let register = |instance: Uuid, journal: &Path, active: bool| {
+            conn.execute("INSERT INTO question_sessions (instance_id, session_id, snapshot, active, heartbeat_ms)
+                 VALUES (?1, ?2, ?3, ?4, 0)",
+                params![instance.to_string(), agent.session, json!({"session_file": journal}).to_string(), active]).unwrap();
+        };
+        let journal = agent.session_file.as_deref().unwrap();
+        let foreign = Uuid::new_v4();
+        register(original, journal, true);
+        register(foreign, &directory.join("other-session"), false);
+        assert!(Lease::open(&db, &agent, reloaded, true, None).is_err());
+        register(reloaded, journal, false);
+        assert!(Lease::open(&db, &agent, reloaded, true, None).is_err());
+
+        conn.execute("UPDATE question_sessions SET active=0 WHERE instance_id=?1", [original.to_string()]).unwrap();
+        assert!(Lease::open(&db, &agent, foreign, true, None).is_err());
+        assert!(Lease::open(&db, &agent, reloaded, false, None).is_err());
+        let restored = Lease::open(&db, &agent, reloaded, true, None).unwrap();
+        assert!(restored.enrolled(&agent, true));
+        assert_eq!(restored.receipt_enrollment, reloaded);
+        drop(restored);
+
+        let mut different_occupation = agent.clone();
+        different_occupation.runtime.as_mut().unwrap().occupancy_id = Some(Uuid::new_v4());
+        assert!(Lease::open(&db, &different_occupation, reloaded, true, None).is_err());
     }
 
     #[test]

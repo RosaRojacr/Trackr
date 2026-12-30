@@ -102,12 +102,14 @@ struct Snapshot {
     menu_labels: Vec<super::MenuLabel>,
     tab_baseline: Option<Color>,
     tab_exclusion: Rect,
+    scroll_region: Rect,
+    native_captions: Rect,
 }
-// Only the focused textbox belongs to Ratatui's native cell diff. Any other
-// changed cell or primitive invalidates the retained opaque image.
-fn same_backing(old: &Option<Buffer>, scene: &Scene) -> bool {
-    let rect = scene.native_text;
-    if scene.fixed_screen && !rect.is_empty() && rect == scene.tab_exclusion
+// Native text is already painted by Ratatui's cell diff. For a list patch
+// compare the paper too: simultaneous changes go through full composition.
+fn same_backing(old: &Option<Buffer>, scene: &Scene, scroll: Rect) -> bool {
+    let rect = if scroll.is_empty() { scene.native_text } else { scroll };
+    if scene.fixed_screen && !rect.is_empty() && (!scroll.is_empty() || rect == scene.tab_exclusion)
         && let (Some(a), Some(b)) = (old, &scene.graph_buffer)
         && a.area == b.area && a.area.intersection(rect) == rect
     {
@@ -123,14 +125,28 @@ fn same_backing(old: &Option<Buffer>, scene: &Scene) -> bool {
     old == &scene.graph_buffer
 }
 
+fn same_outside<T: PartialEq>(old: &[T], new: &[T], area: Rect, inside: impl Fn(&T) -> bool) -> bool {
+    if area.is_empty() { return old == new; }
+    old.iter().filter(|v| !inside(v)).eq(new.iter().filter(|v| !inside(v)))
+}
+
 impl Snapshot {
     fn matches(&self, scene: &Scene) -> bool {
+        self.matches_outside(scene, Rect::default())
+    }
+
+    fn matches_outside(&self, scene: &Scene, scroll: Rect) -> bool {
         self.clip == scene.clip
             && self.fixed_screen == scene.fixed_screen
             && self.output_clip == scene.output_clip
             && self.transform == scene.transform
-            && self.cells == scene.cells
-            && same_backing(&self.buffer, scene)
+            && self.scroll_region == scene.scroll_region
+            && self.native_captions == scene.native_captions
+            && same_outside(&self.cells, &scene.cells, scroll, |c| {
+                c.halo_radius == 0 && c.x >= i32::from(scroll.x) && c.x < i32::from(scroll.right())
+                    && c.y >= i32::from(scroll.y) && c.y < i32::from(scroll.bottom())
+            })
+            && same_backing(&self.buffer, scene, scroll)
             && self.graph_grid == scene.graph_grid
             && self.graph_boxes == scene.graph_boxes
             && self.graph_lanes == scene.graph_lanes
@@ -143,9 +159,15 @@ impl Snapshot {
             && self.native_overlay == scene.native_overlay
             && self.tabs == scene.tabs
             && self.tab_edge_cells == scene.tab_edge_cells
-            && self.buttons == scene.buttons
-            && self.icons == scene.icons
-            && self.menu_labels == scene.menu_labels
+            && same_outside(&self.buttons, &scene.buttons, scroll, |b| {
+                // A selected row's outline is positioned half a cell down;
+                // its label is exactly the row, its bounding box starts one cell above.
+                b.rect.x == scroll.x && b.rect.width == scroll.width && b.rect.bottom() <= scroll.bottom()
+                    && b.rect.y + 1 >= scroll.y && !b.center_contents && !b.label.is_empty()
+                    && b.label.intersection(scroll) == b.label
+            })
+            && same_outside(&self.icons, &scene.icons, scroll, |i| i.rect.intersection(scroll) == i.rect)
+            && same_outside(&self.menu_labels, &scene.menu_labels, scroll, |l| l.rect.intersection(scroll) == l.rect)
             && self.tab_baseline == scene.tab_baseline
             && self.tab_exclusion == scene.tab_exclusion
     }
@@ -182,6 +204,8 @@ impl Snapshot {
         self.menu_labels.clone_from(&scene.menu_labels);
         self.tab_baseline = scene.tab_baseline;
         self.tab_exclusion = scene.tab_exclusion;
+        self.scroll_region = scene.scroll_region;
+        self.native_captions = scene.native_captions;
     }
 }
 
@@ -1211,6 +1235,7 @@ pub(super) struct GraphRaster {
     lane_header_icon: Vec<u16>,
     lane_drag_active: bool,
     lane_drag: Option<LaneDrag>,
+    scroll_damage: Option<Rect>,
 }
 impl GraphRaster {
     pub(super) fn new() -> Self {
@@ -1240,6 +1265,7 @@ impl GraphRaster {
             lane_header_icon: Vec::new(),
             lane_drag_active: false,
             lane_drag: None,
+            scroll_damage: None,
         }
     }
     pub(super) fn available(&self) -> bool {
@@ -1248,14 +1274,35 @@ impl GraphRaster {
     pub(super) fn invalidate(&mut self) {
         self.metrics = None;
         self.lane_drag = None;
+        self.scroll_damage = None;
     }
 
-    pub(super) fn retains_editor(&self, scene: &Scene, metrics: Metrics, palette: &TerminalPalette) -> bool {
-        scene.enabled && scene.fixed_screen && !scene.native_text.is_empty()
-            && scene.tab_exclusion == scene.native_text
-            && self.metrics == Some(metrics) && self.terminal_palette.as_ref() == Some(palette)
-            && matches!(self.previous.as_slice(), [old] if old.matches(scene))
-            && self.fixed_extent == Self::screen_extent(scene, metrics)
+    pub(super) fn scroll_pending(&self) -> bool { self.scroll_damage.is_some() }
+
+    pub(super) fn retains_editor(&mut self, scene: &Scene, metrics: Metrics, palette: &TerminalPalette) -> bool {
+        self.scroll_damage = None;
+        let [old] = self.previous.as_slice() else { return false };
+        if !scene.enabled || !scene.fixed_screen || scene.tab_exclusion != scene.native_text
+            || self.metrics != Some(metrics) || self.terminal_palette.as_ref() != Some(palette)
+            || self.fixed_extent != Self::screen_extent(scene, metrics) { return false; }
+        if !scene.native_text.is_empty() && old.matches(scene) { return true; }
+
+        // A fixed, opaque cell surface has a one-to-one mapping from the
+        // local raster to CUP positions. Never crop a transformed world, a
+        // floating layer or a changing page around the scrolling rows.
+        let list = scene.scroll_region;
+        if list.is_empty() || list.intersects(scene.native_text)
+            || list.intersection(scene.native_captions) != list
+            || scene.graph_grid || scene.overlay || scene.native_overlay || scene.output_clip.is_some()
+            || scene.transform != Some(GraphTransform { viewport: scene.clip, scale: 1.0, offset_x: 0.0, offset_y: 0.0 })
+            || !old.matches_outside(scene, list) { return false; }
+        // Include the antialiased edges of row outlines and divider strokes.
+        let damage = Rect::new(list.x.saturating_sub(1), list.y.saturating_sub(1),
+            list.width.saturating_add(2), list.height.saturating_add(2));
+        if damage.intersection(scene.native_captions) != damage || damage.intersects(scene.native_text)
+            || damage.bottom() >= scene.clip.bottom() { return false; }
+        self.scroll_damage = Some(damage);
+        true
     }
 
     fn screen_extent(scene: &Scene, metrics: Metrics) -> Option<(usize, usize)> {
@@ -1299,11 +1346,12 @@ impl GraphRaster {
             drag.strength = strength;
         }
 
-        let pinned = self.clip.x == 0 && self.clip.y == 0 && scenes.iter().any(|s| s.fixed_screen);
+        let fixed = scenes.iter().any(|s| s.enabled && s.fixed_screen);
+        let pinned = self.clip.x == 0 && self.clip.y == 0 && fixed;
         if pinned {
             output.write_all(b"\x1b[?80h")?;
         }
-        let (width, height) = self.fixed_extent.unwrap_or((
+        let (width, height) = self.fixed_extent.filter(|_| pinned).unwrap_or((
             usize::from(self.clip.width) * metrics.width as usize,
             usize::from(self.clip.height) * metrics.height as usize,
         ));
@@ -1318,8 +1366,8 @@ impl GraphRaster {
         self.palette.write_definitions(output, strength)?;
 
         output.write_all(&self.encoded)?;
-        if pinned {
-            output.write_all(b"\x1b[?80l")?;
+        if pinned { output.write_all(b"\x1b[?80l")?; }
+        if fixed {
             output.write_all(&self.cell_fills)?;
             // SIXEL may erase even transparent cells. Restore native ink in
             // z-order, never writing the underlying page over an opaque dialog.
@@ -1329,7 +1377,7 @@ impl GraphRaster {
             for s in scenes.iter().filter(|s| s.enabled && (s.fixed_screen || s.native_overlay)) {
                 let Some(buffer) = &s.graph_buffer else { continue };
                 let area = if s.native_captions.is_empty() { s.native_text } else { s.native_captions }
-                    .intersection(buffer.area);
+                    .intersection(buffer.area).intersection(self.clip);
                 if area.is_empty() { continue; }
                 let cells = (area.y..area.bottom()).flat_map(|y| {
                     let mut next = area.x;
@@ -1377,7 +1425,12 @@ impl GraphRaster {
                         || (scene.transform.is_some() && scene.graph_buffer.is_some()))
             })
             .collect();
-        if self.metrics == Some(metrics)
+        let damage = self.scroll_damage.take().filter(|_| matches!(active.as_slice(), [s] if s.fixed_screen));
+        let clip = damage.unwrap_or_else(|| active.iter().map(|s| s.physical_clip())
+            .reduce(|a, b| a.union(b)).unwrap_or_default());
+        // The snapshot describes the whole retained screen, but the last
+        // encoding may contain only a list patch. Never replay it as a page.
+        if self.clip == clip && self.metrics == Some(metrics)
             && self.terminal_palette.as_ref() == Some(terminal_palette)
             && self.previous.len() == active.len()
             && self
@@ -1389,11 +1442,6 @@ impl GraphRaster {
             return Ok(());
         }
         self.lane_drag = None;
-        let clip = active
-            .iter()
-            .map(|scene| scene.physical_clip())
-            .reduce(|a, b| a.union(b))
-            .unwrap_or_default();
         if clip.is_empty() {
             self.clip = clip;
             self.previous.clear();
@@ -1718,7 +1766,12 @@ impl GraphRaster {
             // projection order regardless of a later physical output crop.
             // Bound the complete projection as well as its canonical allocation.
             dimensions(transform.viewport, metrics, MAX_PIXELS)?;
-            let source = source_viewport(transform)?;
+            let source = if let Some(damage) = damage {
+                // Shape neighboring controls in full before clipping their
+                // edges: their optical center must not shift with the crop.
+                Rect::new(damage.x.saturating_sub(3), damage.y.saturating_sub(3),
+                    damage.width.saturating_add(6), damage.height.saturating_add(6)).intersection(transform.viewport)
+            } else { source_viewport(transform)? };
             // Keep screen-fixed layers visible even when pan exposes only
             // negative canonical space, outside the terminal Buffer domain.
             let source = if source.is_empty() {
@@ -1781,6 +1834,7 @@ impl GraphRaster {
                         canvas.clip = source_clip(transform, source, scene.clip, metrics);
                         paint_backgrounds(
                             buffer,
+                            damage.map_or(buffer.area, |_| source.intersection(buffer.area)),
                             &mut canvas,
                             &mut self.palette,
                             terminal_palette,
@@ -1978,6 +2032,7 @@ impl GraphRaster {
                         .map_or(button.label, |transform| transform.rect(button.label))
                         .intersection(physical)
                         .intersection(clip);
+                    if label.is_empty() { continue; }
                     for y in label.y..label.bottom() {
                         let top = usize::from(y - clip.y) * metrics.height as usize;
                         let left = usize::from(label.x - clip.x) * metrics.width as usize;
@@ -1994,7 +2049,7 @@ impl GraphRaster {
                 source,
                 &mut self.pixels,
                 clip,
-                physical.intersection(transform.viewport),
+                physical.intersection(transform.viewport).intersection(clip),
                 transform,
                 metrics,
                 density,
@@ -2097,7 +2152,7 @@ impl GraphRaster {
         let fixed_surface = active.iter().find(|s| s.fixed_screen)
             .and_then(|s| s.graph_buffer.as_ref());
         let (mut wire_width, mut wire_height) = (width, height);
-        if let Some((w, h)) = self.fixed_extent
+        if let Some((w, h)) = self.fixed_extent.filter(|_| damage.is_none())
             && (w, h) != (width, height) && w >= width && h >= height
             && let Some(first) = fixed_surface.and_then(|surface| surface.content.first())
         {
@@ -2126,9 +2181,9 @@ impl GraphRaster {
             (wire_width, wire_height) = (w, h);
         }
         if self.konsole_truecolor && let Some(surface) = fixed_surface
-            && clip == surface.area && clip.x == 0 && clip.y == 0
+            && clip.intersection(surface.area) == clip && surface.area.x == 0 && surface.area.y == 0
         {
-            encode_flat_cell_fills(&mut self.cell_fills, surface, &self.pixels, wire_width, metrics, &self.palette)?;
+            encode_flat_cell_fills(&mut self.cell_fills, surface, clip, &self.pixels, wire_width, metrics, &self.palette)?;
         }
         self.encoder.encode(
             &mut self.pixels,
@@ -2174,6 +2229,8 @@ impl GraphRaster {
                     menu_labels: scene.menu_labels.clone(),
                     tab_baseline: scene.tab_baseline,
                     tab_exclusion: scene.tab_exclusion,
+                    scroll_region: scene.scroll_region,
+                    native_captions: scene.native_captions,
                 });
             }
         }
@@ -2188,14 +2245,16 @@ impl GraphRaster {
 /// cell background with SGR only if the complete final tile is that flat ink
 /// and the native text cell is blank. Never overwrite displaced text, a wide
 /// glyph's second cell, antialiasing, a separator, or an image-owned control.
-fn encode_flat_cell_fills(out: &mut Vec<u8>, surface: &Buffer, pixels: &[u16], stride: usize,
+fn encode_flat_cell_fills(out: &mut Vec<u8>, surface: &Buffer, clip: Rect, pixels: &[u16], stride: usize,
     metrics: Metrics, palette: &Palette) -> io::Result<()> {
     let (cw, ch) = (metrics.width as usize, metrics.height as usize);
     let mut emitted = None;
-    for (y, row) in surface.content.chunks_exact(usize::from(surface.area.width)).enumerate() {
+    let rows = surface.content.chunks_exact(usize::from(surface.area.width))
+        .skip(usize::from(clip.y)).take(usize::from(clip.height));
+    for (y, row) in rows.enumerate() {
         let mut next = 0;
         let mut last = None;
-        for (x, cell) in row.iter().enumerate() {
+        for (x, cell) in row[usize::from(clip.x)..usize::from(clip.right())].iter().enumerate() {
             if x < next { continue; }
             if cell.symbol() != " " {
                 next = x + cell.symbol().width().max(1);
@@ -2216,7 +2275,7 @@ fn encode_flat_cell_fills(out: &mut Vec<u8>, surface: &Buffer, pixels: &[u16], s
                 }) {
                 last = None; continue;
             }
-            if last != Some(x) { write!(out, "\x1b[{};{}H", y + 1, x + 1)?; }
+            if last != Some(x) { write!(out, "\x1b[{};{}H", usize::from(clip.y) + y + 1, usize::from(clip.x) + x + 1)?; }
             if emitted != Some((r, g, b)) {
                 write!(out, "\x1b[0;48;2;{r};{g};{b}m")?;
                 emitted = Some((r, g, b));
@@ -3729,13 +3788,14 @@ fn cell_colors(
 
 fn paint_backgrounds(
     buffer: &Buffer,
+    area: Rect,
     canvas: &mut Canvas<'_>,
     palette: &mut Palette,
     terminal_palette: &TerminalPalette,
     faded_node: Option<Rect>,
 ) {
-    for y in buffer.area.y..buffer.area.bottom() {
-        for x in buffer.area.x..buffer.area.right() {
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
             let cell = &buffer[(x, y)];
             if cell.bg == Color::Reset && !cell.modifier.contains(Modifier::REVERSED) {
                 continue;
@@ -3747,8 +3807,9 @@ fn paint_backgrounds(
             let color = palette.index(bg, false);
             let left = (i32::from(x) - canvas.origin.0) * canvas.metrics.width;
             let top = (i32::from(y) - canvas.origin.1) * canvas.metrics.height;
-            for py in top..top + canvas.metrics.height {
-                canvas.horizontal(left, left + canvas.metrics.width - 1, py, color);
+            let d = canvas.density;
+            for py in top * d..(top + canvas.metrics.height) * d {
+                canvas.span(left * d, (left + canvas.metrics.width) * d, py, color);
             }
         }
     }
@@ -4716,6 +4777,64 @@ mod tests {
         assert!(raster.retains_editor(&scene, METRICS, &TERMINAL));
         scene.graph_buffer.as_mut().unwrap()[(1,0)].set_symbol("*");
         assert!(!raster.retains_editor(&scene, METRICS, &TERMINAL), "a changed status must be painted");
+    }
+
+    #[test]
+    fn scrolling_a_fixed_list_repaints_only_its_tiles_and_preserves_the_paper() {
+        use super::super::{HeaderButton, Icon, IconKind, MenuLabel};
+        let area = Rect::new(0, 0, 28, 16);
+        let mut s = Scene::default();
+        s.reset(true);
+        s.clip = area;
+        s.fixed_screen = true;
+        s.native_captions = area;
+        s.native_text = Rect::new(18, 4, 8, 6);
+        s.tab_exclusion = s.native_text;
+        s.scroll_region = Rect::new(2, 4, 12, 6);
+        let bg = Color::Rgb(17, 16, 21);
+        let mut buffer = Buffer::empty(area);
+        buffer.set_style(area, CellStyle::default().bg(bg));
+        buffer[(19, 4)].set_symbol("P").set_skip(true);
+        buffer[(3, 6)].set_symbol("A").set_skip(true);
+        s.set_graph(buffer, GraphTransform { viewport: area, scale: 1.0, offset_x: 0.0, offset_y: 0.0 });
+        s.icons.push(Icon { rect: Rect::new(2, 4, 3, 2), kind: IconKind::Document, color: Color::Blue,
+            background: bg, heading: true, gradient: None });
+        s.menu_labels.push(MenuLabel::regular(Rect::new(5, 4, 8, 2), "First", Color::White, bg));
+        let mut raster = GraphRaster::new();
+        let mut wire = Vec::new();
+        raster.paint(&mut wire, &[&s], METRICS, &TERMINAL).unwrap();
+        s.icons[0].kind = IconKind::Edit;
+        s.menu_labels[0].text = "Next".into();
+        s.graph_buffer.as_mut().unwrap()[(3, 6)].set_symbol("B");
+        s.buttons.push(HeaderButton {
+            rect: Rect::new(2, 3, 12, 3), label: Rect::new(3, 4, 10, 2),
+            pixel_edges: [0, METRICS.height / 2, 0, METRICS.height / 2], center_contents: false,
+            background: bg, border: Color::Blue, rounded_left: true, rounded_right: true,
+        });
+        assert!(raster.retains_editor(&s, METRICS, &TERMINAL));
+        wire.clear();
+        raster.paint(&mut wire, &[&s], METRICS, &TERMINAL).unwrap();
+        let patch = raster.clip;
+        assert!(wire.starts_with(b"\x1b7\x1b[4;2H\x1bP7;1;q\"1;1;126;160"));
+        assert!(!patch.intersects(s.native_text));
+        let mut reference = GraphRaster::new();
+        reference.render(&[&s], METRICS, &TERMINAL).unwrap();
+        let stride = usize::from(area.width) * METRICS.width as usize;
+        let width = usize::from(patch.width) * METRICS.width as usize;
+        for i in 0..raster.pixels.len() {
+            let full = (usize::from(patch.y) * METRICS.height as usize + i / width) * stride
+                + usize::from(patch.x) * METRICS.width as usize + i % width;
+            assert_eq!(decoded_ink(&raster, i), decoded_ink(&reference, full), "patch pixel {i}");
+        }
+        // A subsequently requested full replay cannot reuse the patch bytes.
+        wire.clear();
+        raster.paint(&mut wire, &[&s], METRICS, &TERMINAL).unwrap();
+        assert!(wire.starts_with(b"\x1b[?80h\x1b7\x1b[1;1H\x1bP7;1;q\"1;1;252;320"));
+        s.graph_buffer.as_mut().unwrap()[(19, 4)].set_symbol("X");
+        assert!(raster.retains_editor(&s, METRICS, &TERMINAL) && !raster.scroll_pending());
+        s.menu_labels[0].text = "Last".into();
+        s.graph_buffer.as_mut().unwrap()[(3, 1)].set_symbol("!");
+        assert!(!raster.retains_editor(&s, METRICS, &TERMINAL));
     }
 
     // Apply the real cursor-addressed DCS packets to the previously displayed

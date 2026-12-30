@@ -2500,7 +2500,7 @@
             "type": "string"
           },
           "model": {
-            "description": "Exact credential-available selector; a live session changes only after native confirmation.",
+            "description": "Exact credential-available selector; live changes require native confirmation.\nHerdr /model changes also update this policy without replacing the conversation.",
             "type": "string"
           },
           "name": {
@@ -4752,6 +4752,7 @@
             "type": "string"
           },
           "model": {
+            "description": "Current exact selected model, synchronized with the owned Herdr/OMP\nsession in both directions. Native /model changes appear on roster polling.",
             "type": "string"
           },
           "name": {
@@ -10669,7 +10670,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "List nondeleted durable named managed agents in the addressed project, including unassigned identities provisioned with an owned idle Herdr/OMP runtime at creation. Periodic reconciliation, including while paused, retires owners confirmed absent from the bound Herdr workspace and legacy owners without a runtime or outstanding explicit provisioning intent. An unavailable or incomplete inventory is not proof of deletion; same-name native panes are never adopted. Retired metadata remains historical, never roster capacity or assignment eligibility"
+        "summary": "List nondeleted durable named managed agents in the addressed project, including unassigned identities provisioned with an owned idle Herdr/OMP runtime at creation. The current exact model synchronizes both ways: verified native /model changes update owner policy and unfinished owned tasks on periodic roster polling, including while idle or paused. Agents, Kanban and graph model/family labels use this policy; authored names, completed history and current-call provenance stay intact. Periodic reconciliation retires owners confirmed absent from the bound Herdr workspace and legacy owners without a runtime or outstanding explicit provisioning intent. An unavailable or incomplete inventory is not proof of deletion; same-name native panes are never adopted. Retired metadata remains historical, never roster capacity or assignment eligibility"
       },
       "head": {
         "operationId": "head_list_managed_agents",
@@ -10696,7 +10697,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "List nondeleted durable named managed agents in the addressed project, including unassigned identities provisioned with an owned idle Herdr/OMP runtime at creation. Periodic reconciliation, including while paused, retires owners confirmed absent from the bound Herdr workspace and legacy owners without a runtime or outstanding explicit provisioning intent. An unavailable or incomplete inventory is not proof of deletion; same-name native panes are never adopted. Retired metadata remains historical, never roster capacity or assignment eligibility"
+        "summary": "List nondeleted durable named managed agents in the addressed project, including unassigned identities provisioned with an owned idle Herdr/OMP runtime at creation. The current exact model synchronizes both ways: verified native /model changes update owner policy and unfinished owned tasks on periodic roster polling, including while idle or paused. Agents, Kanban and graph model/family labels use this policy; authored names, completed history and current-call provenance stay intact. Periodic reconciliation retires owners confirmed absent from the bound Herdr workspace and legacy owners without a runtime or outstanding explicit provisioning intent. An unavailable or incomplete inventory is not proof of deletion; same-name native panes are never adopted. Retired metadata remains historical, never roster capacity or assignment eligibility"
       },
       "parameters": [
         {
@@ -11126,7 +11127,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Replace required name, color and exact credential-available model, including during active managed execution. A confirmed model switch applies to subsequent model boundaries while retaining current-call provenance, owner identity, pause state, existing native process/session/conversation/context and past execution evidence; never creates a replacement agent or session. Task-reassignment safety remains unchanged. Native/backend confirmation precedes successful model-change acknowledgement; errors or unknown outcomes must not be treated as success"
+        "summary": "Replace required name, color and exact credential-available model, including during active managed execution. Synchronize the selected model with the existing owned Herdr/OMP conversation in both directions; native /model changes also update roster policy and unfinished assigned work on polling. A confirmed model switch applies to subsequent model boundaries while retaining current-call provenance, owner identity, pause state, existing native process/session/conversation/context and past execution evidence; never creates a replacement agent or session. Task-reassignment safety remains unchanged. Native/backend confirmation precedes successful model-change acknowledgement; errors or unknown outcomes must not be treated as success"
       }
     },
     "/api/managed-agents/{id}/playback": {
@@ -12283,7 +12284,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Create one no-focus workspace on the installation-selected source: Editable in coexistence, otherwise the sole source. Paired creation requires the connected normal two-source Herdr viewer. No fallback. Omitted/null name allocates Workspace N. Retain operation UUID and name for exact retries; an operation recorded on another source returns 409, never a second workspace. Older clients may assert the same source with native_source (private_editor in coexistence, legacy on a single source); a mismatch returns 409 without mutation",
+        "summary": "Create one no-focus workspace on the installation-selected source: Editable in coexistence, otherwise the sole source. Creating an empty workspace does not require an open Herdr viewer. No fallback. Omitted/null name allocates Workspace N. Retain operation UUID and name for exact retries; an operation recorded on another source returns 409, never a second workspace. Older clients may assert the same source with native_source (private_editor in coexistence, legacy on a single source); a mismatch returns 409 without mutation",
         "x-query-schema": {
           "$ref": "#/components/schemas/Request_CreateProjectQuery"
         }
@@ -12462,7 +12463,7 @@
             "description": "Service Unavailable"
           }
         },
-        "summary": "Close the corresponding native workspace and remove its live project after scoped cleanup; preserve history separately, including when deleting the last workspace. A project enrolled in a completion check returns 409 before queue teardown or native close. Query selectors reject"
+        "summary": "Close the corresponding native workspace and remove its live project after stopping its owned workers; returned terminals close with the workspace; preserve history separately, including when deleting the last workspace. A project enrolled in a completion check returns 409 before queue teardown or native close. Query selectors reject"
       },
       "parameters": [
         {

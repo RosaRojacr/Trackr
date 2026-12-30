@@ -948,6 +948,9 @@ pub(super) fn paint_buttons(
         if width <= 0 || height <= 0 { continue; }
         let ox = (i32::from(button.rect.x) - canvas.origin.0) * canvas.metrics.width + dx;
         let oy = (i32::from(button.rect.y) - canvas.origin.1) * canvas.metrics.height + dy;
+        if ox >= canvas.width || oy >= canvas.height || ox + width <= 0 || oy + height <= 0 {
+            continue;
+        }
         let compact = button.rect.height == 1;
         let left = if compact {
             1.0
@@ -1444,6 +1447,9 @@ pub(super) fn paint_icons(
         let height = i32::from(icon.rect.height) * canvas.metrics.height;
         let ox = (i32::from(icon.rect.x) - canvas.origin.0) * canvas.metrics.width;
         let oy = (i32::from(icon.rect.y) - canvas.origin.1) * canvas.metrics.height;
+        if ox >= canvas.width || oy >= canvas.height || ox + width <= 0 || oy + height <= 0 {
+            continue;
+        }
         let ink = rgb(icon.color, terminal);
         let gradient = icon
             .gradient

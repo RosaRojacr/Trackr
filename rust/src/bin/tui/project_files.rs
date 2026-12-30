@@ -255,7 +255,7 @@ impl App {
             PickerResult::Cancelled => self.close_project_files(),
             PickerResult::Explorer(reason) => {
                 dialog.explorer = true;
-                dialog.text = format!("In-app save file explorer: {reason}");
+                dialog.text = format!("Using Trackr’s file picker: {reason}");
             }
         }
     }
@@ -275,7 +275,7 @@ impl App {
         dialog.pending = false;
         dialog.loading = true;
         dialog.explorer = false;
-        dialog.text = "Validating save before import… Import cannot be cancelled after submission.".into();
+        dialog.text = "Checking the save file… Once submitted, the import cannot be cancelled.".into();
         self.busy = true;
         self.message = dialog.text.clone();
         self.send(Work::LoadProject(filename));
@@ -306,9 +306,9 @@ impl App {
                 self.restore_project_navigation(id);
                 self.project_activity.insert(id, ProjectActivity::Paused);
                 self.message = if loaded.project.workspace_binding.status == WorkspaceBindingStatus::Ready {
-                    format!("Import committed: {} ({id}). Paused; archived attempts never resume.", loaded.project.name)
+                    format!("Imported {} ({id}). Playback is paused. Archived attempts will not resume.", loaded.project.name)
                 } else {
-                    format!("Import committed: {} ({id}). Workspace not confirmed. Refresh Projects to check this ID; do not repeat Load.", loaded.project.name)
+                    format!("Imported {} ({id}), but the workspace is unconfirmed. Refresh Projects and check this ID. Do not use Load again.", loaded.project.name)
                 };
                 if !loaded.warnings.is_empty() {
                     self.message.push_str(" ");
@@ -323,7 +323,7 @@ impl App {
                 self.refresh_project_membership();
             }
             Err(error) => {
-                self.message = format!("Load failed: {error}");
+                self.message = format!("Load Project: {error}");
                 self.project_files.feedback =
                     Some((self.message.clone(), std::time::Instant::now()));
                 // Return to the board for reconciliation, never leave a selected
@@ -820,13 +820,13 @@ fn pick_file(directory: &Path, kind: FileKind, cancel: &AtomicBool) -> PickerRes
         .filter(|path| path.is_dir())
     else {
         return PickerResult::Explorer(
-            "the selected file directory is not accessible on this desktop.".into(),
+            "this desktop cannot access the selected folder.".into(),
         );
     };
     // Authenticated preset lists name the broker's canonical collection, not a path
     // relative to this process. Never follow a replaced collection or relax its mode.
     if !matches!(kind, FileKind::Project) && (root != directory || std::fs::read_dir(&root).is_err()) {
-        return PickerResult::Explorer("the private preset directory is not accessible on this desktop.".into());
+        return PickerResult::Explorer("this desktop cannot access the private preset folder.".into());
     }
     let chooser = executable("zenity").map(NativeChooser::Zenity)
         .or_else(|| executable("kdialog").map(NativeChooser::Kdialog));
@@ -848,7 +848,7 @@ fn run_picker(mut command: Command, root: &Path, kind: FileKind, cancel: &Atomic
     {
         Ok(child) => child,
         Err(error) => {
-            return PickerResult::Explorer(format!("desktop picker could not start: {error}"));
+            return PickerResult::Explorer(format!("the desktop file picker could not start: {error}"));
         }
     };
     loop {
@@ -863,13 +863,13 @@ fn run_picker(mut command: Command, root: &Path, kind: FileKind, cancel: &Atomic
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return PickerResult::Explorer(format!("desktop picker failed: {error}"));
+                return PickerResult::Explorer(format!("the desktop file picker failed: {error}"));
             }
         }
     }
     let output = match child.wait_with_output() {
         Ok(output) => output,
-        Err(error) => return PickerResult::Explorer(format!("desktop picker failed: {error}")),
+        Err(error) => return PickerResult::Explorer(format!("the desktop file picker failed: {error}")),
     };
     if cancel.load(Ordering::Relaxed) {
         return PickerResult::Cancelled;
@@ -878,7 +878,7 @@ fn run_picker(mut command: Command, root: &Path, kind: FileKind, cancel: &Atomic
         return PickerResult::Cancelled;
     }
     if !output.status.success() {
-        return PickerResult::Explorer("desktop picker is unavailable in this session.".into());
+        return PickerResult::Explorer("the desktop file picker is unavailable in this session.".into());
     }
     use std::os::unix::ffi::OsStrExt;
     let bytes = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
@@ -888,11 +888,11 @@ fn run_picker(mut command: Command, root: &Path, kind: FileKind, cancel: &Atomic
     if path.parent() != Some(root) || path.extension().is_none_or(|ext| ext != kind.extension())
         || !path.symlink_metadata().is_ok_and(|meta| meta.is_file())
     {
-        return PickerResult::Explorer(format!("choose a regular .{} file directly inside the displayed directory.", kind.extension()));
+        return PickerResult::Explorer(format!("choose a regular .{} file in the displayed folder, not a link or a file in a subfolder.", kind.extension()));
     }
     match path.file_name().and_then(|name| name.to_str()) {
         Some(filename) => PickerResult::Selected(filename.to_owned()),
-        None => PickerResult::Explorer("selected filename is not supported.".into()),
+        None => PickerResult::Explorer("the filename must be valid UTF-8.".into()),
     }
 }
 

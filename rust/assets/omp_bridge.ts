@@ -3,6 +3,7 @@ import { dlopen, FFIType, ptr } from "bun:ffi";
 import { installContext, type AlmaProfile, type ContextHost, type ContextConnection } from "./context.ts";
 import { chmodSync, closeSync, existsSync, fstatSync, lstatSync, openSync, readFileSync, readSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { scheduler } from "node:timers/promises";
 import type { agentPauseGate as NativePauseGate } from "@oh-my-pi/pi-agent-core";
 import type { ExtensionAPI, ExtensionContext, NativeTodoSnapshot, NativeTodoTransitionRequest } from "@oh-my-pi/pi-coding-agent";
 import { installQuestions } from "./questions.ts";
@@ -30,8 +31,10 @@ type ChildDispatch = {
 type TaskImage = { type: "image"; data: string; mimeType: "image/png" | "image/jpeg" | "image/gif" | "image/webp" };
 type EffectClass = "pre_send" | "confirmed_failure" | "committed_action" | "unknown_dispatch";
 type Checkpoint = { class: EffectClass; target?: string | null; sha256?: string | null; changed?: boolean };
-type Readback = { classification: EffectClass; observed: "matches" | "not_applicable" | "unverified"; target?: string };
+type Readback = { attempt_id: string; classification: EffectClass; observed: "matches" | "not_applicable" | "unverified"; target?: string };
 const diagnosticTools = ["inspect_attempt_checkpoint", "submit_goal_outcome"] as const;
+const reconcileTools = ["read", "submit_goal_outcome"] as const;
+const tlsHandshakeFailure = "EPROTO: The TLS handshake failed. Does the server speak TLS on this port?";
 const safeTarget = (path: unknown): path is string => typeof path === "string" && path.length <= 512 &&
 	path.split("/").every(part => /^[A-Za-z0-9_-][A-Za-z0-9._ -]{0,127}$/.test(part));
 // Pin each directory descriptor; never follow symlinks, block on special files,
@@ -92,7 +95,7 @@ type Command = {
 	runtimeId?: string; occupancyId?: string;
 	goalReportRequired?: boolean;
 	prompt: string; images: TaskImage[]; expiresAt: number; allowHumanInput: boolean;
-} & ({ mode: "task" | "list" | "loop" | "recovery" } |
+} & ({ mode: "task" | "list" | "loop" | "recovery" | "reconcile" } |
 	{ mode: "diagnostic"; originalAttempt: string; checkpoint: Checkpoint } |
 	{ mode: "subagents"; agents: Assignment[] } |
 	{ mode: "todo_setup"; todoPlan: NativePlan } |
@@ -131,11 +134,14 @@ type ActiveCommand = Command & {
 	promptObserved: boolean;
 	started: boolean;
 	subtasks: string[];
+	modelHistory?: Set<string>;
 	childSequence?: number;
 	childDispatch?: ChildDispatch;
 	taskList?: { items: ListItem[] };
 	loopStatus?: LoopStatus;
 	goalReport?: GoalReport;
+	reportCorrection?: string;
+	tlsContinuations?: number;
 	effect?: Checkpoint;
 	writeWitness?: { call: string; point: Checkpoint };
 	diagnosis?: Readback;
@@ -253,7 +259,7 @@ type ModelReceipt = ModelCommand & {
 
 type SessionActivity = { runId: string; model: boolean; retryOwner?: object; retryWaiting?: boolean; tools: Set<string>; child?: { session: string; id: string; parent: string } };
 type ActivityScope = {
-	runId: string; configuredChildren: boolean; diagnosticActive(): boolean; sessions: Set<SessionActivity>;
+	runId: string; configuredChildren: boolean; restrictedMode(): "diagnostic" | "reconcile" | "report" | undefined; sessions: Set<SessionActivity>;
 	sequence: number; actions: WatchAction[]; toolSeen: boolean; continuation: boolean;
 	retryState(): "ready" | "held" | "gone";
 	// Validates only the live parent's run, role and lease; policy is always queried in the caller's session.
@@ -275,7 +281,7 @@ const toolIdentifier = /^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$/;
 const fileTool = (name: unknown): name is "read" | "write" | "edit" => name === "read" || name === "write" || name === "edit";
 const fileInspectionGuidance = "OMP already knows the file permissions for this session. Use the real read, write, or edit for authorized work; do not ask the user or run a permission query for each file. For uncertainty, inspect_tool_access({tool,path}) reads the same OMP policy without touching the file. Treat a reported directory grant as covering its stated operation and scope; continue covered work directly. A single successful file is not proof of a tree grant. Allow means no OMP approval is needed; prompt means approval would be required, not that policy denies the file; deny is an explicit refusal; unknown is not evidence of denial. If that blocks essential work, report the exact operation, path and reason. Never change permissions, retry a denial, use another tool to evade the gate, or test access with a throwaway write. OMP approval does not override OS access, the Trackr role or the user's task scope.";
 type RoleGate = { trackr_gate: "blocked" | "conditional" | "no_role_restriction"; reason: string };
-type NativeRoster = { active: boolean | null; registered: boolean | null; builtin: boolean; privateProbe: boolean };
+type NativeRoster = { active: boolean | null; registered: boolean | null; builtin: boolean; privateTool: boolean };
 const blocked = (reason: string): RoleGate => ({ trackr_gate: "blocked", reason });
 const conditional = (reason: string): RoleGate => ({ trackr_gate: "conditional", reason });
 
@@ -332,16 +338,16 @@ function confirmConfiguredCall(dispatch: ChildDispatch, callId: string, result: 
 	const children = dispatch.calls.get(callId);
 	const details = record(result) && record(result.details) ? result.details : undefined;
 	if (!children || isError || !record(result) || result.isError === true || !details || !Array.isArray(details.results))
-		throw new Error("Native task dispatch failed or did not return an identifiable result; not replaying.");
+		throw new Error("OMP couldn't start the subagents or confirm which ones started. Trackr won't retry.");
 	const detached = details.async !== undefined;
 	const submitted = detached ? details.progress : details.results;
 	if (!Array.isArray(submitted) || submitted.length !== children.length ||
 		detached && (!record(details.async) || details.async.type !== "task" || !["running", "completed"].includes(String(details.async.state))))
-		throw new Error("Native task dispatch is incomplete or unsupported; not replaying.");
+		throw new Error("OMP returned an incomplete or unsupported result when starting the subagents. Trackr won't retry.");
 	if (detached && (details.results.length > children.length || details.results.some((row, i, rows) =>
 		!record(row) || typeof row.index !== "number" || !Number.isSafeInteger(row.index) || !children[row.index] ||
 		rows.some((other, j) => j < i && other?.index === row.index))))
-		throw new Error("Unexpected or duplicate blocking child in the native mixed batch.");
+		throw new Error("OMP returned an unexpected or duplicate result for a blocking subagent in this batch.");
 	const matched = new Set<number>();
 	for (const row of submitted) {
 		const index = record(row) && typeof row.index === "number" ? row.index : -1;
@@ -349,7 +355,7 @@ function confirmConfiguredCall(dispatch: ChildDispatch, callId: string, result: 
 		if (!record(row) || !child || matched.has(index) || dispatch.confirmed.has(child.assignment.name) ||
 			!allocatedFrom(row.id, child.assignment.name) || row.agent !== child.assignment.agent ||
 			row.assignment !== (child.stepped ? `## Step 1\n${child.assignment.task}` : child.assignment.task))
-			throw new Error("Native child identity, role or assignment differs from the admitted task call.");
+			throw new Error("The subagent's ID, role, or assignment doesn't match the approved task.");
 		matched.add(index);
 		const proof = { name: child.assignment.name, id: row.id, stepped: child.stepped };
 		// A mixed batch can contain blocking SingleResults as well as detached
@@ -358,10 +364,10 @@ function confirmConfiguredCall(dispatch: ChildDispatch, callId: string, result: 
 		if (settled) {
 			if (settled.id !== row.id || settled.agent !== row.agent || settled.assignment !== row.assignment ||
 				settled.exitCode !== 0 || settled.error !== undefined || (settled.aborted !== undefined && settled.aborted !== false))
-				throw new Error(`Native child ${row.id} did not complete its assignment; not replaying.`);
+				throw new Error(`Subagent ${row.id} didn't finish its assignment. Trackr won't retry it.`);
 			dispatch.confirmed.set(proof.name, proof);
 		} else {
-			if (["failed", "aborted"].includes(String(row.status))) throw new Error(`Native child ${row.id} ${row.status}.`);
+			if (["failed", "aborted"].includes(String(row.status))) throw new Error(`Subagent ${row.id}: ${row.status}.`);
 			dispatch.detached.set(proof.id, proof);
 		}
 	}
@@ -371,9 +377,9 @@ function observeJob(dispatch: ChildDispatch, id: unknown, agentId: unknown, type
 	if (type !== "task" || typeof agentId !== "string") return;
 	const proof = dispatch.detached.get(agentId);
 	if (!proof) return; // Old or unrelated job belonging to this retained owner.
-	if (id !== agentId) throw new Error(`Ambiguous native job identity for ${agentId}; not replaying.`);
+	if (id !== agentId) throw new Error(`Trackr couldn't identify the OMP job for ${agentId}. It won't retry the job.`);
 	if (status === "failed" || status === "cancelled" || status === "aborted")
-		throw new Error(`Native child ${agentId} ${status}; not replaying.`);
+		throw new Error(`Subagent ${agentId}: ${status}. Trackr won't retry the assignment.`);
 	if (status === "completed") dispatch.confirmed.set(proof.name, proof);
 }
 
@@ -418,6 +424,9 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
         return scope;
     };
 	const modelReceipts = new Map<string, ModelReceipt>();
+	let modelSequence = 0;
+	let selectedModel: string | null = null;
+	let modelJournal: { file: string; length: number; head?: string; tail?: string } | undefined;
 	const questions = installQuestions(pi, {
 		apiUrl: config.apiUrl,
 		managed: true,
@@ -430,11 +439,11 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 				return result.code === 0 && !result.killed;
 			} catch { return false; }
 		},
-		allowAsk: () => !failed && !stopping && active?.allowHumanInput === true,
+		allowAsk: () => !failed && !stopping && !active?.reportCorrection && active?.allowHumanInput === true,
 		canContinue: () => active?.started === true && !failed && !stopping && !holdDesired &&
 			!quotaPaused && !dispatchPaused && !agentPauseGate.paused &&
-			active.mode !== "diagnostic" && active.mode !== "todo_setup" && active.mode !== "todo_item" && active.mode !== "subagents" &&
-			active.taskList === undefined && active.loopStatus === undefined && active.goalReport === undefined,
+			active.mode !== "diagnostic" && active.mode !== "reconcile" && active.mode !== "todo_setup" && active.mode !== "todo_item" && active.mode !== "subagents" &&
+			active.taskList === undefined && active.loopStatus === undefined && !active.reportCorrection && active.goalReport === undefined,
 	}, (session, message) => {
 		if (active && !failed && !stopping && !disposed && session === sessionId)
 			host?.notePolicyNotice?.(session, active.runId, message);
@@ -581,7 +590,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 	});
 	const branchChanged = (_event: unknown, ctx: ExtensionContext) => {
 		if (ctx.hasUI && closeContext?.owner) host?.ownerBranchChanged?.();
-		if (ctx.hasUI && active?.started) fail("Managed turn left its admitted native branch; no further child evidence or completion is accepted.");
+		if (ctx.hasUI && active?.started) fail("The OMP session switched branches during this turn. Trackr can no longer accept subagent results or mark the task complete.");
 	};
 	pi.on("session_branch", branchChanged);
 	pi.on("session_switch", branchChanged);
@@ -602,32 +611,36 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 				typeof image.data === "string" && image.data.length > 0 &&
 				["image/png", "image/jpeg", "image/gif", "image/webp"].includes(image.mimeType)) ||
 			!Number.isSafeInteger(value?.expiresAt) || typeof value?.allowHumanInput !== "boolean" ||
-			!["task", "list", "loop", "todo_setup", "todo_item", "subagents", "recovery", "diagnostic"].includes(value?.mode) ||
+			!["task", "list", "loop", "todo_setup", "todo_item", "subagents", "recovery", "diagnostic", "reconcile"].includes(value?.mode) ||
 			(value.mode === "recovery") !== (config.recovery === true)) {
-			throw new Error("Invalid managed task command; restart the task with a fresh Trackr agent.");
+			throw new Error("Invalid managed task command. Restart the task with a new Trackr agent.");
 		}
 		if (value.goalReportRequired !== undefined && typeof value.goalReportRequired !== "boolean")
-			throw new Error("Invalid goal-report admission flag.");
-		if (value.goalReportRequired === true && (!["task", "subagents", "diagnostic"].includes(value.mode) ||
+			throw new Error("The task command doesn't specify a valid goal reporting setting.");
+		if (value.goalReportRequired === true && (!["task", "subagents", "diagnostic", "reconcile"].includes(value.mode) ||
 			typeof value.attemptId !== "string" || !value.attemptId.trim()))
-			throw new Error("Goal reporting requires an identified task attempt.");
+			throw new Error("A goal report must identify the task attempt it belongs to.");
+		if (value.mode === "reconcile" && (!value.goalReportRequired || value.allowHumanInput || value.images.length ||
+			typeof value.runtimeId !== "string" || !value.runtimeId.trim() || typeof value.occupancyId !== "string" || !value.occupancyId.trim()))
+			throw new Error("Read-only reconciliation requires an unattended attempt with a registered owner and no attachments.");
 		if (value.mode === "diagnostic" && (!value.goalReportRequired || typeof value.originalAttempt !== "string" ||
+			!value.originalAttempt.trim() || value.originalAttempt === value.attemptId ||
 			!value.runtimeId || !value.occupancyId || value.allowHumanInput || value.images.length ||
 			!["pre_send","confirmed_failure","committed_action","unknown_dispatch"].includes(value.checkpoint?.class)))
-			throw new Error("Read-only reconciliation requires the original scoped checkpoint.");
+			throw new Error("Read-only reconciliation requires the checkpoint from the original attempt.");
 		if (value.mode === "subagents" && (!Array.isArray(value.agents) || !value.agents.length || value.agents.length > 16 ||
 			!value.agents.every((row: unknown) => record(row) && onlyKeys(row, ["name", "agent", "task"]) &&
 				typeof row.name === "string" && /^[A-Za-z][A-Za-z0-9]{0,31}$/.test(row.name) &&
 				typeof row.agent === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(row.agent) &&
 				typeof row.task === "string" && row.task.length > 0 && Array.from(row.task).length <= 5000) ||
 			new Set(value.agents.map((row: Assignment) => row.name)).size !== value.agents.length))
-			throw new Error("Invalid configured subagent plan.");
+			throw new Error("The configured subagent plan is invalid.");
 		if (value.mode === "todo_setup" && (!Array.isArray(value.todoPlan) ||
 			value.todoPlan.length > 256 || !value.todoPlan.every((phase: unknown) => {
 				const entry = phase as { phase?: unknown; items?: unknown };
 				return typeof entry?.phase === "string" && Array.isArray(entry.items) &&
 					entry.items.every((item: unknown) => typeof item === "string");
-			}))) throw new Error("Invalid configured native plan.");
+			}))) throw new Error("The configured OMP todo plan is invalid.");
 		if (value.mode === "todo_item" && (!value.todoProof ||
 			!["sourceInstanceId", "sessionId", "branchId", "generationId", "revision", "sourceEntryId"]
 				.every(key => typeof value.todoProof[key] === "string" && value.todoProof[key].length > 0) ||
@@ -636,13 +649,14 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 			(value.todoItem.execution !== null && (!value.todoItem.execution ||
 				!["instructions", "name", "agent", "model"].every(key =>
 					typeof value.todoItem.execution[key] === "string" && value.todoItem.execution[key].length > 0)))))
-			throw new Error("Invalid configured native item or acknowledgement.");
+			throw new Error("The configured todo item or its OMP confirmation is invalid.");
 		return value;
 	};
     const beginActivity = (command: ActiveCommand, root: ExtensionContext) => {
         if (activityScopes.get(config.directory)?.runId === command.runId) return;
         activityScopes.set(config.directory, { runId: command.runId, configuredChildren: command.mode === "subagents",
-            diagnosticActive: () => command.mode === "diagnostic" && active === command, sessions: new Set(),
+            restrictedMode: () => active !== command ? undefined : command.reportCorrection ? "report" :
+                command.mode === "diagnostic" || command.mode === "reconcile" ? command.mode : undefined, sessions: new Set(),
             retryState: () => {
                 if (active !== command || !command.started || failed || disposed || stopping ||
                     command.pid !== process.pid || root.sessionManager.getSessionId() !== command.sessionId ||
@@ -705,19 +719,23 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 		const command = active;
 		if (!command?.started || failed || stopping || disposed || signal?.aborted ||
 			!ctx.hasUI || ctx.agent?.kind === "sub" || ctx.sessionManager.getSessionId() !== sessionId || command.sessionId !== sessionId ||
-			command.pid !== process.pid || !ownsCurrentPrompt(ctx, command))
+			command.pid !== process.pid || existsSync(join(config.directory, "stop")) || !ownsCurrentPrompt(ctx, command))
 			throw new Error("No matching managed attempt is active in this root session.");
 		return command;
 	};
 	const goalOwner = (ctx: ExtensionContext, signal?: AbortSignal) => {
 		const command = managedOwner(ctx, signal);
-		if (!command.goalReportRequired || !["task","subagents","diagnostic"].includes(command.mode))
+		if (!command.goalReportRequired || !command.attemptId || !["task","subagents","diagnostic","reconcile"].includes(command.mode))
 			throw new Error("No matching goal-report attempt is active in this root session.");
+		// command.json is consumed on acknowledgement; only the admitted command
+		// and its matching live lease can identify the current report.
+		if (!refreshPause(command) || holdDesired || agentPauseGate.paused)
+			throw new Error("Goal reporting requires the matching live, unpaused command lease.");
 		return command;
 	};
 	const liveInspectionRoot = (ctx: ExtensionContext, signal?: AbortSignal) => {
 		const command = managedOwner(ctx, signal);
-		if (command.goalReport || command.childDispatch?.terminal || command.loopStatus || command.taskList ||
+		if (command.goalReport || command.reportCorrection || command.childDispatch?.terminal || command.loopStatus || command.taskList ||
 			command.todoPending || command.todoCompletion) throw new Error("This turn has already staged or submitted its final result.");
 		const lease = readLease(command);
 		if (!lease || lease.quotaPaused || lease.dispatchPaused || holdDesired || agentPauseGate.paused)
@@ -727,7 +745,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 	const rootInspectionOwner = async (ctx: ExtensionContext, pathQuery: boolean, child: boolean, signal?: AbortSignal): Promise<ActiveCommand> => {
 		const command = liveInspectionRoot(ctx, signal);
 		if (!pathQuery && !command.goalReportRequired) throw new Error("Name-only inspection requires the owning goal-report root.");
-		if (command.mode === "recovery" || command.mode === "diagnostic" || command.mode === "todo_setup") throw new Error("This mode does not permit file work.");
+		if (command.mode === "recovery" || command.mode === "diagnostic" || command.mode === "reconcile" || command.mode === "todo_setup") throw new Error("This mode does not permit file work.");
 		if (command.mode === "todo_item") {
 			if (!command.todoStartConfirmed || (child ? !command.todoChildDispatched || command.todoItem.execution === null : command.todoItem.execution !== null))
 				throw new Error("Only the active file-work owner of this confirmed TODO item may inspect file approval.");
@@ -739,7 +757,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 	const inspectionOwner = async (ctx: ExtensionContext, input: unknown, signal?: AbortSignal) => {
 		const pathQuery = record(input) && fileTool(input.tool) && typeof input.path === "string" && !!input.path.trim() && !input.path.includes("\0");
 		// Never admit a same-named substitute as a private read-only role exception.
-		if ((!ctx.hasUI || active?.mode === "subagents" || active?.mode === "todo_item") && !nativeRoster(accessProbe).privateProbe)
+		if ((!ctx.hasUI || active?.mode === "subagents" || active?.mode === "todo_item") && !nativeRoster(accessProbe).privateTool)
 			throw new Error("Cannot verify the private Trackr inspection tool for this role.");
 		if (ctx.hasUI) return await rootInspectionOwner(ctx, pathQuery, false, signal);
 		const scope = activityScopes.get(config.directory);
@@ -844,6 +862,52 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 	const modelSwitchSupported = (ctx: ExtensionContext) => typeof pi.setModel === "function" &&
 		typeof ctx.modelRegistry?.find === "function" && typeof ctx.sessionManager.getBranch === "function" &&
 		typeof ctx.sessionManager.getSessionFile === "function";
+	const observeModel = (ctx: ExtensionContext) => {
+		if (!modelJournal || !ctx.hasUI || disposed || stopping || failed) return;
+		const ready = JSON.parse(readFileSync(join(config.directory, "ready.json"), "utf8"));
+		if (ctx.sessionManager.getSessionId() !== sessionId || ctx.sessionManager.getSessionFile() !== modelJournal.file ||
+			ready.sessionId !== sessionId || ready.pid !== process.pid || ready.sessionFile !== modelJournal.file ||
+			ready.modelSequence !== modelSequence || ready.model !== selectedModel)
+			throw new Error("Trackr can't verify the model against the original OMP session, process, and journal.");
+		const history = ctx.sessionManager.getBranch();
+		if (history.length < modelJournal.length || (modelJournal.length &&
+			(history[0]?.id !== modelJournal.head || history[modelJournal.length - 1]?.id !== modelJournal.tail)))
+			throw new Error("The OMP journal no longer matches the branch Trackr was monitoring for model changes.");
+		// The pinned extension API has no model-selection event. Its native
+		// journal retains default and explicit session-only changes, including A -> B -> A
+		// between polls. Provider fallbacks and assistant messages are not policy.
+		for (let index = modelJournal.length; index < history.length; ++index) {
+			const entry = history[index];
+			if (entry.type !== "model_change" || (entry.role !== undefined && entry.role !== "default" && entry.role !== "temporary") ||
+				entry.resolvedModelIsFallback || entry.model === selectedModel) continue;
+			if (typeof entry.model !== "string" || entry.model.indexOf("/") < 1)
+				throw new Error("The OMP journal contains an invalid model ID. Expected provider/model.");
+			const command = active ?? pending;
+			const owner = command?.sessionId === sessionId && command.pid === process.pid ? command : undefined;
+			const sequence = modelSequence + 1;
+			publish(`model-observation-${sequence}.json`, {
+				sequence, sessionId, sessionFile: modelJournal.file, pid: process.pid,
+				previousModel: selectedModel, model: entry.model, runId: owner?.runId ?? null,
+				taskId: owner?.taskId ?? null, observedAt: Date.now(), contextPreserved: true,
+			});
+			// Change future dispatch boundaries, never a native message/start receipt.
+			if (owner && owner.model === selectedModel) {
+				(owner.modelHistory ??= new Set([owner.model])).add(entry.model);
+				owner.model = entry.model;
+			}
+			if (pending && pending !== owner && pending.sessionId === sessionId && pending.pid === process.pid &&
+				pending.model === selectedModel) {
+				(pending.modelHistory ??= new Set([pending.model])).add(entry.model);
+				pending.model = entry.model;
+			}
+			selectedModel = entry.model;
+			modelSequence = sequence;
+			publish("ready.json", { ...ready, model: selectedModel, modelSequence });
+		}
+		modelJournal.length = history.length;
+		modelJournal.head = history[0]?.id;
+		modelJournal.tail = history.at(-1)?.id;
+	};
 	const refreshModel = async (ctx: ExtensionContext) => {
 		const path = join(config.directory, "model-command.json");
 		if (!existsSync(path)) return;
@@ -851,7 +915,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 		if (!/^[a-f0-9]{32}$/.test(command.operationId) || typeof command.sessionId !== "string" ||
 			!Number.isSafeInteger(command.pid) || typeof command.previousModel !== "string" ||
 			typeof command.model !== "string" || !Number.isSafeInteger(command.expiresAt))
-			throw new Error("Invalid managed model operation.");
+			throw new Error("Invalid request to change the managed agent's model.");
 		const prior = modelReceipts.get(command.operationId);
 		if (prior) { publish(`model-${command.operationId}.json`, prior); return; }
 		const receipt: ModelReceipt = { ...command, outcome: "rejected", observedModel: modelSelector(ctx),
@@ -859,14 +923,14 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 		let attempted = false;
 		try {
 			if (command.sessionId !== sessionId || command.pid !== process.pid ||
-				ctx.sessionManager.getSessionId() !== sessionId) throw new Error("Model operation belongs to another session or process.");
-			if (Date.now() >= command.expiresAt) throw new Error("Model operation expired before native acceptance.");
-			if (!modelSwitchSupported(ctx)) throw new Error("This native session does not support verified context-preserving model selection.");
-			if (modelSelector(ctx) !== command.previousModel) throw new Error("Native model differs from the captured model; refresh before changing it.");
+				ctx.sessionManager.getSessionId() !== sessionId) throw new Error("This model change is for another OMP session or process.");
+			if (Date.now() >= command.expiresAt) throw new Error("The model change request expired before OMP accepted it.");
+			if (!modelSwitchSupported(ctx)) throw new Error("This OMP session can't verify that switching models will preserve the conversation.");
+			if (modelSelector(ctx) !== command.previousModel) throw new Error("The model changed in OMP. Refresh before selecting a different model.");
 			const slash = command.model.indexOf("/");
 			const model = ctx.modelRegistry.find(command.model.slice(0, slash), command.model.slice(slash + 1));
 			if (slash < 1 || !model || `${model.provider}/${model.id}` !== command.model)
-				throw new Error("The exact selected model is not available in this native session.");
+				throw new Error("The selected model isn't available in this OMP session.");
 			const file = ctx.sessionManager.getSessionFile();
 			const history = ctx.sessionManager.getBranch().map(entry => JSON.stringify(entry));
 			attempted = true;
@@ -877,18 +941,12 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 				ctx.sessionManager.getSessionFile() === file && history.every((entry, index) => JSON.stringify(after[index]) === entry);
 			if (!accepted && receipt.observedModel === command.previousModel) {
 				attempted = false;
-				throw new Error("Native model selection rejected the selected credentials.");
+				throw new Error("OMP rejected the credentials for the selected model.");
 			}
 			if (!accepted || receipt.observedModel !== command.model || !receipt.contextPreserved)
-				throw new Error("Native model selection did not confirm the exact model and retained conversation.");
+				throw new Error("OMP couldn't confirm that it switched to the requested model and kept the conversation intact.");
 			receipt.outcome = "applied";
-			// A call already in progress may finish on its original model. Native
-			// selection changes later boundaries, not that call's provenance.
-			if (active) active.model = command.model;
-			if (pending) pending.model = command.model;
-			const readyPath = join(config.directory, "ready.json");
-			const ready = JSON.parse(readFileSync(readyPath, "utf8"));
-			publish("ready.json", { ...ready, model: receipt.observedModel });
+			observeModel(ctx);
 		} catch (error) {
 			receipt.outcome = attempted ? "unknown" : "rejected";
 			receipt.observedModel = modelSelector(ctx);
@@ -899,25 +957,31 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 	};
 	pi.on("before_agent_start", async (event, ctx) => {
 		if (!ctx.hasUI) {
-			if (sessionActivity?.child && inheritedScope && activityScopes.get(config.directory) === inheritedScope && nativeRoster(accessProbe).privateProbe)
+			if (sessionActivity?.child && inheritedScope && activityScopes.get(config.directory) === inheritedScope && nativeRoster(accessProbe).privateTool)
 				return { systemPrompt: [...event.systemPrompt, fileInspectionGuidance] };
 			return;
 		}
 		if (ctx.sessionManager.getSessionId() !== sessionId || failed) return;
+		try { observeModel(ctx); } catch (error) { fail(error); return; }
 		const command = active;
 		if (!command) return;
 		if (!command.started) {
 			if (!event.prompt.startsWith(command.marker)) return;
 			command.promptObserved = true;
-		}
+		} else if (command.goalReportRequired && !ownsCurrentPrompt(ctx, command)) return;
 		const scope = activityScopes.get(config.directory);
 		if (scope?.runId === command.runId) scope.continuation = false;
+		if (command.reportCorrection) return { systemPrompt: host?.appendRequestDirectives?.(event.systemPrompt, [command.reportCorrection]) ??
+			[...event.systemPrompt, command.reportCorrection] };
 		const instructions: string[] = [];
 		if (command.goalReportRequired) instructions.push(
 			`Before finishing, the owning root must call submit_goal_outcome with attempt_id ${command.attemptId}. Verify observed results: task completion requires evidence, not plans, exit status, or a last line. Use succeeded only for a demonstrated completed goal, partial for demonstrable partial work, failed for an unsuccessful goal, and needs_input for missing authority or required input. Include a concise reason and concrete evidence. Set replay_safe false for any unknown side effects; true means the work can safely be repeated. For configured children wait for every native completion before reporting.`,
-			command.mode === "diagnostic" ? "Use only inspect_attempt_checkpoint and this attempt's goal report. Never repeat the original operation." :
-			"Before claiming a tool is unavailable or authority is missing, use inspect_tool_access({tool}) for its exact name. Use needs_input only for genuinely missing required input or authority and state the evidence or precise uncertainty.");
-		if (command.mode !== "recovery" && command.mode !== "diagnostic" && command.mode !== "todo_setup" && (command.mode !== "todo_item" || command.todoItem.execution === null))
+			"Use only this command's attempt_id, never a run, task, original checkpoint or previous report ID. If the current ID is unclear, retrieve it rather than guessing.",
+			"An accepted report locks all further work, including todo edits. If using working todos, update them before reporting.",
+			command.mode === "reconcile" ? "Read-only verification: use only read with one exact local file path (no URLs, selectors or redirects), then submit_goal_outcome with replay_safe false. Never perform or repeat the original operation." :
+			command.mode === "diagnostic" ? "Use only inspect_attempt_checkpoint (its attempt_id is for this new report) and submit_goal_outcome. Never repeat the original operation." :
+			'If unsure, retrieve attempt_id with inspect_tool_access({tool:"submit_goal_outcome"}). Before claiming a tool is unavailable or authority is missing, use inspect_tool_access({tool}) for its exact name. Use needs_input only for genuinely missing required input or authority and state the evidence or precise uncertainty.');
+		if (command.mode !== "recovery" && command.mode !== "diagnostic" && command.mode !== "reconcile" && command.mode !== "todo_setup" && (command.mode !== "todo_item" || command.todoItem.execution === null))
 			instructions.push(fileInspectionGuidance);
 		if (command.mode === "subagents") {
 			if (command.childDispatch) command.childDispatch.terminal = undefined;
@@ -928,16 +992,16 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 	const z = pi.zod;
 	if (!config.recovery) pi.registerTool({
 		name: "inspect_attempt_checkpoint", label: "Inspect original checkpoint", loadMode: "essential", approval: "read",
-		description: "Read back only the effect bound to this read-only diagnostic attempt. No target selection, mutation, file contents or delegation.",
+		description: "Read back only the effect bound to this read-only diagnostic and its current report attempt_id. No target selection, mutation, file contents or delegation.",
 		parameters: z.object({}).strict(),
 		async execute(_id, _params, signal, _update, ctx) {
 			const cmd = goalOwner(ctx, signal);
-			if (cmd.mode !== "diagnostic" || cmd.goalReport || !refreshPause(cmd) || holdDesired || agentPauseGate.paused)
+			if (cmd.mode !== "diagnostic" || cmd.goalReport || cmd.reportCorrection)
 				throw new Error("No active read-only checkpoint lease.");
 			const classification = cmd.checkpoint.class;
 			const observed = classification === "committed_action" && fileMatches(ctx,cmd.checkpoint) ? "matches" :
 				classification === "pre_send" || classification === "confirmed_failure" ? "not_applicable" : "unverified";
-			const result: Readback = { classification, observed };
+			const result: Readback = { attempt_id: cmd.attemptId!, classification, observed };
 			if (observed === "matches") result.target = cmd.checkpoint.target!;
 			cmd.diagnosis = result;
 			return {content:[{type:"text",text:JSON.stringify(result)}],details:result};
@@ -945,7 +1009,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 	});
 	let recoveryAction: string | undefined;
 	if (config.recovery) pi.registerTool({
-		name: "recover_attempt", label: "Recover enrolled Trackr attempt", loadMode: "essential",
+		name: "recover_attempt", label: "Recover assigned Trackr attempt", loadMode: "essential",
 		description: "Inspect the assigned incident, request one guarded queue reconciliation, or verify its durable result. Never selects a different target. A request is not evidence of settlement.",
 		parameters: z.object({action:z.enum(["inspect","reconcile","verify"])}).strict(),
 		async execute(_call, {action}, signal, _update, ctx) {
@@ -981,14 +1045,14 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 	const todoProof = (snapshot: NativeTodoSnapshot): TodoProof => {
 		if (snapshot.durability !== "committed" || snapshot.error || !snapshot.present ||
 			!snapshot.generationId || !snapshot.sourceEntryId)
-			throw new Error("Configured native TODO state is not durably acknowledged.");
+			throw new Error("OMP couldn't confirm that the configured todo list was saved.");
 		return { ...todoGuard(snapshot), generationId: snapshot.generationId, sourceEntryId: snapshot.sourceEntryId };
 	};
 	const checkedTodo = async (ctx: ExtensionContext, command: ActiveCommand) => {
-		if (!ctx.todos) throw new Error("Configured execution requires the supported native TODO capability.");
+		if (!ctx.todos) throw new Error("Running this plan requires an OMP session with native todo support.");
 		const snapshot = await ctx.todos.snapshot();
 		if (!command.todoGuard || !sameTodoGuard(snapshot, command.todoGuard))
-			throw new Error("The configured native plan changed outside this execution; no automatic rebase is allowed.");
+			throw new Error("The OMP todo plan changed outside this run. Trackr can't merge those changes automatically.");
 		todoProof(snapshot);
 		return snapshot;
 	};
@@ -1013,25 +1077,25 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 		return request;
 	};
 	const applyTodo = async (ctx: ExtensionContext, command: ActiveCommand) => {
-		if (!ctx.todos || !ctx.isIdle()) throw new Error("Configured native writes require the supported idle-session capability.");
+		if (!ctx.todos || !ctx.isIdle()) throw new Error("Updating the plan requires an idle OMP session with native todo support.");
 		const request = command.todoPending;
 		const guard = command.todoGuard;
-		if (!request || !guard) throw new Error("No exact configured native operation is staged.");
+		if (!request || !guard) throw new Error("No verified todo change is ready to apply.");
 		// Snapshot selection can await native I/O across a lease expiry.
-		if (!refreshPause(command)) throw new Error("Managed lease expired before native todo mutation; nothing was applied.");
+		if (!refreshPause(command)) throw new Error("The run's authorization expired before OMP could update the todo list. No changes were applied.");
 		const receipt = await ctx.todos.apply(request);
 		if (receipt.requestId !== request.requestId || !["applied", "replayed", "rejected", "uncertain"].includes(receipt.outcome))
-			throw new Error("Native acknowledgement does not identify the exact requested operation.");
-		if (receipt.outcome === "uncertain") throw new Error(`Native operation ${request.requestId} is uncertain; execution stopped without a replacement request.`);
+			throw new Error("The OMP response doesn't confirm the requested todo change.");
+		if (receipt.outcome === "uncertain") throw new Error(`OMP couldn't confirm whether todo change ${request.requestId} took effect. Trackr stopped without sending a replacement request.`);
 		if (receipt.outcome === "rejected") {
-			const error = new Error(`Configured native operation rejected: ${receipt.reason ?? "unknown reason"}.`);
+			const error = new Error(`OMP rejected the todo change: ${receipt.reason ?? "unknown reason"}`);
 			fail(error);
 			throw error;
 		}
 		const proof = todoProof(receipt.snapshot);
 		if (proof.sourceInstanceId !== guard.sourceInstanceId || proof.sessionId !== guard.sessionId ||
 			proof.branchId !== guard.branchId || receipt.acceptedSourceEntryId !== proof.sourceEntryId)
-			throw new Error("Native replay no longer identifies the unchanged accepted operation.");
+			throw new Error("The OMP response no longer matches the original accepted todo change.");
 		command.todoGuard = proof;
 		await todos.sync(ctx);
 		if (todos.failure) throw new Error(todos.failure);
@@ -1040,12 +1104,12 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 	};
 	const finishTodo = async (ctx: ExtensionContext, command: ActiveCommand) => {
 		if (!command.todoCompletion || !command.todoPending)
-			throw new Error("Configured native setup/completion was not explicitly requested.");
+			throw new Error("The agent didn't explicitly request todo setup or completion.");
 		await applyTodo(ctx, command);
 		const snapshot = await checkedTodo(ctx, command);
 		if (command.mode === "todo_item" && ((command.todoItem.execution !== null && !command.todoChildVerified) ||
 			snapshot.phases.flatMap(phase => phase.tasks).find(item => item.content === command.todoItem.content)?.status !== "completed"))
-			throw new Error("Configured native item did not complete with its exact root or specialist assignment.");
+			throw new Error("Trackr couldn't verify that the assigned root agent or specialist completed this todo item.");
 		publishCompletion(command, { ...command.todoCompletion, todoProof: todoProof(snapshot),
 			todoChildVerified: command.todoChildVerified ?? false });
 		releaseHold(command);
@@ -1065,7 +1129,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 		},
 	});
 	if (!config.recovery) pi.registerTool({
-		name: "transition_todo_item", label: "Transition Configured Todo Item",
+		name: "transition_todo_item", label: "Update Configured Todo Status",
 		description: "Root-only: confirm this item's acknowledged native start before doing its work. After root work or its sole configured child succeeds, request done and finish the turn; guarded native completion applies at the idle boundary. Block/drop instead on failure. A staged transition is not yet applied.",
 		loadMode: "essential",
 		parameters: z.object({ op: z.enum(["start", "done", "block", "drop"]), reason: z.string().optional() }),
@@ -1095,8 +1159,8 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 	// The native pre-spawn hook covers both task and eval spawns and sees the
 	// actual role selected by OMP. Refusals tighten policy; we never set a model.
 	pi.on("before_subagent_spawn", (event, ctx) => {
-		if (active?.mode === "diagnostic" || pending?.mode === "diagnostic" || activityScopes.get(config.directory)?.diagnosticActive())
-			return {block:true, reason:"Read-only reconciliation cannot spawn a child."};
+		if (pending?.mode === "diagnostic" || pending?.mode === "reconcile" || activityScopes.get(config.directory)?.restrictedMode())
+			return {block:true, reason:"Checkpoint reconciliation and report-only correction cannot spawn a child."};
 		if (active?.started && active.mode === "task" && active.goalReportRequired) {
 			active.writeWitness = undefined;
 			publishEffect(active, {class:"unknown_dispatch"});
@@ -1129,12 +1193,70 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 			const source = matches.length === 1 ? matches[0].sourceInfo : undefined;
 			return { active, registered: matches.length > 0,
 				builtin: active === true && source?.source === "builtin" && source.path === `<builtin:${name}>`,
-				privateProbe: name === accessProbe && active === true && source?.path === privateBridgePath };
-		} catch { return { active, registered: null, builtin: false, privateProbe: false }; }
+				privateTool: active === true && source?.path === privateBridgePath };
+		} catch { return { active, registered: null, builtin: false, privateTool: false }; }
 	};
+	// Only OMP can continue the current conversation before it settles. Never
+	// dispatch a second prompt or infer the outcome from terminal prose.
+	pi.on("session_stop", async (event, ctx) => {
+		const command = active;
+		const work = event.outstandingWork;
+		const last = event.last_assistant_message ?? event.messages.findLast(message => message.role === "assistant");
+		if (!command?.started || !command.goalReportRequired || event.session_id !== sessionId || last?.role !== "assistant" ||
+			!work || work.pendingAsync || work.pendingMessages) return;
+		const scope = activityScopes.get(config.directory);
+		if (!scope || scope.runId !== command.runId) return;
+		const sequence = scope.sequence;
+		const ready = () => {
+			if (active !== command || command.goalReport || command.reportCorrection || event.signal.aborted || ctx.hasPendingMessages() ||
+				scope !== activityScopes.get(config.directory) || scope.sequence !== sequence) return false;
+			const model = ctx.model;
+			if (last.stopReason === "error" && (!model || model.provider !== last.provider || model.api !== last.api || model.id !== last.model)) return false;
+			for (const session of scope.sessions) {
+				if (session.model || session.tools.size || (last.stopReason === "error" && session !== sessionActivity)) return false;
+			}
+			const jobs = ctx.getAsyncJobSnapshot();
+			if (!jobs || jobs.running.length || jobs.delivery.delivering || jobs.delivery.pendingJobIds.length ||
+				!nativeRoster("submit_goal_outcome").privateTool) return false;
+			try { return goalOwner(ctx, event.signal) === command; } catch { return false; }
+		};
+		if (last.stopReason === "error") {
+			// Native transport recovery has already declined this call. An empty
+			// handshake error permits no inference about previous tool effects.
+			// Keep only the first three 15s waits: the next native backoff (30s)
+			// would exceed the handler deadline. Leave room under OMP's 8-turn cap.
+			if ((command.mode !== "task" && command.mode !== "diagnostic") || (command.tlsContinuations ?? 0) >= 3 ||
+				last.provider !== "openai-codex" || last.api !== "openai-codex-responses" || last.errorMessage !== tlsHandshakeFailure ||
+				(last.errorId !== undefined && last.errorId !== 0) ||
+				(last.errorClassificationMessage !== undefined && last.errorClassificationMessage !== tlsHandshakeFailure) ||
+				last.errorStatus !== undefined || last.responseId || last.content.some(block => block.type !== "text" || block.text.trim())) return;
+			if (!ready()) return;
+			try { await scheduler.wait(15_000, { signal: event.signal }); }
+			catch (error) { if (event.signal.aborted) return; throw error; }
+			if (!ready()) return;
+			command.tlsContinuations = (command.tlsContinuations ?? 0) + 1;
+			return { continue: true, additionalContext:
+				"An empty provider response ended in a TLS handshake error. Continue this conversation, not the task from scratch. " +
+				"Review existing evidence and tool results first. Never repeat a tool call or side effect. If uncertain, report that uncertainty and set replay_safe false. " +
+				(command.mode === "diagnostic" ? (command.diagnosis ? "Use the existing checkpoint readback; do not inspect again. " :
+					"Only inspect_attempt_checkpoint and reporting are permitted. ") : "") +
+				`Before finishing call submit_goal_outcome for this same attempt_id ${command.attemptId}.` };
+		}
+		if (last.stopReason !== "stop" || work.todos.some(todo => !todo.blocker) ||
+			work.todoReminder.awaitingProgress || work.todoReminder.exhausted ||
+			(command.mode === "diagnostic" && !command.diagnosis) ||
+			(command.mode === "subagents" && configuredGate(command, "submit_goal_outcome").trackr_gate === "blocked") ||
+			!ready()) return;
+		command.reportCorrection = `Report only: no outcome was accepted for the current attempt_id ${command.attemptId}. ` +
+			"Call only submit_goal_outcome with that exact attempt_id, the actual outcome, reason, concrete evidence and replay_safe. " +
+			"Use only evidence already obtained. Do not repeat any work, inspect, delegate or ask. Never claim unverified success or replay safety. " +
+			(command.mode === "diagnostic" ? "Omit private paths and digests. " : "") +
+			"Then finish with the actual result.";
+		return { continue: true, additionalContext: command.reportCorrection };
+	});
 	const roleGate = (command: ActiveCommand, name: string, roster: NativeRoster): RoleGate => {
 		if (name === accessProbe) {
-			if (command.mode === "subagents" && !roster.privateProbe)
+			if (command.mode === "subagents" && !roster.privateTool)
 				return blocked("Cannot verify the private Trackr inspection tool in this configured root.");
 			return conditional("Only a read-only query by the current goal-report owner on its live lease.");
 		}
@@ -1190,18 +1312,35 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 			}
 			const gate = ctx.hasUI ? roleGate(command, tool, roster) : { trackr_gate: "no_role_restriction",
 				reason: "No Trackr file-tool restriction within the child's assignment; the child's native roster and approval apply." };
-			const details = { tool, registered: roster.registered, active: roster.active, ...gate, ...target };
+			const details = { tool, registered: roster.registered, active: roster.active, ...gate, ...target,
+				...(ctx.hasUI && tool === "submit_goal_outcome" && path === undefined ? { attempt_id: command.attemptId } : {}) };
 			return { content: [{ type: "text", text: JSON.stringify(details) }], details };
 		},
 	});
 	pi.on("tool_call", async (event, ctx) => {
-		if (active?.mode === "diagnostic" || pending?.mode === "diagnostic" || activityScopes.get(config.directory)?.diagnosticActive()) {
-			if (!ctx.hasUI || !active?.started || !diagnosticTools.some(name => event.toolName === name) ||
-				!ownsCurrentPrompt(ctx,active) || !refreshPause(active) || holdDesired || agentPauseGate.paused ||
-				pi.getAllTools().filter(t => t.name === event.toolName).length !== 1 ||
-				!pi.getAllTools().some(t => t.name === event.toolName && t.sourceInfo?.path === privateBridgePath))
-				return {block:true, reason:"This read-only diagnostic permits only the original checkpoint inspection and a goal report."};
-			return;
+		const restricted = pending?.mode === "diagnostic" || pending?.mode === "reconcile" ? pending.mode :
+			activityScopes.get(config.directory)?.restrictedMode();
+		if (restricted) {
+			try {
+				const command = goalOwner(ctx);
+				if (event.toolName === "submit_goal_outcome" && nativeRoster(event.toolName).privateTool) return;
+				if (restricted === "report" || command.goalReport)
+					return { block: true, reason: "Only submit_goal_outcome is permitted during final reporting." };
+				if (restricted === "diagnostic") {
+					if (event.toolName === "inspect_attempt_checkpoint" && nativeRoster(event.toolName).privateTool) return;
+					return { block: true, reason: "This read-only diagnostic permits only the original checkpoint inspection and a goal report." };
+				}
+				// The native inspector authenticates the exact local-file parser and active
+				// wrapper, excluding missing/fuzzy paths, aliases, devices and exec-tier
+				// members. It does not grant approval or replace the tool's own checks.
+				const input: unknown = event.input;
+				if (event.toolName === "read" && nativeRoster("read").builtin && record(input) && onlyKeys(input, ["path", "i"]) &&
+					(input.i === undefined || typeof input.i === "string") &&
+					typeof input.path === "string" && input.path && input.path.trim() === input.path &&
+					!/(?:^www\.|^\/\/|[:;,?\\\p{Cc}])/iu.test(input.path) &&
+					ctx.inspectFileApproval?.("read", input.path)?.policy === "allow") return;
+				return { block: true, reason: "Read-only reconciliation permits only one exact natively allowed local file per read, and submit_goal_outcome." };
+			} catch (error) { return { block: true, reason: error instanceof Error ? error.message : String(error) }; }
 		}
 		if (config.recovery && (!ctx.hasUI || active?.mode !== "recovery" || event.toolName !== "recover_attempt"))
 			return {block:true, reason:"Only the incident-scoped recovery tool is available in this seat."};
@@ -1324,17 +1463,13 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 		name: "submit_goal_outcome",
 		loadMode: "essential",
 		label: "Submit Goal Outcome",
-		description: "Submit the owning root's verified outcome for the exact active Trackr attempt.",
+		description: 'Submit the verified outcome for the active Trackr attempt as its owning root. If unsure, retrieve attempt_id from inspect_tool_access({tool:"submit_goal_outcome"}) or, for read-only diagnostics, inspect_attempt_checkpoint. Never use a previous ID.',
 		parameters: z.object({ attempt_id: z.string().min(1), outcome: z.enum(["succeeded", "partial", "failed", "needs_input"]),
 			reason: z.string(), evidence: z.string(), replay_safe: z.boolean() }).strict(),
 		async execute(_toolCallId, params: GoalReport & { attempt_id: string }, signal, _onUpdate, ctx) {
 			const command = goalOwner(ctx, signal);
 			if (!params || params.attempt_id !== command.attemptId)
-				throw new Error("No matching goal-report attempt is active in this root session.");
-			// command.json is consumed after start acknowledgement. The admitted
-			// command binds the attempt; pause.json renews its exact run/task/session/PID.
-			if (!refreshPause(command) || holdDesired || agentPauseGate.paused)
-				throw new Error("Goal reporting requires the matching live, unpaused command lease.");
+				throw new Error(`Wrong attempt_id. Submit only for the current attempt_id ${command.attemptId}; do not repeat any work.`);
 			if (command.mode === "subagents") {
 				const gate = configuredGate(command, "submit_goal_outcome");
 				if (gate.trackr_gate === "blocked") throw new Error(gate.reason);
@@ -1347,6 +1482,8 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 				evidence: params.evidence.trim(), replay_safe: params.replay_safe };
 			if (!report.reason || Buffer.byteLength(report.reason) > 500 || !report.evidence || Buffer.byteLength(report.evidence) > 5000)
 				throw new Error("Reason and evidence must be nonblank and within 500 and 5000 UTF-8 bytes respectively.");
+			if (command.mode === "reconcile" && report.replay_safe)
+				throw new Error("Read-only reconciliation never authorizes replay. Set replay_safe false.");
 			if (command.mode === "diagnostic") {
 				const seen = command.diagnosis;
 				if ([command.checkpoint.target,command.checkpoint.sha256].some(secret => secret &&
@@ -1363,6 +1500,15 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 				previous.evidence !== report.evidence || previous.replay_safe !== report.replay_safe))
 				throw new Error("A different goal report was already accepted for this attempt.");
 			command.goalReport ??= report;
+			// OMP schedules incomplete-todo continuations while `todo` is active.
+			// After acceptance no tool can resolve them. Leave the list untouched.
+			if (!previous && (command.mode === "task" || command.mode === "subagents")) {
+				const tools = pi.getActiveTools();
+				if (tools.includes("todo")) {
+					command.restoreTools = tools;
+					await pi.setActiveTools(tools.filter(name => name !== "todo"));
+				}
+			}
 			return { content: [{ type: "text", text: "Goal report accepted. Finish the turn." }], details: { accepted: true } };
 		},
 	});
@@ -1441,6 +1587,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
     // (which also replays history and is absent until the first stream event).
     // Requests stay in flight through response headers and the entire stream.
     pi.on("before_provider_request", (event, ctx) => {
+		try { observeModel(ctx); } catch (error) { fail(error); return; }
         const scope = activityScope(ctx);
         if (!scope || !sessionActivity) return;
 		const worker = ctx.hasUI && active?.mode === "task" && active.goalReportRequired ? active : undefined;
@@ -1558,8 +1705,28 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 					return command.mode === "task" || command.mode === "list" || command.mode === "loop";
 				} catch { return false; }
 			};
-			try { closeContext = installContext(config, host, () => !failed && !stopping && !disposed ? questions.currentIdentity(ctx) : undefined, allowSourceRead); } catch { /* unavailable */ }
-			if (!identity) throw new Error("Managed root has no exact live Trackr question enrollment.");
+			// A verified tip edit creates one sibling, not an append. Advance only the
+			// journal witness for that exact replacement; unrelated forks still fail.
+			const beginTipEdit = () => {
+				if (!modelJournal || active || pending || stopping || failed || disposed) throw new Error("unavailable");
+				observeModel(ctx);
+				const journal = modelJournal;
+				const tip = ctx.sessionManager.getBranch().at(-1);
+				if (!tip || tip.type !== "message" || tip.id !== journal.tail) throw new Error("conflict");
+				return (removed: boolean) => {
+					const branch = ctx.sessionManager.getBranch();
+					const next = branch.at(-1);
+					if (journal !== modelJournal || journal.tail !== tip.id || branch.length !== journal.length ||
+						ctx.sessionManager.getSessionId() !== sessionId || ctx.sessionManager.getSessionFile() !== journal.file ||
+						!next || next.id === tip.id || next.parentId !== tip.parentId ||
+						(removed ? next.type !== "custom" || next.customType !== "trackr_context_tip_removed" :
+							next.type !== "message" || next.message.role !== "user")) throw new Error("unknown");
+					journal.tail = next.id;
+					if (branch.length === 1) journal.head = next.id;
+				};
+			};
+			try { closeContext = installContext(config, host, () => !failed && !stopping && !disposed ? questions.currentIdentity(ctx) : undefined, allowSourceRead, beginTipEdit); } catch { /* unavailable */ }
+			if (!identity) throw new Error("This managed root session has no active registration for Trackr questions.");
 			if (config.backendPid && config.backendStartTicks) {
 				try { listener = watchListener(config.directory, (req, peer) => watchRequest(ctx, req, peer)); }
 				catch { /* Omit the optional capability; ordinary dispatch remains unaffected. */ }
@@ -1610,12 +1777,18 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 						TRACKR_MCP_ROOT_START_TICKS:ticks(process.pid),TRACKR_MCP_CAP:grant.cap};
 				},permitted);
 			}
+			selectedModel = modelSelector(ctx);
+			if (typeof ctx.sessionManager.getBranch === "function" && typeof ctx.sessionManager.getSessionFile === "function") {
+				const history = ctx.sessionManager.getBranch();
+				modelJournal = { file: identity.session_file, length: history.length, head: history[0]?.id, tail: history.at(-1)?.id };
+			}
 			publish("ready.json", {
 				sessionId, questionInstanceId: identity.instance_id, sessionFile: identity.session_file,
-				pid: process.pid, model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : null, pauseSupported: true,
+				pid: process.pid, model: selectedModel, modelSequence, pauseSupported: true, reconcileReadOnly: true,
 				...(listener ? { watchCapability: watchVersion } : {}),
 				...(closeContext ? {contextCapability:"trackr.context/1"} : {}),
 				...(closeContext?.owner ? {ownerContextCapability:"trackr.owner/1"} : {}),
+				...(closeContext?.owner ? {tipEditCapability:"trackr.journal-tip/1"} : {}),
 				...(closeContext?.reconnect ? {contextReconnectCapability:"trackr.context-reconnect/1",contextEnrollmentId:identity.instance_id} : {}),
 				...(closeContext?.requestInputs ? {requestInputsCapability:"trackr.request-input/1"} : {}),
 				modelSwitchSupported: modelSwitchSupported(ctx),
@@ -1652,7 +1825,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 				if (identity && identity.session_id === sessionId && identity.instance_id !== questionInstanceId) {
 					const ready = JSON.parse(readFileSync(join(config.directory, "ready.json"), "utf8"));
 					if (ready.sessionId !== sessionId || ready.pid !== process.pid || ready.sessionFile !== identity.session_file)
-						throw new Error("Managed root renewal does not match the original session, process and journal.");
+						throw new Error("Trackr couldn't renew the root registration because the OMP session, process, or journal changed.");
 					publish("ready.json", { ...ready, questionInstanceId: identity.instance_id });
 					questionInstanceId = identity.instance_id;
 					void closeContext?.enroll();
@@ -1666,6 +1839,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 					const candidate = readCommand();
 					if (candidate && !dispatchedRuns.has(candidate.runId)) pending = candidate;
 				}
+				observeModel(ctx);
 				await refreshModel(ctx);
 				const command = active ?? pending ?? readCommand();
 				if (!command || (!active && dispatchedRuns.has(command.runId))) {
@@ -1680,28 +1854,28 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 					throw new Error("Managed task command belongs to a different OMP session or process.");
 				}
 				if (!active && command.model !== (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : null)) {
-					throw new Error("OMP model changed before managed task dispatch; restore the selected model and retry.");
+					throw new Error("The OMP model changed before the task started. Restore the selected model and retry.");
 				}
 				// Use OMP's native capability metadata before its provider boundary can omit images.
 				if (!active && command.images.length && !ctx.model?.input.includes("image")) {
 					if (command.mode === "task" && command.goalReportRequired && command.runtimeId && command.occupancyId && refreshPause(command) &&
 						!holdDesired && !agentPauseGate.paused) { refuseBeforePrompt(command); return; }
-					throw new Error("The selected OMP model does not support image input; task attachments were not sent or discarded. Select an image-capable model before manually retrying.");
+					throw new Error("The selected OMP model doesn't accept images. The task attachments were kept but not sent. Choose a model that accepts images, then retry the task manually.");
 				}
 				if (!active && Date.now() >= command.expiresAt) {
-					throw new Error("Managed task command expired before OMP accepted it; retry the task.");
+					throw new Error("The task request expired before OMP accepted it. Retry the task.");
 				}
 				const liveLease = refreshPause(command);
 				if (active?.mode === "subagents" && active.childDispatch?.detached.size) {
 					const dispatch = active.childDispatch;
 					const jobs = ctx.getAsyncJobSnapshot();
-					if (!jobs) throw new Error("Native async job evidence is unavailable; not replaying.");
+					if (!jobs) throw new Error("OMP couldn't report the status of background jobs. Trackr won't retry them.");
 					for (const job of jobs.recent) observeJob(dispatch, job.id, job.agentId, job.type, job.status);
 					if (dispatch.terminal && ctx.isIdle() && !ctx.hasPendingMessages() && !jobs.delivery.delivering &&
 						!jobs.delivery.pendingJobIds.some(id => dispatch.detached.has(id)) &&
 						!jobs.running.some(job => job.agentId && dispatch.detached.has(job.agentId))) {
 						if (dispatch.confirmed.size !== active.agents.length)
-							throw new Error("Configured child ended without native evidence for every assignment; not replaying.");
+							throw new Error("The subagents stopped, but OMP couldn't confirm every assignment was complete. Trackr won't retry them.");
 						publishCompletion(active, { ...dispatch.terminal, configuredChildren: [...dispatch.confirmed.values()] });
 						releaseHold(active);
 						active = undefined;
@@ -1729,18 +1903,19 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 					marker: `[Trackr managed run ${command.runId} task ${command.taskId}]\n\n`,
 				};
 				beginActivity(active, ctx);
-				if (active.mode === "diagnostic") {
+				if (active.mode === "diagnostic" || active.mode === "reconcile") {
 					const previous = pi.getActiveTools();
-					if (!diagnosticTools.every(name => previous.includes(name) && pi.getAllTools().filter(t => t.name === name).length === 1 &&
-						pi.getAllTools().find(t => t.name === name)?.sourceInfo?.path === privateBridgePath))
-						throw new Error("Cannot verify the private read-only diagnostic tools.");
-					// The genuine read builtin stays registered only for native file-approval
-					// inspection. tool_call rejects even read: its URI surface is not scoped.
-					const allowed = [...diagnosticTools, ...(nativeRoster("read").builtin ? ["read"] : [])];
+					const required = active.mode === "diagnostic" ? diagnosticTools : reconcileTools;
+					if (!required.every(name => name === "read" ? nativeRoster(name).builtin : nativeRoster(name).privateTool))
+						throw new Error("Cannot verify the read-only reconciliation tools.");
+					// Diagnostics use the builtin only for native file approval inspection;
+					// the admission hook refuses every generic read in that mode.
+					const allowed: string[] = [...required];
+					if (active.mode === "diagnostic" && nativeRoster("read").builtin) allowed.push("read");
 					active.restoreTools = previous;
 					await pi.setActiveTools(allowed);
-					if (pi.getActiveTools().some(name => !allowed.includes(name)) || !diagnosticTools.every(name => pi.getActiveTools().includes(name)))
-						throw new Error("Cannot restrict this command to read-only checkpoint reconciliation.");
+					if (pi.getActiveTools().some(name => !allowed.includes(name)) || !required.every(name => pi.getActiveTools().includes(name)))
+						throw new Error("Cannot restrict this command to read-only reconciliation.");
 				}
 				if (active.goalReportRequired || active.mode === "subagents") {
 					const claim = join(config.directory, `dispatch-${active.runId}.json`);
@@ -1748,11 +1923,11 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 				}
 				if (active.mode === "subagents") {
 					if (!nativeRoster("task").builtin)
-						throw new Error("The owning session does not expose the genuine, enabled OMP task tool.");
+						throw new Error("The built-in OMP task tool is missing or disabled in this session.");
 					active.childDispatch = { claimed: new Set(), spawning: new Map(), calls: new Map(), confirmed: new Map(), detached: new Map(), waits: new Set() };
 				}
 				if (active.mode === "todo_setup") {
-					if (!ctx.todos) throw new Error("Configured execution requires the supported native TODO capability.");
+					if (!ctx.todos) throw new Error("Running this plan requires an OMP session with native todo support.");
 					active.todoGuard = todoGuard(await ctx.todos.snapshot());
 				}
 				if (active.mode === "todo_item") {
@@ -1760,7 +1935,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 					const snapshot = await checkedTodo(ctx, active);
 					const next = snapshot.phases.flatMap(phase => phase.tasks).find(item => item.status !== "completed");
 					if (next?.content !== active.todoItem.content || !["pending", "in_progress"].includes(next.status))
-						throw new Error("Configured items must start sequentially, without skipping blocked or unfinished work.");
+						throw new Error("Todo items must start in order. You can't skip blocked or unfinished items.");
 					stageTodo(active,{op:"start",task:active.todoItem.content});
 					await applyTodo(ctx,active);
 				}
@@ -1795,7 +1970,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
         }
 		if (!ctx.hasUI || ctx.sessionManager.getSessionId() !== sessionId) return;
 		if (active?.mode === "subagents" && !stopping && !failed)
-			fail("The owning OMP bridge shut down before configured child completion. No assignments will be replayed.");
+			fail("The OMP bridge shut down before the subagents finished. Trackr won't retry their assignments.");
 		disposed = true;
 		closeContext?.();
 		closeContext = undefined;
@@ -1840,6 +2015,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 	});
 	pi.on("agent_end", async (event, ctx) => {
         modelSettled(ctx);
+		try { observeModel(ctx); } catch (error) { fail(error); return; }
 		if (!active?.started || failed || stopping || !ctx.hasUI || ctx.sessionManager.getSessionId() !== sessionId) return;
 		// SDK continuation and async-work waits are not terminal completions.
 		if (event.willContinue === true || ctx.hasPendingMessages()) {
@@ -1865,6 +2041,14 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 			if (end < bytes.length) break;
 		}
 		try {
+			if (command.restoreTools && (command.mode === "task" || command.mode === "subagents")) {
+				// Never overwrite a concurrent roster change in a retained session.
+				const current = pi.getActiveTools();
+				const previous = command.restoreTools;
+				if (current.length === previous.length - 1 && previous.every(name => name === "todo" || current.includes(name)))
+					await pi.setActiveTools(previous);
+				command.restoreTools = undefined;
+			}
 			const completion = {
 			runId: command.runId, taskId: command.taskId, sessionId,
 			projectId: command.projectId ?? null, runtimeId: command.runtimeId ?? null,
@@ -1890,7 +2074,7 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 				const dispatch = command.childDispatch;
 				if (!dispatch || dispatch.claimed.size !== command.agents.length ||
 					dispatch.confirmed.size + [...dispatch.detached.values()].filter(p => !dispatch.confirmed.has(p.name)).length !== command.agents.length)
-					throw new Error("Root finished without native dispatch evidence for every configured child; not replaying.");
+					throw new Error("The root agent finished, but OMP couldn't confirm that every configured subagent started. Trackr won't retry their assignments.");
 				if (dispatch.detached.size) {
 					dispatch.terminal = completion;
 					return; // Native jobs can finish after the parent's scheduling turn.
@@ -1901,19 +2085,20 @@ export default function bridge(pi: ExtensionAPI, config: Config, agentPauseGate:
 				return;
 			}
 			if (command.mode === "todo_setup" || command.mode === "todo_item") {
-				if (!message || message.stopReason !== "stop" || ![command.model,
+				if (!message || message.stopReason !== "stop" || ![command.model, ...(command.modelHistory ?? []),
 					...Array.from(modelReceipts.values()).filter(receipt => receipt.outcome === "applied" &&
 						receipt.runId === command.runId && receipt.taskId === command.taskId)
 						.flatMap(receipt => [receipt.previousModel, receipt.model])].includes(`${message.provider}/${message.model}`))
-					throw new Error("Configured native completion requires a successful terminal turn from the selected root model; no staged completion was applied.");
+					throw new Error("Trackr couldn't verify a successful final turn from the selected root model. It didn't apply the pending todo completion.");
 				command.todoCompletion = completion;
 				return;
 			}
-			if (command.mode === "diagnostic" && command.restoreTools) {
+			if ((command.mode === "diagnostic" || command.mode === "reconcile") && command.restoreTools) {
 				// Keep the admission hook closed until the tool roster is restored.
 				const current = pi.getActiveTools();
-				if (diagnosticTools.every(name => current.includes(name)) &&
-					current.every(name => name === "read" || diagnosticTools.some(tool => name === tool)))
+				const required = command.mode === "diagnostic" ? diagnosticTools : reconcileTools;
+				if (required.every(name => current.includes(name)) &&
+					current.every(name => name === "read" || required.some(tool => name === tool)))
 					await pi.setActiveTools(command.restoreTools);
 			}
 			publishCompletion(command, completion);

@@ -389,12 +389,40 @@ try {
 	assert.equal(optional.timers.size, 0);
 	globalThis.fetch = liveFetch;
 
-	const unsupported = fixture();
-	const legacy = unsupported.extension({ ...unsupported.ctx, todos: undefined });
-	await legacy.emit("session_start");
-	assert.equal(unsupported.sources.size, 0, "old runtime cannot fabricate a canonical list");
-	assert.match(unsupported.statuses.get("trackr-todos"), /Unsupported/);
-	await legacy.emit("session_shutdown");
+	for (const missing of [undefined, { snapshot: async () => assert.fail("partial API") }, { apply: () => {} }]) {
+		const f = fixture();
+		const before = diagnostics.length;
+		const notices = [];
+		const ctx = { ...f.ctx, todos: missing, ui: { ...f.ctx.ui, notify: (...args) => notices.push(args) } };
+		let disconnected = true;
+		const legacy = f.extension(ctx, undefined, () => disconnected);
+		await legacy.emit("session_start");
+		assert.equal(f.timers.size, 0, "network reconnection cannot provide a missing native API");
+		disconnected = false;
+		await legacy.emit("tool_execution_end");
+		await legacy.emit("agent_end");
+		assert.equal(f.envelopes.length, 0);
+		assert.equal(f.statuses.get("trackr-todos"), undefined);
+		assert.deepEqual(notices, []);
+		assert.equal(diagnostics.length, before);
+		assert.ok(legacy.bridge.failure, "required sync must not report success");
+		assert.equal(legacy.bridge.connected(ctx), false);
+		await legacy.commands.get("trackr-todos").handler("", ctx);
+		assert.equal(notices.length, 1);
+		assert.match(notices[0][0], /unavailable/);
+		assert.equal(notices[0][1], "info");
+		ctx.todos = f.ctx.todos;
+		await legacy.emit("session_switch");
+		assert.equal(legacy.bridge.connected(ctx), true);
+		assert.deepEqual([...f.sources.values()][0].snapshot, f.snapshot);
+		ctx.todos = missing;
+		await legacy.emit("session_switch");
+		assert.equal(f.closed.length, 1);
+		assert.equal(f.timers.size, 0);
+		assert.equal(f.statuses.get("trackr-todos"), undefined);
+		assert.equal(notices.length, 1);
+		await legacy.emit("session_shutdown");
+	}
 } finally {
 	Date.now = originalNow;
 	globalThis.fetch = originalFetch;

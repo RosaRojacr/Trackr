@@ -49,7 +49,7 @@ impl Working {
         } else if self.doc.is_some() && self.rows.is_empty() {
             "N: new category · Tab: focus · Esc: original"
         } else if self.doc.is_some() {
-            "N: new · E: edit · Del: delete category · M: move entry · Tab: focus · Esc: original"
+            "N: new · E: rename · Del: delete category · M: move entry · Tab: focus · Esc: original"
         } else {
             "Enter: open / start · Esc: original"
         };
@@ -158,9 +158,9 @@ impl Working {
                     f,
                     note,
                     if c.id == UNCATEGORIZED {
-                        "Protected destination for ungrouped entries."
+                        "Entries without a category go here. This category can’t be deleted."
                     } else {
-                        "Deleting this grouping keeps its entries."
+                        "Deleting this category keeps its entries."
                     },
                     FG,
                     PAPER,
@@ -173,7 +173,7 @@ impl Working {
         } else {
             f.render_widget(
                 Paragraph::new(if self.pending.is_some() {
-                    "Opening the scoped working copy…"
+                    "Opening the working copy…"
                 } else {
                     &self.message
                 })
@@ -192,7 +192,7 @@ impl Working {
                     .map(|(r, chronological)| (r, Action::Timeline(chronological))));
             }
             for (rect, action, label) in [
-                (slots[0], Action::New, "New"), (slots[1], Action::Edit, "Edit"), (slots[2], Action::Delete, "Delete"),
+                (slots[0], Action::New, "New"), (slots[1], Action::Edit, "Rename"), (slots[2], Action::Delete, "Delete"),
             ] {
                 self.button(f, scene, rect, label, action, show_focus && self.is_focused(action));
             }
@@ -219,7 +219,6 @@ impl Working {
                 Action::Close => "Close",
                 Action::SaveText => "Save",
                 Action::DiscardText => "Discard",
-                Action::Move => "Move",
                 _ => "Back",
             };
             self.button(f, scene, rect, label, a, show_focus && self.focus == start + i + 1);
@@ -241,11 +240,11 @@ impl Working {
         let Some(entry) = self.entry() else { return; };
         menu_text(f, scene, head, &entry.source_label, FG, PAPER);
         let dirty = self.dirty();
-        let label = if self.stale { "Unsaved draft · reopen required" }
+        let label = if self.stale { "Unsaved draft · reopen before saving" }
             else if dirty { "Unsaved draft · not sent" }
             else if self.is_snapshot() { "Local snapshot copy · not sent" }
             else if entry.markdown.is_some() { "Saved working copy · not sent" }
-            else { "Blank working copy · original not copied" };
+            else { "Blank working copy · original text not copied" };
         text(f, status, label, if dirty { LILAC } else { LINE_NUMBER }, PAPER);
         let width = if self.mode == 2 { 0 } else { (tabs.width / 3).min(15) };
         let [tabs, wrap] = Layout::horizontal([Constraint::Min(0), Constraint::Length(width)]).areas(tabs);
@@ -254,13 +253,13 @@ impl Working {
         }
         let choices = std::array::from_fn(|i| view::FooterTab {
             labels: viewer::DOCUMENT_TABS[i], available: true,
-            state: ButtonState::new(show_focus && self.is_focused(Action::View(i)), self.mode == i),
+            state: ButtonState::new(show_focus && self.is_focused(Action::View(i + 1)), self.mode == i + 1),
         });
-        let slots: [Rect; 3] = view::joined_footer_tabs(f, scene, scene.elapsed_ms, tabs, choices, |_, r| {
+        let slots: [Rect; 2] = view::joined_footer_tabs(f, scene, scene.elapsed_ms, tabs, choices, |_, r| {
             self.pointer.is_some_and(|(x,y)| view::contains(r, x, y))
         });
         self.hits.extend(slots.into_iter().enumerate().filter(|(_, r)| !r.is_empty())
-            .map(|(i, r)| (r, Action::View(i))));
+            .map(|(i, r)| (r, Action::View(i + 1))));
         self.hits.push((content, Action::Editor));
         if self.mode == 2 {
             let paragraph = self.metadata();
@@ -278,7 +277,7 @@ impl Working {
             let category = self.selected_category();
             let basis = match d.source.as_ref().map(|s| s.basis) {
                 None => "Temporary public snapshot copy",
-                Some(herdr_trackr::inspection::ContextBasis::ActiveRuntime) => "Confirmed OMP sample (as of capture)",
+                Some(herdr_trackr::inspection::ContextBasis::ActiveRuntime) => "OMP context at the time of capture",
                 Some(herdr_trackr::inspection::ContextBasis::TaskSnapshot) => "Selected task snapshot",
                 Some(herdr_trackr::inspection::ContextBasis::Unavailable) => "Unavailable",
             };
@@ -300,8 +299,22 @@ impl Working {
             Paragraph::new(details).wrap(Wrap { trim: false }).style(Style::default().bg(PAPER).fg(FG))
     }
     pub(in super::super) fn dialog(&mut self, f: &mut Frame, scene: &mut Scene) {
-        let Some(form) = &self.form else { return };
         self.hits.clear(); // Modal pointer events cannot reach the underlying controls.
+        let private = self.original_under_dialog && !self.is_snapshot();
+        if let Some(Form::Rename { name, child, name_hits, .. }) = &mut self.form {
+            let status = if private && self.message.is_empty() { "Working copy only. Original context stays unchanged." }
+                else { &self.message };
+            category_menu::rename_dialog(f, scene, name_hits, category_menu::rename_title(*child), name,
+                status, &mut self.focus, false, self.pointer);
+            self.hits.extend(name_hits.iter().filter_map(|hit| Some((hit.rect, match hit.target {
+                view::Target::ProjectNameInput { .. } => Action::Name,
+                view::Target::ProjectRenameSave => Action::Save,
+                view::Target::ProjectCancel => Action::Cancel,
+                _ => return None,
+            }))));
+            return;
+        }
+        let Some(form) = &self.form else { return };
         let body = f.area();
         let category = matches!(form, Form::Category { .. });
         let width = body.width.min(if category { 64 } else { 42 });
@@ -313,17 +326,21 @@ impl Working {
         let lines = |s: &str| Paragraph::new(s).wrap(Wrap { trim: false })
             .line_count(text_width).min(u16::MAX as usize) as u16;
         let feedback_rows = if self.message.is_empty() { 0 } else { lines(&self.message) };
-        const DISCARD: &str = "Save these edits or discard them? The original stays unchanged.";
-        const START: &str = "Start a private working copy from the disclosed entry labels? Original text is not copied and confirmed context stays unchanged.";
+        let discard_question = if matches!(form, Form::Discard { next: Action::Close, .. }) && self.is_snapshot() {
+            if self.message.is_empty() { "Save or discard all edits before closing? The original stays unchanged." }
+            else { &self.message }
+        } else { "Save these edits or discard them? The original stays unchanged." };
+        const START: &str = "Start a private working copy with just the entry names? The text starts blank. The original stays unchanged.";
         let rows = match form {
+            Form::Rename { .. } => unreachable!(),
             Form::Start => lines(START),
             Form::Category { .. } => 6 + 3 * u16::from(stacked) + feedback_rows,
             Form::Move { .. } => 3 + feedback_rows,
             Form::Delete { question, .. } => lines(question),
-            Form::Discard { .. } => lines(DISCARD),
+            Form::Discard { .. } => lines(discard_question),
         };
-        let private = self.original_under_dialog && !self.is_snapshot();
         let title = match form {
+            Form::Rename { .. } => unreachable!(),
             Form::Start => "Start Working Copy?",
             Form::Discard { .. } => "Unsaved Edits",
             Form::Move { .. } => "Move Entry",
@@ -333,12 +350,8 @@ impl Working {
                 (false, true) => "Delete Working Category?",
                 (false, false) => "Delete Category?",
             },
-            Form::Category { id: None, parent_id: Some(_), .. } => "New Subcategory",
-            Form::Category { id: Some(_), parent_id: Some(_), .. } if private => "Edit Working Subcategory",
-            Form::Category { id: Some(_), parent_id: Some(_), .. } => "Edit Subcategory",
-            Form::Category { id: Some(_), .. } if private => "Edit Working Category",
+            Form::Category { parent_id: Some(_), .. } => "New Subcategory",
             Form::Category { .. } if private => "New Working Category",
-            Form::Category { id: Some(_), .. } => "Edit Category",
             Form::Category { .. } => "New Category",
         };
         let title = view::CompactTitle::new(title, width, scene.enabled);
@@ -360,7 +373,7 @@ impl Working {
         }
         if matches!(self.form, Some(Form::Start | Form::Discard { .. })) {
             let start = matches!(self.form, Some(Form::Start));
-            let question = if start { START } else { DISCARD };
+            let question = if start { START } else { discard_question };
             let inside = view::compact_dialog_header(f, scene, panel, &title, IconKind::Edit, body_rows);
             let [_, _, save, discard] = view::rename_controls(inside, 0);
             let message = Rect::new(inside.x, inside.y, inside.width, save.y.saturating_sub(inside.y));

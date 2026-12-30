@@ -2362,7 +2362,7 @@ pub(crate) fn import_prepared(database: &Path, prepared: PreparedImport) -> Resu
         if task.status != Status::Done && held_goals.contains(&task.id) {
             task.status = Status::Todo;
             task.execution_state = ExecutionState::Failed;
-            task.execution_error = Some("Imported goal history; inspect and explicitly start this task to run again.".into());
+            task.execution_error = Some("Review the imported goal history, then start this task manually to run it again.".into());
         }
         transaction.execute("INSERT INTO tasks(id,title,description,model,space_id,space_name,task_kind,task_config_json,subtasks_json,status,execution_state,execution_error,execution_output,project_id,ordering_position,native_source_json,images_json,loop_progress_json,agent_id,prerequisite_ids_json,trigger_mode,subagents_json,elapsed_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
             params![task.id.to_string(),task.title,task.description,task.model,task.space_id,task.space_name,task.task_kind.as_str(),
@@ -2455,10 +2455,10 @@ pub(crate) fn import_prepared(database: &Path, prepared: PreparedImport) -> Resu
     if let Some(assets) = assets {
         let _ = assets.files.keep();
     }
-    let mut warnings = vec!["Loaded as a new paused project. A fresh Herdr workspace is provisioned automatically; earlier attempts, decisions and outputs remain read-only history.".into(),
-        "Saved workspace/session references are historical evidence, not execution authority. Commands and agents inherit the new workspace's directory. Imported AskUser conversations require explicit tab/agent configuration. Code/context files were cloned; tools, credentials and neighboring source files were not copied.".into()];
+    let mut warnings = vec!["Loaded as a new, paused project. Trackr automatically creates a new Herdr workspace. Previous attempts, decisions and outputs are read-only.".into(),
+        "The saved workspace and sessions are for reference only. Commands and agents use the new workspace's directory. Select a tab and agent for imported Ask User conversations. Trackr copied code and context files, but not tools, credentials or neighboring source files.".into()];
     if rebound > 0 {
-        warnings.push(format!("{rebound} imported AskUser task(s) require explicit external tab/agent configuration save before execution."));
+        warnings.push(format!("Imported Ask User tasks that need a target: {rebound}. Select an external tab and agent for each task and save it before running."));
     }
     Ok(LoadedProject { project, warnings })
 }
