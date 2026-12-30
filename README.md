@@ -6,6 +6,10 @@ Trackr is a project-level coordination layer for Oh My Pi (OMP) and Herdr. Inste
 
 The terminal interface, browser dashboard and command-line tools share a local Rust backend. You can move between them without losing the state of your project.
 
+![Trackr Graph view](assets/screenshots/trackr-graph.png)
+
+![Trackr Kanban view](assets/screenshots/trackr-kanban.png)
+
 ## Orchestrate your agents
 
 Break a project into tasks with explicit prerequisites. Assign work to an OMP agent, or reserve a task for yourself.
